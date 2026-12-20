@@ -1,0 +1,210 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use std::env;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+type Object = Vec<(String, Value)>;
+
+pub struct Loaded {
+    pub values: Object,
+    pub warnings: Vec<String>,
+}
+
+pub fn load(agent_override: Option<&str>, project_trusted: bool) -> Loaded {
+    let home = env::home_dir();
+    let configured = env::var("PI_CODING_AGENT_DIR").ok();
+    let hint = agent_override.or_else(|| {
+        configured.as_ref().map(|path| path.as_str()).filter(|path| !path.is_empty())
+    });
+    let agent = match hint {
+        Some(path) => {
+            if let Some(home) = home.as_ref() {
+                if path == "~" {
+                    home.join("settings.json")
+                } else if let Some(relative) = path.strip_prefix("~/") {
+                    home.join(relative).join("settings.json")
+                } else {
+                    PathBuf::from(path).join("settings.json")
+                }
+            } else {
+                PathBuf::from(path).join("settings.json")
+            }
+        }
+        None => match home {
+            Some(home) => home.join(".pi/agent/settings.json"),
+            None => PathBuf::from(".pi/agent/settings.json"),
+        },
+    };
+    let mut loaded = Loaded { values: Vec::new(), warnings: Vec::new() };
+    loaded.values = read(&agent, &mut loaded.warnings);
+    if project_trusted {
+        let project = PathBuf::from(".pi/settings.json");
+        let overrides = read(&project, &mut loaded.warnings);
+        merge(&mut loaded.values, overrides, true);
+    }
+    loaded
+}
+
+fn read(path: &PathBuf, warnings: &mut Vec<String>) -> Object {
+    let content = match fs::read_to_string(path) {
+        Ok(value) => value,
+        Err(error) => {
+            if !matches!(error.kind(), ErrorKind::NotFound) {
+                warning(warnings, path, "could not read file");
+            }
+            return Vec::new();
+        }
+    };
+    if content.is_empty() {
+        return Vec::new();
+    }
+    let text = content.as_str();
+    match json::parse(text.strip_prefix('\u{feff}').unwrap_or(text)) {
+        Ok(Value::Object(mut object)) => {
+            migrate(&mut object);
+            object
+        }
+        Ok(_) => {
+            warning(warnings, path, "expected a JSON object");
+            Vec::new()
+        }
+        Err(error) => {
+            warning(warnings, path, error.message);
+            Vec::new()
+        }
+    }
+}
+
+fn warning(warnings: &mut Vec<String>, path: &PathBuf, message: &str) {
+    let mut warning = String::from("Invalid settings file ");
+    warning.push_str(path.to_str().unwrap_or("<non-UTF-8 path>"));
+    warning.push_str(": ");
+    warning.push_str(message);
+    warnings.push(warning);
+}
+
+fn merge(base: &mut Object, overrides: Object, root: bool) {
+    for (key, value) in overrides {
+        if let Some(entry) = base.iter_mut().find(|entry| entry.0 == key) {
+            let append_tools = root && key.as_str() == "defaultTools";
+            match (&mut entry.1, value) {
+                (Value::Object(existing), Value::Object(overrides)) => merge(existing, overrides, false),
+                (Value::Array(existing), Value::Array(overrides))
+                    if append_tools && overrides.iter().all(tool_modifier) => existing.extend(overrides),
+                (slot, value) => *slot = value,
+            }
+        } else {
+            base.push((key, value));
+        }
+    }
+}
+
+fn tool_modifier(value: &Value) -> bool {
+    match value {
+        Value::Text(tool) => tool.as_str().starts_with('+') || tool.as_str().starts_with('-'),
+        _ => false,
+    }
+}
+
+fn has(object: &Object, key: &str) -> bool {
+    object.iter().any(|entry| entry.0.as_str() == key)
+}
+
+fn take(object: &mut Object, key: &str) -> Option<Value> {
+    let index = object.iter().position(|entry| entry.0.as_str() == key)?;
+    Some(object.remove(index).1)
+}
+
+fn put(object: &mut Object, key: &str, value: Value) {
+    json::set_entry(object, String::from(key), value);
+}
+
+fn migrate(object: &mut Object) {
+    if !has(object, "steeringMode") {
+        if let Some(queue) = take(object, "queueMode") {
+            put(object, "steeringMode", queue);
+        }
+    }
+    if !has(object, "transport") {
+        if let Some(value) = take(object, "websockets") {
+            match value {
+                Value::Bool(enabled) => put(object, "transport",
+                    Value::Text(String::from(if enabled { "websocket" } else { "sse" }))),
+                value => put(object, "websockets", value),
+            }
+        }
+    }
+    if let Some(Value::Bool(shown)) = take(object, "showCacheMissNotices") {
+        let mut notices = Vec::new();
+        for key in ["cacheMisses", "cacheWarming", "compactionCosts", "reasoningDrops"] {
+            put(&mut notices, key, Value::Bool(shown));
+        }
+        if let Some(Value::Object(overrides)) = take(object, "notices") {
+            merge(&mut notices, overrides, false);
+        }
+        put(object, "notices", Value::Object(notices));
+    }
+    if let Some(skills) = take(object, "skills") {
+        match skills {
+            Value::Object(mut legacy) => {
+                if !has(object, "enableSkillCommands") {
+                    if let Some(value) = take(&mut legacy, "enableSkillCommands") {
+                        put(object, "enableSkillCommands", value);
+                    }
+                }
+                if let Some(Value::Array(directories)) = take(&mut legacy, "customDirectories") {
+                    if !directories.is_empty() {
+                        put(object, "skills", Value::Array(directories));
+                    }
+                }
+            }
+            value => put(object, "skills", value),
+        }
+    }
+    for entry in object.iter_mut() {
+        if entry.0.as_str() == "retry" {
+            if let Value::Object(retry) = &mut entry.1 {
+                let delay = take(retry, "maxDelayMs");
+                if let Some(Value::Number(delay)) = delay {
+                    if !retry.iter().any(|item| item.0.as_str() == "provider" && matches!(
+                        &item.1,
+                        Value::Object(provider) if provider.iter().any(|field|
+                            field.0.as_str() == "maxRetryDelayMs" && !matches!(&field.1, Value::Null))
+                    )) {
+                        let mut provider = match take(retry, "provider") {
+                            Some(Value::Object(provider)) => provider,
+                            _ => Vec::new(),
+                        };
+                        put(&mut provider, "maxRetryDelayMs", Value::Number(delay));
+                        put(retry, "provider", Value::Object(provider));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn merges_migrated_layers() {
+    let mut global = match json::parse(r#"{"queueMode":"one-at-a-time","defaultTools":["read"],"retry":{"maxDelayMs":5,"other":true}}"#) {
+        Ok(Value::Object(object)) => object,
+        _ => panic!("invalid global fixture"),
+    };
+    let mut project = match json::parse(r#"{"defaultTools":["+bash","-read"],"retry":{"provider":{"maxAttempts":2}}}"#) {
+        Ok(Value::Object(object)) => object,
+        _ => panic!("invalid project fixture"),
+    };
+    migrate(&mut global);
+    migrate(&mut project);
+    merge(&mut global, project, true);
+    let effective = json::stringify(&Value::Object(global));
+    assert!(effective.contains(r#""defaultTools":["read","+bash","-read"]"#));
+    assert!(effective.contains(r#""provider":{"maxRetryDelayMs":5,"maxAttempts":2}"#));
+    assert!(effective.contains(r#""steeringMode":"one-at-a-time""#));
+    assert!(!effective.contains("queueMode"));
+}

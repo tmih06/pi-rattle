@@ -1,0 +1,302 @@
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub struct Diagnostic {
+    pub warning: bool,
+    pub message: String,
+}
+
+pub struct Args<'a> {
+    pub agent_dir: Option<&'a str>,
+    pub flags: Vec<(&'a str, Option<&'a str>)>,
+    pub unknown: Vec<(&'a str, Option<&'a str>)>,
+    pub messages: Vec<&'a str>,
+    pub files: Vec<&'a str>,
+    pub resume_flags: Vec<&'a str>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+const THINKING: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+impl<'a> Args<'a> {
+    pub fn parse(argv: &'a [String]) -> Result<Self, &'static str> {
+        let mut args = Self {
+            agent_dir: None,
+            flags: Vec::new(),
+            unknown: Vec::new(),
+            messages: Vec::new(),
+            files: Vec::new(),
+            resume_flags: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let mut rest = Vec::new();
+        let mut iter = argv.iter();
+        while let Some(item) = iter.next() {
+            match item.as_str() {
+                "--" => {
+                    rest.push("--");
+                    for value in iter {
+                        rest.push(value.as_str());
+                    }
+                    break;
+                }
+                "--agent-dir" => match iter.next() {
+                    Some(path) if !path.is_empty() => args.agent_dir = Some(path.as_str()),
+                    _ => return Err("--agent-dir requires a directory"),
+                },
+                value => rest.push(value),
+            }
+        }
+        let mut i = 0;
+        while i < rest.len() {
+            let arg = rest[i];
+            if arg == "--" {
+                for value in &rest[i + 1..] {
+                    args.positional(*value);
+                }
+                break;
+            }
+            let flag = canonical(arg);
+            let next = rest.get(i + 1).copied();
+            let mut take_next = false;
+            match flag {
+                "--mode" | "--tui-mode" | "--use-theme" => {
+                    match next {
+                        Some(value) if !value.starts_with('-') => {
+                            take_next = true;
+                            if flag == "--mode" && !matches!(value, "text" | "json" | "rpc") {
+                                args.report(false, &["Invalid mode \"", value, "\". Valid values: text, json, rpc"]);
+                            } else if flag == "--tui-mode" && !matches!(value, "regular" | "fullscreen") {
+                                args.report(false, &["Invalid TUI mode \"", value, "\". Valid values: regular, fullscreen"]);
+                            } else {
+                                args.flags.push((flag, Some(value)));
+                            }
+                        }
+                        _ => args.report(false, &[match flag {
+                            "--mode" => "--mode requires text, json, or rpc",
+                            "--tui-mode" => "--tui-mode requires regular or fullscreen",
+                            _ => "--use-theme requires a theme name",
+                        }]),
+                    }
+                }
+                "--name" => {
+                    if let Some(value) = next {
+                        take_next = true;
+                        args.flags.push((flag, Some(value)));
+                    } else {
+                        args.report(false, &["--name requires a value"]);
+                    }
+                }
+                "--provider" | "--model" | "--api-key" | "--system-prompt" | "--append-system-prompt"
+                | "--session" | "--session-id" | "--fork" | "--session-dir" | "--models" | "--tools"
+                | "--exclude-tools" | "--thinking" | "--export" | "--extension" | "--skill"
+                | "--prompt-template" | "--theme" if next.is_some() => {
+                    if let Some(value) = next {
+                        take_next = true;
+                        if flag == "--thinking" && !THINKING.contains(&value) {
+                            args.report(true, &["Invalid thinking level \"", value,
+                                "\". Valid values: off, minimal, low, medium, high, xhigh, max"]);
+                        } else if flag != "--tools" || args.valid_tools(arg, value) {
+                            args.flags.push((flag, Some(value)));
+                        }
+                    }
+                }
+                "--list-models" => {
+                    let value = next.filter(|next| !next.starts_with('-') && !next.starts_with('@'));
+                    args.flags.push((flag, value));
+                    take_next = value.is_some();
+                }
+                "--print" => {
+                    args.flags.push((flag, None));
+                    if let Some(value) = next {
+                        if !value.starts_with('@') && (!value.starts_with('-') || value.starts_with("---")) {
+                            args.messages.push(value);
+                            take_next = true;
+                        }
+                    }
+                }
+                "--help" | "--version" | "--continue" | "--resume" | "--no-session"
+                | "--no-tools" | "--no-builtin-tools" | "--no-extensions" | "--no-mcp"
+                | "--no-skills" | "--no-prompt-templates" | "--no-themes" | "--no-context-files"
+                | "--approve" | "--no-approve" | "--offline" | "--verbose" => args.flags.push((flag, None)),
+                _ => {
+                    if let Some(name) = arg.strip_prefix("--") {
+                        if let Some((key, value)) = name.split_once('=') {
+                            args.set_unknown(key, Some(value));
+                        } else {
+                            let value = next.filter(|next| !next.starts_with('-') && !next.starts_with('@'));
+                            args.set_unknown(name, value);
+                            take_next = value.is_some();
+                        }
+                    } else if arg.starts_with('-') {
+                        args.report(false, &["Unknown option: ", arg]);
+                    } else {
+                        args.positional(arg);
+                    }
+                }
+            }
+            if matches!(flag, "--tools" | "--exclude-tools" | "--no-tools" | "--no-builtin-tools"
+                | "--extension" | "--no-extensions" | "--no-mcp" | "--skill" | "--no-skills"
+                | "--prompt-template" | "--no-prompt-templates" | "--theme" | "--no-themes"
+                | "--no-context-files" | "--system-prompt" | "--append-system-prompt"
+                | "--approve" | "--no-approve" | "--models") {
+                args.resume_flags.push(arg);
+                if take_next {
+                    if let Some(value) = next {
+                        args.resume_flags.push(value);
+                    }
+                }
+            }
+            i += if take_next { 2 } else { 1 };
+        }
+        Ok(args)
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.flags.iter().any(|flag| flag.0 == name)
+    }
+
+    pub fn value(&self, name: &str) -> Option<&'a str> {
+        for flag in self.flags.iter().rev() {
+            if flag.0 == name {
+                return flag.1;
+            }
+        }
+        None
+    }
+
+    pub fn session_error(&self) -> Option<String> {
+        if self.value("--mode") == Some("rpc") && !self.files.is_empty() {
+            return Some(String::from("@file arguments are not supported in RPC mode"));
+        }
+        if self.value("--fork").is_some_and(|source| !source.is_empty()) {
+            if let Some(error) = self.conflict("--fork", true) {
+                return Some(error);
+            }
+        }
+        if let Some(id) = self.value("--session-id") {
+            return self.conflict("--session-id", false).or_else(|| {
+                if valid_id(id) {
+                    None
+                } else {
+                    Some(String::from("Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character"))
+                }
+            });
+        }
+        None
+    }
+
+    fn conflict(&self, flag: &str, with_no_session: bool) -> Option<String> {
+        let mut conflicts = Vec::new();
+        if self.value("--session").is_some_and(|path| !path.is_empty()) {
+            conflicts.push("--session");
+        }
+        for other in ["--continue", "--resume"] {
+            if self.has(other) {
+                conflicts.push(other);
+            }
+        }
+        if with_no_session && self.has("--no-session") {
+            conflicts.push("--no-session");
+        }
+        if conflicts.is_empty() {
+            return None;
+        }
+        let mut error = String::from(flag);
+        error.push_str(" cannot be combined with ");
+        for (i, other) in conflicts.iter().enumerate() {
+            if i > 0 {
+                error.push_str(", ");
+            }
+            error.push_str(*other);
+        }
+        Some(error)
+    }
+
+    fn positional(&mut self, value: &'a str) {
+        match value.strip_prefix('@') {
+            Some(path) => self.files.push(path),
+            None => self.messages.push(value),
+        }
+    }
+
+    fn set_unknown(&mut self, name: &'a str, value: Option<&'a str>) {
+        for old in &mut self.unknown {
+            if old.0 == name {
+                old.1 = value;
+                return;
+            }
+        }
+        self.unknown.push((name, value));
+    }
+
+    fn valid_tools(&mut self, arg: &str, value: &str) -> bool {
+        let mut plain = false;
+        let mut modifier = false;
+        let mut pattern = None;
+        for entry in value.split(',').map(|entry| entry.trim()) {
+            if entry.starts_with('+') || entry.starts_with('-') {
+                modifier = true;
+                if pattern.is_none() && entry.contains('*') {
+                    pattern = Some(entry);
+                }
+            } else if !entry.is_empty() {
+                plain = true;
+            }
+        }
+        if plain && modifier {
+            self.report(false, &[arg, ": tool names cannot be mixed with +name or -name entries"]);
+        } else if let Some(pattern) = pattern {
+            self.report(false, &[arg, ": +name and -name entries take exact tool names, not patterns: ", pattern]);
+        } else {
+            return true;
+        }
+        false
+    }
+
+    fn report(&mut self, warning: bool, parts: &[&str]) {
+        let mut message = String::new();
+        for part in parts {
+            message.push_str(*part);
+        }
+        self.diagnostics.push(Diagnostic { warning, message });
+    }
+}
+
+fn canonical(flag: &str) -> &str {
+    match flag {
+        "-h" => "--help",
+        "-v" => "--version",
+        "-c" => "--continue",
+        "-r" => "--resume",
+        "-n" => "--name",
+        "-nt" => "--no-tools",
+        "-nbt" => "--no-builtin-tools",
+        "-t" => "--tools",
+        "-xt" => "--exclude-tools",
+        "-p" => "--print",
+        "-e" => "--extension",
+        "-ne" => "--no-extensions",
+        "-ns" => "--no-skills",
+        "-np" => "--no-prompt-templates",
+        "-nc" => "--no-context-files",
+        "-a" => "--approve",
+        "-na" => "--no-approve",
+        _ => flag,
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
+        return false;
+    };
+    ascii_alphanumeric(*first) && ascii_alphanumeric(*last)
+        && bytes.iter().all(|b| ascii_alphanumeric(*b) || matches!(*b, b'-' | b'_' | b'.'))
+}
+
+fn ascii_alphanumeric(byte: u8) -> bool {
+    matches!(byte, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z')
+}

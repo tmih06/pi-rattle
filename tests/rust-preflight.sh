@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+mkdir -p build
+work=$(mktemp -d build/preflight.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+for module in src/*.rt; do
+    sed '/^#!\[dialect(Rust)\]$/d' "$module" >"$work/$(basename "$module" .rt).rs"
+done
+sed -i -e 's/^fn main() -> u8 {/fn run() -> u8 {/' \
+    -e 's/env::try_args()/std::result::Result::<_, ()>::Ok(env::args().collect::<Vec<String>>().into_iter())/' \
+    -e '/^fn write(fd: u32, text: \&str) -> bool {$/,$d' "$work/main.rs"
+printf '%s\n' \
+    'fn main() { std::process::exit(run() as i32); }' \
+    'fn write(fd: u32, text: &str) -> bool {' \
+    '    use io::Write;' \
+    '    if fd == 1 { io::stdout().write_all(text.as_bytes()).is_ok() }' \
+    '    else { io::stderr().write_all(text.as_bytes()).is_ok() }' \
+    '}' \
+    'fn status(written: bool) -> u8 { if written { 0 } else { 1 } }' \
+    'fn error(message: &str) -> u8 { eprintln!("Error: {message}"); 1 }' >>"$work/main.rs"
+rustc --edition 2024 -A dead_code "$work/main.rs" -o "$work/pi"
+rustc --test --edition 2024 -A dead_code "$work/main.rs" -o "$work/unit-tests"
+"$work/unit-tests"
+PI_CANDIDATE="$PWD/$work/pi" tests/cli-parity.sh

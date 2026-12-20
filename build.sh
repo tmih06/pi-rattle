@@ -3,15 +3,10 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 rattle_root=${RATTLE_ROOT:-../rattle/rattle}
-compiler=${RATTLE_COMPILER:-"$rattle_root/build/rattle"}
-core="$rattle_root/library/core/src/lib.rt"
+library_crates=core,os,access,heap,global,alloc,std
 
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
     printf 'pi-rattle builds on Linux x86-64 only.\n' >&2
-    exit 1
-fi
-if [[ ! -x $compiler || ! -f $core ]]; then
-    printf 'Need the bootstrapped Rattle compiler and core sources; see README.md.\n' >&2
     exit 1
 fi
 
@@ -19,20 +14,35 @@ mkdir -p build
 work=$(mktemp -d build/pi.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 
-"$compiler" interface --crate-name core --library-crates core \
-    --output "$work/core.interface" --codegen-output "$work/core.codegen-interface" "$core"
-"$compiler" bodies --crate-name core --library-crates core \
-    --output "$work/core.bodies" "$core"
-"$compiler" bodies --crate-name pi --library-crates core \
-    --interface "$work/core.interface" --codegen-interface "$work/core.codegen-interface" \
-    --output "$work/pi.bodies" src/main.rt
-"$compiler" object --crate-name pi --library-crates core -O3 --whole-program --no-fallback \
-    --output "$work/pi.object" "$work/pi.bodies" "$work/core.bodies"
-"$compiler" imports --crate-name pi --output "$work/imports.o" "$work/pi.object"
-
-"${CC:-cc}" -std=c11 -O3 -Wall -Wextra -Werror -c native/output.c -o "$work/output.o"
-"${AR:-ar}" rcs "$work/libpi_output.a" "$work/output.o"
-"${CC:-cc}" "$work/imports.o" "$work/libpi_output.a" -o "$work/image"
-"$compiler" link --unproved --crate-name pi --image "$work/image" \
-    --output "$work/pi" "$work/pi.object"
+if [[ -n ${RATTLE_BOOTSTRAP_LIB_DIR:-} ]]; then
+    compiler=${RATTLE_COMPILER:-"$rattle_root/build/stage1/bootstrap"}
+    dependencies=()
+    objects=()
+    for crate in ${library_crates//,/ }; do
+        path="$RATTLE_BOOTSTRAP_LIB_DIR/$crate"
+        dependencies+=(--interface "$path.interface" --codegen-interface "$path.codegen-interface")
+        objects+=("$path.object")
+    done
+    "$compiler" object --baseline --crate-name pi --library-crates "$library_crates" \
+        "${dependencies[@]}" --output "$work/pi.object" src/main.rt
+    "$compiler" link --unproved --crate-name pi --library-crates "$library_crates" \
+        --output "$work/pi" "${objects[@]}" "$work/pi.object"
+else
+    compiler=${RATTLE_COMPILER:-"$rattle_root/build/rattle"}
+    if [[ ! -x $compiler ]]; then
+        printf 'Need the bootstrapped Rattle compiler; see README.md.\n' >&2
+        exit 1
+    fi
+    "$compiler" build --unproved -O3 --whole-program --no-fallback \
+        --crate-name pi --library-crates "$library_crates" --output "$work/pi" \
+        "core=$rattle_root/library/core/src/lib.rt" \
+        "os=$rattle_root/library/os/src/lib.rt,core" \
+        "access=$rattle_root/library/access/src/lib.rt,core,os" \
+        "heap=$rattle_root/library/heap/src/lib.rt,core,access,os" \
+        "global=$rattle_root/library/global/src/lib.rt,core" \
+        "alloc=$rattle_root/library/alloc/src/lib.rt,core,global" \
+        "std=$rattle_root/library/std/src/lib.rt,core,access,alloc,global,heap,os" \
+        "pi=src/main.rt,core,std"
+fi
 mv -fT -- "$work/pi" build/pi
+chmod +x build/pi

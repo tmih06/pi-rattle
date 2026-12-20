@@ -1,6 +1,6 @@
 # Coding-agent simulation parity design
 
-Scope: Pi's AI, agent, coding-agent, TUI, MCP, codemode, and schema packages on Linux x86-64. Chord, Durable, P2, P4, and desktop apps are out of scope. This document describes a proposed adapter; the Phase 1 binary does not run any of these tests.
+Scope: Pi's AI, agent, coding-agent, TUI, MCP, codemode, and schema packages on Linux x86-64. Chord, Durable, P2, P4, and desktop apps are out of scope. This document describes a proposed adapter; none of the coding-agent simulations currently run against the Rattle binary.
 
 ## Baseline and case inventory
 

@@ -1,9 +1,69 @@
 #![dialect(Rust)]
 
-unsafe extern "C" {
-    fn pi_write_banner() -> u8;
-}
+mod cli;
+mod help;
+mod json;
+mod settings;
+
+use std::env;
+use std::io;
+use std::string::String;
+use std::vec::Vec;
 
 fn main() -> u8 {
-    unsafe { pi_write_banner() }
+    let values = match env::try_args() {
+        Ok(values) => values.skip(1).collect::<Vec<String>>(),
+        Err(_) => return error("Command line is not valid UTF-8"),
+    };
+    let args = match cli::Args::parse(values.as_slice()) {
+        Ok(args) => args,
+        Err(message) => return error(message),
+    };
+    let mut failed = false;
+    for diagnostic in &args.diagnostics {
+        if diagnostic.warning {
+            write(2, "Warning: ");
+            write(2, diagnostic.message.as_str());
+            write(2, "\n");
+        } else {
+            error(diagnostic.message.as_str());
+            failed = true;
+        }
+    }
+    if failed {
+        return 1;
+    }
+    if args.has("--version") {
+        return status(write(1, "1.10.0\n"));
+    }
+    if let Some(message) = args.session_error() {
+        return error(message.as_str());
+    }
+    let trusted = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
+        .is_some_and(|flag| flag.0 == "--approve");
+    let settings = settings::load(args.agent_dir, trusted);
+    for message in &settings.warnings {
+        write(2, "Warning: ");
+        write(2, message.as_str());
+        write(2, "\n");
+    }
+    if args.has("--help") {
+        return status(write(1, help::TEXT));
+    }
+    error("Agent execution is not implemented in pi-rattle yet")
+}
+
+fn write(fd: u32, text: &str) -> bool {
+    io::write_all(fd, text.as_bytes()).is_ok()
+}
+
+fn status(written: bool) -> u8 {
+    if written { 0 } else { 1 }
+}
+
+fn error(message: &str) -> u8 {
+    write(2, "Error: ");
+    write(2, message);
+    write(2, "\n");
+    1
 }
