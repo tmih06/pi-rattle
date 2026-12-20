@@ -12,6 +12,7 @@ mod sse;
 mod tools;
 
 use json::Value;
+use models::field;
 use std::collections::VecDeque;
 use std::io;
 use std::string::String;
@@ -22,6 +23,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn main() -> u8 {
     let mut registry = None;
     let mut selected_model = None;
+    let mut model_scope = Vec::new();
+    let mut model_settings = Value::Object(Vec::new());
+    let mut thinking_level = "off";
     let mut configured_auth = true;
     let mut greeted = false;
     let mut sse_decoder = sse::Decoder::new();
@@ -71,6 +75,9 @@ fn main() -> u8 {
             "init" if registry.is_none() && matches!(&params, Value::Object(_)) => models::Registry::faux(&params)
                 .map(|models| {
                     configured_auth = !matches!(json::get(&params, "withConfiguredAuth"), Some(Value::Bool(false)));
+                    let configured = json::get(&params, "settings");
+                    if let Some(Value::Object(fields)) = configured { model_settings = Value::Object(fields.clone()); }
+                    selected_model = Some(models.first().clone());
                     registry = Some(models);
                     session.configure(&params);
                     Value::Null
@@ -100,23 +107,62 @@ fn main() -> u8 {
             }
             "session.setSteeringMode" | "session.setFollowUpMode" => session.queue_mode(method, &params)
                 .map_err(|message| ("PARAMS", message)),
+            "session.setScopedModels" => match params {
+                Value::Array(scope) => { model_scope = scope; Ok(Value::Null) }
+                _ => Err(("PARAMS", "expected model scope")),
+            },
+            "session.setAgentModel" => {
+                if matches!(params, Value::Null) {
+                    selected_model = None;
+                    Ok(Value::Null)
+                } else if let Some(model) = registry.as_ref().unwrap().resolve(&params) {
+                    selected_model = Some(model.clone());
+                    Ok(Value::Null)
+                } else { Err(("SESSION", "unknown model")) }
+            }
+            "session.getModelState" => Ok(model_state(selected_model.as_ref(), thinking_level, &model_settings)),
+            "session.setModelThinkingLevel" => {
+                let key = format!("{}/{}", field(&params, "provider").unwrap_or(""), field(&params, "id").unwrap_or(""));
+                let mut levels = match json::get(&model_settings, "modelThinkingLevels") {
+                    Some(Value::Object(entries)) => entries.clone(),
+                    _ => Vec::new(),
+                };
+                json::set_entry(&mut levels, key, json::get(&params, "level").cloned().unwrap_or(Value::Null));
+                set_field(&mut model_settings, "modelThinkingLevels", Value::Object(levels));
+                Ok(Value::Null)
+            }
+            "session.setThinkingLevel" => {
+                let level = field(&params, "level").unwrap_or("off");
+                let next = models::thinking_level(selected_model.as_ref(), json::get(&params, "thinkingLevelMap"), level);
+                record_thinking(journal.as_mut(), &mut thinking_level, next).map(|_| {
+                    if is_true(&params, "persist") { set_field(&mut model_settings, "defaultThinkingLevel", simulation_text(level)); }
+                    model_state(selected_model.as_ref(), thinking_level, &model_settings)
+                }).map_err(|message| ("SESSION", message))
+            }
             "session.setModel" => {
                 let registry = registry.as_ref().unwrap();
-                let provider = json::get(&params, "provider").and_then(json::text).unwrap_or("");
-                let id = json::get(&params, "id").and_then(json::text).unwrap_or("");
-                if registry.get(provider, id).is_none() {
-                    Err(("SESSION", "unknown model"))
-                } else if !configured_auth {
-                    Err(("AUTH", "No API key for selected model"))
-                } else {
-                    let persisted = match journal.as_mut() {
-                        Some(journal) => journal.append_model(provider, id).map(|_| journal.state()),
-                        None => Ok(Value::Null),
-                    };
-                    persisted.map(|state| {
-                        selected_model = registry.get(provider, id).cloned();
-                        state
-                    }).map_err(|message| ("SESSION", message))
+                match registry.resolve(&params) {
+                    None => Err(("SESSION", "unknown model")),
+                    Some(_) if !configured_auth => Err(("AUTH", "No API key for selected model")),
+                    Some(model) => change_model(journal.as_mut(), model, None, &params, &mut model_settings, &mut thinking_level)
+                        .map(|state| { selected_model = Some(model.clone()); state }).map_err(|message| ("SESSION", message)),
+                }
+            }
+            "session.cycleModel" => {
+                let scope = model_scope.as_slice();
+                let candidate = if configured_auth {
+                    registry.as_ref().unwrap().next(selected_model.as_ref(), scope, field(&params, "direction") == Some("backward"))
+                } else { None };
+                match candidate {
+                    Some((model, preferred)) => change_model(journal.as_mut(), model, preferred, &params, &mut model_settings, &mut thinking_level)
+                        .map(|state| {
+                            selected_model = Some(model.clone());
+                            Value::Object(vec![(String::from("session"), state),
+                                (String::from("model"), model.clone()),
+                                (String::from("thinkingLevel"), simulation_text(thinking_level)),
+                                (String::from("isScoped"), Value::Bool(!scope.is_empty()))])
+                        }).map_err(|message| ("SESSION", message)),
+                    None => Ok(Value::Null),
                 }
             }
             "session.open" => json::get(&params, "path").and_then(json::text).ok_or("expected session file path")
@@ -124,6 +170,7 @@ fn main() -> u8 {
                 .map(|opened| {
                     session.restore(opened.messages());
                     selected_model = journal_model(&opened, registry.as_ref().unwrap());
+                    thinking_level = models::thinking_level(selected_model.as_ref(), None, opened.thinking_level().unwrap_or("off"));
                     let state = opened.state();
                     journal = Some(opened);
                     state
@@ -132,6 +179,7 @@ fn main() -> u8 {
                 .map(|forked| {
                     session.restore(forked.messages());
                     selected_model = journal_model(&forked, registry.as_ref().unwrap());
+                    thinking_level = models::thinking_level(selected_model.as_ref(), None, forked.thinking_level().unwrap_or("off"));
                     let state = forked.state();
                     journal = Some(forked);
                     state
@@ -160,19 +208,21 @@ fn main() -> u8 {
             "session.executeBash" => execute_bash(&params, journal.as_mut(), &mut session)
                 .map_err(|message| ("SESSION", message)),
             "session.summarize" => {
-                let model = selected_model.as_ref().unwrap_or_else(|| registry.as_ref().unwrap().first());
-                match journal.as_mut() {
-                    Some(journal) if configured_auth => session.summarize(journal, model, &mut faux, &mut deferred,
+                match (journal.as_mut(), selected_model.as_ref()) {
+                    (_, None) => Err(("SESSION", "No model selected")),
+                    (Some(journal), Some(model)) if configured_auth => session.summarize(journal, model, &mut faux, &mut deferred,
                         json::get(&params, "instructions").and_then(json::text)).map_err(|message| ("SESSION", message)),
-                    Some(_) => Err(("AUTH", "No API key found")),
-                    None => Err(("SESSION", "no open session file")),
+                    (Some(_), _) => Err(("AUTH", "No API key found")),
+                    (None, _) => Err(("SESSION", "no open session file")),
                 }
             }
             "session.branch" | "session.compact" => {
                 edit_session(method, &params, journal.as_mut(), &mut session)
                     .map(|state| {
                         if method == "session.branch" {
-                            selected_model = journal_model(journal.as_ref().unwrap(), registry.as_ref().unwrap());
+                            let journal = journal.as_ref().unwrap();
+                            selected_model = journal_model(journal, registry.as_ref().unwrap());
+                            thinking_level = models::thinking_level(selected_model.as_ref(), None, journal.thinking_level().unwrap_or("off"));
                         }
                         state
                     })
@@ -180,9 +230,11 @@ fn main() -> u8 {
             }
             "session.prompt" if !configured_auth => Err(("AUTH", "No API key found")),
             "session.prompt" => {
-                let model = selected_model.as_ref().unwrap_or_else(|| registry.as_ref().unwrap().first());
-                session.prompt(&params, &mut faux, model, &mut deferred, journal.as_mut())
-                    .map_err(|message| ("SESSION", message))
+                match selected_model.as_ref() {
+                    Some(model) => session.prompt(&params, &mut faux, model, &mut deferred, journal.as_mut())
+                        .map_err(|message| ("SESSION", message)),
+                    None => Err(("SESSION", "No model selected.")),
+                }
             }
             "sse.push" => decode_sse_chunk(&mut sse_decoder, params).map_err(|message| ("PARAMS", message)),
             "sse.end" => Ok(sse_events(sse_decoder.end())),
@@ -225,7 +277,54 @@ fn main() -> u8 {
 }
 
 fn journal_model(journal: &session_file::Journal, registry: &models::Registry) -> Option<Value> {
-    journal.model().and_then(|(provider, id)| registry.get(provider, id)).cloned()
+    Some(journal.model().and_then(|(provider, id)| registry.get(provider, id)).unwrap_or_else(|| registry.first()).clone())
+}
+
+fn simulation_text(value: &str) -> Value { Value::Text(String::from(value)) }
+
+fn set_field(value: &mut Value, key: &str, field: Value) {
+    if let Value::Object(fields) = value { json::set_entry(fields, String::from(key), field); }
+}
+
+fn is_true(value: &Value, key: &str) -> bool {
+    matches!(json::get(value, key), Some(Value::Bool(true)))
+}
+
+fn model_state(model: Option<&Value>, thinking_level: &str, settings: &Value) -> Value {
+    Value::Object(vec![(String::from("model"), model.cloned().unwrap_or(Value::Null)),
+        (String::from("thinkingLevel"), simulation_text(thinking_level)),
+        (String::from("settings"), settings.clone())])
+}
+
+fn record_thinking(journal: Option<&mut session_file::Journal>, thinking_level: &mut &'static str, next: &'static str) -> Result<(), &'static str> {
+    if *thinking_level != next {
+        if let Some(journal) = journal { journal.append_thinking_level(next)?; }
+        *thinking_level = next;
+    }
+    Ok(())
+}
+
+fn change_model(journal: Option<&mut session_file::Journal>, model: &Value, preferred: Option<&str>, options: &Value,
+                settings: &mut Value, thinking_level: &mut &'static str) -> Result<Value, &'static str> {
+    let provider = field(model, "provider").ok_or("expected model provider")?;
+    let id = field(model, "id").ok_or("expected model ID")?;
+    let key = format!("{}/{}", provider, id);
+    let preference = preferred.or_else(|| json::get(settings, "modelThinkingLevels").and_then(|levels| field(levels, key.as_str())))
+        .or_else(|| field(settings, "defaultThinkingLevel")).unwrap_or(*thinking_level);
+    let next = models::thinking_level(Some(model), json::get(options, "thinkingLevelMap"), preference);
+    let state = if let Some(journal) = journal {
+        journal.append_model(provider, id)?;
+        record_thinking(Some(journal), thinking_level, next)?;
+        journal.state()
+    } else {
+        record_thinking(None, thinking_level, next)?;
+        Value::Null
+    };
+    if is_true(options, "persist") {
+        set_field(settings, "defaultProvider", simulation_text(provider));
+        set_field(settings, "defaultModel", simulation_text(id));
+    }
+    Ok(state)
 }
 
 fn fork_session(params: &Value, journal: Option<&session_file::Journal>) -> Result<session_file::Journal, &'static str> {

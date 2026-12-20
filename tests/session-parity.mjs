@@ -53,6 +53,25 @@ try {
     }, { path: seededPath });
     await useSession((_native, opened) => assert.deepEqual(opened, seeded), { path: seededPath });
     await useSession(async (native) => {
+        const getState = () => native.request("session.getModelState");
+        await native.request("session.setModelThinkingLevel", { provider: "faux", id: "second", level: "low" });
+        await native.request("session.setScopedModels", [{ model: { provider: "faux", id: "second" } }]);
+        const cycled = await native.request("session.cycleModel", { persist: true });
+        assert.equal(cycled.model.id, "second");
+        assert.equal(cycled.thinkingLevel, "low");
+        assert.equal(cycled.isScoped, true);
+        assert.equal(await native.request("session.cycleModel"), null);
+        assert.equal((await getState()).settings.defaultModel, "second");
+        const clamped = await native.request("session.setThinkingLevel", { level: "max", persist: true });
+        assert.equal(clamped.thinkingLevel, "high");
+        assert.equal(clamped.settings.defaultThinkingLevel, "max");
+        const journal = await native.request("session.state");
+        assert.equal(journal.entries.at(-1).thinkingLevel, "high");
+        await native.request("session.setAgentModel", null);
+        await assert.rejects(native.request("session.summarize"), /No model selected/);
+        assert.deepEqual(await native.request("session.state"), journal);
+    }, { path: join(directory, "model-selection.jsonl"), models: [{ id: "first" }, { id: "second", reasoning: true }] });
+    await useSession(async (native) => {
         const turn = await addTurn(native, "single question", "retained answer");
         await native.request("extension.setCompactionHooks", { session_before_compact: 1 });
         native.callbacks.set(1, ({ reason, preparation, branchEntries }) => {

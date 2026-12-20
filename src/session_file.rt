@@ -119,15 +119,30 @@ impl Journal {
             (String::from("modelId"), text(id))], now())
     }
 
+    pub fn append_thinking_level(&mut self, level: &str) -> Result<(), &'static str> {
+        self.append_entry("thinking_level_change", vec![(String::from("thinkingLevel"), text(level))], now())
+    }
+
+    pub fn thinking_level(&self) -> Option<&str> {
+        self.branch_entries().into_iter().rev().find(|entry| field(entry, "type") == Some("thinking_level_change"))
+            .and_then(|entry| field(entry, "thinkingLevel"))
+    }
+
     pub fn append_message(&mut self, id: &str, message: &Value) -> Result<(), &'static str> {
         if id.is_empty() || self.by_id.contains_key(id) { return Err("invalid or duplicate session entry ID"); }
         self.write_entry("message", vec![(String::from("message"), message.clone())], now(), String::from(id))
     }
 
     pub fn model(&self) -> Option<(&str, &str)> {
-        self.branch_entries().into_iter().rev()
-            .find(|entry| field(entry, "type") == Some("model_change"))
-            .and_then(|entry| Some((field(entry, "provider")?, field(entry, "modelId")?)))
+        self.branch_entries().into_iter().rev().find_map(|entry| match field(entry, "type") {
+            Some("model_change") => Some((field(entry, "provider")?, field(entry, "modelId")?)),
+            Some("message") => {
+                let message = json::get(entry, "message")?;
+                if field(message, "role") != Some("assistant") { return None; }
+                Some((field(message, "provider")?, field(message, "model")?))
+            }
+            _ => None,
+        })
     }
 
     pub fn omit_leaf_message(&mut self) -> Result<(), &'static str> {
@@ -172,7 +187,8 @@ impl Journal {
         let model = self.model().map(|(provider, id)| object([("provider", text(provider)), ("modelId", text(id))]))
             .unwrap_or(Value::Null);
         object([("header", self.header.clone()), ("entries", Value::Array(self.entries.clone())),
-            ("leafId", self.leaf_id()), ("messages", Value::Array(self.messages())), ("model", model)])
+            ("leafId", self.leaf_id()), ("messages", Value::Array(self.messages())), ("model", model),
+            ("thinkingLevel", text(self.thinking_level().unwrap_or("off")))])
     }
 
     pub fn messages(&self) -> Vec<Value> {

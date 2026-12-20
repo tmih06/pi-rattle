@@ -1,5 +1,5 @@
-import { validateToolArguments } from "@earendil-works/pi-ai";
-import type { AgentToolCall, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
+import { clampThinkingLevel, getSupportedThinkingLevels, validateToolArguments } from "@earendil-works/pi-ai";
+import type { AgentToolCall, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -63,7 +63,24 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const leafId = () => Array.from(pendingEntries.keys()).at(-1) ?? journal.leafId;
     const models: Harness["models"] = await native.request("models.list");
     const getModel = (id?: string) => id === undefined ? models[0] : models.find((model) => model.id === id);
-    let model = models[0];
+    type Model = Harness["models"][number];
+    let model: Model | undefined = models[0];
+    let thinkingLevel: ThinkingLevel = "off";
+    let modelSettings = { ...options.settings };
+    const thinkingOptions: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    const getAvailableThinkingLevels = () => model ? getSupportedThinkingLevels(model) : [...thinkingOptions];
+    function setThinkingLevel(level: ThinkingLevel, options?: { persist?: boolean }) {
+        const expected = model ? clampThinkingLevel(model, level) : level;
+        thinkingLevel = expected;
+        if (options?.persist) modelSettings.defaultThinkingLevel = level;
+        const params = { level, persist: options?.persist, thinkingLevelMap: model?.thinkingLevelMap };
+        write = write.then(async () => {
+            const snapshot = await native.request("session.setThinkingLevel", params);
+            if (snapshot.thinkingLevel !== expected) throw new Error("Native thinking level did not match the harness mirror");
+            journal = await native.request("session.state");
+        });
+        void write.catch(() => {});
+    }
     const tools = new Map(options.tools?.map((tool) => [tool.name, tool]));
     native.onTool = (call: AgentToolCall, signal: AbortSignal, onUpdate: AgentToolUpdateCallback) => {
         const tool = tools.get(call.name);
@@ -80,6 +97,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let messages: Harness["session"]["messages"] = [];
     const agent = {
         state: {
+            get model() { return model; },
+            set model(next: Model | undefined) {
+                model = next;
+                const reference = next ? { provider: next.provider, id: next.id } : null;
+                write = write.then(() => native.request("session.setAgentModel", reference));
+                void write.catch(() => {});
+            },
             get messages() { return messages; },
             set messages(next: Harness["session"]["messages"]) {
                 messages = next;
@@ -203,7 +227,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     isStreaming = false;
                 }
                 if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
-                    throw new Error(`No API key found for ${model.provider}.`);
+                    throw new Error(`No API key found for ${model?.provider ?? models[0].provider}.`);
                 }
                 throw error;
             });
@@ -220,8 +244,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         void result.catch(() => {});
         return result;
     }
-    const session = new Proxy({}, {
-        get(_target, key) {
+    const session = new Proxy({ get model() { return model; } }, {
+        get(target, key) {
             if (typeof key !== "string") return undefined;
             if (key === "then") return undefined;
             if (key === "prompt") return prompt;
@@ -255,7 +279,34 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 });
                 void write.catch(() => {});
             };
-            if (key === "model") return model;
+            if (key === "model") return Reflect.get(target, key);
+            if (key === "thinkingLevel") return thinkingLevel;
+            if (key === "getAvailableThinkingLevels") return getAvailableThinkingLevels;
+            if (key === "supportsThinking") return () => !!model?.reasoning;
+            if (key === "setThinkingLevel") return setThinkingLevel;
+            if (key === "cycleThinkingLevel") return (options?: { persist?: boolean }) => {
+                if (!model?.reasoning) return undefined;
+                const levels = getAvailableThinkingLevels();
+                const next = levels[(levels.indexOf(thinkingLevel) + 1) % levels.length];
+                setThinkingLevel(next, options);
+                return next;
+            };
+            if (key === "setScopedModels") return (scope: Parameters<Harness["session"]["setScopedModels"]>[0]) => {
+                const references = scope.map(({ model, thinkingLevel }) => ({ model: { provider: model.provider, id: model.id }, thinkingLevel }));
+                write = write.then(() => native.request("session.setScopedModels", references));
+                void write.catch(() => {});
+            };
+            if (key === "cycleModel") return async (direction?: "forward" | "backward", options?: { persist?: boolean }) => {
+                await write;
+                const snapshot = await native.request("session.cycleModel", { direction, persist: options?.persist });
+                if (snapshot === null) return undefined;
+                journal = snapshot.session;
+                model = getModel(snapshot.model.id) ?? snapshot.model;
+                thinkingLevel = snapshot.thinkingLevel;
+                const state = await native.request("session.getModelState");
+                modelSettings = state.settings;
+                return { model, thinkingLevel, isScoped: snapshot.isScoped };
+            };
             if (key === "compact") return async (instructions?: string) => {
                 await write;
                 if (isStreaming) await native.request("session.abort");
@@ -271,7 +322,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     return snapshot.result;
                 } catch (error) {
                     if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
-                        throw new Error(`No API key found for ${model.provider}.`);
+                        throw new Error(`No API key found for ${model?.provider ?? models[0].provider}.`);
                     }
                     throw error;
                 } finally {
@@ -292,12 +343,17 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 messages = snapshot.messages;
                 return snapshot.result;
             };
-            if (key === "setModel") return async (requested: typeof model, options?: { persist?: boolean }) => {
-                if (options?.persist) throw new Error("Unsupported native simulation: persisted model defaults");
+            if (key === "setModel") return async (requested: Model, options?: { persist?: boolean }) => {
                 await write;
                 try {
-                    journal = await native.request("session.setModel", { provider: requested.provider, id: requested.id });
+                    journal = await native.request("session.setModel", {
+                        provider: requested.provider, id: requested.id, persist: options?.persist,
+                        thinkingLevelMap: requested.thinkingLevelMap,
+                    });
+                    const snapshot = await native.request("session.getModelState");
                     model = requested;
+                    thinkingLevel = snapshot.thinkingLevel;
+                    modelSettings = snapshot.settings;
                 } catch (error) {
                     if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
                         throw new Error(`No API key for ${requested.provider}/${requested.id}`);
@@ -344,6 +400,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const supported = {
         session, tempDir, faux, models, getModel,
         settingsManager: new Proxy({
+            getDefaultModel: () => modelSettings.defaultModel,
+            getDefaultProvider: () => modelSettings.defaultProvider,
+            getDefaultThinkingLevel: () => modelSettings.defaultThinkingLevel,
+            setModelThinkingLevel: (provider: string, id: string, level: ThinkingLevel) => {
+                write = write.then(() => native.request("session.setModelThinkingLevel", { provider, id, level }));
+                void write.catch(() => {});
+            },
             applyOverrides: (overrides: Parameters<Harness["settingsManager"]["applyOverrides"]>[0]) => {
                 for (const [key, value] of Object.entries(overrides)) {
                     const fields = key === "compaction" ? ["enabled", "reserveTokens", "keepRecentTokens"] :
@@ -373,7 +436,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getEntryCount: () => entries().length,
             buildSessionContext: () => ({
                 messages: [...journal.messages, ...Array.from(pendingEntries.values(), (entry) => entry.message)],
-                thinkingLevel: "off",
+                thinkingLevel: journal.thinkingLevel,
                 model: journal.model,
             }),
             appendMessage: (message: Parameters<Harness["sessionManager"]["appendMessage"]>[0]) => {
