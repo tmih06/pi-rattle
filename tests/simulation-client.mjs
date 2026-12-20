@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { clearTimeout as clearTimer, setTimeout as setTimer } from "node:timers";
+import { clearTimeout as clearTimer, setImmediate as nextTurn, setTimeout as setTimer } from "node:timers";
 
 const startDeadline = setTimer;
 const cancelDeadline = clearTimer;
@@ -13,8 +13,10 @@ export class NativeSimulation {
     #closed;
     #fault;
     #stderr = "";
+    #retryAck;
     operations = 0;
     callbacks = new Map();
+    onEvent = (_event) => {};
 
     constructor(binary, cwd) {
         this.#child = spawn(binary, [], { cwd, stdio: ["pipe", "pipe", "pipe"] });
@@ -31,6 +33,26 @@ export class NativeSimulation {
                     void this.#answerCallback(response);
                     return;
                 }
+                if (response.kind === "event") {
+                    this.onEvent(response.event);
+                    if (response.ack) {
+                        const ack = () => {
+                            if (!this.#fault) this.#child.stdin.write('{"kind":"ack"}\n');
+                        };
+                        if (response.delay > 0) {
+                            const send = () => {
+                                cancelDeadline(timer);
+                                this.#retryAck = undefined;
+                                ack();
+                            };
+                            const timer = startDeadline(send, response.delay);
+                            this.#retryAck = send;
+                        } else {
+                            nextTurn(ack);
+                        }
+                    }
+                    return;
+                }
                 const request = this.#pending.get(response.id);
                 if (!request || ("result" in response) === ("error" in response)) {
                     throw new Error("Unexpected native simulation response");
@@ -38,7 +60,8 @@ export class NativeSimulation {
                 this.#pending.delete(response.id);
                 cancelDeadline(request.timer);
                 if (response.error) {
-                    request.reject(new Error(`Native ${response.error.code}: ${response.error.message}`));
+                    const { code, message } = response.error;
+                    request.reject(new Error(code === "BUSY" ? message : `Native ${code}: ${message}`));
                 } else {
                     if (request.method.startsWith("session.")) this.operations++;
                     request.resolve(response.result);
@@ -72,6 +95,7 @@ export class NativeSimulation {
 
     #fail(error) {
         this.#fault ??= error;
+        this.#retryAck?.();
         for (const request of this.#pending.values()) {
             cancelDeadline(request.timer);
             request.reject(this.#fault);
@@ -90,6 +114,7 @@ export class NativeSimulation {
             }, 3000);
             this.#pending.set(id, { method, resolve, reject, timer });
             this.#child.stdin.write(line);
+            if (method === "session.abort" || method === "session.abortRetry") this.#retryAck?.();
         });
     }
 

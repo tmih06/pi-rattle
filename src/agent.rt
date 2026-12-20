@@ -5,8 +5,7 @@ use crate::json::{self, Value};
 use std::collections::VecDeque;
 use std::io;
 use std::string::{String, ToString};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
 pub struct Session {
@@ -45,70 +44,76 @@ impl Session {
         if self.messages.is_empty() {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
-        let content = match args.get(1).and_then(|options| json::get(options, "images")) {
-            Some(Value::Array(images)) if !images.is_empty() => {
-                let mut parts = Vec::new();
-                parts.push(object([("type", text("text")), ("text", text(prompt))]));
-                for image in images {
-                    parts.push(image.clone());
-                }
-                Value::Array(parts)
-            }
-            _ => text(prompt),
-        };
-        current.push(object([("role", text("user")), ("content", content), ("timestamp", timestamp)]));
-        let mut events = Vec::new();
+        current.push(user_message(prompt, args.get(1)));
+        let mut control = Control::new(deferred);
         let mut attempt = 0u64;
         let mut delay = self.retry_delay.min(self.max_delay);
         let mut additions = Vec::new();
+        control.emit(object([("type", text("agent_start"))]))?;
         loop {
-            let assistant = next_response(faux, model, &self.messages, &current, deferred)?;
-            let failed = json::get(&assistant, "stopReason").and_then(json::text) == Some("error");
-            let error = json::get(&assistant, "errorMessage").and_then(json::text).unwrap_or("Unknown error");
-            let will_retry = failed && attempt < self.retries && transient(error);
-            current.push(assistant.clone());
-            events.push(object([("type", text("agent_start"))]));
-            events.push(object([("type", text("turn_start"))]));
+            control.emit(object([("type", text("turn_start"))]))?;
             for message in &current {
-                events.push(object([("type", text("message_start")), ("message", message.clone())]));
-                events.push(object([("type", text("message_end")), ("message", message.clone())]));
+                control.emit_message("message_start", message)?;
+                control.emit_message("message_end", message)?;
                 additions.push(message.clone());
             }
+            let assistant = if control.aborted { aborted(Value::Object(Vec::new())) }
+                else { next_response(faux, model, &self.messages, &current, &mut control)? };
+            let assistant = stream_assistant(assistant, &mut control)?;
+            control.emit_message("message_end", &assistant)?;
+            additions.push(assistant.clone());
+            let failed = json::get(&assistant, "stopReason").and_then(json::text) == Some("error");
+            let error = json::get(&assistant, "errorMessage").and_then(json::text).unwrap_or("Unknown error");
+            let will_retry = !control.aborted && failed && attempt < self.retries && transient(error);
+            current.push(assistant.clone());
             if !failed && attempt > 0 {
-                events.push(object([("type", text("auto_retry_end")), ("success", Value::Bool(true)), ("attempt", number(attempt))]));
+                control.emit(object([("type", text("auto_retry_end")), ("success", Value::Bool(true)), ("attempt", number(attempt))]))?;
             }
-            events.push(object([("type", text("turn_end")), ("message", assistant.clone()), ("toolResults", Value::Array(Vec::new()))]));
-            events.push(object([("type", text("agent_end")), ("messages", Value::Array(current)), ("willRetry", Value::Bool(will_retry))]));
+            control.emit(object([("type", text("turn_end")), ("message", assistant.clone()), ("toolResults", Value::Array(Vec::new()))]))?;
+            if !failed && !control.aborted {
+                if let Some(message) = control.steer.pop_front().or_else(|| control.follow_up.pop_front()) {
+                    self.messages.append(&mut additions);
+                    current = vec![message];
+                    attempt = 0;
+                    continue;
+                }
+            }
+            control.emit(object([("type", text("agent_end")), ("messages", Value::Array(current)), ("willRetry", Value::Bool(will_retry))]))?;
             if !will_retry {
                 if failed && attempt > 0 {
-                    events.push(object([("type", text("auto_retry_end")), ("success", Value::Bool(false)),
-                        ("attempt", number(attempt)), ("finalError", text(error))]));
+                    control.emit(object([("type", text("auto_retry_end")), ("success", Value::Bool(false)),
+                        ("attempt", number(attempt)), ("finalError", text(error))]))?;
                 }
                 break;
             }
             attempt += 1;
-            events.push(object([("type", text("auto_retry_start")), ("attempt", number(attempt)),
-                ("maxAttempts", number(self.retries)), ("delayMs", number(delay)), ("errorMessage", text(error))]));
-            thread::sleep(Duration::from_millis(delay));
+            control.emit_delay(object([("type", text("auto_retry_start")), ("attempt", number(attempt)),
+                ("maxAttempts", number(self.retries)), ("delayMs", number(delay)), ("errorMessage", text(error))]), delay)?;
+            if control.aborted || control.retry_cancelled {
+                control.emit(object([("type", text("auto_retry_end")), ("success", Value::Bool(false)),
+                    ("attempt", number(attempt)), ("finalError", text("Retry cancelled"))]))?;
+                break;
+            }
             delay = delay.saturating_mul(2).min(self.max_delay);
             additions.pop();
             self.messages.append(&mut additions);
             current = Vec::new();
+            control.emit(object([("type", text("agent_start"))]))?;
         }
         for message in additions {
             self.messages.push(message);
         }
-        events.push(object([("type", text("agent_settled")), ("aborted", Value::Bool(false))]));
+        write_frame(object([("kind", text("event")), ("event", object([("type", text("agent_settled")),
+            ("aborted", Value::Bool(control.aborted))]))]))?;
         Ok(object([
             ("messages", Value::Array(self.messages.clone())),
-            ("events", Value::Array(events)),
             ("pending", Value::Number(faux.pending().to_string())),
             ("calls", Value::Number(faux.calls().to_string())),
         ]))
     }
 }
 
-fn next_response(faux: &mut Provider, model: &Value, prior: &[Value], current: &[Value], deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+fn next_response(faux: &mut Provider, model: &Value, prior: &[Value], current: &[Value], control: &mut Control<'_>) -> Result<Value, &'static str> {
     let mut assistant = match faux.next() {
         Ok(value) => value,
         Err(error) => object([("role", text("assistant")), ("content", Value::Array(Vec::new())),
@@ -116,11 +121,11 @@ fn next_response(faux: &mut Provider, model: &Value, prior: &[Value], current: &
     };
     if let Some(Value::Number(callback)) = json::get(&assistant, "callback") {
         let messages = prior.iter().chain(current.iter()).cloned().collect();
-        assistant = run_callback(callback, model, messages, faux.calls(), deferred)?;
+        assistant = run_callback(callback, model, messages, faux.calls(), control)?;
     }
     let Some(Value::Array(blocks)) = json::get(&assistant, "content") else { return Err("expected assistant content"); };
-    if !blocks.iter().all(|block| json::get(block, "type").and_then(json::text) == Some("text")) {
-        return Err("only text responses are supported");
+    if !blocks.iter().all(|block| matches!(json::get(block, "type").and_then(json::text), Some("text" | "thinking" | "toolCall"))) {
+        return Err("unsupported assistant content block");
     }
     let Value::Object(fields) = &mut assistant else { return Err("expected an assistant response"); };
     for (target, source) in [("api", "api"), ("provider", "provider"), ("model", "id")] {
@@ -131,7 +136,83 @@ fn next_response(faux: &mut Provider, model: &Value, prior: &[Value], current: &
     Ok(assistant)
 }
 
-fn run_callback(callback: &String, model: &Value, messages: Vec<Value>, calls: usize, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+fn stream_assistant(assistant: Value, control: &mut Control<'_>) -> Result<Value, &'static str> {
+    if control.aborted {
+        control.emit_message("message_start", &assistant)?;
+        return Ok(assistant);
+    }
+    let Some(Value::Array(blocks)) = json::get(&assistant, "content") else { return Err("expected assistant content"); };
+    let Value::Object(mut fields) = assistant.clone() else { return Err("expected an assistant response"); };
+    json::set_entry(&mut fields, String::from("stopReason"), text("pending"));
+    json::set_entry(&mut fields, String::from("content"), Value::Array(Vec::new()));
+    control.emit_message("message_start", &Value::Object(fields.clone()))?;
+    let mut content = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let (start, delta, end, key) = match json::get(block, "type").and_then(json::text) {
+            Some("text") => ("text_start", "text_delta", "text_end", "text"),
+            Some("thinking") => ("thinking_start", "thinking_delta", "thinking_end", "thinking"),
+            Some("toolCall") => ("toolcall_start", "toolcall_delta", "toolcall_end", "arguments"),
+            _ => return Err("unsupported assistant content block"),
+        };
+        let Value::Object(mut initial) = block.clone() else { return Err("expected content object"); };
+        let value = json::get(block, key).cloned().ok_or("expected block content")?;
+        let tool = key == "arguments";
+        let empty = if tool { Value::Object(Vec::new()) } else { text("") };
+        json::set_entry(&mut initial, String::from(key), empty);
+        content.push(Value::Object(initial.clone()));
+        if control.aborted { break; }
+        update(control, &mut fields, &content, index, start, None)?;
+        if control.aborted { break; }
+        if tool {
+            content[index] = block.clone();
+            update(control, &mut fields, &content, index, delta, Some(("delta", Value::Text(json::stringify(&value)))))?;
+        } else {
+            let source = json::text(&value).ok_or("expected block text")?;
+            let mut offset = 0;
+            loop {
+                let mut next = (offset + 256).min(source.len());
+                while !source.is_char_boundary(next) { next += 1; }
+                json::set_entry(&mut initial, String::from(key), text(&source[..next]));
+                content[index] = Value::Object(initial.clone());
+                update(control, &mut fields, &content, index, delta, Some(("delta", text(&source[offset..next]))))?;
+                if control.aborted || next == source.len() { break; }
+                offset = next;
+            }
+        }
+        if control.aborted { break; }
+        let terminal = if tool { ("toolCall", block.clone()) } else { ("content", value) };
+        update(control, &mut fields, &content, index, end, Some(terminal))?;
+    }
+    if control.aborted { Ok(aborted(Value::Object(fields))) } else { Ok(assistant) }
+}
+
+fn update(control: &mut Control<'_>, fields: &mut Vec<(String, Value)>, content: &[Value], index: usize, kind: &str, payload: Option<(&str, Value)>) -> Result<(), &'static str> {
+    json::set_entry(fields, String::from("content"), Value::Array(content.to_vec()));
+    let partial = Value::Object(fields.clone());
+    let Value::Object(mut update) = object([("type", text(kind)), ("contentIndex", Value::Number(index.to_string())),
+        ("partial", partial.clone())]) else { return Err("expected event object"); };
+    if let Some((key, value)) = payload {
+        update.push((String::from(key), value));
+    }
+    control.emit(object([("type", text("message_update")), ("message", partial), ("assistantMessageEvent", Value::Object(update))]))
+}
+
+fn aborted(message: Value) -> Value {
+    let mut fields = match message { Value::Object(fields) => fields, _ => Vec::new() };
+    if !fields.iter().any(|(key, _)| key == "content") {
+        fields.push((String::from("content"), Value::Array(Vec::new())));
+    }
+    json::set_entry(&mut fields, String::from("role"), text("assistant"));
+    json::set_entry(&mut fields, String::from("stopReason"), text("aborted"));
+    json::set_entry(&mut fields, String::from("errorMessage"), text("Request was aborted"));
+    Value::Object(fields)
+}
+
+fn write_frame(frame: Value) -> Result<(), &'static str> {
+    io::write_all(1, json::stringify_record(&frame).as_bytes()).map_err(|_| "event write failed")
+}
+
+fn run_callback(callback: &String, model: &Value, messages: Vec<Value>, calls: usize, control: &mut Control<'_>) -> Result<Value, &'static str> {
     let args = [
         object([("messages", Value::Array(messages))]), Value::Null,
         object([("callCount", Value::Number(calls.to_string())), ("deferredFetchCount", number(0)),
@@ -140,7 +221,40 @@ fn run_callback(callback: &String, model: &Value, messages: Vec<Value>, calls: u
     ];
     let request = object([("kind", text("callback")), ("callback", Value::Number(callback.clone())),
         ("args", Value::Array(args.into_iter().collect()))]);
-    io::write_all(1, json::stringify_record(&request).as_bytes()).map_err(|_| "callback write failed")?;
+    write_frame(request)?;
+    match control.wait(Some(callback))? {
+        Some(reply) => json::get(&reply, "result").cloned().ok_or("simulation callback failed"),
+        None => Ok(aborted(Value::Object(Vec::new()))),
+    }
+}
+
+struct Control<'a> {
+    deferred: &'a mut VecDeque<Value>,
+    steer: VecDeque<Value>,
+    follow_up: VecDeque<Value>,
+    aborted: bool,
+    retry_cancelled: bool,
+}
+
+impl<'a> Control<'a> {
+ fn new(deferred: &'a mut VecDeque<Value>) -> Self {
+    Self { deferred, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false }
+ }
+
+ fn emit_message(&mut self, kind: &str, message: &Value) -> Result<(), &'static str> {
+    self.emit(object([("type", text(kind)), ("message", message.clone())]))
+ }
+
+ fn emit(&mut self, event: Value) -> Result<(), &'static str> {
+    self.emit_delay(event, 0)
+ }
+
+ fn emit_delay(&mut self, event: Value, delay: u64) -> Result<(), &'static str> {
+    write_frame(object([("kind", text("event")), ("event", event), ("ack", Value::Bool(true)), ("delay", number(delay))]))?;
+    self.wait(None).map(|_| ())
+ }
+
+ fn wait(&mut self, callback: Option<&String>) -> Result<Option<Value>, &'static str> {
     let mut line = String::new();
     loop {
         line.clear();
@@ -149,12 +263,56 @@ fn run_callback(callback: &String, model: &Value, messages: Vec<Value>, calls: u
             _ => return Err("callback input closed"),
         }
         let reply = json::parse_record(line.as_str()).map_err(|_| "invalid callback reply")?;
+        if json::get(&reply, "kind").and_then(json::text) == Some("ack") && callback.is_none() { return Ok(None); }
         if let Some(Value::Number(reply_id)) = json::get(&reply, "callback") {
-            if reply_id != callback { return Err("callback id mismatch"); }
-            return json::get(&reply, "result").cloned().ok_or("simulation callback failed");
+            if callback == Some(reply_id) { return Ok(Some(reply)); }
+            continue;
         }
-        deferred.push_back(reply);
+        let method = json::get(&reply, "method").and_then(json::text);
+        let id = json::get(&reply, "id").cloned().unwrap_or(Value::Null);
+        match method {
+            Some("session.abort" | "session.abortRetry") => {
+                if method == Some("session.abort") { self.aborted = true; }
+                self.retry_cancelled = true;
+                write_frame(object([("id", id), ("result", Value::Null)]))?;
+                if callback.is_some() && self.aborted { return Ok(None); }
+            }
+            Some("session.prompt") => {
+                let queued = json::get(&reply, "params").and_then(|params| match params {
+                    Value::Array(args) => Some(args),
+                    _ => None,
+                }).and_then(|args| {
+                    let prompt = args.first().and_then(json::text)?;
+                    let mode = args.get(1).and_then(|opts| json::get(opts, "streamingBehavior")).and_then(json::text)?;
+                    let pending = match mode { "steer" => &mut self.steer, "followUp" => &mut self.follow_up, _ => return None };
+                    pending.push_back(user_message(prompt, args.get(1)));
+                    Some(())
+                });
+                if queued.is_some() {
+                    write_frame(object([("id", id), ("result", object([("queued", Value::Bool(true))]))]))?;
+                } else {
+                    write_frame(object([("id", id), ("error", object([("code", text("BUSY")),
+                        ("message", text("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."))]))]))?;
+                }
+            }
+            _ => self.deferred.push_back(reply),
+        }
     }
+ }
+}
+
+fn user_message(prompt: &str, options: Option<&Value>) -> Value {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis()).unwrap_or(0);
+    let content = match options.and_then(|options| json::get(options, "images")) {
+        Some(Value::Array(images)) if !images.is_empty() => {
+            let mut parts = Vec::new();
+            parts.push(object([("type", text("text")), ("text", text(prompt))]));
+            for image in images { parts.push(image.clone()); }
+            Value::Array(parts)
+        }
+        _ => text(prompt),
+    };
+    object([("role", text("user")), ("content", content), ("timestamp", Value::Number(now.to_string()))])
 }
 
 fn setting(config: &Value, key: &str, default: u64) -> u64 {

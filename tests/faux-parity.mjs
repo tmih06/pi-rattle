@@ -42,6 +42,8 @@ for (const options of [{}, {
         assert.equal(await native.request("faux.calls"), 3);
 
         let callbackArgs;
+        const events = [];
+        native.onEvent = (event) => events.push(event);
         native.callbacks.set(1, async (...args) => {
             callbackArgs = args;
             return third;
@@ -62,8 +64,31 @@ for (const options of [{}, {
         assert.equal(state.callCount, 4);
         assert.deepEqual(model, models[0]);
         assert.deepEqual(snapshot.messages.at(-1).content, third.content);
+        assert.equal(events[0].type, "agent_start");
+        assert.equal(events.at(-1).type, "agent_settled");
+        assert.deepEqual(events.filter(({ type }) => type === "message_update").map(({ assistantMessageEvent }) =>
+            assistantMessageEvent.type), ["text_start", "text_delta", "text_end"]);
+        assert.equal(events.find(({ assistantMessageEvent }) => assistantMessageEvent?.type === "text_delta")
+            .assistantMessageEvent.delta, third.content[0].text);
+
+        await native.request("faux.setResponses", [first, second]);
+        const active = native.request("session.prompt", ["one"]);
+        const queued = native.request("session.prompt", ["two", { streamingBehavior: "followUp" }]);
+        assert.deepEqual(await queued, { queued: true });
+        assert.deepEqual((await active).messages.slice(-4).map(({ role }) => role),
+            ["user", "assistant", "user", "assistant"]);
+
+        await native.request("faux.setResponses", [fauxAssistantMessage("x".repeat(2048))]);
+        let abort;
+        native.onEvent = (event) => {
+            if (event.assistantMessageEvent?.type === "text_delta") abort ??= native.request("session.abort");
+        };
+        const aborted = await native.request("session.prompt", ["abort"]);
+        await abort;
+        assert.equal(aborted.messages.at(-1).stopReason, "aborted");
+        assert.equal(aborted.messages.at(-1).content[0].text.length, 256);
     } finally {
         await native.close();
     }
 }
-console.log("Faux fixtures: model registry, FIFO, and response callbacks passed");
+console.log("Faux fixtures: model registry, FIFO, response callbacks, live deltas, follow-up, and abort passed");

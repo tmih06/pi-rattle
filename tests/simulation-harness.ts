@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { PromptOptions } from "../../src/core/agent-session.ts";
 import type { Harness, HarnessOptions } from "./harness-fixtures.ts";
 import { NativeSimulation } from "./simulation-client.mjs";
 
@@ -48,7 +49,23 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const listeners = new Set<(event: Harness["events"][number]) => void>();
     let messages: Harness["session"]["messages"] = [];
     let pending = 0;
+    let isIdle = true;
+    let isRetrying = false;
+    let onStarted: (() => void) | undefined;
     const faux = { state: { callCount: 0 } };
+    native.onEvent = (event: Harness["events"][number]) => {
+        if (event.type === "agent_start") {
+            isIdle = false;
+            onStarted?.();
+            onStarted = undefined;
+        }
+        if (event.type === "auto_retry_start") isRetrying = true;
+        if (event.type === "auto_retry_end") isRetrying = false;
+        if (event.type === "agent_settled") isIdle = true;
+        if (event.type === "message_end") messages = [...messages, event.message];
+        events.push(event);
+        for (const listener of listeners) listener(event);
+    };
     let nextCallback = 0;
     function enqueue(method: string, responses: Parameters<Harness["setResponses"]>[0]) {
         const steps = responses.map((response) => {
@@ -66,16 +83,26 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         });
         void write.catch(() => {});
     }
-    function prompt(...args: unknown[]) {
+    function prompt(input: string, options?: PromptOptions) {
         const result = write.then(async () => {
-            const snapshot = await native.request("session.prompt", args);
+            if (isIdle) {
+                isIdle = false;
+                onStarted = () => options?.preflightResult?.("started");
+            }
+            const snapshot = await native.request("session.prompt", [input, options]).catch((error) => {
+                if (onStarted) {
+                    onStarted = undefined;
+                    isIdle = true;
+                }
+                throw error;
+            });
+            if (snapshot.queued) {
+                options?.preflightResult?.("queued");
+                return;
+            }
             messages = snapshot.messages;
             pending = snapshot.pending;
             faux.state.callCount = snapshot.calls;
-            for (const event of snapshot.events) {
-                events.push(event);
-                for (const listener of listeners) listener(event);
-            }
         });
         void result.catch(() => {});
         return result;
@@ -86,7 +113,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "then") return undefined;
             if (key === "prompt") return prompt;
             if (key === "messages") return messages;
-            if (key === "isRetrying") return false;
+            if (key === "isIdle") return isIdle;
+            if (key === "isRetrying") return isRetrying;
+            if (key === "abortRetry") return () => { void native.request("session.abortRetry").catch(() => {}); };
+            if (key === "abort") return () => native.request("session.abort");
             if (key === "subscribe") return (listener: (event: Harness["events"][number]) => void) => {
                 listeners.add(listener);
                 return () => { listeners.delete(listener); };
