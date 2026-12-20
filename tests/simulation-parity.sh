@@ -46,6 +46,7 @@ sed -i \
     -e '/^[[:space:]]*it("keeps codemode-only MCP tools callable across tree navigation"/,/^[[:space:]]*});/s/await setup("codemode")/await setupNativeDirect({}, "codemode")/' \
     -e '/^[[:space:]]*it("exposes codemode-only MCP tools through codemode and hides them from the model"/,+1s/await setup("codemode")/await setupNativeDirect({}, "codemode")/' \
     -e '/^[[:space:]]*it("applies per-tool exposure overrides"/,/^[[:space:]]*});/s/await setup("hidden", undefined, {/await setupNativeDirect({}, "hidden", {/' \
+    -e '/^[[:space:]]*it("finds tools from scripts with searchTools() and describeTool()"/,+1s/await setup("codemode")/await setupNativeDirect({}, "codemode")/' \
     -e '/^[[:space:]]*it("filters MCP tools by the mcp__ entries of --tools"/,+1s/await setup("codemode", undefined, {/await setupNativeDirect({/' \
     -e '/^[[:space:]]*it("removes MCP tools matching --exclude-tools patterns"/,+1s/await setup("codemode", undefined, {/await setupNativeDirect({/' \
     "$mcp_suite"

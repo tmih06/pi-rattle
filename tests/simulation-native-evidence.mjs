@@ -11,6 +11,7 @@ certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prom
     "keeps codemode-only MCP tools callable across tree navigation",
     "exposes codemode-only MCP tools through codemode and hides them from the model",
     "applies per-tool exposure overrides",
+    "finds tools from scripts with searchTools() and describeTool()",
 ]);
 
 // File-wide entries are restricted to suites whose assertions all exercise

@@ -6,7 +6,7 @@ use crate::session_file::Journal;
 use std::{env, fs, slice, str};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::string::String;
+use std::string::{String, ToString};
 use std::vec::Vec;
 
 type Receive = extern "C" fn(&mut Vec<u8>, *const u8, usize);
@@ -15,6 +15,7 @@ type ScriptCall = extern "C" fn(&mut ScriptHost<'_>, *const u8, usize, *const u8
 
 struct ScriptHost<'a> {
     call: Option<&'a mut dyn FnMut(&str, &Value) -> Result<Value, String>>,
+    catalog: &'a [Value],
 }
 
 unsafe extern "C" {
@@ -33,11 +34,18 @@ extern "C" fn script_call(host: &mut ScriptHost<'_>, name: *const u8, name_size:
         let name = str::from_utf8(unsafe { slice::from_raw_parts(name, name_size) }).map_err(|_| String::from("Invalid tool name"))?;
         let args = str::from_utf8(unsafe { slice::from_raw_parts(args, args_size) }).map_err(|_| String::from("Invalid tool arguments"))?;
         let args = json::parse(args).map_err(|_| String::from("Invalid tool arguments"))?;
-        let call = host.call.as_deref_mut().ok_or_else(|| String::from("Tools are unavailable"))?;
-        call(name, &args)
+        match name {
+            "#searchTools" => search_tools(host.catalog, &args).map(Some),
+            "#describeTool" => describe_tool(host.catalog, &args),
+            _ => {
+                let call = host.call.as_deref_mut().ok_or_else(|| String::from("Tools are unavailable"))?;
+                call(name, &args).map(Some)
+            }
+        }
     })();
     let envelope = match result {
-        Ok(value) => object([("value", value)]),
+        Ok(Some(value)) => object([("value", value)]),
+        Ok(None) => object([]),
         Err(error) => object([("error", Value::Text(error))]),
     };
     let mut record = json::stringify(&envelope);
@@ -50,6 +58,150 @@ fn text(value: &str) -> Value { Value::Text(String::from(value)) }
 
 fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(key, value)| (String::from(key), value)).collect())
+}
+
+fn describe_tool(catalog: &[Value], args: &Value) -> Result<Option<Value>, String> {
+    let Value::Array(args) = args else { return Err(String::from("Expected discovery arguments")); };
+    let name = args.first().and_then(json::text).ok_or_else(|| String::from("describeTool() expects a tool name"))?;
+    Ok(catalog.iter().find(|tool| field(tool, "name") == Some(name)).map(|tool| Value::Text(tool_sample(tool))))
+}
+
+fn search_terms(text: &str) -> Vec<String> {
+    let mut separated = String::new();
+    let mut previous = ' ';
+    for ch in text.chars() {
+        if ch.is_uppercase() && (previous.is_lowercase() || previous.is_ascii_digit()) { separated.push(' '); }
+        if ch.is_alphanumeric() { separated.extend(ch.to_lowercase()); } else { separated.push(' '); }
+        previous = ch;
+    }
+    separated.split_whitespace().filter(|word| !matches!(*word, "a" | "an" | "and" | "are" | "as" | "at" |
+        "be" | "by" | "for" | "from" | "in" | "is" | "it" | "of" | "on" | "or" | "that" | "the" | "this" | "to" | "with"))
+        .map(|word| {
+            if word.is_ascii() && word.len() > 4 {
+                if let Some(prefix) = word.strip_suffix("ies") { return format!("{}y", prefix); }
+                if ["ches", "shes", "sses", "xes", "zes"].iter().any(|suffix| word.ends_with(suffix)) {
+                    return String::from(&word[..word.len() - 2]);
+                }
+            }
+            if word.is_ascii() && word.len() > 3 && word.ends_with('s') && !word.ends_with("ss") {
+                return String::from(&word[..word.len() - 1]);
+            }
+            String::from(word)
+        }).collect()
+}
+
+fn normalized_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase().chars().map(|ch| {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$') { ch } else { '_' }
+    }).collect()
+}
+
+fn schema_search_text(schema: &Value, output: &mut String) {
+    if let Some(description) = field(schema, "description") { output.push(' '); output.push_str(description); }
+    if let Some(Value::Object(properties)) = json::get(schema, "properties") {
+        for (name, child) in properties {
+            output.push(' ');
+            output.push_str(name.as_str());
+            schema_search_text(child, output);
+        }
+    }
+    if let Some(items) = json::get(schema, "items") { schema_search_text(items, output); }
+    for field in ["allOf", "anyOf", "oneOf"] {
+        if let Some(Value::Array(items)) = json::get(schema, field) {
+            for item in items { schema_search_text(item, output); }
+        }
+    }
+}
+
+fn search_tools(catalog: &[Value], args: &Value) -> Result<Value, String> {
+    let Value::Array(args) = args else { return Err(String::from("Expected discovery arguments")); };
+    let query = args.first().and_then(json::text).ok_or_else(|| String::from("searchTools() expects a query string"))?;
+    let options = args.get(1).unwrap_or(&Value::Null);
+    let limit = match json::get(options, "limit") {
+        None | Some(Value::Null) => 8,
+        Some(Value::Number(value)) => value.parse::<usize>().ok().filter(|number| *number > 0)
+            .ok_or_else(|| String::from("searchTools() limit must be a positive integer"))?,
+        _ => return Err(String::from("searchTools() limit must be a positive integer")),
+    };
+    let namespace = match json::get(options, "namespace") {
+        None | Some(Value::Null) => None,
+        Some(Value::Text(value)) if value.is_empty() => None,
+        Some(Value::Text(value)) => Some(normalized_name(value.as_str())),
+        _ => return Err(String::from("searchTools() namespace must be a string")),
+    };
+    let mut terms = search_terms(query);
+    terms.sort();
+    terms.dedup();
+    let exact = normalized_name(query);
+    let suffix = format!("__{}", exact);
+    let pool: Vec<_> = catalog.iter().filter_map(|tool| {
+        let name = field(tool, "name")?;
+        let ns = field(tool, "namespace").unwrap_or("");
+        if let Some(wanted) = namespace.as_ref() {
+            if ns.is_empty() || ns.trim_start_matches("mcp__") != wanted.trim_start_matches("mcp__") { return None; }
+        }
+        let mut description = String::from(field(tool, "description").unwrap_or(""));
+        if let Some(parameters) = json::get(tool, "parameters") { schema_search_text(parameters, &mut description); }
+        let namespace_terms = if namespace.is_none() { search_terms(ns) } else { Vec::new() };
+        Some((tool, name, search_terms(name), search_terms(description.as_str()), namespace_terms))
+    }).collect();
+    if pool.is_empty() || terms.is_empty() { return Ok(Value::Array(Vec::new())); }
+    let average = (pool.iter().map(|(_, _, _, text, _)| text.len()).sum::<usize>() as f64 / pool.len() as f64).max(1.0);
+    let idf: Vec<f64> = terms.iter().map(|term| {
+        let frequency = pool.iter().filter(|(_, _, names, text, ns)| names.contains(term) || text.contains(term) || ns.contains(term)).count();
+        (1.0 + (pool.len() as f64 - frequency as f64 + 0.5) / (frequency as f64 + 0.5)).ln()
+    }).collect();
+    let bonus = idf.iter().copied().sum::<f64>();
+    let mut hits = Vec::new();
+    for (tool, name, names, text, ns) in pool {
+        let norm = 1.2 * (0.25 + 0.75 * text.len() as f64 / average);
+        let mut score = 0.0;
+        let mut covered = 0;
+        for (term, weight) in terms.iter().zip(idf.iter()) {
+            let count = text.iter().filter(|word| *word == term).count() as f64;
+            let contribution = if names.contains(term) { 3.0 } else { 0.0 } +
+                if ns.contains(term) { 0.5 } else { 0.0 } + count * 2.2 / (count + norm);
+            if contribution > 0.0 { covered += 1; }
+            score += weight * contribution;
+        }
+        if covered == 0 { continue; }
+        let local = search_terms(name.rsplit("__").next().unwrap_or(name));
+        if !local.is_empty() && local.iter().all(|term| terms.contains(term)) { score += bonus; }
+        let name = normalized_name(name);
+        hits.push((tool, name == exact || name.ends_with(suffix.as_str()), covered, score));
+    }
+    hits.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.2.cmp(&left.2)).then_with(|| right.3.total_cmp(&left.3)));
+    Ok(Value::Array(hits.into_iter().take(limit).map(|(tool, _, _, _)| tool_listing(tool)).collect()))
+}
+
+fn tool_listing(tool: &Value) -> Value {
+    object([("name", text(field(tool, "name").unwrap_or(""))), ("description", Value::Text(tool_sample(tool)))])
+}
+
+fn tool_sample(tool: &Value) -> String {
+    let name = field(tool, "name").unwrap_or("");
+    let description = field(tool, "description").unwrap_or("").trim();
+    let input = json::get(tool, "parameters").map_or_else(|| String::from("unknown"), |schema| schema_type(schema, 0));
+    format!("{}\n\ncodemode tool declaration:\n```ts\ndeclare const tools: {{ {}(args: {}): Promise<unknown>; }};\n```", description, name, input)
+}
+
+fn schema_type(schema: &Value, depth: usize) -> String {
+    if depth >= 8 { return String::from("unknown"); }
+    match field(schema, "type") {
+        Some("object") => {
+            let Some(Value::Object(properties)) = json::get(schema, "properties") else { return String::from("Record<string, unknown>"); };
+            if properties.is_empty() { return String::from("{}"); }
+            let parts: Vec<String> = properties.iter().map(|(name, property)| {
+                let required = matches!(json::get(schema, "required"), Some(Value::Array(names)) if names.iter().any(|key| json::text(key) == Some(name.as_str())));
+                format!("{}{}: {}", json::stringify(&text(name.as_str())), if required { "" } else { "?" }, schema_type(property, depth + 1))
+            }).collect();
+            format!("{{ {} }}", parts.join("; "))
+        }
+        Some("array") => format!("Array<{}>", json::get(schema, "items").map_or_else(|| String::from("unknown"), |items| schema_type(items, depth + 1))),
+        Some("integer" | "number") => String::from("number"),
+        Some(kind @ ("string" | "boolean" | "null")) => kind.to_string(),
+        _ => String::from("unknown"),
+    }
 }
 
 pub fn store_state(branch: Value) -> Value {
@@ -253,10 +405,10 @@ pub fn run(code: &str, journal: Option<&mut Journal>) -> Result<(Value, Vec<Valu
     run_script(code, journal, false, &[], None)
 }
 
-pub fn run_tool(args: &Value, journal: Option<&mut Journal>, names: &[Value],
+pub fn run_tool(args: &Value, journal: Option<&mut Journal>, catalog: &[Value],
     call: &mut dyn FnMut(&str, &Value) -> Result<Value, String>) -> Result<(Value, Vec<Value>), &'static str> {
     let code = field(args, "code").ok_or("Expected codemode source")?;
-    let (mut result, entries) = run_script(code, journal, true, names, Some(call))?;
+    let (mut result, entries) = run_script(code, journal, true, catalog, Some(call))?;
     if let Some(error) = field(&result, "error") {
         let content = Value::Array(vec![object([("type", text("text")), ("text", text(error))])]);
         if let Value::Object(fields) = &mut result {
@@ -273,8 +425,8 @@ pub fn run_tool(args: &Value, journal: Option<&mut Journal>, names: &[Value],
     Ok((result, entries))
 }
 
-fn run_script(code: &str, journal: Option<&mut Journal>, tool: bool, names: &[Value],
-    call: Option<&mut dyn FnMut(&str, &Value) -> Result<Value, String>>) -> Result<(Value, Vec<Value>), &'static str> {
+fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog: &'a [Value],
+    call: Option<&'a mut dyn FnMut(&str, &Value) -> Result<Value, String>>) -> Result<(Value, Vec<Value>), &'static str> {
     let started = std::time::Instant::now();
     let sessionless = journal.is_none();
     if code.len() > 1024 * 1024 { return Err("Codemode script exceeds 1 MiB"); }
@@ -282,7 +434,7 @@ fn run_script(code: &str, journal: Option<&mut Journal>, tool: bool, names: &[Va
         Ok(options) => options,
         Err(error) => return Ok((object([("isError", Value::Bool(true)), ("error", Value::Text(error))]), Vec::new())),
     };
-    let mut source = format!("(async function(load, store, text, console, image, tools, ALL_TOOLS) {{\n{}\n}})", code);
+    let mut source = format!("(async function(load, store, text, console, image, tools, ALL_TOOLS, searchTools, describeTool) {{\n{}\n}})", code);
     let mut state = match journal.as_ref().map(|journal| store_state(journal.branch_values())) {
         Some(Value::Object(state)) => json::stringify(&Value::Object(state.into_iter()
             .map(|(key, value)| (key, text(&json::stringify(&value)))).collect())),
@@ -292,10 +444,10 @@ fn run_script(code: &str, journal: Option<&mut Journal>, tool: bool, names: &[Va
     source.push('\0');
     state.push('\0');
     let mut output = Vec::new();
-    let mut names = json::stringify(&Value::Array(names.to_vec()));
+    let mut names = json::stringify(&Value::Array(catalog.iter().map(tool_listing).collect()));
     let names_size = names.len();
     names.push('\0');
-    let mut host = ScriptHost { call };
+    let mut host = ScriptHost { call, catalog };
     let status = unsafe { pi_script_run(source.as_bytes().as_ptr(), size, state.as_bytes().as_ptr(), state_size,
         timeout, receive, &mut output, names.as_bytes().as_ptr(), names_size, script_call, &mut host) };
     if status != 0 {
