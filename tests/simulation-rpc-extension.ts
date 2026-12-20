@@ -11,7 +11,7 @@ type Record = { id?: string; type: string; success?: boolean; error?: string; en
         messages?: unknown[]; output?: string; model?: { id?: string }; thinkingLevel?: string } };
 type Entry = { id: string; type: string; customType?: string; data?: unknown; message?: { role: string } };
 type Command = { type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string; code?: string;
-    position?: "at"; command?: string };
+    position?: "at"; command?: string; cwdOverride?: string };
 
 export async function startRpc(options: { extension?: boolean | ((root: string) => Promise<string>); settings?: object;
     response?: string; session?: "memory" | "custom"; defaultModel?: boolean } = {}) {

@@ -1,13 +1,14 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
 import { startRpc } from "./simulation-rpc-extension.ts";
 
-async function writeTarget(root: string, model = "demo") {
+async function writeTarget(root: string, model = "demo", sessionDir?: string) {
     const cwd = join(root, "other");
     await mkdir(cwd);
-    const path = join(cwd, "target.jsonl");
+    if (sessionDir) await mkdir(sessionDir, { recursive: true });
+    const path = join(sessionDir ?? cwd, "target.jsonl");
     const timestamp = new Date().toISOString();
     await writeFile(path, [
         { type: "session", version: 3, id: "target", timestamp, cwd },
@@ -20,6 +21,21 @@ async function writeTarget(root: string, model = "demo") {
 }
 
 export function forkCases() {
+    it("clones a session continued in another cwd into that cwd", async () => {
+        const rpc = await startRpc({ extension: false, session: "custom" });
+        const directory = join(rpc.root, "custom-sessions");
+        const { cwd, path } = await writeTarget(rpc.root, "demo", directory);
+        await rm(cwd, { recursive: true });
+        await rpc.send({ type: "switch_session", sessionPath: path, cwdOverride: rpc.root });
+        await rpc.send({ type: "fork", position: "at", entryId: (await rpc.entries()).at(-1)?.id });
+        const fork = (await rpc.send({ type: "get_state" })).data?.sessionFile;
+        expect(dirname(fork!)).toBe(directory);
+        const bash = await rpc.send({ type: "bash", command: "pwd -P" });
+        expect(bash.data?.output?.trim()).toBe(await realpath(rpc.root));
+        expect(JSON.parse((await readFile(fork!, "utf8")).split("\n")[0]).cwd).toBe(await realpath(rpc.root));
+        expect(JSON.parse((await readFile(path, "utf8")).split("\n")[0]).cwd).toBe(cwd);
+    });
+
     it("keeps a custom session directory across resume, new session and fork", async () => {
         const rpc = await startRpc({ extension: false, session: "custom" });
         const directory = join(rpc.root, "custom-sessions");

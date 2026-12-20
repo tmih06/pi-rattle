@@ -23,6 +23,7 @@ certify("agent-session-runtime.test.ts", ["rpc.fork", "rpc.get_entries"], [
     "duplicates the current active branch in-memory when forking at the current position",
 ]);
 const runtimeFork = new Map([
+    ["clones a session continued in another cwd into that cwd", ["rpc.switch_session", "rpc.fork", "rpc.bash"]],
     ["keeps a custom session directory across resume, new session and fork", ["rpc.new_session", "rpc.switch_session", "rpc.fork"]],
     ["throws when forking with an invalid entry id", "rpc.fork"],
     ["updates the runtime session cwd on cross-cwd session replacement", ["rpc.switch_session", "rpc.bash", "rpc.fork"]],
