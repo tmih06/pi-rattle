@@ -498,6 +498,48 @@ try {
             message: { role: "user", content: [{ type: "text", text: "previous prompt" }], timestamp: 1 } },
     ].map(JSON.stringify).join("\n") + "\n";
     const savedArgs = ["--session", sessionPath, "--no-tools", "--thinking", "off", "--mode", "json", "hello"];
+    const switchProject = join(work, "switch-project");
+    await mkdir(switchProject);
+    await writeFile(join(switchProject, "AGENTS.md"), "Switched project instructions");
+    const switchPath = join(switchProject, "switch.jsonl");
+    const switchExchange = async (file, prefix) => {
+        await writeFile(switchPath, sessionSeed.replace(JSON.stringify(sessionHeader),
+            JSON.stringify({ ...sessionHeader, cwd: switchProject })));
+        const before = requests.length;
+        const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-session", "--no-tools",
+            "--thinking", "off", "--mode", "rpc"], options);
+        const records = {};
+        let stderr = "";
+        child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+        const send = (id, type, params = {}) => child.stdin.write(JSON.stringify({ id, type, ...params }) + "\n");
+        createInterface({ input: child.stdout }).on("line", (line) => {
+            const record = JSON.parse(line);
+            if (record.type === "agent_settled") child.stdin.end();
+            if (record.type !== "response") return;
+            records[record.id] = record;
+            if (record.id === "queued") send("switch", "switch_session", { sessionPath: switchPath });
+            if (record.id === "switch") send("state", "get_state");
+            if (record.id === "state") send("prompt", "prompt", { message: "after switch" });
+        });
+        send("queued", "follow_up", { message: "discard on switch" });
+        const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+        try {
+            assert.equal(await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); }), 0, stderr);
+        } finally { clearTimeout(timer); }
+        assert.equal(stderr, "");
+        assert.deepEqual(records.switch.data, { cancelled: false });
+        assert.equal(records.state.data.sessionFile, switchPath);
+        assert.equal(records.state.data.sessionId, sessionHeader.id);
+        assert.equal(records.state.data.pendingMessageCount, 0);
+        assert.equal(requests.length - before, 1);
+        const messages = requests.at(-1).body.messages;
+        assert.match(messages[0].content, /Switched project instructions/);
+        assert.deepEqual(messages.slice(1).map(({ content }) => content[0].text), ["previous prompt", "after switch"]);
+        const journal = (await readFile(switchPath, "utf8")).trimEnd().split("\n").map(JSON.parse);
+        assert.equal(journal.at(-1).message.role, "assistant");
+        return { records, messages };
+    };
+    assert.deepEqual(await switchExchange(candidate, []), await switchExchange(process.execPath, [upstream]), "cross-project RPC switch");
     const replay = async (file, args) => {
         await writeFile(sessionPath, sessionSeed);
         requests.length = 0;

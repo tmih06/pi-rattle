@@ -51,18 +51,72 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<
             }
         }
     }
-    let saved_model = saved.as_ref().and_then(|(_, journal)| journal.model());
+    let rpc_id = if let Some((_, journal)) = saved.as_ref() {
+        Some(String::from(field(journal.header(), "id").ok_or("Invalid session ID")?))
+    } else if rpc { Some(session_id(args)?) } else { None };
+    let (params, rpc_model) = model_parameters(args, agent_dir, &settings, saved.as_ref().map(|(_, journal)| journal),
+        prompt, rpc_id.as_deref().map(str::trim))?;
+    let api = field(&params, "api").ok_or("No API configured")?;
+    let json_output = args.value("--mode") == Some("json");
+    let agent_api = supports_agent(api);
+    if args.value("--session").is_some() && saved.is_some() && !agent_api { return Err("Saved sessions are not supported for this provider API"); }
+    if json_output && !agent_api { return Err("JSON print is not supported for this provider API"); }
+    if let Some((_, journal)) = saved.as_mut() {
+        if journal.is_pending() {
+            journal.append_model(field(&params, "provider").ok_or("No provider selected")?,
+                field(&params, "model").ok_or("No model selected")?)?;
+            journal.append_thinking_level("off")?;
+        }
+    }
+    if rpc {
+        if !agent_api { return Err("RPC is not supported for this provider API"); }
+        let (mut session, _, sections, mut transport) = open_agent(args, agent_dir, params, &settings, true)?;
+        let id = rpc_id.ok_or("Could not create RPC session ID")?;
+        let (path, mut journal) = match saved {
+            Some((path, mut journal)) => {
+                if journal.thinking_level().is_none() { journal.append_thinking_level("off")?; }
+                (Some(path), journal)
+            }
+            None => {
+                let mut journal = Journal::in_memory(id.trim())?;
+                journal.append_model(field(&rpc_model, "provider").ok_or("No provider selected")?,
+                    field(&rpc_model, "id").ok_or("No model selected")?)?;
+                journal.append_thinking_level("off")?;
+                (None, journal)
+            }
+        };
+        session.restore(journal.messages());
+        return run_rpc(args, &mut session, rpc_model, sections, &mut transport, id.trim(), agent_dir,
+            path, &mut journal, settings);
+    }
+    let answer = if agent_api {
+        run_agent(args, agent_dir, params, &settings, prompt, json_output, saved.as_mut().map(|(_, journal)| journal))?
+    } else {
+        provider::text_completion(&params, &mut |_| true)?
+    };
+    let answer = json::text(&answer).ok_or("Provider did not return text")?;
+    if !json_output && !answer.is_empty() && (!crate::write(1, answer) || !crate::write(1, "\n")) { return Ok(1); }
+    Ok(0)
+}
+
+fn supports_agent(api: &str) -> bool {
+    matches!(api, "openai-completions" | "anthropic-messages" | "google-generative-ai")
+}
+
+fn model_parameters(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal: Option<&Journal>,
+                    prompt: &str, session_id_hint: Option<&str>) -> Result<(Value, Value), &'static str> {
+    let saved_model = journal.and_then(Journal::model);
     let models = Value::Object(storage::read(&agent_dir.join("models.json"), true)?);
     let credentials = Value::Object(storage::read(&agent_dir.join("auth.json"), true)?);
     let selected = args.value("--model").or_else(|| saved_model.map(|(_, id)| id))
-        .or_else(|| field(&settings, "defaultModel"))
+        .or_else(|| field(settings, "defaultModel"))
         .ok_or("No model selected; use --model provider/model")?;
     let qualified = selected.split_once('/').filter(|(name, _)| {
         builtin(name, "").is_some() || configured(&models, name).is_some()
     });
     let name = args.value("--provider").or_else(|| qualified.map(|(name, _)| name))
         .or_else(|| saved_model.map(|(provider, _)| provider))
-        .or_else(|| field(&settings, "defaultProvider")).ok_or("No provider selected; use --provider")?;
+        .or_else(|| field(settings, "defaultProvider")).ok_or("No provider selected; use --provider")?;
     let id = qualified.filter(|(prefix, _)| *prefix == name).map(|(_, id)| id).unwrap_or(selected);
     let spec = configured(&models, name);
     let model = spec.and_then(|spec| match json::get(spec, "models") {
@@ -85,14 +139,13 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<
     let mut fields = [
         ("api", api), ("baseUrl", url), ("model", id), ("prompt", prompt), ("apiKey", key.as_str()),
     ].into_iter().map(|(name, value)| (String::from(name), Value::Text(String::from(value)))).collect::<Vec<_>>();
-    let opencode = matches!(name, "opencode" | "opencode-go");
-    let rpc_id = if let Some((_, journal)) = saved.as_ref() {
-        Some(String::from(field(journal.header(), "id").ok_or("Invalid session ID")?))
-    } else if rpc || opencode { Some(session_id(args)?) } else { None };
-    if opencode {
-        if let Some(id) = &rpc_id {
-            fields.push((String::from("opencodeSession"), text(id.trim())));
-        }
+    if matches!(name, "opencode" | "opencode-go") {
+        let generated;
+        let id = if let Some(id) = session_id_hint { id } else {
+            generated = session_id(args)?;
+            generated.trim()
+        };
+        fields.push((String::from("opencodeSession"), text(id)));
     }
     fields.push((String::from("provider"), text(name)));
     let header_env = if args.value("--api-key").is_none() {
@@ -133,47 +186,7 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<
     if let Some(tokens @ Value::Number(_)) = model.and_then(|model| json::get(model, "maxTokens")) {
         fields.push((String::from("maxTokens"), tokens.clone()));
     }
-    let params = Value::Object(fields);
-    let json_output = args.value("--mode") == Some("json");
-    let agent_api = matches!(api, "openai-completions" | "anthropic-messages" | "google-generative-ai");
-    if args.value("--session").is_some() && saved.is_some() && !agent_api { return Err("Saved sessions are not supported for this provider API"); }
-    if json_output && !agent_api { return Err("JSON print is not supported for this provider API"); }
-    if let Some((_, journal)) = saved.as_mut() {
-        if journal.is_pending() {
-            journal.append_model(field(&params, "provider").ok_or("No provider selected")?,
-                field(&params, "model").ok_or("No model selected")?)?;
-            journal.append_thinking_level("off")?;
-        }
-    }
-    if rpc {
-        if !agent_api { return Err("RPC is not supported for this provider API"); }
-        let (mut session, _, sections, mut transport) = open_agent(args, agent_dir, params, &settings, true)?;
-        let id = rpc_id.ok_or("Could not create RPC session ID")?;
-        let (path, mut journal) = match saved {
-            Some((path, mut journal)) => {
-                if journal.thinking_level().is_none() { journal.append_thinking_level("off")?; }
-                (Some(path), journal)
-            }
-            None => {
-                let mut journal = Journal::in_memory(id.trim())?;
-                journal.append_model(field(&rpc_model, "provider").ok_or("No provider selected")?,
-                    field(&rpc_model, "id").ok_or("No model selected")?)?;
-                journal.append_thinking_level("off")?;
-                (None, journal)
-            }
-        };
-        session.restore(journal.messages());
-        return run_rpc(args, &mut session, &rpc_model, &sections, &mut transport, id.trim(), agent_dir,
-            path, &mut journal, &settings);
-    }
-    let answer = if agent_api {
-        run_agent(args, agent_dir, params, &settings, prompt, json_output, saved.as_mut().map(|(_, journal)| journal))?
-    } else {
-        provider::text_completion(&params, &mut |_| true)?
-    };
-    let answer = json::text(&answer).ok_or("Provider did not return text")?;
-    if !json_output && !answer.is_empty() && (!crate::write(1, answer) || !crate::write(1, "\n")) { return Ok(1); }
-    Ok(0)
+    Ok((Value::Object(fields), rpc_model))
 }
 
 fn absolute_path(path: &str, cwd: &PathBuf) -> Result<PathBuf, &'static str> {
@@ -521,10 +534,10 @@ fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>,
     write_json(&Value::Object(fields))
 }
 
-fn run_rpc(args: &Args<'_>, session: &mut Session, model: &Value, sections: &Value, transport: &mut PrintTransport,
+fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut sections: Value, transport: &mut PrintTransport,
            initial_id: &str, agent_dir: &PathBuf, mut path: Option<String>, journal: &mut Journal,
-           settings: &Value) -> Result<u8, &'static str> {
-    let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+           mut settings: Value) -> Result<u8, &'static str> {
+    let mut cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     let mut active_id = String::from(initial_id);
     transport.rpc = Some(RpcInput::new());
     loop {
@@ -551,24 +564,78 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, model: &Value, sections: &Val
                     continue;
                 }
                 rpc_response(id, command, Ok(Some(object([("disposition", text("started"))]))))?;
-                transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, model, active_id.as_str(), path.as_deref(),
+                transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, &model, active_id.as_str(), path.as_deref(),
                     journal.name(), true, pending));
                 session.live_prompt(&Value::Array(vec![text(prompt), object([
-                    ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]), model, transport,
+                    ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]), &model, transport,
                     Some(journal))?;
                 let input = transport.rpc.as_mut().unwrap();
                 input.state = None;
                 for abort in input.aborts.drain(..) { rpc_response(abort.as_ref(), "abort", Ok(None))?; }
             }
             "get_messages" => rpc_response(id, command, Ok(Some(object([("messages", Value::Array(session.messages().to_vec()))]))))?,
-            "get_state" => rpc_response(id, command, Ok(Some(rpc_state(session, model, active_id.as_str(),
+            "get_state" => rpc_response(id, command, Ok(Some(rpc_state(session, &model, active_id.as_str(),
                 path.as_deref(), journal.name(), false, pending))))?,
+            "switch_session" => {
+                let replacement = (|| {
+                    let target_path = absolute_path(field(&request, "sessionPath").ok_or("Expected a session path")?, &cwd)?;
+                    let target_path = target_path.as_path().to_str().ok_or("Invalid session path")?;
+                    let mut next = Journal::open_for_rpc(target_path)?;
+                    let target = field(next.header(), "cwd").filter(|project| !project.is_empty())
+                        .map(|project| cwd.join(project)).unwrap_or_else(|| cwd.clone());
+                    if !fs::metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
+                        return Err(format!("Stored session working directory does not exist: {}\nSession file: {}\nCurrent working directory: {}",
+                            target.as_path().to_str().unwrap_or(""), target_path, cwd.as_path().to_str().unwrap_or("")));
+                    }
+                    let next_id = String::from(field(next.header(), "id").ok_or("Invalid session ID")?);
+                    let trusted = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
+                        .map(|flag| flag.0 == "--approve");
+                    let loaded = config::load(agent_dir, &target, trusted);
+                    let next_settings = Value::Object(loaded.values);
+                    let (params, next_model) = model_parameters(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()))?;
+                    if !field(&params, "api").is_some_and(supports_agent) { return Err(String::from("RPC is not supported for this provider API")); }
+                    if next.model().is_none() {
+                        next.append_model(field(&next_model, "provider").ok_or("No provider selected")?,
+                            field(&next_model, "id").ok_or("No model selected")?)?;
+                    }
+                    if next.thinking_level().is_none() { next.append_thinking_level("off")?; }
+                    env::set_current_dir(&target).map_err(|_| "Could not change session working directory")?;
+                    let (mut next_session, _, next_sections, mut next_transport) = match open_agent(args, agent_dir, params, &next_settings, true) {
+                        Ok(opened) => opened,
+                        Err(error) => {
+                            env::set_current_dir(&cwd).map_err(|_| "Could not restore working directory")?;
+                            return Err(String::from(error));
+                        }
+                    };
+                    next_session.restore(next.messages());
+                    next_transport.rpc = transport.rpc.take();
+                    if let Some(input) = next_transport.rpc.as_mut() {
+                        input.steer.clear();
+                        input.follow_up.clear();
+                    }
+                    for warning in &loaded.warnings { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
+                    *session = next_session;
+                    *transport = next_transport;
+                    *journal = next;
+                    model = next_model;
+                    sections = next_sections;
+                    settings = next_settings;
+                    cwd = target;
+                    active_id = next_id;
+                    path = Some(String::from(target_path));
+                    Ok(Some(object([("cancelled", Value::Bool(false))])))
+                })();
+                match replacement {
+                    Ok(result) => rpc_response(id, command, Ok(result))?,
+                    Err(message) => rpc_response(id, command, Err(message.as_str()))?,
+                }
+            }
             "new_session" | "fork" | "clone" => {
                 let replacement = (|| {
                     let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
                     let new_id = uuid.trim();
                     let directory = if path.is_some() {
-                        let (directory, _, _) = session_directories(args, agent_dir, settings, &cwd)?;
+                        let (directory, _, _) = session_directories(args, agent_dir, &settings, &cwd)?;
                         Some(directory)
                     } else { None };
                     let (mut next, selected) = if command == "new_session" {
@@ -585,8 +652,8 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, model: &Value, sections: &Val
                         journal.fork_for_rpc(target, directory.as_ref(), new_id)?
                     };
                     if next.model().is_none() {
-                        next.append_model(field(model, "provider").ok_or("No provider selected")?,
-                            field(model, "id").ok_or("No model selected")?)?;
+                        next.append_model(field(&model, "provider").ok_or("No provider selected")?,
+                            field(&model, "id").ok_or("No model selected")?)?;
                     }
                     if next.thinking_level().is_none() { next.append_thinking_level("off")?; }
                     let next_path = if path.is_some() {
