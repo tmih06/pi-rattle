@@ -2,6 +2,7 @@
 
 mod agent;
 mod cli;
+mod credentials;
 mod faux;
 mod http;
 mod json;
@@ -132,6 +133,12 @@ fn main() -> u8 {
                 .ok_or(("PARAMS", "expected initialized settings")),
             _ if registry.is_none() => Err(("PROTOCOL", "session is not initialized")),
             "models.list" => Ok(registry.as_ref().unwrap().list()),
+            "models.snapshot" => Ok(registry.as_ref().unwrap().snapshot()),
+            "models.registerProvider" => registry.as_mut().unwrap().register_provider(&params).map_err(|message| ("PROVIDER", message)),
+            "models.unregisterProvider" => json::text(&params).map(|name| registry.as_mut().unwrap().unregister_provider(name))
+                .ok_or(("PARAMS", "expected provider ID")),
+            "models.getAuth" => field(&params, "provider").map(|provider| registry.as_ref().unwrap().auth(provider))
+                .ok_or(("PARAMS", "expected provider ID")),
             "models.registerVirtual" => registry.as_mut().unwrap().register_virtual(&params)
                 .map(|_| Value::Null).map_err(|message| ("PARAMS", message)),
             "models.get" => {
@@ -184,6 +191,11 @@ fn main() -> u8 {
             "session.setSteeringMode" | "session.setFollowUpMode" => session.queue_mode(method, &params)
                 .map_err(|message| ("PARAMS", message)),
             "settings.getQueueModes" => Ok(session.queue_modes()),
+            "settings.getThinkingBudgets" => Ok(json::get(&model_settings, "thinkingBudgets").cloned().unwrap_or(Value::Null)),
+            "settings.getProviderRetrySettings" => match &model_settings {
+                Value::Object(fields) => Ok(settings::provider_retry(fields.clone(), Vec::new())),
+                _ => unreachable!(),
+            },
             "settings.getTransport" => Ok(json::get(&model_settings, "transport")
                 .filter(|value| !matches!(value, Value::Null)).cloned().unwrap_or_else(|| simulation_text("auto"))),
             "settings.setTransport" => match json::text(&params) {
@@ -261,7 +273,8 @@ fn main() -> u8 {
                 let registry = registry.as_ref().unwrap();
                 match registry.resolve(&params) {
                     None => Err(("SESSION", "unknown model")),
-                    Some(model) if !configured_auth => {
+                    Some(model) if field(model, "api") != Some("pi-virtual")
+                        && matches!(registry.auth(field(model, "provider").unwrap_or("")), Value::Null) => {
                         tool_error = format!("No API key for {}/{}", field(model, "provider").unwrap_or(""), field(model, "id").unwrap_or(""));
                         Err(("AUTH", tool_error.as_str()))
                     }

@@ -6,8 +6,13 @@ use std::vec::Vec;
 
 pub struct Registry {
     models: Vec<Model>,
+    base: Vec<Model>,
+    extensions: Vec<(String, Value)>,
+    faux_provider: String,
+    faux_auth: bool,
 }
 
+#[derive(Clone)]
 struct Model {
     provider: String,
     id: String,
@@ -17,7 +22,13 @@ struct Model {
 impl Registry {
     pub fn faux(config: &Value) -> Result<Self, &'static str> {
         let provider = json::get(config, "provider").and_then(json::text).unwrap_or("faux");
-        let mut registry = Self { models: Vec::new() };
+        let mut registry = Self {
+            models: Vec::new(),
+            base: Vec::new(),
+            extensions: Vec::new(),
+            faux_provider: String::from(provider),
+            faux_auth: !matches!(json::get(config, "withConfiguredAuth"), Some(Value::Bool(false))),
+        };
         match json::get(config, "models") {
             None | Some(Value::Null) => registry.add_default(provider)?,
             Some(Value::Array(definitions)) if definitions.is_empty() => registry.add_default(provider)?,
@@ -31,6 +42,7 @@ impl Registry {
             }
             _ => return Err("models must be an array"),
         }
+        registry.base = registry.models.clone();
         Ok(registry)
     }
 
@@ -39,11 +51,11 @@ impl Registry {
     }
 
     pub fn first(&self) -> &Value {
-        &self.models[0].fields
+        self.models.iter().find(|model| is_chat(&model.fields)).map(|model| &model.fields).unwrap_or(&self.base[0].fields)
     }
 
     pub fn get(&self, provider: &str, id: &str) -> Option<&Value> {
-        self.models.iter().find(|model| model.provider.as_str() == provider && model.id.as_str() == id)
+        self.models.iter().find(|model| model.provider.as_str() == provider && model.id.as_str() == id && is_chat(&model.fields))
             .map(|model| &model.fields)
     }
 
@@ -61,9 +73,129 @@ impl Registry {
         Ok(())
     }
 
+    pub fn auth(&self, provider: &str) -> Value {
+        let config = self.extension(provider);
+        let stored = provider == self.faux_provider.as_str() && self.faux_auth;
+        let key = if stored { Some(text("faux-key")) } else {
+            config.and_then(|config| field(config, "apiKey")).and_then(crate::credentials::resolve_key)
+                .filter(|key| !key.is_empty()).map(Value::Text)
+        };
+        let Some(key) = key else { return Value::Null; };
+        let mut fields = vec![(String::from("apiKey"), key.clone())];
+        let configured_headers = config.and_then(|config| json::get(config, "headers"));
+        let mut headers = match configured_headers {
+            Some(Value::Object(headers)) => headers.iter().filter_map(|(name, value)| {
+                let configured = crate::credentials::resolve_key(json::text(value)?)?;
+                Some((name.clone(), Value::Text(configured)))
+            }).collect(),
+            _ => Vec::new(),
+        };
+        if matches!(config.and_then(|config| json::get(config, "authHeader")), Some(Value::Bool(true))) {
+            let mut authorization = String::from("Bearer ");
+            authorization.push_str(json::text(&key).unwrap_or(""));
+            json::set_entry(&mut headers, String::from("Authorization"), Value::Text(authorization));
+        }
+        if !headers.is_empty() { fields.push((String::from("headers"), Value::Object(headers))); }
+        object([("auth", Value::Object(fields)), ("source", text(if stored { "stored credential" } else { "configured provider" }))])
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let mut providers = Vec::new();
+        for name in std::iter::once(&self.faux_provider).chain(self.extensions.iter().map(|entry| &entry.0)) {
+            if providers.iter().any(|provider| field(provider, "id") == Some(name.as_str())) { continue; }
+            let config = self.extension(name.as_str());
+            let models = Value::Array(self.models.iter().filter(|model| model.provider.as_str() == name.as_str())
+                .map(|model| model.fields.clone()).collect());
+            let mut fields = vec![(String::from("id"), Value::Text(name.clone())),
+                (String::from("name"), text(config.and_then(|config| field(config, "name")).unwrap_or(name.as_str()))),
+                (String::from("models"), models)];
+            if let Some(url) = config.and_then(|config| field(config, "baseUrl")) {
+                fields.push((String::from("baseUrl"), text(url)));
+            }
+            providers.push(Value::Object(fields));
+        }
+        let available = self.models.iter().filter(|model| is_chat(&model.fields) && (field(&model.fields, "api") == Some("pi-virtual")
+            || !matches!(self.auth(model.provider.as_str()), Value::Null))).map(|model| model.fields.clone()).collect();
+        object([("models", self.list()), ("available", Value::Array(available)), ("providers", Value::Array(providers))])
+    }
+
+    pub fn register_provider(&mut self, params: &Value) -> Result<Value, &'static str> {
+        let name = field(params, "provider").filter(|name| !name.trim().is_empty()).ok_or("expected provider ID")?;
+        let Some(Value::Object(config)) = json::get(params, "config") else { return Err("expected provider config"); };
+        if config.iter().any(|(name, _)| !matches!(name.as_str(), "name" | "api" | "baseUrl" | "apiKey" | "models" | "headers" | "authHeader")) {
+            return Err("unsupported provider config field");
+        }
+        self.compose(name, &Value::Object(config.clone()))?;
+        let mut effective = match self.extension(name) {
+            Some(Value::Object(fields)) => fields.clone(),
+            _ => Vec::new(),
+        };
+        for (field, value) in config {
+            json::set_entry(&mut effective, field.clone(), value.clone());
+        }
+        let effective = Value::Object(effective);
+        let models = self.compose(name, &effective)?;
+        self.replace_models(name, models);
+        json::set_entry(&mut self.extensions, String::from(name), effective);
+        Ok(self.snapshot())
+    }
+
+    pub fn unregister_provider(&mut self, name: &str) -> Value {
+        if let Some(index) = self.extensions.iter().position(|entry| entry.0.as_str() == name) {
+            self.extensions.remove(index);
+            let models = self.base.iter().filter(|model| model.provider.as_str() == name).cloned().collect();
+            self.replace_models(name, models);
+        }
+        self.snapshot()
+    }
+
+    fn extension(&self, provider: &str) -> Option<&Value> {
+        self.extensions.iter().find(|entry| entry.0.as_str() == provider).map(|entry| &entry.1)
+    }
+
+    fn replace_models(&mut self, provider: &str, models: Vec<Model>) {
+        let matches = |model: &Model| model.provider.as_str() == provider && field(&model.fields, "api") != Some("pi-virtual");
+        let index = self.models.iter().position(matches).unwrap_or(self.models.len());
+        self.models.retain(|model| !matches(model));
+        for (offset, model) in models.into_iter().enumerate() {
+            self.models.insert(index + offset, model);
+        }
+    }
+
+    fn compose(&self, provider: &str, config: &Value) -> Result<Vec<Model>, &'static str> {
+        let defaults = self.base.iter().filter(|model| model.provider.as_str() == provider);
+        let url = field(config, "baseUrl");
+        let Some(definitions) = json::get(config, "models") else {
+            return Ok(defaults.map(|model| {
+                let mut model = model.clone();
+                if let (Some(url), Value::Object(fields)) = (url, &mut model.fields) {
+                    json::set_entry(fields, String::from("baseUrl"), text(url));
+                }
+                model
+            }).collect());
+        };
+        let Value::Array(definitions) = definitions else { return Err("models must be an array"); };
+        definitions.iter().map(|definition| {
+            let id = field(definition, "id").filter(|id| !id.is_empty()).ok_or("expected registered model ID")?;
+            let kind = field(definition, "type").unwrap_or("chat");
+            if !matches!(kind, "chat" | "image" | "classifier") { return Err("invalid registered model type"); }
+            let fallback = defaults.clone().find(|model| model.id.as_str() == id && kind == "chat").map(|model| &model.fields);
+            let api = field(definition, "api").or_else(|| if kind == "chat" { field(config, "api") } else { None })
+                .or_else(|| fallback.and_then(|model| field(model, "api"))).ok_or("registered model requires an API")?;
+            let base_url = field(definition, "baseUrl").or(url).or_else(|| fallback.and_then(|model| field(model, "baseUrl")))
+                .filter(|url| !url.is_empty()).ok_or("registered model requires a base URL")?;
+            let Value::Object(mut fields) = definition.clone() else { return Err("expected registered model object"); };
+            fields.retain(|(name, _)| name.as_str() != "headers");
+            for (name, value) in [("api", api), ("baseUrl", base_url), ("provider", provider)] {
+                json::set_entry(&mut fields, String::from(name), text(value));
+            }
+            Ok(Model { provider: String::from(provider), id: String::from(id), fields: Value::Object(fields) })
+        }).collect()
+    }
+
     pub fn next<'a>(&'a self, current: Option<&Value>, scope: &'a [Value], backwards: bool) -> Option<(&'a Value, Option<&'a str>)> {
         let visible: Vec<(&Value, Option<&str>)> = if scope.is_empty() {
-            self.models.iter().map(|model| (&model.fields, None)).collect()
+            self.models.iter().filter(|model| is_chat(&model.fields)).map(|model| (&model.fields, None)).collect()
         } else {
             scope.iter().filter_map(|item| Some((self.resolve(json::get(item, "model")?)?, field(item, "thinkingLevel")))).collect()
         };
@@ -146,6 +278,14 @@ pub fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 fn text(value: &str) -> Value {
     Value::Text(String::from(value))
+}
+
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(name, value)| (String::from(name), value)).collect())
+}
+
+fn is_chat(model: &Value) -> bool {
+    matches!(field(model, "type"), None | Some("chat"))
 }
 
 fn number(value: &str) -> Value {

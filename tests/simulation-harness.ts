@@ -113,17 +113,45 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         void write.catch(() => {});
         return id;
     }
-    const models: Harness["models"] = await native.request("models.list");
-    const getModel = (id?: string) => id === undefined ? models[0] : models.find((model) => model.id === id);
     type Model = Harness["models"][number];
+    type ProviderConfig = Parameters<Harness["session"]["modelRuntime"]["registerProvider"]>[1];
+    type ProviderSnapshot = { id: string; name: string; baseUrl?: string; models: Model[] };
+    type CatalogSnapshot = { models: Model[]; available: Model[]; providers: ProviderSnapshot[] };
+    let catalog: CatalogSnapshot = await native.request("models.snapshot");
+    const models = catalog.models;
+    const getModel = (id?: string) => id === undefined ? models[0] : models.find((model) => model.id === id);
     const virtualModels = new Map<string, { model: Model; route: Parameters<ExtensionAPI["registerVirtualModel"]>[0]["route"] }>();
     const findModel = (provider: string, id: string) =>
-        virtualModels.get(`${provider}/${id}`)?.model ?? models.find((candidate) => candidate.provider === provider && candidate.id === id);
+        catalog.models.find((candidate) => candidate.provider === provider && candidate.id === id &&
+            (!("type" in candidate) || candidate.type === "chat"));
     const modelRuntime = {
         getModel: findModel,
-        getAvailableSnapshot: () => [...models, ...Array.from(virtualModels.values(), ({ model }) => model)],
+        getAvailableSnapshot: () => catalog.available,
+        getProvider(id: string) {
+            const provider = catalog.providers.find((candidate) => candidate.id === id);
+            if (!provider) return undefined;
+            const { models, ...metadata } = provider;
+            return { ...metadata, getModels: () => models.filter((model) => !("type" in model) || model.type === "chat"),
+                getAllModels: () => models };
+        },
+        registerProvider(provider: string, config: ProviderConfig) {
+            if (config.streamSimple || config.images || config.classifiers || config.oauth ||
+                config.refreshModels || config.getDefaultModelId) {
+                throw new Error("Unsupported native simulation: callable provider registration");
+            }
+            write = write.then(async () => { catalog = await native.request("models.registerProvider", { provider, config }); });
+            void write.catch(() => {});
+        },
+        unregisterProvider(provider: string) {
+            write = write.then(async () => { catalog = await native.request("models.unregisterProvider", provider); });
+            void write.catch(() => {});
+        },
+        async getAuth(target: string | Model, options?: { signal?: AbortSignal }) {
+            options?.signal?.throwIfAborted();
+            return (await native.request("models.getAuth", { provider: typeof target === "string" ? target : target.provider })) ?? undefined;
+        },
         async refresh(options?: { signal?: AbortSignal }) {
-            if (!options?.signal?.aborted) await native.request("models.list");
+            if (!options?.signal?.aborted) catalog = await native.request("models.snapshot");
             return { aborted: options?.signal?.aborted ?? false, errors: new Map() };
         },
     };
@@ -134,6 +162,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         await native.request("settings.getQueueModes");
     let transport: ReturnType<Harness["settingsManager"]["getTransport"]> = await native.request("settings.getTransport");
     let projectTrusted: boolean = await native.request("settings.getProjectTrusted");
+    const thinkingBudgets = await native.request("settings.getThinkingBudgets");
+    const providerRetrySettings = await native.request("settings.getProviderRetrySettings");
     function setQueueMode(method: "setSteeringMode" | "setFollowUpMode", mode: string) {
         write = write.then(async () => {
             const key = method === "setSteeringMode" ? "steeringMode" : "followUpMode";
@@ -735,9 +765,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             registerVirtualModel(definition: Parameters<ExtensionAPI["registerVirtualModel"]>[0]) {
                 const { route, ...fields } = definition;
                 const virtual = createVirtualModel(fields);
-                if (findModel(virtual.provider, virtual.id)) throw new Error(`Duplicate virtual model ${virtual.provider}/${virtual.id}`);
+                if (findModel(virtual.provider, virtual.id) || virtualModels.has(`${virtual.provider}/${virtual.id}`)) {
+                    throw new Error(`Duplicate virtual model ${virtual.provider}/${virtual.id}`);
+                }
                 virtualModels.set(`${virtual.provider}/${virtual.id}`, { model: virtual, route });
-                write = write.then(() => native.request("models.registerVirtual", virtual));
+                write = write.then(async () => {
+                    await native.request("models.registerVirtual", virtual);
+                    catalog = await native.request("models.snapshot");
+                });
                 void write.catch(() => {});
             },
             registerToolRenderer(resolver: ToolRendererResolver) {
@@ -1268,6 +1303,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
     }
     await installExtensions();
+    await write;
     function enqueue(method: string, responses: Parameters<Harness["setResponses"]>[0]) {
         const steps = responses.map((response) => {
             if (typeof response !== "function") return response;
@@ -1746,6 +1782,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getSteeringMode: () => queueModes.steeringMode,
             getFollowUpMode: () => queueModes.followUpMode,
             getTransport: () => transport,
+            getThinkingBudgets: () => thinkingBudgets ?? undefined,
+            getProviderRetrySettings: () => providerRetrySettings,
             setTransport(value: typeof transport) {
                 write = write.then(async () => { transport = await native.request("settings.setTransport", value); });
                 void write.catch(() => {});

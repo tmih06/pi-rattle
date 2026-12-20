@@ -43,6 +43,29 @@ for (const options of [{}, {
             assert.deepEqual(await native.request("models.get", { provider: model.provider, id: model.id }), model);
         }
         assert.equal(await native.request("models.get", { id: "unknown" }), null);
+        const provider = models[0].provider;
+        assert.deepEqual(await native.request("models.getAuth", { provider }), {
+            auth: { apiKey: "faux-key" }, source: "stored credential",
+        });
+        const external = {
+            id: "custom-model", name: "Custom Model", api: "openai-completions", baseUrl: "http://localhost:0/v1",
+        };
+        const registered = await native.request("models.registerProvider", {
+            provider: "custom", config: { apiKey: "custom-test-key", authHeader: true, models: [external] },
+        });
+        assert.deepEqual(registered.available.at(-1), { ...external, provider: "custom" });
+        assert.deepEqual(await native.request("models.getAuth", { provider: "custom" }), {
+            auth: { apiKey: "custom-test-key", headers: { Authorization: "Bearer custom-test-key" } }, source: "configured provider",
+        });
+        await assert.rejects(native.request("models.registerProvider", {
+            provider: "custom", config: { models: [{ id: "broken" }] },
+        }), /requires an API/);
+        assert.deepEqual(await native.request("models.snapshot"), registered);
+        const updated = await native.request("models.registerProvider", { provider: "custom", config: { name: "Updated" } });
+        assert.equal(updated.providers.at(-1).name, "Updated");
+        assert.deepEqual(updated.available, registered.available);
+        assert.deepEqual((await native.request("models.unregisterProvider", "custom")).models, models);
+        assert.equal(await native.request("models.getAuth", { provider: "custom" }), null);
         await native.request("faux.setResponses", [third]);
         await assert.rejects(native.request("faux.setResponses", {}), /responses must be an array/);
         assert.equal(await native.request("faux.pending"), 1);
