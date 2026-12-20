@@ -21,6 +21,7 @@ use json::Value;
 use models::field;
 use std::collections::VecDeque;
 use std::io;
+use std::path::PathBuf;
 use std::string::String;
 use std::string::ToString;
 use std::vec::Vec;
@@ -96,8 +97,16 @@ fn main() -> u8 {
             "cli.parse" => parse_cli(&params).map_err(|message| ("PARAMS", message)),
             "extensions.loadInline" => load_inline_extensions(&params).map_err(|message| ("EXTENSION", message)),
             "prompt.expand" => prompt_resources::expand(&params).map_err(|message| ("PARAMS", message)),
+            "text.splitBom" => json::text(&params).map(|content| {
+                let (bom, content) = prompt_resources::split_bom(content);
+                Value::Object(vec![(String::from("bom"), simulation_text(bom)), (String::from("text"), simulation_text(content))])
+            }).ok_or(("PARAMS", "expected text")),
+            "resources.parseFrontmatter" => json::text(&params).ok_or("expected text")
+                .and_then(skill_resources::parse_frontmatter).map_err(|message| ("PARAMS", message)),
             "resources.discoverSkills" => skill_resources::discover(&params).map_err(|message| ("PARAMS", message)),
             "settings.providerRetry" => provider_retry(&params).map_err(|message| ("PARAMS", message)),
+            "settings.disk.load" | "settings.disk.update" => disk_settings(method, &params)
+                .map_err(|message| ("SETTINGS", message)),
             "settings.memory.init" => match params {
                 Value::Object(initial) => {
                     memory_settings = Some(settings::Memory::new(initial));
@@ -567,6 +576,19 @@ fn provider_retry(params: &Value) -> Result<Value, &'static str> {
         }
     }
     Ok(settings::provider_retry(parse(params, "global")?, parse(params, "project")?))
+}
+
+fn disk_settings(method: &str, params: &Value) -> Result<Value, &'static str> {
+    let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
+    let cwd = PathBuf::from(field(params, "cwd").ok_or("expected working directory")?);
+    if method == "settings.disk.update" {
+        let Value::Object(fields) = json::get(params, "updates").ok_or("expected settings updates")? else {
+            return Err("expected settings updates");
+        };
+        settings::update(&agent, &cwd, settings::Scope::Global, fields.iter().map(|(name, value)|
+            settings::Update::Field(name.clone(), value.clone())).collect())?;
+    }
+    Ok(Value::Object(settings::load(&agent, &cwd, Some(true)).values))
 }
 
 fn parse_cli(params: &Value) -> Result<Value, &'static str> {

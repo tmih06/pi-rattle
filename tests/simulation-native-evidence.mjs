@@ -88,6 +88,9 @@ certify("agent-session-bash-persistence.test.ts", "session.executeBash", [
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 
 export function nativeEvidence(file, title) {
+    if (file === "8337-utf8-bom-parsing.test.ts") {
+        return ["text.splitBom", "resources.parseFrontmatter", "settings.disk.load", "settings.disk.update"];
+    }
     if (file === "agent-session-compaction.test.ts" && [
         "keeps overflow wording when a repeated length stop fills the context window",
         "does not retry overflow recovery more than once",

@@ -1,5 +1,21 @@
 import { NativeSimulation } from "./simulation-client.mjs";
 
+async function request(method: string, params: unknown) {
+    const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
+    if (!state) throw new Error("Native settings used outside a test");
+    const native = new NativeSimulation(process.env.PI_RATTLE_SIMULATION, process.cwd());
+    state.sessions.push(native);
+    try {
+        await native.hello();
+        return await native.request(method, params);
+    } finally {
+        await native.close();
+    }
+}
+
+export const splitBom = (content: string) => request("text.splitBom", content);
+export const parseFrontmatter = (content: string) => request("resources.parseFrontmatter", content);
+
 export class InMemorySettingsStorage {
     private readonly entries = { global: "{}", project: "{}" };
 
@@ -13,6 +29,19 @@ export class InMemorySettingsStorage {
 }
 
 export const SettingsManager = {
+    async create(cwd: string, agentDir: string) {
+        const snapshot = await request("settings.disk.load", { cwd, agentDir });
+        let updates: Record<string, unknown> = {};
+        return {
+            getDefaultModel: () => snapshot.defaultModel,
+            getDefaultProvider: () => snapshot.defaultProvider,
+            setTheme(theme: string) { updates.theme = theme; },
+            async flush() {
+                await request("settings.disk.update", { cwd, agentDir, updates });
+                updates = {};
+            },
+        };
+    },
     async inMemory(initial: object) {
         const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
         if (!state) throw new Error("Native settings used outside a test");

@@ -50,6 +50,13 @@ sed -i -e 's|from "../../../src/core/settings-manager.ts"|from "../simulation-se
 sed -i -e 's|from "../../../src/core/settings-manager.ts"|from "../simulation-settings.ts"|' \
     -e 's/= SettingsManager.inMemory(/= await SettingsManager.inMemory(/' \
     "$suite/regressions/3616-settings-inmemory-reload.test.ts"
+sed -i -e 's|from "../../../src/core/settings-manager.ts"|from "../simulation-settings.ts"|' \
+    -e 's|from "../../../src/utils/frontmatter.ts"|from "../simulation-settings.ts"|' \
+    -e 's|from "../../../src/utils/text.ts"|from "../simulation-settings.ts"|' \
+    -e 's/expect(splitBom(/expect(await splitBom(/' \
+    -e 's/expect(parseFrontmatter(/expect(await parseFrontmatter(/' \
+    -e 's/= SettingsManager.create(/= await SettingsManager.create(/' \
+    "$suite/regressions/8337-utf8-bom-parsing.test.ts"
 sed -i 's|from "../../../src/core/tools/bash.ts"|from "../simulation-bash.ts"|' \
     "$suite/regressions/"{11613-bash-timeout-after-shell-exit,5208-late-bash-output}.test.ts
 sed -i -e 's|import { type CompactionEntry, SessionManager } from "../../../src/core/session-manager.ts";|import type { CompactionEntry } from "../../../src/core/session-manager.ts";\nimport { SessionManager } from "../simulation-session-fork.ts";|' \

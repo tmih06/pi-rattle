@@ -37,6 +37,20 @@ extern "C" fn receive(fields: &mut Fields, key: *const u8, key_len: usize,
 
 fn text(value: &str) -> Value { Value::Text(String::from(value)) }
 
+fn yaml_fields(header: &str) -> Result<Value, &'static str> {
+    let mut fields = Vec::new();
+    if !header.is_empty() && unsafe { pi_yaml_fields(header.as_ptr(), header.len(), receive, &mut fields) } == 0 {
+        return Err("expected scalar YAML frontmatter");
+    }
+    Ok(Value::Object(fields))
+}
+
+pub fn parse_frontmatter(content: &str) -> Result<Value, &'static str> {
+    let (header, body) = crate::prompt_resources::split_frontmatter(content);
+    let fields = yaml_fields(header.as_ref().map(|header| header.as_str()).unwrap_or(""))?;
+    Ok(object([("frontmatter", fields), ("body", Value::Text(body))]))
+}
+
 fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(name, value)| (String::from(name), value)).collect())
 }
@@ -141,10 +155,8 @@ impl Loader {
         let Some(base) = path.as_path().parent() else { return; };
         let Some(base_dir) = base.to_str() else { return; };
         let Ok(content) = fs::read_to_string(path) else { return; };
-        let Some(header) = crate::prompt_resources::frontmatter_header(content.as_str()) else { return; };
-        let mut fields = Vec::new();
-        if unsafe { pi_yaml_fields(header.as_ptr(), header.len(), receive, &mut fields) } == 0 { return; }
-        let fields = Value::Object(fields);
+        let Ok(parsed) = parse_frontmatter(content.as_str()) else { return; };
+        let Some(fields) = json::get(&parsed, "frontmatter") else { return; };
         let Some(description) = field(&fields, "description").filter(|value| !value.trim().is_empty()) else { return; };
         let fallback = base_dir.rsplit('/').next().unwrap_or("");
         let name = field(&fields, "name").filter(|value| !value.is_empty()).unwrap_or(fallback);

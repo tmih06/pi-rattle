@@ -39,9 +39,11 @@ afterEach(async ({ task }) => {
         if (!state.sessions.some((native: NativeSimulation) => native.operations > 0)) {
             throw new Error("Unsupported native simulation: no native operation completed");
         }
-        const method = nativeEvidence(basename(task.file.filepath), task.name);
-        if (method && !state.sessions.some((native: NativeSimulation) => native.replies.has(method))) {
-            throw new Error(`Native evidence missing: ${method} did not receive a reply`);
+        const evidence = nativeEvidence(basename(task.file.filepath), task.name);
+        for (const method of Array.isArray(evidence) ? evidence : evidence ? [evidence] : []) {
+            if (!state.sessions.some((native: NativeSimulation) => native.replies.has(method))) {
+                throw new Error(`Native evidence missing: ${method} did not receive a reply`);
+            }
         }
     }
 });
