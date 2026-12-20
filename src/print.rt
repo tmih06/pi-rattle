@@ -162,8 +162,8 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<
             }
         };
         session.restore(journal.messages());
-        return run_rpc(&mut session, &rpc_model, &sections, &mut transport, id.trim(), agent_dir,
-            path.as_deref(), &mut journal);
+        return run_rpc(args, &mut session, &rpc_model, &sections, &mut transport, id.trim(), agent_dir,
+            path, &mut journal, &settings);
     }
     let answer = if agent_api {
         run_agent(args, agent_dir, params, &settings, prompt, json_output, saved.as_mut().map(|(_, journal)| journal))?
@@ -181,9 +181,8 @@ fn absolute_path(path: &str, cwd: &PathBuf) -> Result<PathBuf, &'static str> {
     } else { Ok(cwd.join(path)) }
 }
 
-fn open_saved_session(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value)
-    -> Result<Result<(String, Journal), u8>, &'static str> {
-    let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+fn session_directories(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, cwd: &PathBuf)
+    -> Result<(PathBuf, PathBuf, bool), &'static str> {
     let spelling = cwd.as_path().to_str().ok_or("Invalid working directory")?;
     let env_dir = env::var("PI_CODING_AGENT_SESSION_DIR").ok();
     let override_dir = args.value("--session-dir").filter(|path| !path.is_empty())
@@ -196,7 +195,16 @@ fn open_saved_session(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value)
         }).collect();
         root.join(format!("--{}--", project))
     };
-    let directory = if let Some(path) = override_dir { absolute_path(path, &cwd)? } else { default_dir.clone() };
+    let directory = if let Some(path) = override_dir { absolute_path(path, cwd)? } else { default_dir.clone() };
+    let custom_directory = directory != default_dir;
+    Ok((directory, root, custom_directory))
+}
+
+fn open_saved_session(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value)
+    -> Result<Result<(String, Journal), u8>, &'static str> {
+    let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+    let spelling = cwd.as_path().to_str().ok_or("Invalid working directory")?;
+    let (directory, root, custom_directory) = session_directories(args, agent_dir, settings, &cwd)?;
     let explicit = args.value("--session").filter(|path| !path.is_empty());
     let custom_id = args.value("--session-id");
     let fork = args.value("--fork").filter(|path| !path.is_empty());
@@ -210,7 +218,7 @@ fn open_saved_session(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value)
         }
         if source.contains('/') || source.contains('\\') || source.ends_with(".jsonl") {
             Some(fs::canonicalize(absolute_path(source, &cwd)?).map_err(|_| "Could not find session file")?)
-        } else { match session_file::resolve_id(&directory, &root, spelling, override_dir.is_some() && directory != default_dir, source) {
+        } else { match session_file::resolve_id(&directory, &root, spelling, custom_directory, source) {
             Some(SessionMatch::Local(path)) => Some(path),
             Some(SessionMatch::Global(path, project)) => {
                 if !clone {
@@ -489,9 +497,11 @@ fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>,
     write_json(&Value::Object(fields))
 }
 
-fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &mut PrintTransport, session_id: &str,
-           agent_dir: &PathBuf, path: Option<&str>, journal: &mut Journal) -> Result<u8, &'static str> {
+fn run_rpc(args: &Args<'_>, session: &mut Session, model: &Value, sections: &Value, transport: &mut PrintTransport,
+           initial_id: &str, agent_dir: &PathBuf, mut path: Option<String>, journal: &mut Journal,
+           settings: &Value) -> Result<u8, &'static str> {
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+    let mut active_id = String::from(initial_id);
     transport.rpc = Some(RpcInput::new());
     loop {
         let Some(line) = transport.rpc.as_mut().unwrap().next()? else { return Ok(0); };
@@ -517,7 +527,7 @@ fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &m
                     continue;
                 }
                 rpc_response(id, command, Ok(Some(object([("disposition", text("started"))]))))?;
-                transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, model, session_id, path,
+                transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, model, active_id.as_str(), path.as_deref(),
                     journal.name(), true, pending));
                 session.live_prompt(&Value::Array(vec![text(prompt), object([
                     ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]), model, transport,
@@ -527,8 +537,36 @@ fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &m
                 for abort in input.aborts.drain(..) { rpc_response(abort.as_ref(), "abort", Ok(None))?; }
             }
             "get_messages" => rpc_response(id, command, Ok(Some(object([("messages", Value::Array(session.messages().to_vec()))]))))?,
-            "get_state" => rpc_response(id, command, Ok(Some(rpc_state(session, model, session_id,
-                path, journal.name(), false, pending))))?,
+            "get_state" => rpc_response(id, command, Ok(Some(rpc_state(session, model, active_id.as_str(),
+                path.as_deref(), journal.name(), false, pending))))?,
+            "new_session" => {
+                let replacement = (|| {
+                    let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
+                    let new_id = uuid.trim();
+                    let mut next = if path.is_some() {
+                        let (directory, _, _) = session_directories(args, agent_dir, settings, &cwd)?;
+                        Journal::pending(&directory, new_id)?
+                    } else { Journal::in_memory(new_id)? };
+                    if let Some(parent) = field(&request, "parentSession").filter(|parent| !parent.is_empty()) {
+                        next.set_parent_session(parent);
+                    }
+                    next.append_model(field(model, "provider").ok_or("No provider selected")?,
+                        field(model, "id").ok_or("No model selected")?)?;
+                    next.append_thinking_level("off")?;
+                    let next_path = if path.is_some() {
+                        Some(String::from(next.path().as_path().to_str().ok_or("Invalid session path")?))
+                    } else { None };
+                    *journal = next;
+                    active_id = String::from(new_id);
+                    path = next_path;
+                    session.restore(Vec::new());
+                    let rpc = transport.rpc.as_mut().unwrap();
+                    rpc.steer.clear();
+                    rpc.follow_up.clear();
+                    Ok(Some(object([("cancelled", Value::Bool(false))])))
+                })();
+                rpc_response(id, command, replacement)?;
+            }
             "steer" | "follow_up" => {
                 let Some(prompt) = field(&request, "message") else {
                     rpc_response(id, command, Err("Expected a prompt message"))?;

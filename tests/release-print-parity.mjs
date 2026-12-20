@@ -365,6 +365,64 @@ try {
         return normalize({ stdout: responses.map(JSON.stringify).join("\n"), stderr });
     };
     assert.deepEqual(await idleQueueExchange(candidate, []), await idleQueueExchange(process.execPath, [upstream]));
+    const newSessionExchange = async (file, prefix, persistent) => {
+        const sessionDir = join(work, "rpc new");
+        await rm(sessionDir, { recursive: true, force: true });
+        const commands = [
+            { id: "old", type: "get_state" },
+            { id: "prompt-old", type: "prompt", message: "old transcript" },
+            { id: "name", type: "set_session_name", name: "old name" },
+            { id: "queued", type: "follow_up", message: "discard on reset" },
+            { id: "reset", type: "new_session", parentSession: "parent.jsonl" },
+            { id: "fresh", type: "get_state" },
+            { id: "empty", type: "get_messages" },
+            { id: "prompt-new", type: "prompt", message: "new transcript" },
+        ];
+        const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-tools", "--thinking", "off", "--mode", "rpc",
+            ...(persistent ? ["--session-dir", sessionDir] : ["--no-session"])], options);
+        const data = {};
+        let stderr = "";
+        let index = 0;
+        child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+        const advance = () => {
+            if (index < commands.length) child.stdin.write(JSON.stringify(commands[index++]) + "\n");
+            else child.stdin.end();
+        };
+        createInterface({ input: child.stdout }).on("line", (line) => {
+            const record = JSON.parse(line);
+            if (record.type === "agent_settled") advance();
+            if (record.type !== "response") return;
+            data[record.id] = record.data;
+            if (record.command !== "prompt" || !record.success) advance();
+        });
+        advance();
+        const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+        try {
+            assert.equal(await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); }), 0);
+        } finally { clearTimeout(timer); }
+        assert.equal(stderr, "");
+        assert.deepEqual(data.reset, { cancelled: false });
+        assert.notEqual(data.old.sessionId, data.fresh.sessionId);
+        assert.equal(data.fresh.sessionName, undefined);
+        assert.equal(data.fresh.pendingMessageCount, 0);
+        assert.equal(data.fresh.messageCount, 0);
+        assert.deepEqual(data.empty, { messages: [] });
+        if (persistent) {
+            assert.equal((await readdir(sessionDir)).length, 2);
+            const latest = (await readFile(data.fresh.sessionFile, "utf8")).trimEnd().split("\n").map(JSON.parse);
+            assert.equal(latest[0].parentSession, "parent.jsonl");
+            assert.deepEqual(latest.filter((entry) => entry.type === "message" && entry.message.role === "user")
+                .map(({ message }) => message.content[0].text), ["new transcript"]);
+        } else assert.equal(data.fresh.sessionFile, undefined);
+        for (const state of [data.old, data.fresh]) {
+            if (state.sessionFile) state.sessionFile = "<normalized>";
+        }
+        return normalize({ stdout: JSON.stringify(data), stderr });
+    };
+    for (const persistent of [true, false]) {
+        assert.deepEqual(await newSessionExchange(candidate, [], persistent),
+            await newSessionExchange(process.execPath, [upstream], persistent));
+    }
     const sessionPath = join(work, "resume.jsonl");
     const sessionHeader = { type: "session", version: 3, id: "saved-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: work };
     const sessionSeed = [
