@@ -1002,6 +1002,29 @@ try {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
     console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, sequential RPC and active request abort; native read tool round trips; Bash RPC and cancellation; manual RPC compaction; JSONL journal creation, resume, partial IDs, cross-project restore and fork; Responses SSE fixture passed");
+    const projectExt = join(work, ".pi", "extensions");
+    const globalExt = join(agent, "extensions");
+    await writeFile(join(agent, "models.json"), JSON.stringify({ providers }));
+    const bundle = join(globalExt, "fixture-package");
+    await mkdir(projectExt, { recursive: true });
+    await mkdir(bundle, { recursive: true });
+    const marker = (name) => `export default pi => pi.on("session_start", () => pi.appendEntry("discovery", "${name}"));`;
+    await writeFile(join(projectExt, "local.js"), marker("project"));
+    await writeFile(join(bundle, "package.json"), JSON.stringify({ pi: { extensions: ["selected.js"] } }));
+    await writeFile(join(bundle, "selected.js"), marker("global"));
+    await writeFile(join(bundle, "index.js"), marker("not-selected"));
+    const flags = ["--mode", "rpc", "--model", "mock-openai/demo", "--no-session", "--no-tools"];
+    const markers = async (...extra) => {
+        const { stdout } = await execute(candidate, [...flags, ...extra], { ...options, cwd: work },
+            JSON.stringify({ type: "get_entries" }) + "\n");
+        return stdout.trim().split("\n").map(JSON.parse).filter(({ entry }) => entry?.customType === "discovery")
+            .map(({ entry }) => entry.data);
+    };
+    assert.deepEqual(await markers("--no-approve"), ["global"]);
+    assert.deepEqual(await markers("--approve"), ["project", "global"]);
+    assert.deepEqual(await markers("--no-extensions", "--extension", bundle, "--approve"), ["global"]);
+    assert.deepEqual(await markers("--extension", bundle, "--no-approve"), ["global"]);
+    console.log("Extension discovery: trust, manifest entries, explicit overrides, and canonical deduplication passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

@@ -3,6 +3,7 @@
 use crate::cli::Args;
 use crate::json::{self, Value};
 use crate::process;
+use crate::storage;
 use std::{env, fs, slice};
 use std::path::PathBuf;
 use std::vec::Vec;
@@ -27,11 +28,59 @@ extern "C" fn receive(output: &mut Vec<u8>, bytes: *const u8, count: usize) {
 
 pub struct Extensions(Vec<Extension>);
 
+fn extension_file(path: &PathBuf) -> bool {
+    fs::metadata(path).is_ok_and(|stat| stat.is_file())
+}
+
+fn package_entries(directory: &PathBuf) -> Vec<PathBuf> {
+    let manifest = Value::Object(storage::read(&directory.join("package.json"), false).unwrap_or_default());
+    if let Some(Value::Array(declared)) = json::get(&manifest, "pi").and_then(|pi| json::get(pi, "extensions")) {
+        let files: Vec<PathBuf> = declared.iter().filter_map(json::text).map(|path| directory.join(path))
+            .filter(extension_file).collect();
+        if !files.is_empty() { return files; }
+    }
+    for name in ["index.ts", "index.js"] {
+        let path = directory.join(name);
+        if extension_file(&path) { return vec![path]; }
+    }
+    Vec::new()
+}
+
+fn discover(directory: &PathBuf, paths: &mut Vec<PathBuf>) {
+    let Ok(children) = fs::read_dir(directory) else { return; };
+    let mut names: Vec<_> = children.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
+    names.sort();
+    for name in names {
+        let path = directory.join(name.as_str());
+        if fs::metadata(&path).is_ok_and(|stat| stat.is_dir()) {
+            paths.extend(package_entries(&path));
+        } else if (name.ends_with(".ts") || name.ends_with(".js")) && extension_file(&path) {
+            paths.push(path);
+        }
+    }
+}
+
 impl Extensions {
-    pub fn load(args: &Args<'_>) -> Result<Self, &'static str> {
+    pub fn load(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, explicit_base: &PathBuf,
+        trusted: bool) -> Result<Self, &'static str> {
         let mut extensions = Vec::new();
+        let mut paths = Vec::new();
+        let mut loaded = Vec::new();
         for path in args.flags.iter().filter(|flag| flag.0 == "--extension").filter_map(|flag| flag.1) {
-            let path = fs::canonicalize(&PathBuf::from(path)).map_err(|_| "Could not resolve extension file")?;
+            let path = explicit_base.join(path);
+            if fs::metadata(&path).is_ok_and(|stat| stat.is_dir()) {
+                let entries = package_entries(&path);
+                if entries.is_empty() { discover(&path, &mut paths); }
+                else { paths.extend(entries); }
+            } else { paths.push(path); }
+        }
+        if !args.has("--no-extensions") {
+            if trusted { discover(&cwd.join(".pi").join("extensions"), &mut paths); }
+            discover(&agent_dir.join("extensions"), &mut paths);
+        }
+        for path in paths {
+            let path = fs::canonicalize(&path).map_err(|_| "Could not resolve extension file")?;
+            if loaded.iter().any(|previous| previous == &path) { continue; }
             let path_str = path.as_path().to_str().ok_or("Invalid extension file path")?;
             let typed = matches!(path.as_path().extension().and_then(|ext| ext.to_str()), Some("ts" | "mts"));
             let mut source = if typed {
@@ -53,6 +102,7 @@ impl Extensions {
             let handle = unsafe { pi_extension_load(source.as_bytes().as_ptr(), length) };
             if handle == 0 { return Err("Could not load extension factory"); }
             extensions.push(Extension(handle));
+            loaded.push(path);
         }
         Ok(Self(extensions))
     }

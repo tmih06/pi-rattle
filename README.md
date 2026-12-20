@@ -26,7 +26,7 @@ Native stored API-key resolution supports `!command` values and reports a failed
 
 Release RPC passes inline image attachments through prompts, steering, and follow-up queues. OpenAI Chat Completions image delivery is covered by the differential; image conversion, resizing, and Responses image requests are not implemented.
 
-Release RPC embeds QuickJS-ng for explicit `--extension` files that export a default factory. esbuild strips types and bundles dependencies that do not need Node.js APIs; the factory and lifecycle callbacks execute inside the release process. Supported extension APIs are `on("session_start", handler)`, `on("session_shutdown", handler)`, and `appendEntry`. Node.js and Pi virtual modules, automatic discovery, the rest of the extension API, and print/TUI extension loading are not implemented.
+Release RPC embeds QuickJS-ng for extension files that export a default factory. It discovers loose files and package entry points in the agent and trusted project extension directories; `--no-extensions` still allows explicit `--extension` paths. esbuild strips types and bundles dependencies that do not need Node.js APIs. Supported extension APIs are `on("session_start", handler)`, `on("session_shutdown", handler)`, and `appendEntry`. Configured package sources, Node.js and Pi virtual modules, the rest of the extension API, and print/TUI extension loading are not implemented.
 
 RPC `export_html` writes a static transcript and uses a fallback palette when the configured theme is missing. It supports hex colors from user theme files in the agent directory; it does not reproduce Pi's interactive HTML viewer or implement TUI theme selection.
 
