@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
-import type { ExtensionCommandContext, ExtensionError, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
+import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventResult, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
 import { createToolNameMatcher, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
@@ -127,6 +127,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const reportedMcpServers = new Set<string>();
     const noUi = createTestUiContext();
     let runCommand: (name: string, args: string) => Promise<boolean> = async () => false;
+    let prepareInput: ((event: InputEvent) => Promise<{ text: string; images: InputEvent["images"] } | undefined>) | undefined;
     let runner = createRunner();
     function createRunner() {
         const current = {
@@ -189,7 +190,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         extensionBindings?.onError?.(detail);
         for (const listener of extensionErrorListeners) listener(detail);
     }
-    const promptOptions = () => normalizeBuildSystemPromptOptions({
+    const buildPromptOptions = () => normalizeBuildSystemPromptOptions({
         cwd: tempDir,
         selectedTools: activeToolNames,
         hiddenTools: [...hiddenDeclarations],
@@ -198,6 +199,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         toolGuidelines: Object.fromEntries([...extensionTools].flatMap(([name, tool]) =>
             tool.promptGuidelines ? [[name, tool.promptGuidelines]] : [])),
     });
+    let basePromptOptions = buildPromptOptions();
     function applyToolLoadout() {
         const loadout = getToolLoadout();
         hiddenDeclarations = new Set();
@@ -216,7 +218,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             const { name, description, parameters, executionMode } = tool;
             return { name, description, parameters, executionMode, builtin: !options.tools && !extensionTools.has(name) && builtins.has(name) };
         });
-        systemPrompt = buildSystemPrompt({ ...promptOptions(), selectedTools: declarations.map(({ name }) => name) });
+        basePromptOptions = buildPromptOptions();
+        systemPrompt = buildSystemPrompt({ ...basePromptOptions, selectedTools: declarations.map(({ name }) => name) });
         const params = { tools: declarations, modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
             systemPrompt, missingTool: missingToolCallback, beforeTool: beforeToolCallback, afterTool: afterToolCallback, turnStart: turnStartCallback };
         write = write.then(() => native.request("session.setToolLoadout", params));
@@ -339,6 +342,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const toolResults = new Set<ToolResultHandler>();
         const turnStarts = new Set<Handler<TurnStartEvent, void>>();
         const mcpChanges = new Set<Handler<McpServersChangeEvent, void>>();
+        const inputHandlers = new Set<Handler<InputEvent, InputEventResult>>();
         const sessionStarts = new Set<Handler<SessionStartEvent, void>>();
         const sessionShutdowns = new Set<Handler<SessionShutdownEvent, void>>();
         const hookContext = new Proxy({
@@ -348,6 +352,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             get ui() { return extensionBindings?.uiContext ?? noUi; },
             get mode() { return extensionBindings?.mode ?? "print"; },
             get modelRegistry() { return fixtureModelRegistry; },
+            getSystemPrompt: () => runSystemPrompt ?? systemPrompt,
             get signal() { return promptSignal?.signal; },
             abort() {
                 void native.request("session.abort").catch(() => {});
@@ -395,7 +400,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             const command = commands.get(name);
             if (!command) return false;
             try {
-                await command.handler(args, hookContext as unknown as ExtensionCommandContext);
+                const commandContext = new Proxy(hookContext, {
+                    get(target, key) {
+                        if (key === "getSystemPromptOptions") return () => basePromptOptions;
+                        return Reflect.get(target, key);
+                    },
+                });
+                await command.handler(args, commandContext as unknown as ExtensionCommandContext);
             } catch (error) {
                 reportExtensionError("command", error, `command:${name}`);
             }
@@ -434,7 +445,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 void entry.ready.then(finish, finish);
             },
             getPendingNamespaces: () => [...pendingNamespaces.values()],
-            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void>) {
+            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void> | Handler<InputEvent, InputEventResult>) {
                 if (event === "session_start") {
                     const registered = handler as Handler<SessionStartEvent, void>;
                     sessionStarts.add(registered);
@@ -475,6 +486,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     mcpChanges.add(registered);
                     return () => { mcpChanges.delete(registered); };
                 }
+                if (event === "input") {
+                    const registered = handler as Handler<InputEvent, InputEventResult>;
+                    inputHandlers.add(registered);
+                    return () => { inputHandlers.delete(registered); };
+                }
                 throw new Error(`Unsupported native simulation: extension hook ${event}`);
             },
         }, {
@@ -512,6 +528,22 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             await (typeof input === "function" ? input : input.factory)(api);
         }
         extensionsInstalled = true;
+        prepareInput = inputHandlers.size > 0 ? async (event) => {
+            let { text, images } = event;
+            for (const handler of [...inputHandlers]) {
+                try {
+                    const result = await handler({ ...event, text, images }, hookContext);
+                    if (result?.action === "handled") return undefined;
+                    if (result?.action === "transform") {
+                        text = result.text;
+                        images = result.images ?? images;
+                    }
+                } catch (error) {
+                    reportExtensionError(event.type, error);
+                }
+            }
+            return { text, images };
+        } : undefined;
         if (options.allowedToolNames) {
             for (const { name } of registeredTools()) {
                 const exposure = getExposure(name);
@@ -628,7 +660,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         if (startHandlers.size > 0) {
             const id = ++nextCallback;
             native.callbacks.set(id, async (input: Extract<BeforeAgentStartEvent, { messageType: "user" }>) => {
-                const systemPromptOptions = promptOptions();
+                const systemPromptOptions = structuredClone(basePromptOptions);
                 const event = {
                     ...input,
                     images: input.images ?? undefined,
@@ -666,22 +698,36 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         });
         void write.catch(() => {});
     }
-    function prompt(input: string, options?: PromptOptions) {
+    function prompt(input: string, options?: PromptOptions, directQueue = false) {
         const result = nextTurn().then(async () => {
             await write;
             if (options?.expandPromptTemplates !== false && input.startsWith("/")) {
                 const space = input.indexOf(" ");
                 const name = space === -1 ? input.slice(1) : input.slice(1, space);
-                if (await runCommand(name, space === -1 ? "" : input.slice(space + 1))) {
+                if (directQueue && commands.has(name)) {
+                    throw new Error(`Extension command "/${name}" cannot be queued. Use prompt() or execute the command when not streaming.`);
+                }
+                if (!directQueue && await runCommand(name, space === -1 ? "" : input.slice(space + 1))) {
                     options?.preflightResult?.("handled");
                     return;
                 }
+            }
+            if (prepareInput) {
+                const prepared = await prepareInput({ type: "input", text: input, images: options?.images,
+                    source: options?.source ?? "interactive",
+                    streamingBehavior: isStreaming || directQueue ? options?.streamingBehavior : undefined });
+                if (!prepared) {
+                    options?.preflightResult?.("handled");
+                    return "handled";
+                }
+                input = prepared.text;
+                options = { ...options, images: prepared.images };
             }
             if (!isStreaming) {
                 isStreaming = true;
                 onStarted = () => options?.preflightResult?.("started");
             }
-            const snapshot = await native.request("session.prompt", [input, options]).catch((error) => {
+            const snapshot = await native.request("session.prompt", [input, { ...options, textBlock: true }]).catch((error) => {
                 if (onStarted) {
                     onStarted = undefined;
                     isStreaming = false;
@@ -863,8 +909,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "isIdle") return !isStreaming && !isCompacting;
             if (key === "isRetrying") return isRetrying;
             if (key === "retryAttempt") return retryAttempt;
-            if (key === "steer" || key === "followUp") return (input: string, images: PromptOptions["images"]) =>
-                prompt(input, { images, streamingBehavior: key });
+            if (key === "steer" || key === "followUp") return (input: string, images: PromptOptions["images"],
+                options?: { source?: PromptOptions["source"] }) =>
+                prompt(input, { images, streamingBehavior: key, source: options?.source }, true);
             if (key === "getSteeringMessages") return () => steering;
             if (key === "getFollowUpMessages") return () => followUp;
             if (key === "pendingMessageCount") return steering.length + followUp.length;

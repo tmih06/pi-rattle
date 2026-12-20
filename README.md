@@ -6,7 +6,7 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 | --- | --- |
 | CLI | Argument parsing, help, version, and selected input diagnostics; no agent execution. |
 | Data and settings | JSON/JSONL codec, scoped settings reads and writes with Pi-compatible lock directories, selected legacy migrations, and persisted project trust with ancestor lookup. CLI approval flags remain session-only; interactive trust prompts are not implemented. |
-| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 137/569 passed, 431 failed, 1 upstream skip (119 files). |
+| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 142/569 passed, 426 failed, 1 upstream skip (119 files). |
 | Providers | Faux model registry, literal and callback-based response FIFO, SSE decoding, and libcurl HTTP/TLS transport. The simulation binary streams text deltas from OpenAI-compatible, Anthropic, and Google SSE endpoints. No release CLI integration. |
 | Agent | Live faux text, thinking, and tool-call deltas, steer/follow-up queueing, abortable faux streams and retries, and tool dispatch with results and subsequent agent turns. |
 | Built-in tools | Initial native text read/write/edit, directory listing, ripgrep search, fd find, and bash execution in the simulation binary. Output/UI parity, image reads and interactive subprocess cancellation are incomplete. |
