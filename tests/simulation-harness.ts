@@ -21,7 +21,7 @@ import { stripFrontmatter } from "../../src/utils/frontmatter.ts";
 import { splitIncompleteAnsiSuffix, stripAnsi } from "../../src/utils/ansi.ts";
 import { sanitizeBinaryOutput } from "../../src/utils/shell.ts";
 import { createVirtualModel, getVirtualModelState, type ModelRouteRequest } from "../../src/core/virtual-models.ts";
-import { createToolNameMatcher, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
+import { createToolNameMatcher, isMcpToolName, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
 import { buildSystemPrompt, buildSystemPromptSections, diffSystemPromptSections, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
 import { wrapToolDefinition } from "../../src/core/tools/tool-definition-wrapper.ts";
@@ -136,7 +136,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         .map((name) => [name as string, createToolDefinition(name, tempDir)]));
     const excluded = createToolNameMatcher(options.excludedToolNames ?? []);
     const allowed = options.allowedToolNames && createToolNameMatcher(options.allowedToolNames);
-    const enabled = (name: string) => !excluded(name) && (!allowed || allowed(name));
+    const allowlistFiltersMcp = options.allowedToolNames?.length === 0 ||
+        options.allowedToolNames?.some((name) => name.startsWith("mcp__"));
+    const enabled = (name: string) => !excluded(name) && (!allowed || allowed(name) ||
+        (!allowlistFiltersMcp && isMcpToolName(name)));
     let activeToolNames = (options.initialActiveToolNames ?? options.settings?.defaultTools ??
         (options.tools ? options.tools.map((tool) => tool.name) : ["read", "bash", "edit", "write"])).filter(enabled);
     let systemPrompt = "";
@@ -194,6 +197,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let declaredTools: ToolLoadout["declared"] = [];
     let hiddenDeclarations = new Set<string>();
     const getExposure = (name: string) => extensionTools.get(name)?.exposure ?? "direct";
+    const activatable = (name: string) => enabled(name) && getExposure(name) !== "hidden" &&
+        (!allowed || allowed(name) || (getExposure(name) !== "direct" && extensionTools.has("tool_search")));
     function registeredTools() {
         const available = new Map<string, NonNullable<HarnessOptions["tools"]>[number] | Parameters<ExtensionAPI["registerTool"]>[0]>(
             options.tools ? tools : builtins,
@@ -270,7 +275,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     function setActiveTools(names: string[]) {
         bridgedTools = true;
         const requested = new Set(names);
-        activeToolNames = [...new Set([...activeToolNames.filter((name) => requested.has(name)), ...names])].filter((name) => enabled(name) && getExposure(name) !== "hidden" &&
+        activeToolNames = [...new Set([...activeToolNames.filter((name) => requested.has(name)), ...names])].filter((name) => activatable(name) &&
             (extensionTools.has(name) || tools.has(name) || (!options.tools && builtins.has(name))));
         applyToolLoadout();
     }
@@ -481,10 +486,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         };
         const fixtureAPI = new Proxy({
             registerTool(tool: Parameters<ExtensionAPI["registerTool"]>[0]) {
-                if (isStreaming) throw new Error("Unsupported native simulation: dynamic extension tool registration");
+                bridgedTools = true;
+                const previous = extensionTools.get(tool.name);
                 extensionTools.set(tool.name, tool);
                 const exposure = getExposure(tool.name);
-                if (enabled(tool.name) && tool.defaultActive !== false && (exposure === "direct" || exposure === "model-only") &&
+                activeToolNames = activeToolNames.filter(activatable);
+                const declarable = exposure === "direct" || exposure === "model-only";
+                const wasDeclarable = previous && (previous.exposure === undefined ||
+                    previous.exposure === "direct" || previous.exposure === "model-only");
+                if (activatable(tool.name) && declarable && (allowed ? allowed(tool.name) :
+                    tool.defaultActive !== false && (!wasDeclarable || previous.defaultActive === false)) &&
                     !activeToolNames.includes(tool.name)) activeToolNames.push(tool.name);
                 if (extensionsInstalled) applyToolLoadout();
             },
@@ -939,6 +950,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             const id = ++nextCallback;
             native.callbacks.set(id, async (input: BeforeAgentStartEvent) => {
                 const systemPromptOptions = structuredClone(basePromptOptions);
+                const toolsBefore = [...systemPromptOptions.selectedTools];
                 const event = {
                     ...input,
                     ...(input.messageType === "user" ? { images: input.images ?? undefined } : {}),
@@ -959,6 +971,15 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     startingCustom = undefined;
                     collectingCustom = undefined;
                 }
+                if (toolsBefore.length === systemPromptOptions.selectedTools.length &&
+                    toolsBefore.every((name, index) => name === systemPromptOptions.selectedTools[index])) {
+                    systemPromptOptions.selectedTools = [...activeToolNames];
+                } else {
+                    setActiveTools(systemPromptOptions.selectedTools);
+                    systemPromptOptions.selectedTools = [...activeToolNames];
+                }
+                systemPromptOptions.hiddenTools = [...hiddenDeclarations];
+                await write;
                 runSystemPrompt = event.systemPrompt;
                 const sections = diffSystemPromptSections(getCurrentSystemMessage(agent.state.messages)?.sections ?? {},
                     buildSystemPromptSections(systemPromptOptions));
