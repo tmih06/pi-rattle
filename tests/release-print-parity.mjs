@@ -93,8 +93,15 @@ const server = createServer(async (request, response) => {
             : body.method === "tools/list"
                 ? { tools: [{ name: "echo", inputSchema: { type: "object", properties: { value: { type: "string" } } } }] }
                 : { content: [{ type: "text", text: "http:" + body.params.arguments.value }] };
-        response.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "fixture-session" });
-        response.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+        const reply = JSON.stringify({ jsonrpc: "2.0", id: body.id, result });
+        if (body.method === "tools/list") {
+            response.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "fixture-session" });
+            response.end(reply);
+        } else {
+            response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Mcp-Session-Id": "fixture-session" });
+            response.write('data: {"jsonrpc":"2.0","method":"notifications/message","params":{}}\n\n');
+            response.write(`data: ${reply}\n\n`);
+        }
         return;
     }
     requests.push({ path, headers: request.headers, body });
@@ -1218,7 +1225,7 @@ try {
     await execute(candidate, ["--no-mcp", ...mcpArgs, "MCP fixture http"], options);
     assert.equal(mcpRequests.length, beforeDisabled);
     assert.ok(!requests.at(-1).body.tools?.length);
-    console.log("Native direct MCP: authenticated HTTP session and configured stdio process reused for tool calls; --no-mcp disables connections");
+    console.log("Native direct MCP: authenticated HTTP handles JSON and open SSE replies; configured stdio reuses its process; --no-mcp disables connections");
     const extensionTool = join(work, "extension-tool.ts");
     await writeFile(extensionTool, `
         export default (pi: { on: Function; registerTool: Function }) => pi.on("session_start", () =>

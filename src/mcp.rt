@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::{http, json, process::Duplex, sse, storage, trust};
+use crate::{http, json, process::Duplex, storage, trust};
 use crate::json::Value;
 use crate::models::field;
 use std::env;
@@ -61,7 +61,13 @@ impl Client {
 
     fn http(url: &str, session: &mut Option<String>, headers: &str, record: &str, method: &str, id: &str,
             notification: bool) -> Result<Value, &'static str> {
-        let response = http::exchange(url, headers, record)
+        let mut reply = None;
+        let response = http::exchange(url, headers, record, &mut |event| {
+            if !notification {
+                reply = json::parse(event.data.as_str()).ok().filter(|message| matches_id(message, id));
+            }
+            reply.is_none() && !notification
+        })
             .map_err(|_| "MCP HTTP transfer failed")?;
         if !(200..300).contains(&response.status) { return Err("MCP server rejected the HTTP request"); }
         if method == "initialize" {
@@ -75,11 +81,7 @@ impl Client {
         let is_stream = response.headers.iter().any(|(name, value)| name == "content-type" &&
             value.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream")));
         if is_stream {
-            let mut stream = sse::Decoder::new();
-            let mut events = stream.push(&response.body);
-            events.extend(stream.end());
-            events.into_iter().filter_map(|event| json::parse(event.data.as_str()).ok())
-                .find(|message| matches_id(message, id)).ok_or("No matching MCP SSE reply")
+            reply.ok_or("No matching MCP SSE reply")
         } else {
             let line = std::str::from_utf8(&response.body).map_err(|_| "Invalid MCP response encoding")?;
             json::parse(line).map_err(|_| "Invalid MCP JSON response")
