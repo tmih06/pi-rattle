@@ -5,12 +5,24 @@
 #include <string.h>
 
 typedef uint8_t (*pi_http_chunk)(void *, const char *, size_t, int32_t);
+typedef uint8_t (*pi_http_continue)(void *);
 
 struct stream {
     CURL *curl;
     pi_http_chunk chunk;
+    pi_http_continue keep_going;
     void *context;
 };
+
+static int transfer_progress(void *context, curl_off_t download_total, curl_off_t downloaded,
+                             curl_off_t upload_total, curl_off_t uploaded) {
+    (void)download_total;
+    (void)downloaded;
+    (void)upload_total;
+    (void)uploaded;
+    struct stream *stream = context;
+    return stream->keep_going(stream->context) ? 0 : 1;
+}
 
 static size_t write_chunk(char *bytes, size_t size, size_t count, void *context) {
     struct stream *stream = context;
@@ -22,7 +34,7 @@ static size_t write_chunk(char *bytes, size_t size, size_t count, void *context)
 
 int32_t pi_http_post(const char *url, size_t url_length, const char *body, size_t body_length,
                      const char *headers, size_t headers_length, pi_http_chunk chunk, void *context,
-                     int32_t *status) {
+                     pi_http_continue keep_going, int32_t *status) {
     if (url_length == 0 || url_length == SIZE_MAX || memchr(url, 0, url_length) ||
         memchr(headers, 0, headers_length) || memchr(headers, '\r', headers_length)) {
         return CURLE_BAD_FUNCTION_ARGUMENT;
@@ -32,7 +44,7 @@ int32_t pi_http_post(const char *url, size_t url_length, const char *body, size_
     CURL *curl = curl_easy_init();
     char *target = malloc(url_length + 1);
     struct curl_slist *list = NULL;
-    struct stream receiver = {curl, chunk, context};
+    struct stream receiver = {curl, chunk, keep_going, context};
     long response = 0;
     if (!curl || !target) {
         result = CURLE_OUT_OF_MEMORY;
@@ -86,6 +98,9 @@ int32_t pi_http_post(const char *url, size_t url_length, const char *body, size_
     SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_length);
     SET(CURLOPT_WRITEFUNCTION, write_chunk);
     SET(CURLOPT_WRITEDATA, &receiver);
+    SET(CURLOPT_NOPROGRESS, 0L);
+    SET(CURLOPT_XFERINFOFUNCTION, transfer_progress);
+    SET(CURLOPT_XFERINFODATA, &receiver);
 #undef SET
     result = curl_easy_perform(curl);
     if (result == CURLE_OK) result = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);

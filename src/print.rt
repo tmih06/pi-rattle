@@ -7,8 +7,10 @@ use crate::json::{self, Value};
 use crate::session_file::{self, Journal};
 use crate::{context_files, provider, settings as config, storage, tools};
 use std::{env, fs, io};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::string::{String, ToString};
+use std::sync::mpsc::{self, Receiver};
 use std::vec::Vec;
 
 pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<u8, &'static str> {
@@ -204,14 +206,79 @@ struct PrintTransport {
     params: Value,
     tools: Vec<Value>,
     json_output: bool,
+    rpc: Option<RpcInput>,
+}
+
+struct RpcInput {
+    lines: Receiver<Result<String, &'static str>>,
+    deferred: VecDeque<Result<String, &'static str>>,
+    state: Option<Value>,
+    aborts: Vec<Option<Value>>,
+}
+
+impl RpcInput {
+    fn new() -> Self {
+        let (sender, lines) = mpsc::sync_channel(64);
+        std::thread::spawn(move || loop {
+            let mut line = String::new();
+            match io::stdin().read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => if sender.send(Ok(line)).is_err() { break; },
+                Err(_) => {
+                    let _ = sender.send(Err("Could not read RPC input"));
+                    break;
+                }
+            }
+        });
+        Self { lines, deferred: VecDeque::new(), state: None, aborts: Vec::new() }
+    }
+
+    fn next(&mut self) -> Result<Option<String>, &'static str> {
+        self.deferred.pop_front().or_else(|| self.lines.recv().ok()).transpose()
+    }
+
+    fn poll(&mut self) -> Result<bool, &'static str> {
+        while self.deferred.len() < 64 {
+            let Ok(line) = self.lines.try_recv() else { break; };
+            let request = line.as_ref().ok().and_then(|line| json::parse_record(line.as_str()).ok());
+            match request.as_ref().and_then(|request| field(request, "type")) {
+                Some("get_state") => {
+                    let id = request.as_ref().and_then(|request| json::get(request, "id"));
+                    rpc_response(id, "get_state", Ok(self.state.clone()))?;
+                }
+                Some("abort") => {
+                    let id = request.as_ref().and_then(|request| json::get(request, "id")).cloned();
+                    self.aborts.push(id);
+                    return Ok(false);
+                }
+                _ => self.deferred.push_back(line),
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl LiveTransport for PrintTransport {
     fn complete(&mut self, messages: &[Value]) -> Result<Value, &'static str> {
-        provider::chat_turn(&self.params, messages, &self.tools)
+        let mut failure = None;
+        let result = provider::chat_turn(&self.params, messages, &self.tools, &mut || {
+            match self.rpc.as_mut().map(RpcInput::poll).transpose() {
+                Ok(result) => result.unwrap_or(true),
+                Err(error) => { failure = Some(error); false }
+            }
+        });
+        if let Some(error) = failure { return Err(error); }
+        result
     }
 
     fn event(&mut self, event: Value) -> Result<(), &'static str> {
+        if field(&event, "type") == Some("message_end") {
+            if let Some(Value::Object(state)) = self.rpc.as_mut().and_then(|rpc| rpc.state.as_mut()) {
+                if let Some((_, Value::Number(count))) = state.iter_mut().find(|(name, _)| name.as_str() == "messageCount") {
+                    *count = count.as_str().parse::<usize>().unwrap_or(0).saturating_add(1).to_string();
+                }
+            }
+        }
         if self.json_output { write_json(&crate::agent::json_event(&event)?)?; }
         Ok(())
     }
@@ -251,7 +318,7 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     session.configure(&object([("initialActiveToolNames", Value::Array(active)), ("settings", settings.clone())]));
     let model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text(api)),
         ("provider", text(field(&params, "provider").ok_or("No provider configured")?))]);
-    Ok((session, model, sections, PrintTransport { params, tools: definitions, json_output }))
+    Ok((session, model, sections, PrintTransport { params, tools: definitions, json_output, rpc: None }))
 }
 
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompt: &str, json_output: bool,
@@ -299,11 +366,10 @@ fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>,
 fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &mut PrintTransport, session_id: &str,
            agent_dir: &PathBuf, mut saved: Option<&mut (String, Journal)>) -> Result<u8, &'static str> {
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
-    let mut line = String::new();
+    transport.rpc = Some(RpcInput::new());
     let mut session_name = saved.as_deref().and_then(|(_, journal)| journal.name()).map(String::from);
     loop {
-        line.clear();
-        if io::stdin().read_line(&mut line).map_err(|_| "Could not read RPC input")? == 0 { return Ok(0); }
+        let Some(line) = transport.rpc.as_mut().unwrap().next()? else { return Ok(0); };
         if line.trim().is_empty() { continue; }
         let Ok(request) = json::parse_record(line.as_str()) else {
             rpc_response(None, "parse", Err("Failed to parse command"))?;
@@ -322,30 +388,18 @@ fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &m
                     continue;
                 }
                 rpc_response(id, command, Ok(Some(object([("disposition", text("started"))]))))?;
+                transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, model, session_id, saved.as_deref(),
+                    session_name.as_deref(), true));
                 session.live_prompt(&Value::Array(vec![text(prompt), object([
                     ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]), model, transport,
                     saved.as_deref_mut().map(|(_, journal)| journal))?;
+                let input = transport.rpc.as_mut().unwrap();
+                input.state = None;
+                for abort in input.aborts.drain(..) { rpc_response(abort.as_ref(), "abort", Ok(None))?; }
             }
             "get_messages" => rpc_response(id, command, Ok(Some(object([("messages", Value::Array(session.messages().to_vec()))]))))?,
-            "get_state" => {
-                let queue = session.queue_modes();
-                let compaction = session.compaction_snapshot();
-                let mut state = vec![
-                    ("model", model.clone()), ("thinkingLevel", text("off")),
-                    ("isStreaming", Value::Bool(false)), ("isCompacting", Value::Bool(false)),
-                    ("steeringMode", json::get(&queue, "steeringMode").cloned().unwrap_or(Value::Null)),
-                    ("followUpMode", json::get(&queue, "followUpMode").cloned().unwrap_or(Value::Null)),
-                ];
-                if let Some((path, _)) = saved.as_deref() { state.push(("sessionFile", text(path.as_str()))); }
-                state.push(("sessionId", text(session_id)));
-                if let Some(name) = &session_name { state.push(("sessionName", text(name.as_str()))); }
-                state.extend([
-                    ("autoCompactionEnabled", json::get(&compaction, "enabled").cloned().unwrap_or(Value::Bool(true))),
-                    ("messageCount", Value::Number(session.messages().len().to_string())),
-                    ("pendingMessageCount", Value::Number(String::from("0"))),
-                ]);
-                rpc_response(id, command, Ok(Some(Value::Object(state.into_iter().map(|(name, value)| (String::from(name), value)).collect()))))?;
-            }
+            "get_state" => rpc_response(id, command, Ok(Some(rpc_state(session, model, session_id,
+                saved.as_deref(), session_name.as_deref(), false))))?,
             "set_session_name" => {
                 match field(&request, "name").map(session_file::sanitize_name).filter(|name| !name.is_empty()) {
                     Some(name) => {
@@ -396,6 +450,27 @@ fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &m
             _ => rpc_response(id, command, Err(format!("Unknown command: {}", command).as_str()))?,
         }
     }
+}
+
+fn rpc_state(session: &Session, model: &Value, session_id: &str, saved: Option<&(String, Journal)>,
+             name: Option<&str>, streaming: bool) -> Value {
+    let queue = session.queue_modes();
+    let compaction = session.compaction_snapshot();
+    let mut state = vec![
+        ("model", model.clone()), ("thinkingLevel", text("off")),
+        ("isStreaming", Value::Bool(streaming)), ("isCompacting", Value::Bool(false)),
+        ("steeringMode", json::get(&queue, "steeringMode").cloned().unwrap_or(Value::Null)),
+        ("followUpMode", json::get(&queue, "followUpMode").cloned().unwrap_or(Value::Null)),
+    ];
+    if let Some((path, _)) = saved { state.push(("sessionFile", text(path.as_str()))); }
+    state.push(("sessionId", text(session_id)));
+    if let Some(name) = name { state.push(("sessionName", text(name))); }
+    state.extend([
+        ("autoCompactionEnabled", json::get(&compaction, "enabled").cloned().unwrap_or(Value::Bool(true))),
+        ("messageCount", Value::Number(session.messages().len().to_string())),
+        ("pendingMessageCount", Value::Number(String::from("0"))),
+    ]);
+    Value::Object(state.into_iter().map(|(name, value)| (String::from(name), value)).collect())
 }
 
 fn system_sections(args: &Args<'_>, agent_dir: &PathBuf, params: &Value, active: &[Value]) -> Result<Value, &'static str> {

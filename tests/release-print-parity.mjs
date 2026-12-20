@@ -50,6 +50,7 @@ const candidate = resolve(process.env.PI_CANDIDATE ?? "build/pi");
 const work = await mkdtemp(join(tmpdir(), "pi-release-print-"));
 const agent = join(work, "agent");
 const requests = [];
+let onAbortFixture;
 const openai = (delta, finish_reason = null) => ({
     id: "chatcmpl-fixture", object: "chat.completion.chunk", created: 74, model: "demo",
     choices: [{ index: 0, delta, finish_reason }],
@@ -74,6 +75,11 @@ const server = createServer(async (request, response) => {
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     if (path === "/v1/chat/completions") {
         const { messages } = requests.at(-1).body;
+        if (messages.at(-1).content?.[0]?.text === "abort fixture") {
+            response.flushHeaders();
+            onAbortFixture();
+            return;
+        }
         if (messages.at(-1).content === "read fixture" ||
             messages.at(-1).content?.[0]?.text === "read fixture") {
             const chunks = [
@@ -249,6 +255,35 @@ try {
         assert.deepEqual(normalize(actualRpc), normalize(expectedRpc), `${provider} RPC`);
         assert.deepEqual(JSON.parse(await readFile(settingsFile, "utf8")), expectedSettings, `${provider} RPC settings`);
     }
+    const abortExchange = async (file, prefix) => {
+        const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-session", "--no-tools",
+            "--thinking", "off", "--mode", "rpc"], options);
+        const records = [];
+        const send = (data) => child.stdin.write(JSON.stringify(data) + "\n");
+        onAbortFixture = () => send({ id: "active", type: "get_state" });
+        createInterface({ input: child.stdout }).on("line", (line) => {
+            const record = JSON.parse(line);
+            records.push(record);
+            if (record.id === "active") send({ id: "abort", type: "abort" });
+            if (record.id === "abort") send({ id: "idle", type: "get_state" });
+            if (record.id === "idle") child.stdin.end();
+        });
+        send({ id: "prompt", type: "prompt", message: "abort fixture" });
+        const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+        try {
+            const code = await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
+            assert.equal(code, 0);
+        } finally {
+            clearTimeout(timer);
+            onAbortFixture = undefined;
+        }
+        assert.equal(records.find(({ id }) => id === "active").data.isStreaming, true);
+        assert.equal(records.find(({ id }) => id === "idle").data.isStreaming, false);
+        assert.equal(records.find(({ type, message }) => type === "message_end" && message.role === "assistant").message.stopReason, "aborted");
+        assert.equal(records.find(({ type }) => type === "agent_settled").aborted, true);
+        return normalize({ stdout: records.filter(({ type }) => type === "response").map(JSON.stringify).join("\n"), stderr: "" });
+    };
+    assert.deepEqual(await abortExchange(candidate, []), await abortExchange(process.execPath, [upstream]));
     const sessionPath = join(work, "resume.jsonl");
     const sessionHeader = { type: "session", version: 3, id: "saved-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: work };
     const sessionSeed = [
@@ -379,7 +414,7 @@ try {
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
-    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, and sequential RPC; native read tool round trips; JSONL journal creation, resume, and cross-project restore; Responses SSE fixture passed");
+    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, sequential RPC and active request abort; native read tool round trips; JSONL journal creation, resume, and cross-project restore; Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });
