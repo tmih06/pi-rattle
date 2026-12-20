@@ -18,6 +18,7 @@ unsafe extern "C" {
 
 pub struct Journal {
     file: fs::File,
+    path: PathBuf,
     header: Value,
     entries: Vec<Value>,
     by_id: HashMap<String, usize>,
@@ -42,31 +43,53 @@ impl Journal {
                 }
                 if !input.as_str().ends_with('\n') { return Err("incomplete session file"); }
                 let file = options.open(&path).map_err(|_| "could not open session file")?;
-                let mut journal = Journal::new(file, header);
+                let mut journal = Journal::new(file, path, header);
                 for line in lines {
                     let entry = json::parse_record(line).map_err(|_| "invalid session entry")?;
                     journal.index(entry)?;
                 }
                 Ok(journal)
             }
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound) => {
-                let cwd = env::current_dir().map_err(|_| "could not read working directory")?;
-                let millis = now();
-                let header = object([
-                    ("type", text("session")), ("version", number(3)),
-                    ("id", Value::Text(format!("{}-{}", millis, std::process::id()))),
-                    ("timestamp", timestamp(millis)?), ("cwd", text(cwd.as_path().to_str().ok_or("invalid working directory")?)),
-                ]);
-                let mut file = options.create_new(true).open(&path).map_err(|_| "could not create session file")?;
-                file.write_all(json::stringify_record(&header).as_bytes()).map_err(|_| "could not write session header")?;
-                Ok(Journal::new(file, header))
-            }
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound) => Journal::create(path, None, &[]),
             Err(_) => Err("could not inspect session file"),
         }
     }
 
-    fn new(file: fs::File, header: Value) -> Journal {
-        Journal { file, header, entries: Vec::new(), by_id: HashMap::new(), leaf: None, serial: 0 }
+    fn new(file: fs::File, path: PathBuf, header: Value) -> Journal {
+        Journal { file, path, header, entries: Vec::new(), by_id: HashMap::new(), leaf: None, serial: 0 }
+    }
+
+    fn create(path: PathBuf, parent: Option<&PathBuf>, entries: &[&Value]) -> Result<Journal, &'static str> {
+        let cwd = env::current_dir().map_err(|_| "could not read working directory")?;
+        let millis = now();
+        let mut fields = vec![
+            (String::from("type"), text("session")), (String::from("version"), number(3)),
+            (String::from("id"), Value::Text(format!("{}-{}", millis, std::process::id()))),
+            (String::from("timestamp"), timestamp(millis)?),
+            (String::from("cwd"), text(cwd.as_path().to_str().ok_or("invalid working directory")?)),
+        ];
+        if let Some(parent) = parent {
+            let parent = cwd.join(parent);
+            fields.push((String::from("parentSession"), text(parent.as_path().to_str().ok_or("invalid parent session path")?)));
+        }
+        let mut options = fs::OpenOptions::new();
+        options.append(true).create_new(true).mode(0o600);
+        let file = options.open(&path).map_err(|_| "could not create session file")?;
+        let mut journal = Journal::new(file, path, Value::Object(fields));
+        if let Err(error) = journal.write_initial(entries) {
+            let _ = fs::remove_file(&journal.path);
+            return Err(error);
+        }
+        Ok(journal)
+    }
+
+    fn write_initial(&mut self, entries: &[&Value]) -> Result<(), &'static str> {
+        self.file.write_all(json::stringify_record(&self.header).as_bytes()).map_err(|_| "could not write session header")?;
+        for entry in entries {
+            self.index((*entry).clone())?;
+            self.file.write_all(json::stringify_record(entry).as_bytes()).map_err(|_| "could not write session entry")?;
+        }
+        Ok(())
     }
 
     fn index(&mut self, entry: Value) -> Result<(), &'static str> {
@@ -129,6 +152,11 @@ impl Journal {
     pub fn branch(&mut self, target: &str) -> Result<(), &'static str> {
         self.leaf = Some(*self.by_id.get(target).ok_or("session entry not found")?);
         Ok(())
+    }
+
+    pub fn fork(&self, target: &str, path: &str) -> Result<Journal, &'static str> {
+        let index = *self.by_id.get(target).ok_or("session entry not found")?;
+        Journal::create(PathBuf::from(path), Some(&self.path), &self.entries_to(Some(index)))
     }
 
     pub fn state(&self) -> Value {
@@ -218,8 +246,11 @@ impl Journal {
     }
 
     fn branch_entries(&self) -> Vec<&Value> {
+        self.entries_to(self.leaf)
+    }
+
+    fn entries_to(&self, mut target: Option<usize>) -> Vec<&Value> {
         let mut branch = Vec::new();
-        let mut target = self.leaf;
         while let Some(index) = target {
             let entry = &self.entries[index];
             branch.push(entry);

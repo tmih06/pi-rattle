@@ -61,6 +61,19 @@ try {
     assert.deepEqual(upstream.map(({ role }) => role), compacted.messages.map(({ role }) => role));
     assert.equal(upstream[1].summary, compacted.messages[1].summary);
     assert.equal(upstream[1].timestamp, compacted.messages[1].timestamp);
+    const forkPath = join(directory, "fork.jsonl");
+    await useSession(async (native) => {
+        await assert.rejects(native.request("session.fork", { path, entryId: original.first.leafId }),
+            /could not create session file/);
+        const forked = await native.request("session.fork", { path: forkPath, entryId: original.first.leafId });
+        assert.notEqual(forked.header.id, compacted.header.id);
+        assert.equal(forked.header.parentSession, path);
+        assert.deepEqual(forked.entries, original.first.entries);
+        assert.deepEqual(forked.messages, original.first.messages);
+        await addTurn(native, "forked request", "forked answer");
+    });
+    assert.equal(SessionManager.open(forkPath).buildSessionProjection().messages.at(-1).content[0].text, "forked answer");
+    assert.deepEqual(readFileSync(path, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line)), records);
     await useSession(async (native) => {
         let projected;
         native.callbacks.set(1, ({ messages }) => {
