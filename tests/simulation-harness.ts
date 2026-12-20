@@ -253,7 +253,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let contextCallbacks: { context: number[]; context_with_system: number[] } | undefined;
     let routeModelCallback: number | undefined;
     let collectingCustom: CustomMessageEntryDraft[] | undefined;
-    let startingCustom: CustomMessageEntryDraft[] | undefined;
+    let handlingBeforeStart = false;
     let settledTriggers: CustomMessageEntryDraft[] | undefined;
     let declaredTools: ToolLoadout["declared"] = [];
     let hiddenDeclarations = new Set<string>();
@@ -702,7 +702,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             },
             sendMessage(message: Parameters<ExtensionAPI["sendMessage"]>[0], options?: Parameters<ExtensionAPI["sendMessage"]>[1]) {
                 const draft: CustomMessageEntryDraft = { ...message, type: "custom_message" };
-                if (!options?.triggerTurn && !options?.deliverAs && collectingCustom) {
+                if (!handlingBeforeStart && !options?.triggerTurn && !options?.deliverAs && collectingCustom) {
                     collectingCustom.push(draft);
                 } else if (options?.triggerTurn && settledTriggers) {
                     settledTriggers.push(draft);
@@ -1218,9 +1218,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     get systemPrompt() { return buildSystemPrompt(systemPromptOptions); },
                 };
                 const messages: NonNullable<BeforeAgentStartEventResult["message"]>[] = [];
-                const pendingCustom: CustomMessageEntryDraft[] = [];
-                collectingCustom = pendingCustom;
-                startingCustom = pendingCustom;
+                handlingBeforeStart = true;
                 try {
                     for (const handler of [...startHandlers]) {
                         const result = await handler(event, hookContext);
@@ -1228,8 +1226,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                         if (result?.systemPrompt !== undefined) systemPromptOptions.forceSystemPrompt = result.systemPrompt;
                     }
                 } finally {
-                    startingCustom = undefined;
-                    collectingCustom = undefined;
+                    handlingBeforeStart = false;
                 }
                 if (toolsBefore.length === systemPromptOptions.selectedTools.length &&
                     toolsBefore.every((name, index) => name === systemPromptOptions.selectedTools[index])) {
@@ -1243,8 +1240,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 runSystemPrompt = event.systemPrompt;
                 const sections = diffSystemPromptSections(getCurrentSystemMessage(agent.state.messages)?.sections ?? {},
                     buildSystemPromptSections(systemPromptOptions));
-                return { systemPrompt: systemPromptOptions.forceSystemPrompt, sections,
-                    messages: [...messages, ...pendingCustom.map(({ type: _type, ...message }) => message)] };
+                return { systemPrompt: systemPromptOptions.forceSystemPrompt, sections, messages };
             });
             await native.request("extension.setBeforeStartHook", id);
         } else if (reloading) {
@@ -1514,7 +1510,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         options?: Parameters<Harness["session"]["sendCustomMessage"]>[1],
     ) {
         const draft: CustomMessageEntryDraft = { ...message, type: "custom_message", content: message.content ?? [] };
-        if (options?.deliverAs === "nextTurn" || (!options?.triggerTurn && !isStreaming && !startingCustom)) {
+        if (handlingBeforeStart && options?.deliverAs !== "nextTurn") {
+            await native.request("session.addCustom", { draft });
+            return;
+        }
+        if (options?.deliverAs === "nextTurn" || (!options?.triggerTurn && !isStreaming)) {
             write = write.then(async () => {
                 const snapshot = await native.request("session.addCustom", { draft, nextTurn: options?.deliverAs === "nextTurn" });
                 if (snapshot) {
@@ -1528,10 +1528,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 }
             });
             await write;
-            return;
-        }
-        if (startingCustom) {
-            startingCustom.push(draft);
             return;
         }
         if (options?.triggerTurn === false) {

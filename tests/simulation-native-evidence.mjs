@@ -116,6 +116,10 @@ certify("lax-message-content.test.ts", "session.prompt", [
 
 export function nativeEvidence(file, title) {
     if (file === "agent-session-prompt.test.ts" && [
+        "queues a custom message sent while before_agent_start runs into the starting run",
+        "includes a custom message sent without triggerTurn while the run starts in its first request",
+    ].includes(title)) return ["session.addCustom", "session.prompt"];
+    if (file === "agent-session-prompt.test.ts" && [
         "does not report streamingBehavior to input handlers while idle",
         "reports streamingBehavior to input handlers while streaming",
     ].includes(title)) return ["session.inputStep", "session.prompt"];
