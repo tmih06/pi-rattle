@@ -7,12 +7,18 @@ use std::vec::Vec;
 
 pub struct ModelSelector {
     models: Vec<Value>,
+    scoped: Vec<Value>,
+    use_scope: bool,
+    query: String,
+    filtered: Vec<usize>,
+    current: Option<Value>,
+    default: Option<Value>,
     selected: usize,
     status: String,
 }
 
 impl ModelSelector {
-    pub fn open(registry: &mut Registry, current: Option<&Value>) -> Self {
+    pub fn open(registry: &mut Registry, current: Option<&Value>, default: Option<&Value>, scope: &[Value]) -> Self {
         let status = match registry.reload_models() {
             Ok(()) => String::from("Model catalogs refreshed."),
             Err(error) => format!("Could not refresh model catalogs: {}", error),
@@ -24,27 +30,148 @@ impl ModelSelector {
                     .is_some_and(|auth| matches!(json::get(&auth, "configured"), Some(Value::Bool(true))))
         });
         models.sort_by(|a, b| same_model(b, current).cmp(&same_model(a, current))
+            .then_with(|| same_model(b, default).cmp(&same_model(a, default)))
             .then_with(|| field(a, "provider").cmp(&field(b, "provider"))));
-        Self { models, selected: 0, status }
+        let scoped: Vec<_> = scope.iter().map(|model| registry.resolve(model).unwrap_or(model).clone()).collect();
+        let mut selector = Self { models, use_scope: !scoped.is_empty(), scoped,
+            query: String::new(), filtered: Vec::new(), current: current.cloned(), default: default.cloned(),
+            selected: 0, status };
+        selector.reset_selection();
+        selector
     }
 
-    pub fn render(&self, width: usize, current: Option<&Value>) -> Value {
+    fn active(&self) -> &[Value] {
+        if self.use_scope { &self.scoped } else { &self.models }
+    }
+
+    fn reset_selection(&mut self) {
+        self.selected = self.active().iter().position(|model| same_model(model, self.current.as_ref())).unwrap_or(0);
+        self.filter();
+    }
+
+    fn filter(&mut self) {
+        let tokens: Vec<_> = self.query.split(|c: char| c.is_whitespace() || c == '/')
+            .filter(|token| !token.is_empty()).map(|token| token.to_lowercase()).collect();
+        let default_search = !self.query.trim().is_empty() && "default".starts_with(self.query.trim().to_lowercase().as_str());
+        let mut matches: Vec<_> = self.active().iter().enumerate().filter_map(|(i, model)| {
+            if tokens.is_empty() { return Some((i, false, 0)); }
+            let is_default = same_model(model, self.default.as_ref());
+            if is_default && default_search { return Some((i, true, 0)); }
+            let provider = field(model, "provider").unwrap_or("");
+            let id = field(model, "id").unwrap_or("");
+            let name = field(model, "name").unwrap_or("");
+            let label = field(model, "label").unwrap_or("");
+            let text = format!("{} {}/{} {} {} {} {}{}", provider, provider, id, provider, id, name, label,
+                if is_default { " default" } else { "" }).to_lowercase();
+            let chars: Vec<_> = text.chars().collect();
+            let mut score = match json::get(model, "rank") {
+                Some(Value::Number(rank)) => rank.as_str().parse::<i64>().unwrap_or(0).saturating_mul(50),
+                _ => 0,
+            };
+            for token in &tokens { score = score.saturating_add(fuzzy_score(token.as_str(), &chars)?); }
+            Some((i, false, score))
+        }).collect();
+        matches.sort_by_key(|item| (!item.1, item.2));
+        self.filtered = matches.into_iter().map(|item| item.0).collect();
+        self.selected = if self.query.is_empty() { self.selected.min(self.filtered.len().saturating_sub(1)) } else { 0 };
+    }
+
+    pub fn input(&mut self, key: &str) {
+        let count = self.filtered.len();
+        match key {
+            "\t" if !self.scoped.is_empty() => { self.use_scope = !self.use_scope; self.reset_selection(); }
+            "\x1b[A" if count > 0 => { self.selected = if self.selected == 0 { count - 1 } else { self.selected - 1 }; }
+            "\x1b[B" if count > 0 => { self.selected = (self.selected + 1) % count; }
+            "\x1b[5~" => { self.selected = self.selected.saturating_sub(10); }
+            "\x1b[6~" => { self.selected = (self.selected + 10).min(count.saturating_sub(1)); }
+            "\x7f" | "\x08" => { if self.query.pop().is_some() { self.filter(); } }
+            _ if !key.is_empty() && key.chars().all(|character| !character.is_control()) => {
+                self.query.push_str(key);
+                self.filter();
+            }
+            _ => (),
+        }
+    }
+
+    pub fn render(&self, width: usize) -> Value {
         let mut rows = Vec::new();
-        for (i, model) in self.models.iter().take(10).enumerate() {
+        let start = self.selected.saturating_sub(5).min(self.filtered.len().saturating_sub(10));
+        for (i, index) in self.filtered.iter().enumerate().skip(start).take(10) {
+            let model = &self.active()[*index];
             let id = field(model, "id").unwrap_or("");
             let name = field(model, "name").filter(|name| *name != id);
             let label = field(model, "label");
-            let line = format!("{}{}{}{}{} [{}]",
+            let line = format!("{}{}{}{}{} [{}]{}",
                 if i == self.selected { "→ " } else { "  " },
-                if same_model(model, current) { "✓ " } else { "  " },
+                if same_model(model, self.current.as_ref()) { "✓ " } else { "  " },
                 id, name.map_or_else(String::new, |name| format!(" ({})", name)),
                 label.map_or_else(String::new, |label| format!(" · {}", label)),
-                field(model, "provider").unwrap_or(""));
+                field(model, "provider").unwrap_or(""),
+                if same_model(model, self.default.as_ref()) { " · default" } else { "" });
             rows.push(Value::Text(line.chars().take(width).collect()));
         }
         rows.push(Value::Text(self.status.chars().take(width).collect()));
         Value::Array(rows)
     }
+}
+
+fn fuzzy_score(query: &str, text: &[char]) -> Option<i64> {
+    let query: Vec<_> = query.chars().collect();
+    let primary = match_score(&query, text);
+    let Some(first) = query.first() else { return primary; };
+    let letters = first.is_ascii_alphabetic();
+    let digits = first.is_ascii_digit();
+    if !letters && !digits { return primary; }
+    let boundary = query.iter().take_while(|c| if letters { c.is_ascii_alphabetic() } else { c.is_ascii_digit() }).count();
+    if boundary == query.len() || !query[boundary..].iter().all(|c| if letters { c.is_ascii_digit() } else { c.is_ascii_alphabetic() }) {
+        return primary;
+    }
+    let swapped: Vec<_> = query[boundary..].iter().chain(query[..boundary].iter()).copied().collect();
+    match (primary, match_score(&swapped, text)) {
+        (Some(a), Some(b)) => Some(a.min(b + 50)),
+        (None, Some(b)) => Some(b + 50),
+        (result, None) => result,
+    }
+}
+
+fn match_score(query: &[char], text: &[char]) -> Option<i64> {
+    let align = |start: usize| {
+        let mut next = start;
+        let mut score = 0;
+        let mut consecutive = 0;
+        let mut first = None;
+        for &character in query {
+            let i = next + text[next..].iter().position(|&c| c == character)?;
+            if first.is_none() { first = Some(i); }
+            if i == next && next != start {
+                consecutive += 1;
+                score -= consecutive * 50;
+            } else if i == 0 {
+                consecutive = 1;
+                score -= 50;
+            } else {
+                consecutive = 0;
+                if next != start { score += ((i - next) as i64) * 20; }
+            }
+            if i == 0 || text[i - 1].is_whitespace() || "-_./:".contains(text[i - 1]) { score -= 100; }
+            score += i as i64;
+            next = i + 1;
+        }
+        first.map(|first| (first, score))
+    };
+    let (first, mut score) = align(0)?;
+    let run = if query[0].is_ascii_alphabetic() {
+        query.iter().take_while(|c| c.is_ascii_alphabetic()).count()
+    } else { query.iter().take_while(|c| c.is_ascii_digit()).count() };
+    let anchor = &query[..if run >= 2 { run } else { query.len() }];
+    for (i, window) in text.windows(anchor.len()).enumerate().skip(first + 1) {
+        if window == anchor {
+            let Some((_, candidate)) = align(i) else { break; };
+            score = score.min(candidate);
+        }
+    }
+    if query == text { score -= 1000; }
+    Some(score)
 }
 
 fn same_model(model: &Value, current: Option<&Value>) -> bool {

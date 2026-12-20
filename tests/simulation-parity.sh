@@ -56,11 +56,38 @@ model_picker="$suite/regressions/6999-models-json-hot-reload.test.ts"
     sed -n '/^function modelsJson/,$p' "$model_picker" | sed \
         -e '/^[[:space:]]*beforeAll(/,/^[[:space:]]*});/d' \
         -e '/^[[:space:]]*beforeEach(/,/^[[:space:]]*});/d' \
-        -e 's/getModelRuntime(await createModelRegistry(AuthStorage.inMemory(), modelsPath))/await modelSelectorRuntime(tempDir, modelsPath)/' \
+        -e 's/getModelRuntime(await createModelRegistry(AuthStorage.inMemory(), modelsPath))/await modelSelectorRuntime(tempDir, { modelsPath })/' \
         -e 's/expect(modelRuntime.getModel(/expect(await modelRuntime.getModel(/' \
-        -e '/const { tui, renderedAfterRefresh } =/,/const rendered = stripAnsi/c\        const rendered = (await modelRuntime.openSelector(120)).join("\\n");'
+        -e '/const { tui, renderedAfterRefresh } =/,/const rendered = stripAnsi/c\        const selector = await modelRuntime.openSelector();\n        const rendered = (await selector.render(120)).join("\\n");'
 } >"$model_picker.native"
 mv "$model_picker.native" "$model_picker"
+model_filter="$suite/regressions/7209-model-selector-filter-resets-selection.test.ts"
+{
+    printf '%s\n' 'import { describe, expect, it } from "vitest";' \
+        'import { modelSelectorRuntime } from "../simulation-model-selector.ts";'
+    sed -n '/^\/\*\* Return the model id/,/^describe(/p' "$model_filter"
+    sed -n '/^[[:space:]]*it("moves selection/,$p' "$model_filter" | sed \
+        -e 's/await createHarness(/await modelSelectorRuntime(process.cwd(), /' \
+        -e '/harnesses.push(harness);/d' \
+        -e 's/harness.getModel(/(await harness.getModel("faux", /' \
+        -e 's/)!;/))!;/' \
+        -e '/const selector = new ModelSelectorComponent(/,/^[[:space:]]*);/c\        const selector = await harness.openSelector(current);' \
+        -e '/await vi.waitFor(/,/^[[:space:]]*});/c\        expect((await selector.render(120)).join("\\n")).toContain("Model catalogs refreshed.");' \
+        -e 's/stripAnsi(selector.render(120).join("\\n"))/(await selector.render(120)).join("\\n")/g' \
+        -e 's/selector.handleInput(/await selector.handleInput(/' \
+        | sed '/it("moves selection to the first row in the Scoped tab/,$s/openSelector(current)/openSelector(alpha1, [alpha2, alpha3, alpha1])/'
+} >"$model_filter.native"
+mv "$model_filter.native" "$model_filter"
+scoped_order="$suite/regressions/3217-scoped-model-order.test.ts"
+sed -i \
+    -e 's#import { ModelSelectorComponent }.*#import { modelSelectorRuntime } from "../simulation-model-selector.ts";#' \
+    -e 's/setKeybindings, type TUI/setKeybindings/' \
+    -e '/import { stripAnsi }/d' \
+    -e '/^function createFakeTui(/,/^}/d' \
+    -e '/^\s*it("preserves scoped model order/,$ {s/await createHarness(/await modelSelectorRuntime(process.cwd(), /; /harnesses.push(harness);/d; s/harness.getModel(/(await harness.getModel("faux", /; s/)!;/))!;/;}' \
+    -e '/const selector = new ModelSelectorComponent(/,/^[[:space:]]*);/c\        const selector = await harness.openSelector(modelOne, [modelTwo, modelOne, modelThree]);' \
+    -e 's/stripAnsi(selector.render(120).join("\\n"))/(await selector.render(120)).join("\\n")/g' \
+    -e 's/await vi.waitFor(() => {/await vi.waitFor(async () => {/' "$scoped_order"
 cp "$root/tests/simulation-login.ts" "$suite"
 login="$suite/regressions/5433-extension-oauth-prompt-input.test.ts"
 {

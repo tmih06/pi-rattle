@@ -189,7 +189,13 @@ export function nativeEvidence(file, title) {
         if (title === "preserves setup details when showing a prompt") return ["login.showDetails", "login.showPrompt", "login.render"];
     }
     if (file === "6999-models-json-hot-reload.test.ts" &&
-        title === "reloads models.json when opening /model") return ["models.get", "models.openSelector"];
+        title === "reloads models.json when opening /model") return ["models.get", "models.openSelector", "models.renderSelector"];
+    if (file === "3217-scoped-model-order.test.ts" &&
+        title === "preserves scoped model order in the /model scoped tab") return ["models.openSelector", "models.renderSelector"];
+    if (file === "7209-model-selector-filter-resets-selection.test.ts" &&
+        /^moves selection to the first row in the (All|Scoped) tab when typing a query$/.test(title)) {
+        return ["models.openSelector", "models.selectorInput", "models.renderSelector"];
+    }
     if (file === "print-mode-session-start-events.test.ts" &&
         title === "streams entries appended by session_start at startup and after ctx.newSession()") return "print.session";
     if (file === "6363-agent-settled-event.test.ts" &&
