@@ -152,6 +152,9 @@ certify("agent-session-bash-persistence.test.ts", "session.executeBash", [
 ]);
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 certify("3686-session-name-event.test.ts", "session.setSessionName");
+certify("11451-thinking-level-after-tree-navigation.test.ts", ["session.setThinkingLevel", "session.branch", "session.prompt"], [
+    "records the live thinking level on the new branch before the next prompt",
+]);
 certify("5996-session-name-newlines.test.ts", "session.setSessionName");
 certify("9789-context-handler-system-messages.test.ts", "session.prompt");
 certify("5998-blocked-tool-terminate.test.ts", "session.prompt");
@@ -167,6 +170,10 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "11451-thinking-level-after-tree-navigation.test.ts" &&
+        title === "does not record a level that only differs from the branch by clamping") {
+        return ["session.setThinkingLevel", "session.appendThinkingLevelChange", "session.prompt"];
+    }
     if (file === "agent-session-codemode.test.ts") {
         if (title === "runs without a session, starting from an empty store") return ["rpc.codemode", "rpc.get_entries"];
         if (title === "folds store entries from the root, ignoring malformed data") return "rpc.codemode_read_store";

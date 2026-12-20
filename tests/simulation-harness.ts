@@ -1967,6 +1967,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 message = structuredClone(message);
                 return appendEntry("session.appendMessage", (base) => ({ ...base, type: "message", message }), { message });
             },
+            appendThinkingLevelChange: (thinkingLevel: ThinkingLevel) =>
+                appendEntry("session.appendThinkingLevelChange",
+                    (base) => ({ ...base, type: "thinking_level_change", thinkingLevel }), { thinkingLevel }),
             appendCustomMessageEntry: (...[customType, content, display, details]:
                 Parameters<Harness["sessionManager"]["appendCustomMessageEntry"]>) => {
                 const fields = structuredClone({ customType, content, display, details });
