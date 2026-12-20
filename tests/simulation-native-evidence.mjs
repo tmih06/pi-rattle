@@ -84,7 +84,6 @@ certify("12124-websocket-connection-limit-retry.test.ts", "session.prompt");
 certify("3317-network-connection-lost-retry.test.ts", "session.prompt");
 certify("6019-explicit-provider-retry-message.test.ts", "session.prompt");
 certify("6904-dns-transport-retry.test.ts", "session.prompt");
-certify("7925-toolcall-start-metadata.test.ts", "session.prompt");
 certify("7497-session-discovery-symlink.test.ts", "session.discover");
 certify("7269-cli-end-of-options.test.ts", "cli.parse");
 certify("7572-provider-retry-settings-merge.test.ts", "settings.providerRetry");
@@ -115,6 +114,8 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (["7290-json-stream-linear.test.ts", "7911-json-stream-usage.test.ts",
+        "7925-toolcall-start-metadata.test.ts"].includes(file)) return ["session.prompt", "events.toJson"];
     if (file === "agent-session-boundaries.test.ts" && [
         "finishes retry bookkeeping when a retry receives a nonretryable error",
         "marks the exhausted retry run as final",

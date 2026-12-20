@@ -1614,6 +1614,44 @@ fn queued_text(message: &Value) -> Value {
     }
 }
 
+pub fn json_event(event: &Value) -> Result<Value, &'static str> {
+    if json::get(event, "type").and_then(json::text) != Some("message_update") {
+        return Ok(event.clone());
+    }
+    let message = json::get(event, "message").ok_or("expected update message")?;
+    if json::get(message, "role").and_then(json::text) != Some("assistant") {
+        return Err("message_update message is not an assistant message");
+    }
+    let update = json::get(event, "assistantMessageEvent").ok_or("expected assistant message event")?;
+    let Value::Object(fields) = update else {
+        return Err("expected assistant message event");
+    };
+    let mut delta = fields.clone();
+    delta.retain(|(key, _)| key != "partial");
+    if json::get(update, "type").and_then(json::text) == Some("toolcall_start") {
+        let index = match json::get(update, "contentIndex") {
+            Some(Value::Number(index)) => index.as_str().parse::<usize>().ok(),
+            _ => None,
+        };
+        let Some(tool_call) = json::get(update, "partial").and_then(|partial| json::get(partial, "content"))
+            .and_then(|content| match content { Value::Array(blocks) => blocks.get(index?), _ => None })
+            .filter(|block| json::get(block, "type").and_then(json::text) == Some("toolCall")) else {
+            return Err("toolcall_start content is not a tool call");
+        };
+        for (target, source) in [("id", "id"), ("toolName", "name")] {
+            if let Some(value) = json::get(tool_call, source) {
+                json::set_entry(&mut delta, String::from(target), value.clone());
+            }
+        }
+    }
+    let mut fields = vec![(String::from("type"), text("message_update")),
+        (String::from("assistantMessageEvent"), Value::Object(delta))];
+    if let Some(usage) = json::get(message, "usage") {
+        fields.push((String::from("usage"), usage.clone()));
+    }
+    Ok(Value::Object(fields))
+}
+
 pub fn resolve_command(params: &Value) -> Value {
     let queue = matches!(json::get(params, "queue"), Some(Value::Bool(true)));
     if !queue && matches!(json::get(params, "expandPromptTemplates"), Some(Value::Bool(false))) {
