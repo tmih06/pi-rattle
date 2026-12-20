@@ -539,31 +539,46 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, model: &Value, sections: &Val
             "get_messages" => rpc_response(id, command, Ok(Some(object([("messages", Value::Array(session.messages().to_vec()))]))))?,
             "get_state" => rpc_response(id, command, Ok(Some(rpc_state(session, model, active_id.as_str(),
                 path.as_deref(), journal.name(), false, pending))))?,
-            "new_session" => {
+            "new_session" | "fork" | "clone" => {
                 let replacement = (|| {
                     let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
                     let new_id = uuid.trim();
-                    let mut next = if path.is_some() {
+                    let directory = if path.is_some() {
                         let (directory, _, _) = session_directories(args, agent_dir, settings, &cwd)?;
-                        Journal::pending(&directory, new_id)?
-                    } else { Journal::in_memory(new_id)? };
-                    if let Some(parent) = field(&request, "parentSession").filter(|parent| !parent.is_empty()) {
-                        next.set_parent_session(parent);
+                        Some(directory)
+                    } else { None };
+                    let (mut next, selected) = if command == "new_session" {
+                        let mut next = if let Some(directory) = directory.as_ref() { Journal::pending(directory, new_id)? }
+                            else { Journal::in_memory(new_id)? };
+                        if let Some(parent) = field(&request, "parentSession").filter(|parent| !parent.is_empty()) {
+                            next.set_parent_session(parent);
+                        }
+                        (next, None)
+                    } else {
+                        let target = if command == "fork" {
+                            Some(field(&request, "entryId").ok_or("Invalid entry ID for forking")?)
+                        } else { None };
+                        journal.fork_for_rpc(target, directory.as_ref(), new_id)?
+                    };
+                    if next.model().is_none() {
+                        next.append_model(field(model, "provider").ok_or("No provider selected")?,
+                            field(model, "id").ok_or("No model selected")?)?;
                     }
-                    next.append_model(field(model, "provider").ok_or("No provider selected")?,
-                        field(model, "id").ok_or("No model selected")?)?;
-                    next.append_thinking_level("off")?;
+                    if next.thinking_level().is_none() { next.append_thinking_level("off")?; }
                     let next_path = if path.is_some() {
                         Some(String::from(next.path().as_path().to_str().ok_or("Invalid session path")?))
                     } else { None };
                     *journal = next;
                     active_id = String::from(new_id);
                     path = next_path;
-                    session.restore(Vec::new());
+                    session.restore(journal.messages());
                     let rpc = transport.rpc.as_mut().unwrap();
                     rpc.steer.clear();
                     rpc.follow_up.clear();
-                    Ok(Some(object([("cancelled", Value::Bool(false))])))
+                    Ok(Some(match selected {
+                        Some(selected) => object([("text", Value::Text(selected)), ("cancelled", Value::Bool(false))]),
+                        None => object([("cancelled", Value::Bool(false))]),
+                    }))
                 })();
                 rpc_response(id, command, replacement)?;
             }

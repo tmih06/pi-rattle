@@ -502,11 +502,54 @@ impl Journal {
 
     pub fn fork(&self, target: &str, path: &str) -> Result<Journal, &'static str> {
         let index = *self.by_id.get(target).ok_or("session entry not found")?;
+        let entries = self.fork_entries(Some(index))?;
+        Journal::create(PathBuf::from(path), Some(&self.path), &entries.iter().collect::<Vec<_>>())
+    }
+
+    pub fn fork_for_rpc(&self, target: Option<&str>, directory: Option<&PathBuf>, id: &str)
+        -> Result<(Journal, Option<String>), &'static str> {
+        let (leaf, selected) = if let Some(target) = target {
+            let entry = self.by_id.get(target).map(|index| &self.entries[*index])
+                .ok_or("Invalid entry ID for forking")?;
+            let selected = fork_user_text(entry).ok_or("Invalid entry ID for forking")?;
+            let parent = field(entry, "parentId").and_then(|id| self.by_id.get(id)).copied();
+            (parent, Some(selected))
+        } else {
+            (Some(self.leaf.ok_or("Cannot clone session: no current entry selected")?), None)
+        };
+        if directory.is_some() && leaf.is_some() && self.file.is_none() {
+            return Err("This session has not been saved yet. Send a message before cloning or forking it.");
+        }
+        let entries = self.fork_entries(leaf)?;
+        let mut next = if let Some(directory) = directory {
+            let mut next = Journal::pending(directory, id)?;
+            next.set_parent_session(self.path.as_path().to_str().ok_or("invalid parent session path")?);
+            if entries.iter().any(|entry| field(entry, "type") == Some("message") &&
+                matches!(json::get(entry, "message").and_then(|message| field(message, "role")), Some("user" | "assistant"))) {
+                fs::create_dir_all(directory).map_err(|_| "could not create session directory")?;
+                let mut options = fs::OpenOptions::new();
+                options.append(true).create_new(true).mode(0o600);
+                next.file = Some(options.open(&next.path).map_err(|_| "could not create session file")?);
+            }
+            next
+        } else { Journal::in_memory(id)? };
+        if next.file.is_some() {
+            if let Err(error) = next.write_initial(&entries.iter().collect::<Vec<_>>()) {
+                let _ = fs::remove_file(&next.path);
+                return Err(error);
+            }
+        } else {
+            for entry in entries { next.index(entry)?; }
+        }
+        Ok((next, selected))
+    }
+
+    fn fork_entries(&self, target: Option<usize>) -> Result<Vec<Value>, &'static str> {
         let mut entries = Vec::new();
         let mut replacements = HashMap::new();
         let mut pending = Vec::new();
         let mut parent = Value::Null;
-        for entry in self.entries_to(Some(index)) {
+        for entry in self.entries_to(target) {
             let id = field(entry, "id").ok_or("missing session entry ID")?;
             let kind = field(entry, "type");
             if kind == Some("label") {
@@ -539,7 +582,7 @@ impl Journal {
             parent = text(field(entry, "id").ok_or("missing session entry ID")?);
             entries.push(Value::Object(fields));
         }
-        Journal::create(PathBuf::from(path), Some(&self.path), &entries.iter().collect::<Vec<_>>())
+        Ok(entries)
     }
 
     pub fn state(&self) -> Value {
@@ -560,15 +603,7 @@ impl Journal {
 
     pub fn fork_messages(&self) -> Value {
         let messages = self.entries.iter().filter_map(|entry| {
-            if field(entry, "type") != Some("message") { return None; }
-            let message = json::get(entry, "message")?;
-            if field(message, "role") != Some("user") { return None; }
-            let content = match json::get(message, "content")? {
-                Value::Text(content) => content.clone(),
-                Value::Array(blocks) => blocks.iter().filter(|block| field(block, "type") == Some("text"))
-                    .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join(""),
-                _ => return None,
-            };
+            let content = fork_user_text(entry)?;
             if content.is_empty() { return None; }
             Some(object([("entryId", text(field(entry, "id")?)), ("text", Value::Text(content))]))
         }).collect();
@@ -752,6 +787,18 @@ impl Journal {
         }
         branch.reverse();
         branch
+    }
+}
+
+fn fork_user_text(entry: &Value) -> Option<String> {
+    if field(entry, "type") != Some("message") { return None; }
+    let message = json::get(entry, "message")?;
+    if field(message, "role") != Some("user") { return None; }
+    match json::get(message, "content")? {
+        Value::Text(content) => Some(content.clone()),
+        Value::Array(blocks) => Some(blocks.iter().filter(|block| field(block, "type") == Some("text"))
+            .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("")),
+        _ => None,
     }
 }
 

@@ -377,6 +377,13 @@ try {
             { id: "fresh", type: "get_state" },
             { id: "empty", type: "get_messages" },
             { id: "prompt-new", type: "prompt", message: "new transcript" },
+            { id: "cloned", type: "clone" },
+            { id: "clone-state", type: "get_state" },
+            { id: "clone-history", type: "get_messages" },
+            { id: "targets", type: "get_fork_messages" },
+            { id: "invalid-fork", type: "fork", entryId: "missing" },
+            { id: "forked", type: "fork" },
+            { id: "fork-state", type: "get_state" },
         ];
         const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-tools", "--thinking", "off", "--mode", "rpc",
             ...(persistent ? ["--session-dir", sessionDir] : ["--no-session"])], options);
@@ -385,7 +392,11 @@ try {
         let index = 0;
         child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
         const advance = () => {
-            if (index < commands.length) child.stdin.write(JSON.stringify(commands[index++]) + "\n");
+            if (index < commands.length) {
+                const command = commands[index++];
+                if (command.id === "forked") command.entryId = data.targets.messages[0].entryId;
+                child.stdin.write(JSON.stringify(command) + "\n");
+            }
             else child.stdin.end();
         };
         createInterface({ input: child.stdout }).on("line", (line) => {
@@ -393,6 +404,7 @@ try {
             if (record.type === "agent_settled") advance();
             if (record.type !== "response") return;
             data[record.id] = record.data;
+            if (!record.success) data[record.id] = record.error;
             if (record.command !== "prompt" || !record.success) advance();
         });
         advance();
@@ -407,16 +419,27 @@ try {
         assert.equal(data.fresh.pendingMessageCount, 0);
         assert.equal(data.fresh.messageCount, 0);
         assert.deepEqual(data.empty, { messages: [] });
+        assert.deepEqual(data.cloned, { cancelled: false });
+        assert.notEqual(data["clone-state"].sessionId, data.fresh.sessionId);
+        assert.deepEqual(data["clone-history"].messages.filter(({ role }) => role === "user")
+            .map(({ content }) => content[0].text), ["new transcript"]);
+        assert.equal(data["invalid-fork"], "Invalid entry ID for forking");
+        assert.deepEqual(data.forked, { text: "new transcript", cancelled: false });
+        assert.notEqual(data["fork-state"].sessionId, data["clone-state"].sessionId);
+        assert.ok(data["fork-state"].messageCount < data["clone-state"].messageCount);
         if (persistent) {
-            assert.equal((await readdir(sessionDir)).length, 2);
+            assert.equal((await readdir(sessionDir)).length, 3);
             const latest = (await readFile(data.fresh.sessionFile, "utf8")).trimEnd().split("\n").map(JSON.parse);
             assert.equal(latest[0].parentSession, "parent.jsonl");
             assert.deepEqual(latest.filter((entry) => entry.type === "message" && entry.message.role === "user")
                 .map(({ message }) => message.content[0].text), ["new transcript"]);
+            assert.equal(JSON.parse((await readFile(data["clone-state"].sessionFile, "utf8")).split("\n")[0]).parentSession,
+                data.fresh.sessionFile);
         } else assert.equal(data.fresh.sessionFile, undefined);
-        for (const state of [data.old, data.fresh]) {
+        for (const state of [data.old, data.fresh, data["clone-state"], data["fork-state"]]) {
             if (state.sessionFile) state.sessionFile = "<normalized>";
         }
+        data.targets.messages[0].entryId = "<normalized>";
         return normalize({ stdout: JSON.stringify(data), stderr });
     };
     for (const persistent of [true, false]) {
