@@ -92,6 +92,8 @@ sed -i -E 's/^(\s*)harness\.session\.recordBashResult\(/\1await harness.session.
     "$suite/agent-session-bash-persistence.test.ts"
 sed -i -E 's/expect\(harness\.session\.getContextUsage\(\)\?\./expect((await harness.session.getContextUsage())?./' \
     "$suite/"{agent-session-boundaries,virtual-models}.test.ts
+sed -i -E 's/expect\(runtime\.(getProviderAuthStatus|hasConfiguredAuth)\(/expect(await runtime.\1(/' \
+    "$suite/regressions/12164-stored-command-key-auth-status.test.ts"
 sed -i '/globals: true,/a\            setupFiles: [fileURLToPath(new URL("./test/suite/simulation-setup.ts", import.meta.url))],' \
     "$copy/packages/coding-agent/vitest.config.ts"
 cd "$copy"

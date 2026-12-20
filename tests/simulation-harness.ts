@@ -132,6 +132,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const modelRuntime = {
         getModel: findModel,
         getAvailableSnapshot: () => catalog.available,
+        async getProviderAuthStatus(id: string) {
+            await write;
+            return native.request("models.getProviderAuthStatus", id);
+        },
+        async hasConfiguredAuth(id: string) {
+            return (await modelRuntime.getProviderAuthStatus(id)).configured;
+        },
         getProvider(id: string) {
             const provider = catalog.providers.find((candidate) => candidate.id === id);
             if (!provider) return undefined;

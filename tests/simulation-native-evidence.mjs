@@ -99,6 +99,7 @@ certify("agent-session-queue.test.ts", "session.prompt", [
     "removes an image-only steering message after delivery",
 ]);
 certify("12124-websocket-connection-limit-retry.test.ts", "session.prompt");
+certify("12164-stored-command-key-auth-status.test.ts", ["credentials.modify", "models.reload", "models.getProviderAuthStatus"]);
 certify("3317-network-connection-lost-retry.test.ts", "session.prompt");
 certify("6019-explicit-provider-retry-message.test.ts", "session.prompt");
 certify("6904-dns-transport-retry.test.ts", "session.prompt");

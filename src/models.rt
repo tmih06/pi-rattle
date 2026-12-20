@@ -93,13 +93,39 @@ impl Registry {
         self.extension(provider).filter(|config| matches!(json::get(config, "authCallback"), Some(Value::Number(_))))
     }
 
+    pub fn auth_status(&self, provider: &str) -> Result<Value, &'static str> {
+        let config = self.extension(provider);
+        let stored = match self.auth_path.as_ref() {
+            Some(path) => json::get(&Value::Object(storage::read(path, true)?), provider).cloned().unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        let (configured, source) = match field(&stored, "type") {
+            Some("api_key") => (field(&stored, "key")
+                .and_then(|key| crate::credentials::resolve_stored_key(key, json::get(&stored, "env")))
+                .is_some_and(|key| !key.is_empty()), Some("stored")),
+            Some("oauth") => (matches!(config.and_then(|config| json::get(config, "oauthAuth")), Some(Value::Number(_))), Some("stored")),
+            _ if provider == self.faux_provider.as_str() && self.faux_auth => (true, Some("runtime")),
+            _ => match config.and_then(|config| field(config, "apiKey")) {
+                Some(key) if crate::credentials::resolve_key(key).is_some_and(|key| !key.is_empty()) => {
+                    let has_override = self.extensions.iter().find(|entry| entry.0.as_str() == provider)
+                        .and_then(|entry| field(&entry.1, "apiKey")).is_some();
+                    (true, Some(if has_override { "fallback" } else { "models_json_key" }))
+                }
+                _ => (false, None),
+            },
+        };
+        let mut fields = vec![(String::from("configured"), Value::Bool(configured))];
+        if let Some(source) = source { fields.push((String::from("source"), text(source))); }
+        Ok(Value::Object(fields))
+    }
+
     pub fn credential(&self, provider: &str) -> Result<Value, &'static str> {
         let Some(path) = self.auth_path.as_ref() else { return Ok(Value::Null); };
         let stored = Value::Object(storage::read(path, true)?);
         let mut credential = json::get(&stored, provider).cloned().unwrap_or(Value::Null);
         if field(&credential, "type") == Some("api_key") {
             let resolved = field(&credential, "key")
-                .and_then(|key| crate::credentials::resolve_key_with_env(key, json::get(&credential, "env")));
+                .and_then(|key| crate::credentials::resolve_stored_key(key, json::get(&credential, "env")));
             if let Value::Object(fields) = &mut credential {
                 if let Some(value) = resolved {
                     json::set_entry(fields, String::from("key"), Value::Text(value));
@@ -248,7 +274,9 @@ impl Registry {
         let credential_env = json::get(&credential, "env");
         let env = credential_env.or_else(|| json::get(request, "env"));
         let (key, source) = if let Some(key) = field(&credential, "key") {
-            (Some(text(key)), "stored credential")
+            let resolved = if field(request, "apiKey").is_some() { Some(String::from(key)) }
+                else { crate::credentials::resolve_stored_key(key, env) };
+            (resolved.map(Value::Text), "stored credential")
         } else {
             (config.and_then(|config| field(config, "apiKey"))
                 .and_then(|value| crate::credentials::resolve_key_with_env(value, env)).map(Value::Text), "configured API key")

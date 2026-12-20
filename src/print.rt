@@ -2,7 +2,7 @@
 
 use crate::agent::{LiveTransport, Session};
 use crate::cli::Args;
-use crate::credentials::{resolve_key, resolve_key_with_env};
+use crate::credentials::{resolve_key, resolve_key_with_env, resolve_stored_key};
 use crate::json::{self, Value};
 use crate::session_file::{self, Journal, SessionMatch};
 use crate::{context_files, models, provider, settings as config, skill_resources, storage, tools};
@@ -162,11 +162,13 @@ fn provider_model_parameters(models: &Value, credentials: &Value, name: &str, id
     let url = model.and_then(|model| field(model, "baseUrl")).or_else(|| spec.and_then(|spec| field(spec, "baseUrl")))
         .or_else(|| defaults.map(|(_, url, _)| url)).ok_or("No base URL configured for model")?;
     let credential = json::get(credentials, name).filter(|credential| field(credential, "type") == Some("api_key"));
-    let stored = credential
-        .and_then(|credential| resolve_key_with_env(field(credential, "key")?, json::get(credential, "env")));
-    let key = api_key.map(String::from).or(stored)
-        .or_else(|| defaults.and_then(|(_, _, variable)| env::var(variable).ok()).filter(|value| !value.is_empty()))
-        .or_else(|| spec.and_then(|spec| field(spec, "apiKey")).and_then(resolve_key))
+    let key = api_key.map(String::from).or_else(|| {
+        if let Some(credential) = credential {
+            return resolve_stored_key(field(credential, "key")?, json::get(credential, "env"));
+        }
+        defaults.and_then(|(_, _, variable)| env::var(variable).ok()).filter(|value| !value.is_empty())
+            .or_else(|| spec.and_then(|spec| field(spec, "apiKey")).and_then(resolve_key))
+    })
         .filter(|value| !value.is_empty()).ok_or("No API key found for the selected provider")?;
     let mut fields = [
         ("api", api), ("baseUrl", url), ("model", id), ("prompt", prompt), ("apiKey", key.as_str()),
