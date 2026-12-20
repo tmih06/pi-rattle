@@ -6,7 +6,7 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 | --- | --- |
 | CLI | Argument parsing, help, version, and selected input diagnostics. Single-prompt text print supports native built-in tool turns with OpenAI Chat Completions, Anthropic Messages, and Google Gemini; the Responses path is text-only. JSON print emits a session header and agent events; OpenAI and Anthropic JSON output is covered by the differential. |
 | Data and settings | JSON/JSONL codec, scoped settings reads and writes with Pi-compatible lock directories, selected legacy migrations, and persisted project trust with ancestor lookup. Native context-file discovery loads global and ancestor instructions into release prompts and honors `--no-context-files`. CLI approval flags remain session-only; interactive trust prompts are not implemented. |
-| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 199/569 credited, 179 uncredited Vitest passes, 190 failed, 1 upstream skip (119 files). |
+| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 204/569 credited, 179 uncredited Vitest passes, 185 failed, 1 upstream skip (119 files). |
 | Providers | Faux model registry, literal and callback-based response FIFO, and libcurl HTTP/TLS transport. Native text streaming covers OpenAI Chat Completions and Responses, Anthropic Messages, and Google Gemini SSE. Text print reads selected models and API keys from CLI flags, environment, or local configuration. For registered OAuth fixtures, the native simulation runtime checks expiry, persists rotated credentials, and applies configured auth headers. Release OAuth and provider lifecycle parity are not implemented. |
 | Agent | Live faux text, thinking, and tool-call deltas, steer/follow-up queueing, abortable faux streams and retries, and tool dispatch with results and subsequent agent turns. |
 | Built-in tools | Initial native text read/write/edit, directory listing, ripgrep search, fd find, and bash execution. Release print exposes these tools with OpenAI Chat Completions, Anthropic Messages, and Google Gemini; output/UI parity, image reads and interactive subprocess cancellation are incomplete. |
@@ -24,6 +24,8 @@ Native stored API-key resolution supports `!command` values and reports a failed
 
 Release RPC passes inline image attachments through prompts, steering, and follow-up queues. OpenAI Chat Completions image delivery is covered by the differential; image conversion, resizing, and Responses image requests are not implemented.
 
+Release RPC embeds QuickJS-ng for explicit `--extension` files that export a default factory. Standalone TypeScript modules are stripped to JavaScript with esbuild; the factory and lifecycle callbacks execute inside the release process. Supported extension APIs are `on("session_start", handler)`, `on("session_shutdown", handler)`, and `appendEntry`. Module imports, automatic discovery, the rest of the extension API, and print/TUI extension loading are not implemented.
+
 ## Build
 
 Use Bash, a C compiler and archiver, and a Rattle checkout at revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`. The default checkout location is `../rattle`, relative to this repository:
@@ -33,6 +35,7 @@ git clone https://github.com/anthropics/rattle ../rattle
 git -C ../rattle switch --detach 3237c1496bb7566637d2bacf51c67d8c984d4e56
 (cd ../rattle/antt && rustup target add x86_64-unknown-linux-musl)
 (cd ../rattle/rattle && ./bootstrap.sh)
+git clone --branch v0.12.1 --depth 1 https://github.com/quickjs-ng/quickjs ../quickjs-ng
 ./build.sh
 ./tests/cli-parity.sh
 ```
@@ -43,7 +46,9 @@ The pinned compiler completed bootstrap with byte-identical Stage 4 and 5 binari
 
 The CLI test needs a built [pinned Pi checkout](docs/parity-adapter.md), by default in `../pi`. While the full compiler is bootstrapping, `./tests/rust-preflight.sh` checks source behavior with Rust's standard library; it does not verify native Rattle compilation. Set `RATTLE_BOOTSTRAP_LIB_DIR` to Rattle's `build/stage2` after its standard library artifacts are available to build the CLI with the Stage 1 compiler, without optimization.
 
-Run `./build.sh --simulation && ./tests/simulation-parity.sh` to measure the upstream suite against the separate native test binary. The runner exits 1 for simulation failures or uncredited passes. It writes the full report to `build/simulation-results.json` and the uncredited case inventory to `build/simulation-uncredited.json`.
+Set `QUICKJS_ROOT` if the pinned QuickJS-ng source checkout is not at `../quickjs-ng`. TypeScript extensions and their simulation fixtures need esbuild 0.28.2 on PATH, or an absolute executable path in `PI_RATTLE_ESBUILD`. JavaScript extension execution does not require esbuild.
+
+After building the release, run `./build.sh --simulation && ./tests/simulation-parity.sh` to measure the upstream suite against the native binaries. The runner exits 1 for simulation failures or uncredited passes. It writes the full report to `build/simulation-results.json` and the uncredited case inventory to `build/simulation-uncredited.json`.
 
 The release and simulation builds need libcurl development headers and libraries (on Ubuntu, `libcurl4-openssl-dev`) and libyaml development headers and libraries (`libyaml-dev`). `CURL_CFLAGS`, `CURL_LIBS`, `YAML_CFLAGS`, and `YAML_LIBS` override the compiler and linker flags. With the simulation binary, `node tests/faux-parity.mjs` checks the faux registry and queue, `node tests/sse-parity.mjs` compares the decoder to pinned Pi, and `node tests/http-parity.mjs` and `node tests/provider-parity.mjs` run loopback HTTP/SSE fixtures. `node tests/tools-parity.mjs` exercises the built-ins and requires bash, ripgrep (`rg`) and `fd` on PATH.
 

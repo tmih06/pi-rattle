@@ -27,8 +27,24 @@ link_native() {
     read -r -a yaml_libs <<<"${YAML_LIBS:--lyaml}"
     local sources=(native/http.c native/process.c native/session.c native/yaml.c)
     local libs=("${curl_libs[@]}" "${yaml_libs[@]}")
+    local quickjs_objects=()
+    if [[ $source == src/main.rt ]]; then
+        local quickjs=${QUICKJS_ROOT:-../quickjs-ng} unit
+        if [[ $(git -C "$quickjs" rev-parse HEAD 2>/dev/null) != 58bdcf0ce35594df30bf5cfbba3be8b454799cc0 ]]; then
+            printf 'Need QuickJS-ng v0.12.1; see README.md.\n' >&2
+            exit 1
+        fi
+        for unit in quickjs dtoa libregexp libunicode; do
+            "${CC:-cc}" -std=c11 -O3 -D_GNU_SOURCE -c "$quickjs/$unit.c" -o "$work/$unit.o"
+            quickjs_objects+=("$work/$unit.o")
+        done
+        "${CC:-cc}" -std=c11 -O3 -D_GNU_SOURCE -Wall -Wextra -Werror -isystem "$quickjs" \
+            -c native/extensions.c -o "$work/extensions.o"
+        quickjs_objects+=("$work/extensions.o")
+        libs+=(-lm -ldl -pthread)
+    fi
     "${CC:-cc}" -std=c11 -O3 -Wall -Wextra -Werror "${curl_cflags[@]}" "${yaml_cflags[@]}" \
-        "$work/imports.o" "${sources[@]}" \
+        "$work/imports.o" "${sources[@]}" "${quickjs_objects[@]}" \
         "${libs[@]}" -o "$work/image"
     "$compiler" link --unproved --crate-name pi --library-crates "$library_crates" \
         --image "$work/image" --output "$work/pi" "$@"

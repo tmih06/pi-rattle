@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+
+use crate::cli::Args;
+use crate::json::{self, Value};
+use crate::process;
+use std::{env, fs, slice};
+use std::path::PathBuf;
+use std::vec::Vec;
+
+type Receive = extern "C" fn(&mut Vec<u8>, *const u8, usize);
+
+unsafe extern "C" {
+    fn pi_extension_load(source: *const u8, length: usize) -> usize;
+    fn pi_extension_free(handle: usize);
+    fn pi_extension_event(handle: usize, event: *const u8, length: usize, receive: Receive, output: &mut Vec<u8>) -> i32;
+}
+
+struct Extension(usize);
+
+impl Drop for Extension {
+    fn drop(&mut self) { unsafe { pi_extension_free(self.0); } }
+}
+
+extern "C" fn receive(output: &mut Vec<u8>, bytes: *const u8, count: usize) {
+    output.extend_from_slice(unsafe { slice::from_raw_parts(bytes, count) });
+}
+
+pub struct Extensions(Vec<Extension>);
+
+impl Extensions {
+    pub fn load(args: &Args<'_>) -> Result<Self, &'static str> {
+        let mut extensions = Vec::new();
+        for path in args.flags.iter().filter(|flag| flag.0 == "--extension").filter_map(|flag| flag.1) {
+            let path = fs::canonicalize(&PathBuf::from(path)).map_err(|_| "Could not resolve extension file")?;
+            let path_str = path.as_path().to_str().ok_or("Invalid extension file path")?;
+            let typed = matches!(path.as_path().extension().and_then(|ext| ext.to_str()), Some("ts" | "mts"));
+            let mut source = if typed {
+                let esbuild = env::var("PI_RATTLE_ESBUILD").ok();
+                let (code, output, truncated) = process::run(
+                    &[esbuild.as_deref().unwrap_or("esbuild"), path_str, "--format=esm", "--log-level=silent"], 10_000)
+                    .map_err(|_| "Could not run esbuild to strip extension types")?;
+                if code != 0 || truncated { return Err("Could not strip extension types"); }
+                output
+            } else {
+                if fs::metadata(&path).map_err(|_| "Could not read extension file")?.len() > 1024 * 1024 {
+                    return Err("Extension source exceeds 1 MiB");
+                }
+                fs::read_to_string(&path).map_err(|_| "Could not read extension file")?
+            };
+            let length = source.len();
+            source.push('\0');
+            let handle = unsafe { pi_extension_load(source.as_bytes().as_ptr(), length) };
+            if handle == 0 { return Err("Could not load extension factory"); }
+            extensions.push(Extension(handle));
+        }
+        Ok(Self(extensions))
+    }
+
+    pub fn event(&self, event: &Value) -> Result<Vec<Value>, &'static str> {
+        if self.0.is_empty() { return Ok(Vec::new()); }
+        let mut encoded = json::stringify_record(event);
+        let length = encoded.len();
+        encoded.push('\0');
+        let bytes = encoded.as_bytes();
+        let mut actions = Vec::new();
+        for extension in &self.0 {
+            let mut output = Vec::new();
+            if unsafe { pi_extension_event(extension.0, bytes.as_ptr(), length, receive, &mut output) } != 0 {
+                return Err("Extension event handler failed");
+            }
+            let result = std::str::from_utf8(&output).map_err(|_| "Invalid extension output")?;
+            let Value::Array(entries) = json::parse_record(result).map_err(|_| "Invalid extension JSON")?
+                else { return Err("Expected extension actions"); };
+            actions.extend(entries);
+        }
+        Ok(actions)
+    }
+}

@@ -8,7 +8,7 @@ import { nativeEvidence } from "./simulation-native-evidence.mjs";
 const key = Symbol.for("pi-rattle.simulation.case");
 const replacements = new Set(["./harness.ts", "./simulation-find.ts", "./simulation-session-discovery.ts",
     "./simulation-cli.ts", "./simulation-settings.ts", "./simulation-bash.ts", "./simulation-session-fork.ts",
-    "./simulation-inline-extensions.ts", "./simulation-resources.ts"].map((path) =>
+    "./simulation-inline-extensions.ts", "./simulation-resources.ts", "./simulation-rpc-extension.ts"].map((path) =>
     fileURLToPath(new URL(path, import.meta.url))));
 
 beforeEach(async ({ task }) => {
@@ -36,12 +36,12 @@ afterEach(async ({ task }) => {
         if (state.sessions.length === 0) {
             throw new Error("Unsupported native simulation: case did not use a native adapter");
         }
-        if (!state.sessions.some((native: NativeSimulation) => native.operations > 0)) {
+        if (!state.sessions.some((native: Pick<NativeSimulation, "operations">) => native.operations > 0)) {
             throw new Error("Unsupported native simulation: no native operation completed");
         }
         const evidence = nativeEvidence(basename(task.file.filepath), task.name);
         for (const method of Array.isArray(evidence) ? evidence : evidence ? [evidence] : []) {
-            if (!state.sessions.some((native: NativeSimulation) => native.replies.has(method))) {
+            if (!state.sessions.some((native: Pick<NativeSimulation, "replies">) => native.replies.has(method))) {
                 throw new Error(`Native evidence missing: ${method} did not receive a reply`);
             }
         }

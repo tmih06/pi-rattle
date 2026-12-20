@@ -5,10 +5,12 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 root=$PWD
 pi=$(realpath "${PI_ROOT:-../pi}")
 binary=$(realpath "${PI_SIMULATION_BINARY:-build/pi-simulation}")
+release=$(realpath "${PI_RATTLE_RELEASE:-build/pi}")
+esbuild=${PI_RATTLE_ESBUILD:-$(command -v esbuild || true)}
 revision=0d3807b86c1c1a1f2fd97c91e79192ce8fe3a327
-if [[ $(git -C "$pi" rev-parse HEAD) != "$revision" || ! -x $binary ||
+if [[ $(git -C "$pi" rev-parse HEAD) != "$revision" || ! -x $binary || ! -x $release || ! -x $esbuild ||
     ! -f $pi/node_modules/vitest/dist/cli.js ]]; then
-    printf 'Need the pinned, built Pi checkout and build/pi-simulation.\n' >&2
+    printf 'Need the pinned, built Pi checkout, both native binaries, and esbuild (PATH or PI_RATTLE_ESBUILD).\n' >&2
     exit 2
 fi
 
@@ -34,6 +36,19 @@ mv "$suite/harness.ts" "$suite/harness-fixtures.ts"
 cp "$root/tests/simulation-harness.ts" "$suite/harness.ts"
 cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,simulation-native-evidence.mjs,simulation-session-discovery.ts,simulation-cli.ts,simulation-settings.ts,simulation-bash.ts,simulation-session-fork.ts,simulation-inline-extensions.ts,simulation-resources.ts} "$suite"
 cp "$root/tests/simulation-json-event.ts" "$suite"
+cp "$root/tests/simulation-rpc-extension.ts" "$suite"
+rpc_start="$suite/regressions/10470-rpc-session-replacement-start-once.test.ts"
+{
+    printf '%s\n' 'import { describe, expect, test } from "vitest";' 'import { startRpc } from "../simulation-rpc-extension.ts";'
+    sed -n '/^describe(/p; /^[[:space:]]test("streams entries/,$p' "$rpc_start" |
+        sed -e 's/const { starts } = await startRpc()/const { starts, streamedStartEntries, expectOneStart } = await startRpc()/' \
+            -e 's/expect(starts)/expect(await starts())/' \
+            -e 's/const { runtime, starts } = await startRpc()/const { send, promptOnce, expectOneStart } = await startRpc()/' \
+            -e 's/promptOnce(runtime)/promptOnce()/g' \
+            -e 's/runtime.session.sessionFile/(await send({ type: "get_state" })).data?.sessionFile/' \
+            -e 's/expectOneStart(starts, /expectOneStart(/'
+} >"$rpc_start.native"
+mv "$rpc_start.native" "$rpc_start"
 sed -i -e 's|from "../../../src/core/messages.ts"|from "../simulation-json-event.ts"|' \
     -e 's/= convertToLlm(/= await convertToLlm(/' \
     "$suite/regressions/8537-custom-message-tool-result-ordering.test.ts"
@@ -101,7 +116,7 @@ report="$root/build/simulation-results.json"
 log="$root/build/simulation-suite.log"
 rm -f -- "$report"
 status=0
-./test.sh env "PI_RATTLE_SIMULATION=$binary" node node_modules/vitest/dist/cli.js --run \
+./test.sh env "PI_RATTLE_SIMULATION=$binary" "PI_RATTLE_RELEASE=$release" "PI_RATTLE_ESBUILD=$esbuild" node node_modules/vitest/dist/cli.js --run \
     --project @earendil-works/pi-coding-agent --project pi-coding-agent-isolated \
     --reporter=json --outputFile="$report" packages/coding-agent/test/suite >"$log" 2>&1 || status=$?
 if [[ ! -f $report ]]; then

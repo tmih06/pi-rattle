@@ -1,0 +1,119 @@
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { expect } from "vitest";
+
+type Record = { id?: string; type: string; success?: boolean; error?: string; entry?: Entry;
+    data?: { entries?: Entry[]; sessionFile?: string } };
+type Entry = { id: string; type: string; customType?: string; data?: string; message?: { role: string } };
+type Command = { type: string; message?: string; sessionPath?: string; entryId?: string };
+
+export async function startRpc() {
+    const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
+    const binary = process.env.PI_RATTLE_RELEASE;
+    if (!state || !binary) throw new Error("Native release RPC fixture unavailable");
+    const evidence = { operations: 0, replies: new Set<string>() };
+    state.sessions.push(evidence);
+    const root = await mkdtemp(join(tmpdir(), "pi-rattle-rpc-extension-"));
+    const agent = join(root, "agent");
+    const extension = join(root, "lifecycle.ts");
+    const server = createServer(async (request, response) => {
+        for await (const _chunk of request) { /* Drain the simulated provider request. */ }
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        const chunks = [
+            { id: "fixture", model: "demo", choices: [{ index: 0, delta: { role: "assistant", content: "reply" } }] },
+            { id: "fixture", model: "demo", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+        ];
+        for (const chunk of chunks) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        response.end("data: [DONE]\n\n");
+    });
+    state.cleanups.push(async () => {
+        server.closeAllConnections();
+        server.close();
+        await rm(root, { recursive: true, force: true });
+    });
+    await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected fixture port");
+    await mkdir(agent);
+    await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { fixture: {
+        api: "openai-completions", baseUrl: `http://127.0.0.1:${address.port}/v1`,
+        apiKey: "offline-test", models: [{ id: "demo" }],
+    } } }));
+    await writeFile(extension, `
+let starts: number = 0;
+export default function (pi: { on: Function; appendEntry: Function }) {
+    pi.on("session_start", async (event: { reason: string }) => {
+        await Promise.resolve();
+        const marker = \`\${event.reason}:\${starts++}\`;
+        pi.appendEntry("start-marker", marker);
+    });
+}
+`);
+    const child = spawn(binary, ["--agent-dir", agent, "--model", "fixture/demo", "--no-tools",
+        "--extension", extension, "--mode", "rpc"], { cwd: root });
+    const records: Record[] = [];
+    let stderr = "";
+    let serial = 0;
+    let notify = () => {};
+    const closed = new Promise<void>((resolve) => child.once("close", () => { notify(); resolve(); }));
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    createInterface({ input: child.stdout }).on("line", (line) => { records.push(JSON.parse(line)); notify(); });
+    state.cleanups.unshift(async () => {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await closed;
+    });
+    async function waitFor(match: (record: Record) => boolean) {
+        return new Promise<Record>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`Timed out waiting for native RPC: ${stderr}`)), 4000);
+            notify = () => {
+                const record = records.find(match);
+                if (record || child.exitCode !== null || child.signalCode !== null) {
+                    clearTimeout(timer);
+                    if (record) resolve(record);
+                    else reject(new Error(`Native RPC exited (${child.exitCode ?? child.signalCode}): ${stderr}`));
+                }
+            };
+            notify();
+        });
+    }
+    async function send(command: Command) {
+        const id = String(++serial);
+        child.stdin.write(JSON.stringify({ ...command, id }) + "\n");
+        const reply = await waitFor((record) => record.type === "response" && record.id === id);
+        expect(reply.error).toBeUndefined();
+        expect(reply.success).toBe(true);
+        evidence.operations++;
+        evidence.replies.add(`rpc.${command.type}`);
+        return reply;
+    }
+    const streamedStartEntries = () => records.flatMap(({ type, entry }) =>
+        type === "entry_appended" && entry?.customType === "start-marker" ? [entry.data] : []);
+    const entries = async () => (await send({ type: "get_entries" })).data?.entries ?? [];
+    const starts = async () => (await entries()).filter((entry) => entry.customType === "start-marker")
+        .map((entry) => entry.data);
+    await send({ type: "get_state" });
+    return {
+        send, starts, streamedStartEntries,
+        async promptOnce() {
+            await send({ type: "prompt", message: "hello" });
+            await waitFor(({ type }) => type === "agent_settled");
+            const user = (await entries()).find(({ message }) => message?.role === "user");
+            expect(user).toBeDefined();
+            return user?.id ?? "";
+        },
+        async expectOneStart(command: Command, reason: string) {
+            const before = streamedStartEntries().length;
+            await send(command);
+            const marker = `${reason}:${before}`;
+            expect(streamedStartEntries().slice(before)).toEqual([marker]);
+            expect((await starts()).filter((entry) => entry === marker)).toEqual([marker]);
+        },
+    };
+}

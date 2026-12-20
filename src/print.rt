@@ -3,6 +3,7 @@
 use crate::agent::{LiveTransport, Session};
 use crate::cli::Args;
 use crate::credentials::{resolve_key, resolve_key_with_env, resolve_stored_key};
+use crate::extensions::Extensions;
 use crate::json::{self, Value};
 use crate::session_file::{self, Journal, SessionMatch};
 use crate::{context_files, models, provider, settings as config, skill_resources, storage, tools};
@@ -707,9 +708,14 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
            mut settings: Value, trusted: bool) -> Result<u8, &'static str> {
     let mut cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     let mut active_id = String::from(initial_id);
+    let extensions = Extensions::load(args)?;
     transport.rpc = Some(RpcInput::new(PromptResources::discover(args, agent_dir, &cwd, trusted)?));
+    extension_session_event(&extensions, journal, "session_start", "startup", None)?;
     loop {
-        let Some(line) = transport.rpc.as_mut().unwrap().next()? else { return Ok(0); };
+        let Some(line) = transport.rpc.as_mut().unwrap().next()? else {
+            extension_session_event(&extensions, journal, "session_shutdown", "quit", None)?;
+            return Ok(0);
+        };
         if line.trim().is_empty() { continue; }
         let Ok(request) = json::parse_record(line.as_str()) else {
             rpc_response(None, "parse", Err("Failed to parse command"))?;
@@ -861,6 +867,8 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                         input.follow_up.clear();
                     }
                     for warning in &loaded.warnings { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
+                    extension_session_event(&extensions, journal, "session_shutdown", "resume", Some(target_path))?;
+                    let previous = path.take();
                     *session = next_session;
                     *transport = next_transport;
                     *journal = next;
@@ -870,6 +878,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     cwd = target;
                     active_id = next_id;
                     path = Some(String::from(target_path));
+                    extension_session_event(&extensions, journal, "session_start", "resume", previous.as_deref())?;
                     Ok(Some(object([("cancelled", Value::Bool(false))])))
                 })();
                 match replacement {
@@ -909,6 +918,9 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     let next_path = if path.is_some() {
                         Some(String::from(next.path().as_path().to_str().ok_or("Invalid session path")?))
                     } else { None };
+                    let reason = if command == "new_session" { "new" } else { "fork" };
+                    extension_session_event(&extensions, journal, "session_shutdown", reason, next_path.as_deref())?;
+                    let previous = path.take();
                     *journal = next;
                     active_id = String::from(new_id);
                     path = next_path;
@@ -916,6 +928,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     let rpc = transport.rpc.as_mut().unwrap();
                     rpc.steer.clear();
                     rpc.follow_up.clear();
+                    extension_session_event(&extensions, journal, "session_start", reason, previous.as_deref())?;
                     Ok(Some(match selected {
                         Some(selected) => object([("text", Value::Text(selected)), ("cancelled", Value::Bool(false))]),
                         None => object([("cancelled", Value::Bool(false))]),
@@ -1045,6 +1058,26 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
             _ => rpc_response(id, command, Err(format!("Unknown command: {}", command).as_str()))?,
         }
     }
+}
+
+fn extension_session_event(extensions: &Extensions, journal: &mut Journal, kind: &str, reason: &str,
+                           related_path: Option<&str>) -> Result<(), &'static str> {
+    let mut event = object([("type", text(kind)), ("reason", text(reason))]);
+    if let Some(path) = related_path {
+        let key = if kind == "session_start" { "previousSessionFile" } else { "targetSessionFile" };
+        set_param(&mut event, key, text(path));
+    }
+    let actions = match extensions.event(&event) {
+        Ok(actions) => actions,
+        Err(message) => {
+            crate::write(2, format!("Extension error: {}\n", message).as_str());
+            return Ok(());
+        }
+    };
+    for entry in journal.append_boundary(&actions)? {
+        write_json(&object([("type", text("entry_appended")), ("entry", entry)]))?;
+    }
+    Ok(())
 }
 
 fn rpc_state(session: &Session, model: &Value, session_id: &str, path: Option<&str>,
