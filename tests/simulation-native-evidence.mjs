@@ -177,6 +177,8 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "print-mode-session-start-events.test.ts" &&
+        title === "streams entries appended by session_start at startup and after ctx.newSession()") return "print.session";
     if (file === "6363-agent-settled-event.test.ts" &&
         title === "extension command waitForIdle waits for session-level settlement") {
         return ["session.prompt", "session.resolveCommand", "session.waitForIdle"];

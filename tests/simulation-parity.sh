@@ -37,6 +37,17 @@ cp "$root/tests/simulation-harness.ts" "$suite/harness.ts"
 cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,simulation-native-evidence.mjs,simulation-session-discovery.ts,simulation-cli.ts,simulation-settings.ts,simulation-bash.ts,simulation-session-fork.ts,simulation-inline-extensions.ts,simulation-resources.ts} "$suite"
 cp "$root/tests/simulation-json-event.ts" "$suite"
 cp "$root/tests/simulation-rpc-extension.ts" "$suite"
+cp "$root/tests/simulation-print-extension.ts" "$suite"
+print_start="$suite/print-mode-session-start-events.test.ts"
+{
+    printf '%s\n' 'import { describe, expect, test } from "vitest";' 'import type { ExtensionAPI } from "../../src/index.ts";' \
+        'import { printWithExtension } from "./simulation-print-extension.ts";'
+    sed -n '/^describe(/p; /^[[:space:]]test("streams entries/p' "$print_start"
+    printf '%s\n' '        const { exitCode, output } = await printWithExtension('
+    sed -n '/(pi: ExtensionAPI) => {/,/^[[:space:]]*},$/p' "$print_start" | sed ':a;N;$!ba;s/$/\n            });\n        }, ["\/renew"]);/'
+    sed -n '/expect(exitCode).toBe(0);/,$p' "$print_start" | sed '/const output = parseOutputLines();/d'
+} >"$print_start.native"
+mv "$print_start.native" "$print_start"
 cp "$root/tests/simulation-extension-realpath.ts" "$suite/regressions/8092-extension-realpath-jiti.test.ts"
 cp "$root/tests/simulation-extension-models.ts" "$suite/regressions/11156-pi-ai-models-virtual-module.test.ts"
 cp "$root/tests/simulation-extension-lazy.ts" "$suite/regressions/9540-extension-loader-lazy.test.ts"

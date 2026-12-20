@@ -701,7 +701,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     };
     if json_output { write_json(journal.header())?; }
     extension_session_event(&transport.extensions, journal, "session_start", "startup", None, json_output)?;
-    let sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+    let mut sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
     session.restore(journal.messages());
     let thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
     let state = (|| {
@@ -709,6 +709,34 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         let mut state = Value::Null;
         let mut images = images;
         for &prompt in prompts {
+            let handled = transport.extensions.command(prompt, &mut |options| {
+                if extension_before_switch(&transport.extensions, journal, "new", None, json_output)? {
+                    return Ok(true);
+                }
+                let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
+                let previous = journal.path().as_path().to_str().filter(|path| !path.is_empty()).map(String::from);
+                let mut next = if previous.is_some() {
+                    let (directory, _, _) = session_directories(args, agent_dir, settings, &cwd)?;
+                    Journal::pending(&directory, id.trim())?
+                } else { Journal::in_memory(id.trim())? };
+                if let Some(parent) = field(options, "parentSession").filter(|parent| !parent.is_empty()) {
+                    next.set_parent_session(parent);
+                }
+                next.append_model(field(&model, "provider").ok_or("No provider selected")?,
+                    field(&model, "id").ok_or("No model selected")?)?;
+                next.append_thinking_level(thinking.as_str())?;
+                let target = next.path().as_path().to_str().filter(|path| !path.is_empty());
+                extension_session_event(&transport.extensions, journal, "session_shutdown", "new", target, json_output)?;
+                *journal = next;
+                state = Value::Null;
+                extension_session_event(&transport.extensions, journal, "session_start", "new", previous.as_deref(), json_output)?;
+                session.restore(journal.messages());
+                Ok(false)
+            })?;
+            if handled {
+                sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+                continue;
+            }
             let prompt = if prompt.starts_with('/') {
                 if resources.is_none() { resources = Some(PromptResources::discover(args, agent_dir, &cwd, trusted)?); }
                 resources.as_ref().unwrap().expand(prompt)?
@@ -926,7 +954,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                 let replacement = (|| {
                     let source_path = absolute_path(field(&request, "sessionPath").ok_or("Expected a session path")?, &cwd)?;
                     let source_name = source_path.as_path().to_str().ok_or("Invalid session path")?;
-                    if command == "switch_session" && extension_before_switch(&transport.extensions, journal, "resume", Some(source_name))? {
+                    if command == "switch_session" && extension_before_switch(&transport.extensions, journal, "resume", Some(source_name), true)? {
                         return Ok(Some(object([("cancelled", Value::Bool(true))])));
                     }
                     let (mut next, imported) = if command == "import_session" {
@@ -1016,7 +1044,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                     } else { None };
                     let at = command == "clone" || field(&request, "position") == Some("at");
                     let cancelled = if command == "new_session" {
-                        extension_before_switch(&transport.extensions, journal, "new", None)?
+                        extension_before_switch(&transport.extensions, journal, "new", None, true)?
                     } else {
                         let entry = target.or_else(|| journal.leaf_entry().and_then(|entry| field(entry, "id")))
                             .ok_or("Cannot clone session: no current entry selected")?;
@@ -1229,11 +1257,11 @@ fn extension_session_event(extensions: &Extensions, journal: &mut Journal, kind:
     extension_event(extensions, journal, event, false, json_output).map(|_| ())
 }
 
-fn extension_before_switch(extensions: &Extensions, journal: &mut Journal, reason: &str, target: Option<&str>)
+fn extension_before_switch(extensions: &Extensions, journal: &mut Journal, reason: &str, target: Option<&str>, json_output: bool)
     -> Result<bool, &'static str> {
     let mut event = object([("type", text("session_before_switch")), ("reason", text(reason))]);
     if let Some(path) = target { set_param(&mut event, "targetSessionFile", text(path)); }
-    extension_event(extensions, journal, event, true, true)
+    extension_event(extensions, journal, event, true, json_output)
 }
 
 fn extension_event(extensions: &Extensions, journal: &mut Journal, event: Value, cancellable: bool, json_output: bool)
