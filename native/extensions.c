@@ -1,6 +1,8 @@
+#include <ctype.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include "quickjs.h"
 
@@ -236,8 +238,10 @@ typedef struct {
     uint32_t count;
     JSValue text;
     JSValue console;
+    JSValue images;
     uint32_t text_count;
     uint32_t console_count;
+    uint32_t image_count;
     size_t output_bytes;
     int overflow;
 } ScriptStore;
@@ -275,7 +279,7 @@ static JSValue script_output(JSContext *ctx, JSValueConst self, int argc, JSValu
             return JS_EXCEPTION;
         }
     }
-    if (store->text_count + store->console_count >= 100000) {
+    if (store->text_count + store->console_count + store->image_count >= 100000) {
         store->overflow = 1;
         JS_FreeValue(ctx, line);
         return JS_ThrowRangeError(ctx, "Script output exceeded its limits");
@@ -283,6 +287,93 @@ static JSValue script_output(JSContext *ctx, JSValueConst self, int argc, JSValu
     int status = console ? JS_SetPropertyUint32(ctx, store->console, store->console_count++, line)
         : JS_SetPropertyUint32(ctx, store->text, store->text_count++, line);
     return status < 0 ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
+static JSValue script_image(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    (void)self;
+    ScriptStore *store = JS_GetContextOpaque(ctx);
+    JSValue value = argc ? JS_DupValue(ctx, argv[0]) : JS_UNDEFINED;
+    int block = 0;
+    if (JS_IsObject(value) && !JS_IsArray(value)) {
+        JSValue property = JS_GetPropertyStr(ctx, value, "image_url");
+        if (JS_IsUndefined(property)) {
+            JSValue type = JS_GetPropertyStr(ctx, value, "type");
+            const char *name = JS_IsString(type) ? JS_ToCString(ctx, type) : NULL;
+            block = name && !strcmp(name, "image");
+            if (name) JS_FreeCString(ctx, name);
+            JS_FreeValue(ctx, type);
+            if (block) property = JS_GetPropertyStr(ctx, value, "data");
+        }
+        JS_FreeValue(ctx, value);
+        value = property;
+    }
+    size_t length;
+    const char *url = JS_IsString(value) ? JS_ToCStringLen(ctx, &length, value) : NULL;
+    JS_FreeValue(ctx, value);
+    if (!url) return JS_ThrowTypeError(ctx, "image expects an image URL or image block");
+    const char *error = "invalid image output. Pass a base64 data URI instead";
+    const char *data = url;
+    JSValue result = JS_EXCEPTION;
+    char *clean = NULL;
+    if (!strncasecmp(url, "data:", 5)) {
+        const char *comma = strchr(url + 5, ',');
+        if (!comma) goto end;
+        const char *part = url + 5;
+        int base64 = 0;
+        while ((part = memchr(part, ';', (size_t)(comma - part)))) {
+            part++;
+            if (comma - part >= 6 && !strncasecmp(part, "base64", 6) &&
+                (part + 6 == comma || part[6] == ';')) base64 = 1;
+        }
+        if (!base64) goto end;
+        data = comma + 1;
+    } else if (!block) {
+        if (!strncasecmp(url, "http:", 5) || !strncasecmp(url, "https:", 6))
+            error = "remote image URLs are not supported in tool outputs. Pass a base64 data URI instead";
+        goto end;
+    }
+    size_t remaining = length - (size_t)(data - url);
+    clean = malloc(remaining + 1);
+    if (!clean) { error = "Could not allocate image output"; goto end; }
+    size_t n = 0, padding = 0;
+    error = "invalid image output. The image data is not valid base64 (truncated or corrupted?)";
+    for (size_t i = 0; i < remaining; i++) {
+        unsigned char c = data[i];
+        if (isspace(c)) continue;
+        if (c == '=') { if (++padding > 2) goto end; }
+        else if (padding || !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '+' || c == '/')) goto end;
+        clean[n++] = (char)c;
+    }
+    if (!n || n % 4) goto end;
+    clean[n] = 0;
+    const char *mime = n >= 10 && !memcmp(clean, "iVBORw0KGg", 10) ? "image/png" :
+        n >= 5 && !memcmp(clean, "/9j/", 4) && clean[4] != '9' ? "image/jpeg" :
+        n >= 8 && !memcmp(clean, "R0lGOD", 6) && (clean[6] == 'd' || clean[6] == 'l') && clean[7] == 'h' ? "image/gif" :
+        n >= 16 && !memcmp(clean, "UklG", 4) && !memcmp(clean + 12, "RUJQ", 4) ? "image/webp" : NULL;
+    error = "invalid image output. The image data is not a PNG, JPEG, GIF, or WebP image";
+    if (!mime) goto end;
+    if (store->overflow || n > 1024 * 1024 - store->output_bytes ||
+        store->text_count + store->console_count + store->image_count >= 100000) {
+        store->overflow = 1;
+        error = "Script output exceeded its limits";
+        goto end;
+    }
+    store->output_bytes += n;
+    error = NULL;
+    JSValue image = JS_NewObject(ctx);
+    if (JS_IsException(image)) goto end;
+    if (JS_SetPropertyStr(ctx, image, "data", JS_NewStringLen(ctx, clean, n)) < 0 ||
+        JS_SetPropertyStr(ctx, image, "mimeType", JS_NewString(ctx, mime)) < 0 ||
+        JS_SetPropertyStr(ctx, image, "afterText", JS_NewUint32(ctx, store->text_count)) < 0) {
+        JS_FreeValue(ctx, image);
+        goto end;
+    }
+    if (JS_SetPropertyUint32(ctx, store->images, store->image_count++, image) >= 0) result = JS_UNDEFINED;
+end:
+    free(clean);
+    JS_FreeCString(ctx, url);
+    return error ? JS_ThrowTypeError(ctx, "%s", error) : result;
 }
 
 static JSValue script_load(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
@@ -339,7 +430,7 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     JSContext *ctx = execution.ctx = JS_NewContext(execution.runtime);
     if (!ctx) { JS_FreeRuntime(execution.runtime); return -1; }
     ScriptStore store = {.values = JS_ParseJSON(ctx, state, state_size, "<store>"), .changes = JS_NewArray(ctx),
-        .text = JS_NewArray(ctx), .console = JS_NewArray(ctx)};
+        .text = JS_NewArray(ctx), .console = JS_NewArray(ctx), .images = JS_NewArray(ctx)};
     JS_SetContextOpaque(ctx, &store);
     JSValue result = JS_EXCEPTION;
     JSValue console = JS_NewObject(ctx);
@@ -350,12 +441,13 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
             levels[i], 1, JS_CFUNC_generic_magic, 1)) >= 0;
     }
     if (ready && JS_IsObject(store.values) && !JS_IsException(store.changes) && !JS_IsException(store.text) &&
-        !JS_IsException(store.console) && JS_SetPrototype(ctx, store.values, JS_NULL) >= 0) {
+        !JS_IsException(store.console) && !JS_IsException(store.images) && JS_SetPrototype(ctx, store.values, JS_NULL) >= 0) {
         JSValue fn = JS_Eval(ctx, source, size, "<codemode>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
         if (JS_IsFunction(ctx, fn)) {
             JSValue args[] = {JS_NewCFunction(ctx, script_load, "load", 1), JS_NewCFunction(ctx, script_store, "store", 2),
-                JS_NewCFunctionMagic(ctx, script_output, "text", 1, JS_CFUNC_generic_magic, 0), JS_DupValue(ctx, console)};
-            result = JS_Call(ctx, fn, JS_UNDEFINED, 4, args);
+                JS_NewCFunctionMagic(ctx, script_output, "text", 1, JS_CFUNC_generic_magic, 0), JS_DupValue(ctx, console),
+                JS_NewCFunction(ctx, script_image, "image", 1)};
+            result = JS_Call(ctx, fn, JS_UNDEFINED, 5, args);
             for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) JS_FreeValue(ctx, args[i]);
         }
         JS_FreeValue(ctx, fn);
@@ -368,7 +460,8 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
         ok = JS_SetPropertyStr(ctx, envelope, "value", value) >= 0 &&
              JS_SetPropertyStr(ctx, envelope, "changes", JS_DupValue(ctx, store.changes)) >= 0 &&
              JS_SetPropertyStr(ctx, envelope, "text", JS_DupValue(ctx, store.text)) >= 0 &&
-             JS_SetPropertyStr(ctx, envelope, "console", JS_DupValue(ctx, store.console)) >= 0;
+             JS_SetPropertyStr(ctx, envelope, "console", JS_DupValue(ctx, store.console)) >= 0 &&
+             JS_SetPropertyStr(ctx, envelope, "images", JS_DupValue(ctx, store.images)) >= 0;
     }
     int status = interrupted(execution.runtime, &execution) ? -2 : store.overflow ? -3 : -1;
     if (ok) {
@@ -386,6 +479,7 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     JS_FreeValue(ctx, store.changes);
     JS_FreeValue(ctx, store.text);
     JS_FreeValue(ctx, store.console);
+    JS_FreeValue(ctx, store.images);
     JS_FreeValue(ctx, console);
     JS_FreeContext(ctx);
     JS_FreeRuntime(execution.runtime);

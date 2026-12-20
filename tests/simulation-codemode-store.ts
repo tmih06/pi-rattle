@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { startRpc } from "./simulation-rpc-extension.ts";
 
 const increment = 'const next = (load("count") ?? 0) + 1;\nstore("count", next);\nreturn next;';
+const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
 async function setup() {
     const rpc = await startRpc({ extension: false });
@@ -46,6 +47,33 @@ describe("codemode options and store", () => {
         expect(n).toBeLessThan(512);
     });
 
+    it("truncates output to the token budget and spills the full text", async () => {
+        const rpc = await setup();
+        const result = await rpc.run(`// @options: {"max_output_tokens": 30}\nfor (let i = 0; i < 100; i++) text("row " + i);\nimage("data:image/png;base64,${pixel}");`);
+        const path = result?.fullOutputPath;
+        const saved = result?.content?.[0]?.text?.match(/\[Image saved to (.+?\.png) \(image\/png, \d+B\)\]/)?.[1];
+        try {
+            if (!result || !path || !saved) throw new Error("Expected text spill and saved image");
+            expect(result.isError).toBe(false);
+            expect(result.output).toMatch(/^Warning: truncated output/);
+            expect(result.output).toContain("row 0\n");
+            expect(result.output).toContain("tokens truncated");
+            expect(result.output).toContain("row 99\n");
+            expect(result.output).not.toContain("row 50\n");
+            expect(result.output).toContain(`[Full output: ${path} (read with offset/limit)]`);
+            expect(result.content?.[0]?.text?.startsWith(result.output + "\n[Image saved to ")).toBe(true);
+            expect(result.content?.at(-1)).toEqual({ type: "image", data: pixel, mimeType: "image/png" });
+            expect(await readFile(saved)).toEqual(Buffer.from(pixel, "base64"));
+            expect(await readFile(path, "utf8")).toBe(
+                Array.from({ length: 100 }, (_, i) => `==> text ${i + 1}/100 <==\nrow ${i}`).join("\n"),
+            );
+        } finally {
+            if (path) await rm(path, { force: true });
+            if (saved) await rm(saved, { force: true });
+        }
+        expect((await rpc.run("return { ok: true };"))?.fullOutputPath).toBeUndefined();
+    });
+
     // #10678
     it("formats output at the item limit in linear time", async () => {
         const rpc = await setup();
@@ -57,17 +85,19 @@ describe("codemode options and store", () => {
             expect(result?.output).toContain("==> text 100000/100000 <==");
             expect(elapsed).toBeLessThan(5000);
             expect(result?.output).toMatch(/^Warning: truncated output/);
-            expect(result?.fullOutputPath).toBeTruthy();
-            const full = await readFile(result.fullOutputPath, "utf8");
+            const path = result?.fullOutputPath;
+            if (!path) throw new Error("Expected spill file");
+            const full = await readFile(path, "utf8");
             expect(full.startsWith("==> text 1/100000 <==\n")).toBe(true);
             expect(full.endsWith("==> text 100000/100000 <==\n")).toBe(true);
-            expect((await stat(result.fullOutputPath)).mode & 0o777).toBe(0o600);
+            expect((await stat(path)).mode & 0o777).toBe(0o600);
         } finally {
             if (result?.fullOutputPath) await rm(result.fullOutputPath, { force: true });
         }
         const unicode = await rpc.run('// @options: {"max_output_tokens": 1}\ntext("x😀y😀z");');
         try {
             expect(unicode?.output).toContain("\n\nx…1 tokens truncated…z\n");
+            if (!unicode?.fullOutputPath) throw new Error("Expected spill file");
             expect(await readFile(unicode.fullOutputPath, "utf8")).toBe("x😀y😀z");
         } finally {
             if (unicode?.fullOutputPath) await rm(unicode.fullOutputPath, { force: true });

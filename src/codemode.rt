@@ -93,8 +93,14 @@ fn source_options(input: &str) -> Result<(&str, u32, u64), String> {
     Ok((code, timeout, tokens))
 }
 
-fn format_output(result: &Value) -> String {
+fn format_output<'a>(result: &'a Value) -> Vec<(String, Option<&'a Value>)> {
     let mut output = String::new();
+    let mut blocks = Vec::new();
+    let images = match json::get(result, "images") {
+        Some(Value::Array(items)) => &items[..],
+        _ => &[],
+    };
+    let mut images = images.iter().peekable();
     let value = json::get(result, "value").map(|value| json::text(value)
         .map(String::from).unwrap_or_else(|| json::stringify(value)));
     let items = match json::get(result, "text") {
@@ -103,9 +109,16 @@ fn format_output(result: &Value) -> String {
     };
     let total = items.len() + usize::from(value.is_some());
     for (index, item) in items.iter().filter_map(json::text).chain(value.as_deref()).enumerate() {
+        while images.peek().is_some_and(|image|
+            matches!(json::get(image, "afterText"), Some(Value::Number(n)) if n.as_str().parse::<usize>().ok() == Some(index))) {
+            blocks.push((std::mem::take(&mut output), images.next()));
+        }
         if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
         if total > 1 { output.push_str(format!("==> text {}/{} <==\n", index + 1, total).as_str()); }
         output.push_str(item);
+    }
+    for image in images {
+        blocks.push((std::mem::take(&mut output), Some(image)));
     }
     if let Some(Value::Array(lines)) = json::get(result, "console").filter(|value| matches!(value, Value::Array(lines) if !lines.is_empty())) {
         if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
@@ -121,17 +134,18 @@ fn format_output(result: &Value) -> String {
         }
         output.push_str("</console_output>");
     }
-    output
+    blocks.push((output, None));
+    blocks
 }
 
-fn spill(output: &str) -> Result<String, &'static str> {
+fn spill(output: &[u8], extension: &str) -> Result<String, &'static str> {
     let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create output filename")?;
-    let path = env::temp_dir().join(format!("pi-codemode-{}.txt", uuid.trim()));
+    let path = env::temp_dir().join(format!("pi-codemode-{}.{}", uuid.trim(), extension));
     let name = path.as_path().to_str().ok_or("Invalid output filename")?;
     let mut options = fs::OpenOptions::new();
     let mut file = options.create_new(true).write(true).mode(0o600).open(&path)
         .map_err(|_| "Could not create output file")?;
-    if file.write_all(output.as_bytes()).is_err() {
+    if file.write_all(output).is_err() {
         let _ = fs::remove_file(&path);
         return Err("Could not write output file");
     }
@@ -155,7 +169,7 @@ fn output_budget(output: String, tokens: u64) -> (String, Option<String>) {
     }
     let mut shown = format!("Warning: truncated output (original token count: {})\nTotal output lines: {}\n\n{}…{} tokens truncated…{}",
         (length + 3) / 4, output.split('\n').count(), &output[..head], (length - budget + 3) / 4, &output[tail..]);
-    match spill(output.as_str()) {
+    match spill(output.as_bytes(), "txt") {
         Ok(path) => {
             shown.push_str(format!("\n\n[Full output: {} (read with offset/limit)]", path).as_str());
             (shown, Some(path))
@@ -167,13 +181,55 @@ fn output_budget(output: String, tokens: u64) -> (String, Option<String>) {
     }
 }
 
+fn image_label(data: &str, mime: &str) -> String {
+    let extension = match mime {
+        "image/png" => "png", "image/jpeg" => "jpg", "image/gif" => "gif", _ => "webp",
+    };
+    let mut bytes = Vec::new();
+    let mut bits = 0;
+    let mut pending = 0u32;
+    for byte in data.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => break,
+        };
+        pending = (pending << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((pending >> bits) as u8);
+        }
+    }
+    let size = crate::tools::format_size(bytes.len());
+    match spill(&bytes, extension) {
+        Ok(path) => format!("[Image saved to {} ({}, {})]", path, mime, size),
+        Err(error) => format!("[Image ({}, {}) could not be saved: {}]", mime, size, error),
+    }
+}
+
+fn add_content(content: &mut Vec<Value>, output: &str) {
+    if output.is_empty() { return; }
+    if let Some(Value::Object(fields)) = content.last_mut() {
+        if let Some((_, Value::Text(previous))) = fields.iter_mut().find(|(name, _)| name.as_str() == "text") {
+            if !previous.ends_with('\n') { previous.push('\n'); }
+            previous.push_str(output);
+            return;
+        }
+    }
+    content.push(object([("type", text("text")), ("text", text(output))]));
+}
+
 pub fn run(code: &str, journal: &mut Journal) -> Result<(Value, Vec<Value>), &'static str> {
     if code.len() > 1024 * 1024 { return Err("Codemode script exceeds 1 MiB"); }
     let (code, timeout, tokens) = match source_options(code) {
         Ok(options) => options,
         Err(error) => return Ok((object([("isError", Value::Bool(true)), ("error", Value::Text(error))]), Vec::new())),
     };
-    let mut source = format!("(async function(load, store, text, console) {{\n{}\n}})", code);
+    let mut source = format!("(async function(load, store, text, console, image) {{\n{}\n}})", code);
     let mut state = json::stringify(&store_state(journal.branch_values()));
     let (size, state_size) = (source.len(), state.len());
     source.push('\0');
@@ -215,8 +271,25 @@ pub fn run(code: &str, journal: &mut Journal) -> Result<(Value, Vec<Value>), &'s
     }
     let mut reply = vec![(String::from("isError"), Value::Bool(false))];
     if let Some(value) = json::get(&result, "value") { reply.push((String::from("value"), value.clone())); }
-    let (output, path) = output_budget(format_output(&result), tokens);
+    let blocks = format_output(&result);
+    let combined = blocks.iter().map(|(part, _)| part.as_str()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+    let truncated = combined.encode_utf16().count() as u64 > tokens * 4;
+    let (output, path) = output_budget(combined, tokens);
+    let mut content = Vec::new();
+    let mut labels: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    if truncated { add_content(&mut content, output.as_str()); }
+    for (part, image) in blocks {
+        if !truncated { add_content(&mut content, part.as_str()); }
+        if let Some(image) = image {
+            let data = field(image, "data").ok_or("Invalid codemode image")?;
+            let mime = field(image, "mimeType").ok_or("Invalid codemode image type")?;
+            let label = labels.entry(data).or_insert_with(|| image_label(data, mime));
+            add_content(&mut content, label.as_str());
+            content.push(object([("type", text("image")), ("data", text(data)), ("mimeType", text(mime))]));
+        }
+    }
     if !output.is_empty() { reply.push((String::from("output"), Value::Text(output))); }
+    if !labels.is_empty() { reply.push((String::from("content"), Value::Array(content))); }
     if let Some(path) = path { reply.push((String::from("fullOutputPath"), Value::Text(path))); }
     Ok((Value::Object(reply), entries))
 }
