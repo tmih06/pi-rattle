@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
+import type { PendingNamespace, ToolRendererResolver, ToolRenderers } from "../../src/core/extensions/types.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
 import { wrapToolDefinition } from "../../src/core/tools/tool-definition-wrapper.ts";
@@ -115,6 +116,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let nextCallback = 0;
     let extensionBindings: ExtensionBindings | undefined;
     let emitLifecycle: (event: SessionStartEvent | SessionShutdownEvent) => Promise<void> = async () => {};
+    const toolRenderers: ToolRendererResolver[] = [];
+    const pendingNamespaces = new Map<string, PendingNamespace>();
     let runner = createRunner();
     function createRunner() {
         const current = {
@@ -125,6 +128,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getActiveTools() {
                 if (current !== runner) throw new Error("This extension runner is stale after reload.");
                 return [...activeToolNames];
+            },
+            resolveToolRenderers(name: string, base: () => ToolRenderers | undefined) {
+                const resolve = (index: number): ToolRenderers | undefined =>
+                    index < toolRenderers.length ? toolRenderers[index](name, () => resolve(index + 1)) : base();
+                return resolve(0);
             },
         };
         return current;
@@ -340,6 +348,18 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getActiveTools: () => [...activeToolNames],
             getAllTools,
             getSettings: () => structuredClone(modelSettings),
+            registerToolRenderer(resolver: ToolRendererResolver) {
+                toolRenderers.push(resolver);
+            },
+            registerPendingNamespace(namespace: PendingNamespace["namespace"], ready: Promise<unknown>) {
+                const entry = { namespace, ready: ready.then(() => undefined) };
+                pendingNamespaces.set(namespace.name, entry);
+                const finish = () => {
+                    if (pendingNamespaces.get(namespace.name) === entry) pendingNamespaces.delete(namespace.name);
+                };
+                void entry.ready.then(finish, finish);
+            },
+            getPendingNamespaces: () => [...pendingNamespaces.values()],
             on(event: string, handler: CompactHandler | MessageHandler | StartHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void>) {
                 if (event === "session_start") {
                     const registered = handler as Handler<SessionStartEvent, void>;
@@ -532,6 +552,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "getActiveToolNames") return () => [...activeToolNames];
             if (key === "getCallableToolNames") return () => getToolLoadout().callable.map(({ name }) => name);
             if (key === "getAllTools") return getAllTools;
+            if (key === "getToolDefinition") return (name: string) => extensionTools.get(name) ?? builtins.get(name);
             if (key === "extensionRunner") return runner;
             if (key === "bindExtensions") return async (bindings: ExtensionBindings) => {
                 extensionBindings = { ...extensionBindings, ...bindings };
@@ -550,6 +571,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 journal = await native.request("session.state");
                 runner = createRunner();
                 extensionTools.clear();
+                toolRenderers.length = 0;
+                pendingNamespaces.clear();
                 await installExtensions(true);
                 if (extensionBindings) {
                     await options?.beforeSessionStart?.();
