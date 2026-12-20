@@ -825,11 +825,14 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     Err(message) => rpc_response(id, command, Err(message.as_str()))?,
                 }
             }
-            "switch_session" => {
+            "switch_session" | "import_session" => {
                 let replacement = (|| {
-                    let target_path = absolute_path(field(&request, "sessionPath").ok_or("Expected a session path")?, &cwd)?;
-                    let target_path = target_path.as_path().to_str().ok_or("Invalid session path")?;
-                    let mut next = Journal::open_for_rpc(target_path)?;
+                    let source_path = absolute_path(field(&request, "sessionPath").ok_or("Expected a session path")?, &cwd)?;
+                    let source_name = source_path.as_path().to_str().ok_or("Invalid session path")?;
+                    let (mut next, imported) = if command == "import_session" {
+                        let (next, raw) = Journal::read_existing_source(source_path.clone())?;
+                        (next, Some(raw))
+                    } else { (Journal::open_for_rpc(source_name)?, None) };
                     let target = if let Some(override_cwd) = field(&request, "cwdOverride") {
                         absolute_path(override_cwd, &cwd)?
                     } else {
@@ -838,7 +841,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     };
                     if !fs::metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
                         return Err(format!("Stored session working directory does not exist: {}\nSession file: {}\nCurrent working directory: {}",
-                            target.as_path().to_str().unwrap_or(""), target_path, cwd.as_path().to_str().unwrap_or("")));
+                            target.as_path().to_str().unwrap_or(""), source_name, cwd.as_path().to_str().unwrap_or("")));
                     }
                     let next_id = String::from(field(next.header(), "id").ok_or("Invalid session ID")?);
                     let override_trust = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
@@ -848,21 +851,32 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     let next_settings = Value::Object(loaded.values);
                     let (mut params, next_model) = model_parameters(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()))?;
                     if !field(&params, "api").is_some_and(supports_agent) { return Err(String::from("RPC is not supported for this provider API")); }
-                    if next.model().is_none() {
-                        next.append_model(field(&next_model, "provider").ok_or("No provider selected")?,
-                            field(&next_model, "id").ok_or("No model selected")?)?;
-                    }
                     let thinking = initial_thinking(args, &next_settings, &next_model, Some(&next));
-                    if next.thinking_level() != Some(thinking) { next.append_thinking_level(thinking)?; }
+                    let import_directory = if imported.is_some() {
+                        Some(session_directories(args, agent_dir, &settings, &cwd)?.0)
+                    } else { None };
                     set_param(&mut params, "thinkingLevel", text(thinking));
                     env::set_current_dir(&target).map_err(|_| "Could not change session working directory")?;
-                    let (mut next_session, _, next_sections, mut next_transport) = match open_agent(args, agent_dir, params, &next_settings, true) {
+                    let prepared: Result<(Session, Value, Value, PrintTransport), &'static str> = (|| {
+                        let opened = open_agent(args, agent_dir, params, &next_settings, true)?;
+                        if let (Some(raw), Some(directory)) = (imported.as_deref(), import_directory.as_ref()) {
+                            next.import_into(directory, raw)?;
+                        }
+                        if next.model().is_none() {
+                            next.append_model(field(&next_model, "provider").ok_or("No provider selected")?,
+                                field(&next_model, "id").ok_or("No model selected")?)?;
+                        }
+                        if next.thinking_level() != Some(thinking) { next.append_thinking_level(thinking)?; }
+                        Ok(opened)
+                    })();
+                    let (mut next_session, _, next_sections, mut next_transport) = match prepared {
                         Ok(opened) => opened,
                         Err(error) => {
                             env::set_current_dir(&cwd).map_err(|_| "Could not restore working directory")?;
                             return Err(String::from(error));
                         }
                     };
+                    let target_path = String::from(next.path().as_path().to_str().ok_or("Invalid session path")?);
                     next_session.restore(next.messages());
                     next_transport.rpc = transport.rpc.take();
                     if let Some(input) = next_transport.rpc.as_mut() {
@@ -871,7 +885,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                         input.follow_up.clear();
                     }
                     for warning in &loaded.warnings { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
-                    extension_session_event(&extensions, journal, "session_shutdown", "resume", Some(target_path))?;
+                    extension_session_event(&extensions, journal, "session_shutdown", "resume", Some(target_path.as_str()))?;
                     let previous = path.take();
                     *session = next_session;
                     *transport = next_transport;
@@ -881,7 +895,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     settings = next_settings;
                     cwd = target;
                     active_id = next_id;
-                    path = Some(String::from(target_path));
+                    path = Some(target_path);
                     extension_session_event(&extensions, journal, "session_start", "resume", previous.as_deref())?;
                     Ok(Some(object([("cancelled", Value::Bool(false))])))
                 })();

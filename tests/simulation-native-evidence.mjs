@@ -23,6 +23,8 @@ certify("agent-session-runtime.test.ts", ["rpc.fork", "rpc.get_entries"], [
     "duplicates the current active branch in-memory when forking at the current position",
 ]);
 const runtimeFork = new Map([
+    ["leaves no copy behind when an import fails on a missing session cwd", ["rpc.import_session", "rpc.get_state"]],
+    ["preserves an existing session when importing a file with the same name", ["rpc.import_session", "rpc.get_state"]],
     ["clones a session continued in another cwd into that cwd", ["rpc.switch_session", "rpc.fork", "rpc.bash"]],
     ["keeps a custom session directory across resume, new session and fork", ["rpc.new_session", "rpc.switch_session", "rpc.fork"]],
     ["throws when forking with an invalid entry id", "rpc.fork"],

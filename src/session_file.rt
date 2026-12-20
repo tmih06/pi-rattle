@@ -237,6 +237,10 @@ impl Journal {
     }
 
     fn read_existing(path: PathBuf) -> Result<Journal, &'static str> {
+        Self::read_existing_source(path).map(|(journal, _)| journal)
+    }
+
+    pub fn read_existing_source(path: PathBuf) -> Result<(Journal, String), &'static str> {
         let stat = fs::metadata(&path).map_err(|_| "could not inspect session file")?;
         if !stat.is_file() || stat.len() > 64 * 1024 * 1024 { return Err("invalid session file"); }
         let input = fs::read_to_string(&path).map_err(|_| "could not read session file")?;
@@ -252,7 +256,42 @@ impl Journal {
             let entry = json::parse_record(line).map_err(|_| "invalid session entry")?;
             journal.index(entry)?;
         }
-        Ok(journal)
+        Ok((journal, input))
+    }
+
+    pub fn import_into(&mut self, directory: &PathBuf, source: &str) -> Result<(), &'static str> {
+        let path = self.path.as_path();
+        let name = path.file_name().and_then(|part| part.to_str()).ok_or("invalid session file name")?;
+        let mut destination = directory.join(name);
+        let mut options = fs::OpenOptions::new();
+        options.append(true).mode(0o600);
+        if destination == self.path || fs::canonicalize(&destination).ok().is_some_and(|resolved|
+            fs::canonicalize(&self.path).ok().as_ref() == Some(&resolved)) {
+            self.file = Some(options.open(&self.path).map_err(|_| "could not open session file")?);
+            return Ok(());
+        }
+        fs::create_dir_all(directory).map_err(|_| "could not create session directory")?;
+        options.create_new(true);
+        let stem = path.file_stem().and_then(|part| part.to_str()).ok_or("invalid session file name")?;
+        let extension = path.extension().and_then(|part| part.to_str()).map(|ext| format!(".{}", ext)).unwrap_or_default();
+        for suffix in 1..=10_000 {
+            match options.open(&destination) {
+                Ok(mut file) => {
+                    if file.write_all(source.as_bytes()).is_err() {
+                        let _ = fs::remove_file(&destination);
+                        return Err("could not copy session file");
+                    }
+                    self.path = destination;
+                    self.file = Some(file);
+                    return Ok(());
+                }
+                Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) => {
+                    destination = directory.join(format!("{}-{}{}", stem, suffix, extension));
+                }
+                Err(_) => return Err("could not create session file"),
+            }
+        }
+        Err("could not allocate session file name")
     }
 
     fn new(file: Option<fs::File>, path: PathBuf, header: Value) -> Journal {

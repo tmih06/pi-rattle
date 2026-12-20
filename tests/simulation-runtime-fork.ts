@@ -21,6 +21,37 @@ async function writeTarget(root: string, model = "demo", sessionDir?: string) {
 }
 
 export function forkCases() {
+    it("leaves no copy behind when an import fails on a missing session cwd", async () => {
+        const rpc = await startRpc({ extension: false, session: "custom" });
+        const directory = join(rpc.root, "custom-sessions");
+        const { cwd, path } = await writeTarget(rpc.root);
+        const source = join(rpc.root, "orphan.jsonl");
+        await writeFile(source, await readFile(path));
+        await rm(cwd, { recursive: true });
+        const failed = await rpc.send({ type: "import_session", sessionPath: source }, false);
+        expect(failed.error).toContain("Stored session working directory does not exist:");
+        expect(existsSync(join(directory, "orphan.jsonl"))).toBe(false);
+        await rpc.send({ type: "import_session", sessionPath: source, cwdOverride: rpc.root });
+        expect((await rpc.send({ type: "get_state" })).data?.sessionFile).toBe(join(directory, "orphan.jsonl"));
+        expect(existsSync(join(directory, "orphan-1.jsonl"))).toBe(false);
+    });
+
+    it("preserves an existing session when importing a file with the same name", async () => {
+        const rpc = await startRpc({ extension: false, session: "custom" });
+        const directory = join(rpc.root, "custom-sessions");
+        const { path } = await writeTarget(rpc.root);
+        const source = await readFile(path, "utf8");
+        const stored = join(directory, "target.jsonl");
+        const existing = source.replace('"id":"target"', '"id":"stored"');
+        await mkdir(directory, { recursive: true });
+        await writeFile(stored, existing);
+        await rpc.send({ type: "import_session", sessionPath: path });
+        const imported = (await rpc.send({ type: "get_state" })).data?.sessionFile;
+        expect(imported).toBe(join(directory, "target-1.jsonl"));
+        expect(await readFile(stored, "utf8")).toBe(existing);
+        expect(await readFile(imported!, "utf8")).toBe(source);
+    });
+
     it("clones a session continued in another cwd into that cwd", async () => {
         const rpc = await startRpc({ extension: false, session: "custom" });
         const directory = join(rpc.root, "custom-sessions");
