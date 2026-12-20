@@ -22,8 +22,8 @@ export class NativeSimulation {
     onEvent = (_event) => {};
     onTool = ({ name }, _signal, _update) => { throw new Error(`Tool ${name} not found`); };
 
-    constructor(binary, cwd) {
-        this.#child = spawn(binary, [], { cwd, stdio: ["pipe", "pipe", "pipe"] });
+    constructor(binary, cwd, env) {
+        this.#child = spawn(binary, [], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
         this.#child.stderr.setEncoding("utf8").on("data", (text) => {
             this.#stderr = (this.#stderr + text).slice(-4096);
         });

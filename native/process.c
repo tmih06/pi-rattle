@@ -8,7 +8,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -16,6 +18,49 @@
 extern char **environ;
 typedef void (*pi_process_chunk)(void *, const char *, size_t);
 typedef int32_t (*pi_process_cancel)(void *);
+
+int32_t pi_executable_open(const char *bytes, size_t length) {
+    int fd = memfd_create("pi-rattle-tool", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) return -errno;
+    while (length) {
+        ssize_t count = write(fd, bytes, length);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) { close(fd); return -EIO; }
+        bytes += count;
+        length -= (size_t)count;
+    }
+    if (fchmod(fd, 0500) || fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0) {
+        int error = errno;
+        close(fd);
+        return -error;
+    }
+    return fd;
+}
+
+void pi_executable_close(int32_t fd) { close(fd); }
+
+extern const char pi_embedded_fd[], pi_embedded_fd_end[], pi_embedded_rg[], pi_embedded_rg_end[];
+
+int32_t pi_search_tool_open(int32_t fd) {
+    const char *start = fd ? pi_embedded_fd : pi_embedded_rg;
+    const char *end = fd ? pi_embedded_fd_end : pi_embedded_rg_end;
+    return pi_executable_open(start, (uintptr_t)end - (uintptr_t)start);
+}
+
+static char managed_bin[PATH_MAX];
+
+void pi_configure_managed_bin(const char *path, size_t length) {
+    if (length >= sizeof(managed_bin)) return;
+    memcpy(managed_bin, path, length);
+    managed_bin[length] = 0;
+}
+
+size_t pi_managed_bin(char *path, size_t capacity) {
+    size_t length = strlen(managed_bin);
+    if (length > capacity) return 0;
+    memcpy(path, managed_bin, length);
+    return length;
+}
 
 enum { EXIT_STDIO_GRACE_MS = 100 };
 

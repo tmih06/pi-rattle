@@ -28,8 +28,25 @@ link_native() {
     local sources=(native/http.c native/process.c native/session.c native/yaml.c)
     local libs=("${curl_libs[@]}" "${yaml_libs[@]}")
     local quickjs_objects=()
+    local fd=${PI_BUILD_FD:-$(command -v fd || command -v fdfind || true)}
+    local rg=${PI_BUILD_RG:-$(command -v rg || true)}
+    local asset asset_flags=()
+    for asset in "$fd" "$rg"; do
+        if [[ ! -x $asset || $(od -An -tx1 -N4 "$asset" | tr -d ' \n') != 7f454c46 ||
+            $("$asset" --help) != *--no-require-git* ]]; then
+            printf 'Need compatible native fd and rg executables (PI_BUILD_FD and PI_BUILD_RG); see README.md.\n' >&2
+            exit 1
+        fi
+    done
+    asset_flags+=("-DPI_BUILD_FD=\"$(realpath -- "$fd")\"" "-DPI_BUILD_RG=\"$(realpath -- "$rg")\"")
     if [[ $source == src/main.rt ]]; then
         local quickjs=${QUICKJS_ROOT:-../quickjs-ng} unit
+        local esbuild=${PI_BUILD_ESBUILD:-$(command -v esbuild || true)}
+        if [[ ! -x $esbuild || $(od -An -tx1 -N4 "$esbuild" | tr -d ' \n') != 7f454c46 || $("$esbuild" --version) != 0.28.2 ]]; then
+            printf 'Need the native Linux x86-64 esbuild 0.28.2 executable (PI_BUILD_ESBUILD); see README.md.\n' >&2
+            exit 1
+        fi
+        asset_flags+=("-DPI_BUILD_ESBUILD=\"$(realpath -- "$esbuild")\"")
         if [[ $(git -C "$quickjs" rev-parse HEAD 2>/dev/null) != 58bdcf0ce35594df30bf5cfbba3be8b454799cc0 ]]; then
             printf 'Need QuickJS-ng v0.12.1; see README.md.\n' >&2
             exit 1
@@ -43,8 +60,9 @@ link_native() {
         quickjs_objects+=("$work/extensions.o")
         libs+=(-lm -ldl -pthread)
     fi
+    "${CC:-cc}" -c "${asset_flags[@]}" native/executables.S -o "$work/executables.o"
     "${CC:-cc}" -std=c11 -O3 -Wall -Wextra -Werror "${curl_cflags[@]}" "${yaml_cflags[@]}" \
-        "$work/imports.o" "${sources[@]}" "${quickjs_objects[@]}" \
+        "$work/imports.o" "${sources[@]}" "$work/executables.o" "${quickjs_objects[@]}" \
         "${libs[@]}" -o "$work/image"
     "$compiler" link --unproved --crate-name pi --library-crates "$library_crates" \
         --image "$work/image" --output "$work/pi" "$@"

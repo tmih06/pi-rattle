@@ -25,6 +25,13 @@ typedef struct {
 
 typedef void (*receive_fn)(void *, const char *, size_t);
 
+extern const char pi_embedded_esbuild[], pi_embedded_esbuild_end[];
+extern int32_t pi_executable_open(const char *, size_t);
+
+int32_t pi_extension_stripper_open(void) {
+    return pi_executable_open(pi_embedded_esbuild, (uintptr_t)pi_embedded_esbuild_end - (uintptr_t)pi_embedded_esbuild);
+}
+
 static uint64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

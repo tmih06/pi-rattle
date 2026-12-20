@@ -198,7 +198,6 @@ try {
     await writeFile(join(agent, "models.json"), JSON.stringify({ providers }));
     const options = { cwd: work, timeout: 20000, env: {
         HOME: work, PATH: process.env.PATH, NO_COLOR: "1", PI_OFFLINE: "1", FIXTURE_KEY: "fixture",
-        ...(process.env.PI_RATTLE_ESBUILD ? { PI_RATTLE_ESBUILD: process.env.PI_RATTLE_ESBUILD } : {}),
         PI_CODING_AGENT_DIR: agent, PI_PACKAGE_DIR: resolve(upstream, "../.."),
     } };
     for (const [provider, path, header, auth] of [

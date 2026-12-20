@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { NativeSimulation } from "./simulation-client.mjs";
 
 const directory = mkdtempSync(join(tmpdir(), "pi-rattle-tools-"));
-const native = new NativeSimulation(realpathSync(process.env.PI_SIMULATION_BINARY ?? "build/pi-simulation"), directory);
+const binary = realpathSync(process.env.PI_SIMULATION_BINARY ?? "build/pi-simulation");
+const native = new NativeSimulation(binary, directory);
 const run = (name, args) => native.request("tool.run", { name, arguments: args });
 const content = (result) => result.content[0].text;
 const path = "src/note.txt";
@@ -42,6 +43,20 @@ try {
     assert.equal(content(await run("ls", {})), "byte-limit.log\nline-limit.log\noversize.log\nsrc/");
     assert.equal(content(await run("grep", { pattern: "BETA", ignoreCase: true })), "src/note.txt:2: beta");
     assert.equal(content(await run("find", { pattern: "*.txt" })), path);
+    const isolated = new NativeSimulation(binary, directory, { HOME: directory, PATH: directory });
+    try {
+        await isolated.hello();
+        await isolated.request("init", {});
+        assert.equal(content(await isolated.request("tool.run", { name: "find", arguments: { pattern: "*.txt" } })), path);
+        assert.equal(content(await isolated.request("tool.run", { name: "grep", arguments: { pattern: "beta" } })), "src/note.txt:2: beta");
+        const bin = join(directory, ".pi", "agent", "bin");
+        mkdirSync(bin, { recursive: true });
+        writeFileSync(join(bin, "fd"), "#!/bin/sh\nprintf 'managed.txt\\n'\n", { mode: 0o700 });
+        assert.equal(content(await isolated.request("tool.run", { name: "find", arguments: { pattern: "*.txt" } })), "managed.txt");
+        rmSync(join(directory, ".pi"), { recursive: true });
+    } finally {
+        await isolated.close();
+    }
     const project = join(directory, "src", "Upper[1]");
     mkdirSync(join(project, "src"), { recursive: true });
     mkdirSync(join(project, "lib"));
@@ -95,4 +110,4 @@ try {
 } finally {
     try { await native.close(); } finally { rmSync(directory, { recursive: true, force: true }); }
 }
-console.log("Native tools: read, write, edit, ls, grep, find, bash, and process timeout passed");
+console.log("Native tools: read, write, edit, ls, grep, find, bash, and process timeout passed; managed and bundled search tools verified");

@@ -5,7 +5,7 @@ use crate::json::{self, Value};
 use crate::models;
 use crate::process;
 use crate::storage;
-use std::{env, fs, slice};
+use std::{fs, slice};
 use std::path::PathBuf;
 use std::vec::Vec;
 
@@ -19,6 +19,7 @@ struct CommandHost<'a> {
 }
 
 unsafe extern "C" {
+    fn pi_extension_stripper_open() -> i32;
     fn pi_extension_load(source: *const u8, length: usize, thinking: Thinking) -> usize;
     fn pi_extension_free(handle: usize);
     fn pi_extension_event(handle: usize, event: *const u8, length: usize, receive: Receive, output: &mut Vec<u8>) -> i32;
@@ -154,6 +155,7 @@ impl Extensions {
         let mut extensions = Vec::new();
         let mut paths = Vec::new();
         let mut loaded = Vec::new();
+        let mut stripper = None;
         for path in args.flags.iter().filter(|flag| flag.0 == "--extension").filter_map(|flag| flag.1) {
             let path = explicit_base.join(path);
             if fs::metadata(&path).is_ok_and(|stat| stat.is_dir()) {
@@ -172,9 +174,11 @@ impl Extensions {
             let path_str = path.as_path().to_str().ok_or("Invalid extension file path")?;
             let typed = matches!(path.as_path().extension().and_then(|ext| ext.to_str()), Some("ts" | "mts"));
             let mut source = if typed {
-                let esbuild = env::var("PI_RATTLE_ESBUILD").ok();
+                if stripper.is_none() {
+                    stripper = Some(process::EmbeddedExecutable::from_fd(unsafe { pi_extension_stripper_open() })?);
+                }
                 let (code, output, truncated) = process::run(
-                    &[esbuild.as_deref().unwrap_or("esbuild"), path_str, "--bundle", "--platform=node",
+                    &[stripper.as_ref().unwrap().path(), path_str, "--bundle", "--platform=node",
                         "--format=esm", "--log-level=silent", "--external:@earendil-works/pi-ai/models",
                         "--external:@mariozechner/pi-ai/models"], 10_000)
                     .map_err(|_| "Could not run esbuild to strip extension types")?;

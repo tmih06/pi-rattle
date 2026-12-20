@@ -164,7 +164,8 @@ fn grep(args: &Value) -> Result<Value, String> {
     let path = search_path(args);
     let limit = quantity(args, "limit", 100).max(1);
     let context = quantity(args, "context", 0).to_string();
-    let mut argv = vec!["rg", "--json", "--hidden", "--no-require-git", "--context", context.as_str()];
+    let tool = SearchTool::resolve("rg")?;
+    let mut argv = vec![tool.path(), "--json", "--hidden", "--no-require-git", "--context", context.as_str()];
     if matches!(json::get(args, "ignoreCase"), Some(Value::Bool(true))) { argv.push("--ignore-case"); }
     if matches!(json::get(args, "literal"), Some(Value::Bool(true))) { argv.push("--fixed-strings"); }
     if let Some(glob) = json::get(args, "glob").and_then(json::text) {
@@ -211,7 +212,8 @@ fn find(args: &Value) -> Result<Value, String> {
     let path = root.as_path().to_string_lossy();
     let limit = quantity(args, "limit", 1000).max(1);
     let search_limit = limit.saturating_add(1).to_string();
-    let mut argv = vec!["fd", "--hidden", "--color", "never", "--glob",
+    let tool = SearchTool::resolve("fd")?;
+    let mut argv = vec![tool.path(), "--hidden", "--color", "never", "--glob",
         "--max-results", search_limit.as_str()];
     let mut dir = Some(root.as_path());
     while let Some(current) = dir {
@@ -256,6 +258,33 @@ fn find(args: &Value) -> Result<Value, String> {
         display.push_str(format!("\n\n[{} limit reached]", format_size(MAX_BYTES)).as_str());
     }
     Ok(result(display, details))
+}
+
+enum SearchTool { Installed(String), Bundled(process::EmbeddedExecutable) }
+
+impl SearchTool {
+    fn resolve(name: &str) -> Result<Self, String> {
+        let bin = process::managed_bin().map(PathBuf::from)
+            .unwrap_or_else(|| crate::settings::agent_directory(None).join("bin"));
+        let managed = bin.join(name);
+        if let Some(path) = managed.as_path().to_str().filter(|_| fs::metadata(&managed).is_ok_and(|meta| meta.is_file())) {
+            return Ok(Self::Installed(String::from(path)));
+        }
+        let names: &[&str] = if name == "fd" { &["fd", "fdfind"] } else { &["rg"] };
+        for &candidate in names {
+            if process::run(&[candidate, "--help"], 2000).is_ok_and(|(code, output, _)| code == 0 && output.contains("--no-require-git")) {
+                return Ok(Self::Installed(String::from(candidate)));
+            }
+        }
+        process::EmbeddedExecutable::search_tool(name == "fd").map(Self::Bundled).map_err(String::from)
+    }
+
+    fn path(&self) -> &str {
+        match self {
+            Self::Installed(path) => path.as_str(),
+            Self::Bundled(tool) => tool.path(),
+        }
+    }
 }
 
 pub fn relativize_find_path(path: &str, root: &str) -> String {
