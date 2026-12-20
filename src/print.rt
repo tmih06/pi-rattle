@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, &'static str> {
+pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<u8, &'static str> {
     let rpc = args.value("--mode") == Some("rpc");
     if !rpc && args.messages.is_empty() && args.files.is_empty() { return Ok(0); }
     let prompt = match args.messages.as_slice() {
@@ -23,6 +23,26 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
         return Err("Attachments and session selection are not supported in this mode");
     }
     let mut saved = open_saved_session(args, agent_dir, &settings)?;
+    if let Some((path, journal)) = saved.as_ref() {
+        if let Some(project) = field(journal.header(), "cwd").filter(|project| !project.is_empty()) {
+            let launch = env::current_dir().map_err(|_| "Could not read working directory")?;
+            if launch.as_path().to_str() != Some(project) {
+                let target = launch.join(project);
+                if env::set_current_dir(&target).is_err() {
+                    crate::write(2, format!("Stored session working directory does not exist: {}\nSession file: {}\nCurrent working directory: {}\n",
+                        project, path, launch.as_path().to_str().unwrap_or("")).as_str());
+                    return Ok(1);
+                }
+                let trusted = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
+                    .map(|flag| flag.0 == "--approve");
+                let loaded = config::load(agent_dir, &target, trusted);
+                for message in &loaded.warnings {
+                    crate::write(2, format!("Warning: {}\n", message).as_str());
+                }
+                settings = Value::Object(loaded.values);
+            }
+        }
+    }
     let saved_model = saved.as_ref().and_then(|(_, journal)| journal.model());
     let models = Value::Object(storage::read(&agent_dir.join("models.json"), true)?);
     let credentials = Value::Object(storage::read(&agent_dir.join("auth.json"), true)?);
@@ -176,9 +196,6 @@ fn open_saved_session(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value)
         }
         Journal::pending(&directory, session_id(args)?.trim())?
     };
-    if field(journal.header(), "cwd") != Some(spelling) {
-        return Err("Sessions from another working directory are not supported");
-    }
     let path = String::from(journal.path().as_path().to_str().ok_or("Invalid session path")?);
     Ok(Some((path, journal)))
 }

@@ -319,6 +319,33 @@ try {
         const actual = await journalReplay(candidate, [], directory, flags);
         assert.deepEqual(actual, expected, "Default session creation and --continue");
     }
+    const otherProject = join(work, "other-project");
+    const otherSession = join(otherProject, "session.jsonl");
+    await mkdir(otherProject);
+    await writeFile(join(otherProject, "fixture.txt"), "cross-project file");
+    const crossProjectReplay = async (file, prefix) => {
+        const header = { ...sessionHeader, cwd: otherProject };
+        await writeFile(otherSession, JSON.stringify(header) + "\n");
+        requests.length = 0;
+        const result = await execute(file, [...prefix, "--session", otherSession,
+            "--model", "mock-openai/demo", "--tools", "read", "--thinking", "off", "-p", "read fixture"], options);
+        assert.equal(requests.length, 2);
+        assert.equal(requests[1].body.messages.at(-1).content, "cross-project file");
+        assert.deepEqual(JSON.parse((await readFile(otherSession, "utf8")).split("\n")[0]), header);
+        return { result, messages: requests[0].body.messages };
+    };
+    const expectedCrossProject = await crossProjectReplay(process.execPath, [upstream]);
+    const actualCrossProject = await crossProjectReplay(candidate, []);
+    assert.deepEqual(actualCrossProject, expectedCrossProject, "Restore session in its stored project");
+    await writeFile(otherSession, JSON.stringify({ ...sessionHeader, cwd: join(otherProject, "missing") }) + "\n");
+    const missingCwd = async (file, prefix) => {
+        let failure;
+        try { await execute(file, [...prefix, "--session", otherSession, "-p", "hello"], options); }
+        catch (error) { failure = error; }
+        assert.equal(failure?.code, 1);
+        return { stdout: failure.stdout, stderr: failure.stderr };
+    };
+    assert.deepEqual(await missingCwd(candidate, []), await missingCwd(process.execPath, [upstream]));
     requests.length = 0;
     const parent = join(work, "parent");
     const project = join(parent, "project");
@@ -352,7 +379,7 @@ try {
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
-    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, and sequential RPC; native read tool round trips; JSONL journal creation and resume; Responses SSE fixture passed");
+    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, and sequential RPC; native read tool round trips; JSONL journal creation, resume, and cross-project restore; Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });
