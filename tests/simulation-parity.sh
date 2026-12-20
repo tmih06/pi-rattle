@@ -115,6 +115,45 @@ login="$suite/regressions/5433-extension-oauth-prompt-input.test.ts"
         -e 's/renderDialog(dialog)/(await dialog.render(120))/'
 } >"$login.native"
 mv "$login.native" "$login"
+cp "$root/tests/simulation-transcript.ts" "$suite"
+transcript="$suite/regressions/4167-thinking-toggle-pending-tool-render.test.ts"
+{
+    printf '%s\n' 'import type { AgentMessage } from "@earendil-works/pi-agent-core";' \
+        'import type { AssistantMessage, ToolResultMessage, Usage } from "@earendil-works/pi-ai";' \
+        'import type { SessionEntry } from "../../../src/core/session-manager.ts";' \
+        'import { describe, expect, test } from "vitest";' \
+        'import { createTranscript } from "../simulation-transcript.ts";'
+    sed -n '/^const TOOL_CALL_ID/,/^type RenderSessionItems/{ /^type RenderSessionItems/!p; }; /^function createAssistantToolCallMessage/,/^function renderChat/{ /^function renderChat/!p; }; /^describe(/,$p' "$transcript" | sed \
+        -e '/beforeAll(/,/^[[:space:]]*});/d' \
+        -e 's/const fakeThis = createFakeInteractiveModeThis();/const transcript = await createTranscript();/' \
+        -e '/const renderSessionEntries = (/,/).renderSessionEntries;/d' \
+        -e '/const handleEvent = /d' \
+        -e 's/renderSessionEntries.call(fakeThis, /const initial = await transcript.load(/' \
+        -e 's/await handleEvent.call(fakeThis, /const completed = await transcript.event(/' \
+        -e 's/expect(fakeThis.pendingTools.has(TOOL_CALL_ID)).toBe(true);/expect(initial.pending).toContain(TOOL_CALL_ID);/' \
+        -e 's/expect(fakeThis.pendingTools.has(TOOL_CALL_ID)).toBe(false);/expect(completed.pending).not.toContain(TOOL_CALL_ID);/' \
+        -e 's/renderChat(fakeThis.chatContainer)).toContain("FINAL_RESULT")/completed.lines.join("\\n")).toContain("FINAL_RESULT")/' \
+        -e '/test("does not keep completed/s/, () => {/, async () => {/' \
+        -e 's/renderSessionEntries.call(/const completed = await transcript.load(/' \
+        -e '/^[[:space:]]*fakeThis,$/d' \
+        -e 's/expect(fakeThis.pendingTools.size).toBe(0);/expect(completed.pending).toHaveLength(0);/' \
+        -e 's/renderChat(fakeThis.chatContainer)).toContain("HISTORICAL_RESULT")/completed.lines.join("\\n")).toContain("HISTORICAL_RESULT")/'
+} >"$transcript.native"
+mv "$transcript.native" "$transcript"
+bash_transcript="$suite/regressions/8611-thinking-toggle-pending-bash-output.test.ts"
+{
+    printf '%s\n' 'import { describe, expect, test } from "vitest";' \
+        'import { createTranscript } from "../simulation-transcript.ts";'
+    sed -n '/^describe(/,$p' "$bash_transcript" | sed \
+        -e '/beforeAll(/,/^[[:space:]]*});/d' \
+        -e '/test("preserves partial/s/, () => {/, async () => {/' \
+        -e '/const ui = /,/expect(renderChat(chatContainer)).toContain("first");/c\        const transcript = await createTranscript();\n        const toolCallId = "tool-8611";\n        await transcript.event({ type: "tool_execution_start", toolCallId, toolName: "bash", args: { command: "echo first; sleep 10" } });\n        const before = await transcript.event({ type: "tool_execution_update", toolCallId, partialResult: { content: [{ type: "text", text: "first" }], isError: false } });\n        expect(before.lines.join("\\n")).toContain("first");' \
+        -e 's/toggleThinkingBlockVisibility.call(fakeThis);/expect(await transcript.toggleThinking()).toBe(true);\n        const after = await transcript.snapshot();/' \
+        -e '/expect(fakeThis.settingsManager.setHideThinkingBlock)/d' \
+        -e 's/expect(chatContainer.children).toContain(component);/expect(after.pending).toContain(toolCallId);/' \
+        -e 's/renderChat(chatContainer)/after.lines.join("\\n")/'
+} >"$bash_transcript.native"
+mv "$bash_transcript.native" "$bash_transcript"
 cp "$root/tests/simulation-extension-realpath.ts" "$suite/regressions/8092-extension-realpath-jiti.test.ts"
 cp "$root/tests/simulation-extension-models.ts" "$suite/regressions/11156-pi-ai-models-virtual-module.test.ts"
 cp "$root/tests/simulation-extension-lazy.ts" "$suite/regressions/9540-extension-loader-lazy.test.ts"

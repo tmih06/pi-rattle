@@ -177,6 +177,13 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "8611-thinking-toggle-pending-bash-output.test.ts" && title === "preserves partial bash output") {
+        return ["transcript.event", "transcript.toggleThinking", "transcript.snapshot"];
+    }
+    if (file === "4167-thinking-toggle-pending-tool-render.test.ts") {
+        if (title === "keeps unresolved rendered tool calls registered for live completion events") return ["transcript.load", "transcript.event"];
+        if (title === "does not keep completed historical tool calls registered as pending") return "transcript.load";
+    }
     if (file === "5433-extension-oauth-prompt-input.test.ts") {
         if (title === "keeps previous prompt input stable when a later prompt is active") {
             return ["login.showPrompt", "login.handleInput", "login.render"];
