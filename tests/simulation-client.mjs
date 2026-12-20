@@ -70,7 +70,8 @@ export class NativeSimulation {
                     if (request.method === "session.setModel" && code === "AUTH") this.operations++;
                     request.reject(new Error(code === "BUSY" ? message : `Native ${code}: ${message}`));
                 } else {
-                    if (request.method.startsWith("session.") && request.method !== "session.open") this.operations++;
+                    if (request.method.startsWith("session.") &&
+                        request.method !== "session.open" && request.method !== "session.applySettings") this.operations++;
                     request.resolve(response.result);
                 }
             } catch (error) {

@@ -89,6 +89,18 @@ for (const options of [{}, {
         assert.equal(aborted.messages.at(-1).stopReason, "aborted");
         assert.equal(aborted.messages.at(-1).content[0].text.length, 256);
 
+        const transientError = fauxAssistantMessage("", { stopReason: "error", errorMessage: "fetch failed" });
+        await native.request("session.applySettings", { retry: { enabled: false, maxRetries: 1, baseDelayMs: 0 } });
+        await native.request("session.applySettings", { retry: { baseDelayMs: 0 } });
+        await native.request("faux.setResponses", [transientError, second]);
+        const failed = await native.request("session.prompt", ["without retry"]);
+        assert.equal(failed.messages.at(-1).stopReason, "error");
+        assert.equal(failed.pending, 1);
+        await native.request("session.applySettings", { retry: { enabled: true } });
+        await native.request("faux.setResponses", [transientError, second]);
+        const retried = await native.request("session.prompt", ["with retry"]);
+        assert.deepEqual(retried.messages.at(-1).content, second.content);
+
         const calls = ["first", "second"].map((id) => ({ type: "toolCall", id, name: "echo", arguments: { id } }));
         const toolEvents = [];
         native.onEvent = (event) => toolEvents.push(event);

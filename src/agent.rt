@@ -13,6 +13,7 @@ use std::vec::Vec;
 pub struct Session {
     messages: Vec<Value>,
     retries: u64,
+    retry_enabled: bool,
     retry_delay: u64,
     max_delay: u64,
     tool_serial: u64,
@@ -27,7 +28,7 @@ pub struct Session {
 
 impl Session {
     pub fn new() -> Self {
-        Self { messages: Vec::new(), retries: 3, retry_delay: 2000, max_delay: 60000, tool_serial: 0,
+        Self { messages: Vec::new(), retries: 3, retry_enabled: true, retry_delay: 2000, max_delay: 60000, tool_serial: 0,
             sequential_tools: Vec::new(), steering_all: false, follow_up_all: false,
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
             compact_enabled: true, compact_reserve: 16384, compact_keep: 20000 }
@@ -53,18 +54,19 @@ impl Session {
         if let Some(settings) = json::get(params, "settings") {
             self.steering_all = json::get(settings, "steeringMode").and_then(json::text) == Some("all");
             self.follow_up_all = json::get(settings, "followUpMode").and_then(json::text) == Some("all");
-            if let Some(compaction) = json::get(settings, "compaction") {
-                self.compact_enabled = !matches!(json::get(compaction, "enabled"), Some(Value::Bool(false)));
-                self.compact_reserve = setting(compaction, "reserveTokens", self.compact_reserve);
-                self.compact_keep = setting(compaction, "keepRecentTokens", self.compact_keep);
-            }
+            self.apply_settings(settings);
         }
-        if let Some(retry) = json::get(params, "settings").and_then(|settings| json::get(settings, "retry")) {
-            self.retries = if matches!(json::get(retry, "enabled"), Some(Value::Bool(false))) {
-                0
-            } else {
-                setting(retry, "maxRetries", self.retries)
-            };
+    }
+
+    pub fn apply_settings(&mut self, settings: &Value) {
+        if let Some(compaction) = json::get(settings, "compaction") {
+            if let Some(Value::Bool(enabled)) = json::get(compaction, "enabled") { self.compact_enabled = *enabled; }
+            self.compact_reserve = setting(compaction, "reserveTokens", self.compact_reserve);
+            self.compact_keep = setting(compaction, "keepRecentTokens", self.compact_keep);
+        }
+        if let Some(retry) = json::get(settings, "retry") {
+            if let Some(Value::Bool(enabled)) = json::get(retry, "enabled") { self.retry_enabled = *enabled; }
+            self.retries = setting(retry, "maxRetries", self.retries);
             self.retry_delay = setting(retry, "baseDelayMs", self.retry_delay);
             self.max_delay = setting(retry, "maxAgentDelayMs", self.max_delay);
         }
@@ -136,7 +138,7 @@ impl Session {
             let failed = json::get(&assistant, "stopReason").and_then(json::text) == Some("error");
             let error = json::get(&assistant, "errorMessage").and_then(json::text).unwrap_or("Unknown error");
             let overflow = failed && context_overflow(error);
-            let will_retry = !control.aborted && failed && !overflow && attempt < self.retries && transient(error);
+            let will_retry = self.retry_enabled && !control.aborted && failed && !overflow && attempt < self.retries && transient(error);
             if !failed && !control.aborted && attempt > 0 {
                 control.emit(object([("type", text("auto_retry_end")), ("success", Value::Bool(true)), ("attempt", number(attempt))]))?;
                 attempt = 0;

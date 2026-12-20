@@ -28,6 +28,8 @@ git -C ../rattle switch --detach 3237c1496bb7566637d2bacf51c67d8c984d4e56
 
 The build script targets `build/pi` and requests Rattle `-O3 --whole-program --no-fallback`. The executable is an unproved build; it carries no Rattle verification claim. Set `RATTLE_ROOT` to the directory containing Rattle's `library/` and `build/` if the checkout is elsewhere, or `RATTLE_COMPILER` to override the compiler path.
 
+The pinned compiler completed bootstrap with byte-identical Stage 4 and 5 binaries. Both the CLI and the separate libcurl-linked simulation binary built with the self-hosted compiler and passed their CLI and offline provider fixtures, respectively.
+
 The CLI test needs a built [pinned Pi checkout](docs/parity-adapter.md), by default in `../pi`. While the full compiler is bootstrapping, `./tests/rust-preflight.sh` checks source behavior with Rust's standard library; it does not verify native Rattle compilation. Set `RATTLE_BOOTSTRAP_LIB_DIR` to Rattle's `build/stage2` after its standard library artifacts are available to build the CLI with the Stage 1 compiler, without optimization.
 
 Run `./build.sh --simulation && ./tests/simulation-parity.sh` to measure the upstream suite against the separate native test binary. The runner exits 1 for simulation failures and writes the full report to `build/simulation-results.json`.

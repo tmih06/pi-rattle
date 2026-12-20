@@ -219,6 +219,25 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     });
     const supported = {
         session, tempDir, faux, models, getModel,
+        settingsManager: new Proxy({
+            applyOverrides: (overrides: Parameters<Harness["settingsManager"]["applyOverrides"]>[0]) => {
+                for (const [key, value] of Object.entries(overrides)) {
+                    const fields = key === "compaction" ? ["enabled", "reserveTokens", "keepRecentTokens"] :
+                        key === "retry" ? ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs"] : undefined;
+                    if (!fields || !value || typeof value !== "object" ||
+                        Object.keys(value).some((field) => !fields.includes(field))) {
+                        throw new Error(`Unsupported native simulation: settings override ${key}`);
+                    }
+                }
+                write = write.then(() => native.request("session.applySettings", overrides));
+                void write.catch(() => {});
+            },
+        }, {
+            get(target, key) {
+                if (key in target) return Reflect.get(target, key);
+                throw new Error(`Unsupported native simulation: settingsManager.${String(key)}`);
+            },
+        }),
         sessionManager: new Proxy({
             getSessionId: () => journal.header.id,
             getSessionFile: () => undefined,

@@ -140,6 +140,7 @@ try {
     await useSession(async (native) => {
         await addTurn(native, "old request", "old answer");
         const turn = await addTurn(native, "recent request", "recent answer");
+        await native.request("session.applySettings", { compaction: { keepRecentTokens: 1 } });
         const events = [];
         native.onEvent = (event) => events.push(event);
         native.callbacks.set(3, ({ messages }) => {
@@ -154,7 +155,7 @@ try {
         assert.deepEqual(events.map(({ type, reason }) => [type, reason]), [
             ["compaction_start", "manual"], ["compaction_end", "manual"],
         ]);
-    }, { path: join(directory, "manual.jsonl"), settings: { compaction: { keepRecentTokens: 1 } } });
+    }, { path: join(directory, "manual.jsonl") });
 } finally {
     rmSync(directory, { recursive: true, force: true });
 }
