@@ -47,6 +47,20 @@ print_start="$suite/print-mode-session-start-events.test.ts"
     sed -n '/expect(exitCode).toBe(0);/,$p' "$print_start" | sed '/const output = parseOutputLines();/d'
 } >"$print_start.native"
 mv "$print_start.native" "$print_start"
+cp "$root/tests/simulation-model-selector.ts" "$suite"
+model_picker="$suite/regressions/6999-models-json-hot-reload.test.ts"
+{
+    sed -n '1,3p' "$model_picker"
+    printf '%s\n' 'import { afterEach, describe, expect, it } from "vitest";' \
+        'import { modelSelectorRuntime } from "../simulation-model-selector.ts";'
+    sed -n '/^function modelsJson/,$p' "$model_picker" | sed \
+        -e '/^[[:space:]]*beforeAll(/,/^[[:space:]]*});/d' \
+        -e '/^[[:space:]]*beforeEach(/,/^[[:space:]]*});/d' \
+        -e 's/getModelRuntime(await createModelRegistry(AuthStorage.inMemory(), modelsPath))/await modelSelectorRuntime(tempDir, modelsPath)/' \
+        -e 's/expect(modelRuntime.getModel(/expect(await modelRuntime.getModel(/' \
+        -e '/const { tui, renderedAfterRefresh } =/,/const rendered = stripAnsi/c\        const rendered = (await modelRuntime.openSelector(120)).join("\\n");'
+} >"$model_picker.native"
+mv "$model_picker.native" "$model_picker"
 cp "$root/tests/simulation-extension-realpath.ts" "$suite/regressions/8092-extension-realpath-jiti.test.ts"
 cp "$root/tests/simulation-extension-models.ts" "$suite/regressions/11156-pi-ai-models-virtual-module.test.ts"
 cp "$root/tests/simulation-extension-lazy.ts" "$suite/regressions/9540-extension-loader-lazy.test.ts"

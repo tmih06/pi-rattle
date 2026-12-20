@@ -1,0 +1,53 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::models::{Registry, field};
+use std::string::String;
+use std::vec::Vec;
+
+pub struct ModelSelector {
+    models: Vec<Value>,
+    selected: usize,
+    status: String,
+}
+
+impl ModelSelector {
+    pub fn open(registry: &mut Registry, current: Option<&Value>) -> Self {
+        let status = match registry.reload_models() {
+            Ok(()) => String::from("Model catalogs refreshed."),
+            Err(error) => format!("Could not refresh model catalogs: {}", error),
+        };
+        let Value::Array(mut models) = registry.list() else { unreachable!() };
+        models.retain(|model| {
+            matches!(field(model, "type"), None | Some("chat")) &&
+                field(model, "provider").and_then(|provider| registry.auth_status(provider).ok())
+                    .is_some_and(|auth| matches!(json::get(&auth, "configured"), Some(Value::Bool(true))))
+        });
+        models.sort_by(|a, b| same_model(b, current).cmp(&same_model(a, current))
+            .then_with(|| field(a, "provider").cmp(&field(b, "provider"))));
+        Self { models, selected: 0, status }
+    }
+
+    pub fn render(&self, width: usize, current: Option<&Value>) -> Value {
+        let mut rows = Vec::new();
+        for (i, model) in self.models.iter().take(10).enumerate() {
+            let id = field(model, "id").unwrap_or("");
+            let name = field(model, "name").filter(|name| *name != id);
+            let label = field(model, "label");
+            let line = format!("{}{}{}{}{} [{}]",
+                if i == self.selected { "→ " } else { "  " },
+                if same_model(model, current) { "✓ " } else { "  " },
+                id, name.map_or_else(String::new, |name| format!(" ({})", name)),
+                label.map_or_else(String::new, |label| format!(" · {}", label)),
+                field(model, "provider").unwrap_or(""));
+            rows.push(Value::Text(line.chars().take(width).collect()));
+        }
+        rows.push(Value::Text(self.status.chars().take(width).collect()));
+        Value::Array(rows)
+    }
+}
+
+fn same_model(model: &Value, current: Option<&Value>) -> bool {
+    current.is_some_and(|current| field(model, "id") == field(current, "id") &&
+        field(model, "provider") == field(current, "provider"))
+}
