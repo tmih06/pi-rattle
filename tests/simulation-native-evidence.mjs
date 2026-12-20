@@ -177,6 +177,7 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "5109-exclude-tools.test.ts") return "rpc.get_tools";
     if (file === "5868-rpc-unknown-command-id.test.ts" &&
         title === "preserves the request id on unknown command errors") return "rpc.foobar";
     if (file === "12119-copy-after-abort-or-error.test.ts") {

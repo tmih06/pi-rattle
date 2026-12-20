@@ -1206,6 +1206,14 @@ try {
         ]);
     }
     assert.ok(mcpRequests.some(({ method, session }) => method === "tools/call" && session === "fixture-session"));
+    await execute(candidate, ["--tools", "mcp__*__echo", "--exclude-tools", "mcp__stdio__*", ...mcpArgs, "hello"], options);
+    assert.deepEqual(requests.at(-1).body.tools.map(({ function: tool }) => tool.name), ["mcp__http__echo"]);
+    const beforeNoTools = mcpRequests.length;
+    await execute(candidate, ["--no-tools", ...mcpArgs, "hello"], options);
+    assert.ok(!requests.at(-1).body.tools?.length);
+    assert.deepEqual(mcpRequests.slice(beforeNoTools).map(({ method }) => method), [
+        "initialize", "notifications/initialized", "tools/list",
+    ]);
     const beforeDisabled = mcpRequests.length;
     await execute(candidate, ["--no-mcp", ...mcpArgs, "MCP fixture http"], options);
     assert.equal(mcpRequests.length, beforeDisabled);

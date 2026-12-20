@@ -208,6 +208,7 @@ pub struct DirectTool {
     pub name: String,
     pub description: String,
     pub schema: Value,
+    pub active: bool,
     server: String,
     remote: String,
     connection: usize,
@@ -217,6 +218,31 @@ pub struct DirectTool {
 pub struct DirectTools {
     pub definitions: Vec<DirectTool>,
     connections: Vec<Client>,
+}
+
+pub fn tool_name_matches(mut name: &str, pattern: &str) -> bool {
+    if !pattern.contains('*') { return name == pattern; }
+    let mut pieces = pattern.split('*');
+    let first = pieces.next().unwrap_or("");
+    let Some(rest) = name.strip_prefix(first) else { return false; };
+    name = rest;
+    let mut pieces = pieces.peekable();
+    while let Some(piece) = pieces.next() {
+        if pieces.peek().is_none() { return name.ends_with(piece); }
+        let Some(index) = name.find(piece) else { return false; };
+        name = &name[index + piece.len()..];
+    }
+    false
+}
+
+fn exposure<'a>(config: &'a Value, remote: &str) -> Option<&'a str> {
+    if let Some(overrides @ Value::Object(fields)) = json::get(config, "toolExposure") {
+        if let Some(exact) = field(overrides, remote) { return Some(exact); }
+        if let Some((_, value)) = fields.iter().find(|(pattern, _)| pattern.contains('*') && tool_name_matches(remote, pattern)) {
+            return json::text(value);
+        }
+    }
+    field(config, "exposure")
 }
 
 fn declarable(value: &Value) -> bool {
@@ -257,14 +283,16 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
         let start = direct.definitions.len();
         for definition in definitions {
             let Some(remote) = field(&definition, "name").filter(|name| !name.is_empty()) else { continue; };
-            if overrides.and_then(|overrides| field(overrides, remote)).or(default) != Some("direct") { continue; }
+            if exposure(&config, remote) != Some("direct") { continue; }
             let mut name = String::new();
             for ch in format!("mcp__{}__{}", server, remote).chars() {
                 name.push(if ch.is_ascii_alphanumeric() { ch } else { '_' });
             }
+            let active = allowed.is_none_or(|allowed| allowed.split(',').any(|item| tool_name_matches(&name, item.trim())));
+            let filters_mcp = allowed.is_some_and(|allowed| allowed.trim().is_empty() ||
+                allowed.split(',').any(|item| item.trim().starts_with("mcp__")));
             if name.len() > 64 || direct.definitions.iter().any(|tool| tool.name == name) ||
-                allowed.is_some_and(|allowed| !allowed.split(',').any(|item| item.trim() == name.as_str())) ||
-                excluded.split(',').any(|item| item.trim() == name.as_str()) { continue; }
+                (!active && filters_mcp) || excluded.split(',').any(|item| tool_name_matches(&name, item.trim())) { continue; }
             let Some(Value::Object(mut schema)) = json::get(&definition, "inputSchema").cloned() else { continue; };
             if !schema.iter().any(|(key, _)| key == "type") { schema.push((String::from("type"), text("object"))); }
             if !schema.iter().any(|(key, _)| key == "properties") { schema.push((String::from("properties"), object([]))); }
@@ -273,7 +301,7 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
             let description = field(&definition, "description").map(str::trim).filter(|value| !value.is_empty())
                 .or_else(|| field(&definition, "title"))
                 .map(String::from).unwrap_or_else(|| format!("MCP tool {} from server {}", remote, server));
-            direct.definitions.push(DirectTool { name, description, schema, server: server.clone(), remote: String::from(remote), connection });
+            direct.definitions.push(DirectTool { name, description, schema, active, server: server.clone(), remote: String::from(remote), connection });
         }
         if direct.definitions.len() != start { direct.connections.push(client); }
     }
@@ -282,7 +310,7 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
 
 impl DirectTools {
     pub fn call(&mut self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
-        let tool = self.definitions.iter().find(|tool| tool.name == name)?;
+        let tool = self.definitions.iter().find(|tool| tool.active && tool.name == name)?;
         let client = &mut self.connections[tool.connection];
         let result = client.send("tools/call", object([("name", text(tool.remote.as_str())), ("arguments", arguments.clone())]), false);
         Some(result.map(|result| tool.result(result)).map_err(String::from))

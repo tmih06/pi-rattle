@@ -2,12 +2,12 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { startRpc } from "./simulation-rpc-extension.ts";
 
-export async function toolSession(toolArgs: string[], extension = true) {
+export async function toolSession(toolArgs: string[], extension: boolean | ((pi: never) => void) = true) {
     const rpc = await startRpc({
         toolArgs,
         extension: extension && (async (root) => {
             const path = join(root, "tools.ts");
-            await writeFile(path, `
+            await writeFile(path, typeof extension === "function" ? `export default (${extension.toString()});` : `
                 export default function (pi: { on: Function; registerTool: Function }) {
                     pi.on("session_start", () => pi.registerTool({
                         name: "dynamic_tool",

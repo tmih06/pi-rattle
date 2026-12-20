@@ -193,6 +193,21 @@ allowlist="$suite/regressions/2835-tools-allowlist-filters-extension-tools.test.
             -e 's/createSession(\[\])/toolSession(["--tools", ""])/' -e '/session.dispose();/d'
 } >"$allowlist.native"
 mv "$allowlist.native" "$allowlist"
+exclude_tools="$suite/regressions/5109-exclude-tools.test.ts"
+{
+    printf '%s\n' 'import { describe, expect, it } from "vitest";' 'import { toolSession } from "../simulation-extension-tools.ts";'
+    sed -n '/^function toolNames/,$p' "$exclude_tools" | sed \
+        -e 's/const extensionFactories: ExtensionFactory\[\] = \[/const factory =/' \
+        -e '/^\s*},$/s/},$/}/' -e '/^\s*\];$/c\    ;' \
+        -e 's/Type.Object({})/{ type: "object", properties: {} }/g' \
+        -e 's/const harness = await createHarness({/const flags = {/' \
+        -e '/^\s*initialActiveToolNames:\|^\s*extensionFactories,$/d' \
+        -e '/^\s*try {$/c\        const session = await toolSession([...(flags.allowedToolNames ? ["--tools", flags.allowedToolNames.join(",")] : []), "--exclude-tools", flags.excludedToolNames.join(",")], factory);' \
+        -e '/const flags = {/,/^\s*});$/s/^\s*});$/        } as { allowedToolNames?: string[]; excludedToolNames: string[] };/' \
+        -e '/await harness.session.bindExtensions/d' -e '/} finally {/,/^\s*}$/d' \
+        -e 's/harness.session\./session./g'
+} >"$exclude_tools.native"
+mv "$exclude_tools.native" "$exclude_tools"
 cp "$root/tests/simulation-branch-oauth.ts" "$suite/regressions/11520-sdk-summary-oauth-auth.test.ts"
 codemode="$suite/agent-session-codemode.test.ts"
 sed -i '/^\s*it("applies the timeout_ms option/,/^\s*it("resolves bash calls/{ /^\s*it("resolves bash calls/!d; }' "$codemode"

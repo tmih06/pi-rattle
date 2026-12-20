@@ -616,9 +616,10 @@ fn write_json(value: &Value) -> Result<(), &'static str> {
 fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, json_output: bool, trusted: bool)
     -> Result<(Session, Value, PrintTransport), &'static str> {
     let excluded = args.value("--exclude-tools").unwrap_or("");
-    let mcp_tools = if args.has("--no-mcp") || args.has("--no-tools") { crate::mcp::DirectTools::default() } else {
+    let mcp_tools = if args.has("--no-mcp") { crate::mcp::DirectTools::default() } else {
         let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
-        crate::mcp::direct_tools(agent_dir, &cwd, trusted, args.value("--tools"), excluded)
+        let allowed = if args.has("--no-tools") { Some("") } else { args.value("--tools") };
+        crate::mcp::direct_tools(agent_dir, &cwd, trusted, allowed, excluded)
     };
     let api = field(&params, "api").ok_or("No API configured")?;
     let mut model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text(api)),
@@ -638,8 +639,8 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
     let allowed = args.value("--tools");
     let excluded = args.value("--exclude-tools").unwrap_or("");
     let enabled = |name: &str| !args.has("--no-tools") &&
-        !excluded.split(',').map(str::trim).any(|excluded| excluded == name) &&
-        allowed.is_none_or(|allowed| allowed.split(',').map(str::trim).any(|allowed| allowed == name));
+        !excluded.split(',').map(str::trim).any(|pattern| crate::mcp::tool_name_matches(name, pattern)) &&
+        allowed.is_none_or(|allowed| allowed.split(',').map(str::trim).any(|pattern| crate::mcp::tool_name_matches(name, pattern)));
     let extensions = transport.extensions.tools()?;
     let mut definitions = Vec::new();
     let mut active = Vec::new();
@@ -657,7 +658,11 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
         object([("type", text("function")), ("function", function)])
     };
     let names = allowed.unwrap_or(if args.has("--no-builtin-tools") { "" } else { "read,bash,edit,write" });
-    for name in names.split(',').map(str::trim) {
+    let builtins = ["read", "bash", "powershell", "edit", "write", "ls", "grep", "find"];
+    let builtin_names = names.split(',').map(str::trim).flat_map(|pattern| {
+        builtins.into_iter().filter(move |name| crate::mcp::tool_name_matches(name, pattern))
+    });
+    for name in builtin_names {
         if !enabled(name) || extensions.iter().any(|(key, _)| key.as_str() == name) ||
             active.iter().any(|tool| json::text(tool) == Some(name)) { continue; }
         if let Some((description, schema)) = tools::definition(name) {
@@ -673,10 +678,17 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
         extension_names.push(name.clone());
         definitions.push(definition(name.as_str(), field(tool, "description").unwrap_or(""), schema.clone()));
     }
-    definitions.extend(transport.mcp_tools.definitions.iter().map(|tool| definition(tool.name.as_str(), tool.description.as_str(), tool.schema.clone())));
-    let mut all_tools: Vec<Value> = ["read", "bash", "powershell", "edit", "write", "ls", "grep", "find"].into_iter()
+    let mut all_tools: Vec<Value> = builtins.into_iter()
         .filter(|name| enabled(name) && !extensions.iter().any(|(key, _)| key.as_str() == *name)).map(text).collect();
     all_tools.extend(extension_names.iter().map(|name| text(name.as_str())));
+    for tool in &transport.mcp_tools.definitions {
+        if all_tools.iter().any(|name| json::text(name) == Some(tool.name.as_str())) { continue; }
+        all_tools.push(text(tool.name.as_str()));
+        if tool.active {
+            active.push(text(tool.name.as_str()));
+            definitions.push(definition(tool.name.as_str(), tool.description.as_str(), tool.schema.clone()));
+        }
+    }
     transport.all_tools = all_tools;
     transport.active_tools = active;
     transport.extension_names = extension_names;
