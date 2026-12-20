@@ -36,6 +36,18 @@ cp "$root/tests/simulation-harness.ts" "$suite/harness.ts"
 cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,simulation-native-evidence.mjs,simulation-session-discovery.ts,simulation-cli.ts,simulation-settings.ts,simulation-bash.ts,simulation-session-fork.ts,simulation-inline-extensions.ts,simulation-resources.ts} "$suite"
 cp "$root/tests/simulation-json-event.ts" "$suite"
 cp "$root/tests/simulation-rpc-extension.ts" "$suite"
+rpc_unknown="$suite/regressions/5868-rpc-unknown-command-id.test.ts"
+{
+    printf '%s\n' 'import { describe, expect, test } from "vitest";' \
+        'import { startRpc } from "../simulation-rpc-extension.ts";'
+    sed -n '/^describe(/p; /^[[:space:]]*test("preserves the request id/p' "$rpc_unknown"
+    printf '%s\n' '        const rpc = await startRpc({ extension: false });' \
+        '        const reply = await rpc.send({ id: "test", type: "foobar" }, false);'
+    sed -n '/expect(parseOutputLines()).toContainEqual({/,/^[[:space:]]*});/p' "$rpc_unknown" |
+        sed 's/expect(parseOutputLines()).toContainEqual(/expect(reply).toEqual(/'
+    printf '%s\n' '    });' '});'
+} >"$rpc_unknown.native"
+mv "$rpc_unknown.native" "$rpc_unknown"
 cp "$root/tests/simulation-print-extension.ts" "$suite"
 sed -i -e 's/options.onData(typeof chunk === "string" ? Buffer.from(chunk) : chunk);/await options.onData(typeof chunk === "string" ? Buffer.from(chunk) : chunk);/' \
     -e 's/harness.session.isBashRunning/await harness.session.isBashRunning/g' \

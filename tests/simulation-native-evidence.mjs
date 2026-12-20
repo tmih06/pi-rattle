@@ -177,6 +177,21 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "5868-rpc-unknown-command-id.test.ts" &&
+        title === "preserves the request id on unknown command errors") return "rpc.foobar";
+    if (file === "12119-copy-after-abort-or-error.test.ts") {
+        if (title === "returns the previous answer after Esc during a tool call") return ["session.prompt", "session.abort"];
+        if (title === "returns the previous answer after a provider error" ||
+            title === "keeps a reply that ended normally without text as the last reply") return "session.prompt";
+    }
+    if (file === "agent-session-retry-events.test.ts" &&
+        title === "cancels retry sleep when abortRetry is called") return ["session.prompt", "session.abortRetry"];
+    if (file === "7150-rpc-prompt-during-compaction.test.ts" &&
+        title === "rejects an RPC prompt while manual compaction is in progress") return ["session.summarize", "session.prompt"];
+    if (file === "7253-manual-compact-during-response.test.ts" &&
+        title === "persists the aborted response before running the requested manual compaction") return ["session.prompt", "session.abort", "session.summarize"];
+    if (file === "9178-tree-during-compaction.test.ts" &&
+        title === "rejects navigation before the active leaf can change") return ["session.summarize", "session.checkTreeNavigation"];
     if (file === "virtual-models.test.ts" && title !== "projects the session once per request under a virtual selection") {
         const route = ["models.registerVirtual", "session.setModel", "session.prompt"];
         if (title === "checks compaction against the physical model that produced the response") return route;
@@ -361,10 +376,23 @@ export function nativeEvidence(file, title) {
         "auto-compacts with a custom streamFn when registry auth is absent",
     ].includes(title)) return "session.autoCompact";
     if (file === "agent-session-compaction.test.ts" && [
+        "compacts and resumes after a length stop below the desired output limit",
+        "does not compact after a terminating tool result",
+        "does not compact when a length stop reaches the desired output limit",
         "compacts after an oversized tool result in the same run (model override: false)",
         "compacts after an oversized tool result in the same run (model override: true)",
         "includes steering queued during compaction in the resumed assistant request",
     ].includes(title)) return "session.prompt";
+    if (file === "agent-session-compaction.test.ts" && [
+        "throws when compacting without configured auth",
+        "uses the standalone compaction request context",
+    ].includes(title)) return "session.summarize";
+    if (file === "agent-session-compaction.test.ts" && title === "cancels in-progress manual compaction when abortCompaction is called") {
+        return ["session.summarize", "session.abortCompaction"];
+    }
+    if (file === "agent-session-compaction.test.ts" && title === "aborts an in-progress manual compaction and waits until the session is idle") {
+        return ["session.summarize", "session.abort", "session.prompt"];
+    }
     if (file === "5217-compaction-reason.test.ts" && title === "reports manual reason for compact()") {
         return "session.summarize";
     }

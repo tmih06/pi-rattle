@@ -11,7 +11,7 @@ type Record = { id?: string; type: string; success?: boolean; error?: string; en
         messages?: unknown[]; output?: string; fullOutputPath?: string; content?: Array<{ type: string; text?: string }>;
         model?: { id?: string }; thinkingLevel?: string; all?: string[]; active?: string[]; systemPrompt?: string } };
 type Entry = { id: string; type: string; customType?: string; data?: unknown; message?: { role: string } };
-type Command = { type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string; code?: string;
+type Command = { id?: string; type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string; code?: string;
     position?: "at"; command?: string; cwdOverride?: string; sessionless?: boolean; branch?: unknown[] };
 
 export async function startRpc(options: { extension?: boolean | ((root: string) => Promise<string>); settings?: object;
@@ -100,7 +100,7 @@ export default function (pi: { on: Function; appendEntry: Function }) {
         });
     }
     async function send(command: Command, success = true) {
-        const id = String(++serial);
+        const id = command.id ?? String(++serial);
         child.stdin.write(JSON.stringify({ ...command, id }) + "\n");
         const reply = await waitFor((record) => record.type === "response" && record.id === id);
         if (success) expect(reply.error).toBeUndefined();
