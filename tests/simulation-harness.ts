@@ -13,7 +13,7 @@ import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, 
 import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventResult, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
 import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult, SessionTreeEvent } from "../../src/core/extensions/types.ts";
 import type { AgentBeforeSettleEvent, AgentEndEvent, AgentStartEvent, CustomMessageEntryDraft, SessionBoundaryDraft, TurnEndEvent, TurnEndEventResult } from "../../src/core/extensions/types.ts";
-import type { ContextEvent, ContextEventResult, ContextWithSystemEvent } from "../../src/core/extensions/types.ts";
+import type { ContextEvent, ContextEventResult, ContextWithSystemEvent, UserBashEvent, UserBashEventResult } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { buildSessionProjection } from "../../src/core/session-manager.ts";
 import { expandPromptTemplate } from "../../src/core/prompt-templates.ts";
@@ -164,10 +164,24 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let beforeTree: ((event: SessionBeforeTreeEvent) => Promise<SessionBeforeTreeResult | undefined>) | undefined;
     let afterTree: ((event: SessionTreeEvent) => Promise<void>) | undefined;
     let afterSettled: ((event: AgentSettledEvent) => Promise<void>) | undefined;
+    let emitUserBash: (event: UserBashEvent) => Promise<UserBashEventResult | undefined> = async () => undefined;
+    let hasLifecycleHandlers: (type: string) => boolean = () => false;
     let settledEvent: AgentSettledEvent | undefined;
     let runner = createRunner();
     function createRunner() {
         const current = {
+            hasHandlers(type: string) {
+                if (current !== runner) throw new Error("This extension runner is stale after reload.");
+                return hasLifecycleHandlers(type);
+            },
+            emit(event: SessionStartEvent | SessionShutdownEvent) {
+                if (current !== runner) throw new Error("This extension runner is stale after reload.");
+                return emitLifecycle(event);
+            },
+            emitUserBash(event: UserBashEvent) {
+                if (current !== runner) throw new Error("This extension runner is stale after reload.");
+                return emitUserBash(event);
+            },
             onError(listener: Parameters<typeof extensionErrorListeners.add>[0]) {
                 extensionErrorListeners.add(listener);
                 return () => extensionErrorListeners.delete(listener);
@@ -313,6 +327,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let messages: Harness["session"]["messages"] = [];
     const agent = {
         streamFunction: undefined as Harness["session"]["agent"]["streamFunction"] | undefined,
+        subscribe(listener: (event: Harness["events"][number]) => void) {
+            listeners.add(listener);
+            return () => { listeners.delete(listener); };
+        },
         async waitForIdle() {
             while (pendingPrompts.size) await Promise.allSettled([...pendingPrompts]);
         },
@@ -424,6 +442,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const settledHandlers = new Set<Handler<AgentSettledEvent, void>>();
         const sessionStarts = new Set<Handler<SessionStartEvent, void>>();
         const sessionShutdowns = new Set<Handler<SessionShutdownEvent, void>>();
+        const userBashHandlers = new Set<{ path: string; handler: Handler<UserBashEvent, UserBashEventResult> }>();
+        hasLifecycleHandlers = (type) => type === "session_start" ? sessionStarts.size !== 0 :
+            type === "session_shutdown" ? sessionShutdowns.size !== 0 : false;
         const hookContext = new Proxy({
             cwd: tempDir,
             get model() { return model; },
@@ -451,6 +472,28 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 throw new Error(`Unsupported native simulation: extension model registry ${String(key)}`);
             },
         });
+        emitUserBash = async (event) => {
+            for (const { path, handler } of [...userBashHandlers]) {
+                try {
+                    const value = await handler(event, hookContext);
+                    if (value === undefined) continue;
+                    if (value && typeof value === "object") {
+                        const { result, operations } = value;
+                        if (result === undefined && operations && typeof operations === "object" && typeof operations.exec === "function") return value;
+                        if (operations === undefined && result && typeof result === "object" &&
+                            typeof result.output === "string" && "exitCode" in result &&
+                            (result.exitCode === undefined || typeof result.exitCode === "number") &&
+                            typeof result.cancelled === "boolean" && typeof result.truncated === "boolean" &&
+                            (result.fullOutputPath === undefined || typeof result.fullOutputPath === "string") &&
+                            (result.fullOutputError === undefined || typeof result.fullOutputError === "string")) return value;
+                    }
+                    throw new Error("Invalid user_bash handler result: return undefined for local execution or exactly one valid { operations } or { result } object");
+                } catch (error) {
+                    reportExtensionError("user_bash", error, path);
+                    throw error;
+                }
+            }
+        };
         function notifyMcpServers() {
             if (!extensionBindings) return;
             if (mcpChanges.size === 0) {
@@ -658,6 +701,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 : "name" in input ? `<inline:${input.name}>` : input.path ?? `<inline:${index + 1}>`;
             const api = new Proxy(fixtureAPI, {
                 get(target, key) {
+                    if (key === "on") return (event: string, handler: Parameters<typeof target.on>[1]) => {
+                        if (event !== "user_bash") return target.on(event, handler);
+                        const registration = { path: extensionPath, handler: handler as Handler<UserBashEvent, UserBashEventResult> };
+                        userBashHandlers.add(registration);
+                        return () => { userBashHandlers.delete(registration); };
+                    };
                     if (key === "registerTool") return (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => {
                         const owner = toolOwners.get(tool.name);
                         if (owner !== undefined && owner !== extensionPath) return;
@@ -1291,6 +1340,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     }
     const session = new Proxy({
         get model() { return model; },
+        get sessionManager() { return supported.sessionManager; },
+        waitForIdle: agent.waitForIdle,
         executeBash,
         recordBashResult,
         abortBash() {
