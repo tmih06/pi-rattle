@@ -1,0 +1,92 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::models::field;
+use std::string::String;
+use std::vec::Vec;
+
+pub struct LoginDialog {
+    title: String,
+    completed: Vec<String>,
+    prompt: Option<String>,
+    hint: &'static str,
+}
+
+impl LoginDialog {
+    pub fn new(provider: &str) -> Self {
+        Self { title: format!("Login to {}", provider), completed: Vec::new(), prompt: None, hint: "" }
+    }
+
+    pub fn show_auth(&mut self, url: &str, instructions: Option<&str>) {
+        self.completed.clear();
+        self.completed.push(String::new());
+        self.completed.push(clean(url));
+        if let Some(instructions) = instructions {
+            self.completed.push(String::new());
+            self.completed.push(clean(instructions));
+        }
+    }
+
+    pub fn show_details(&mut self, lines: &[Value]) {
+        self.completed.clear();
+        self.completed.push(String::new());
+        self.completed.extend(lines.iter().filter_map(json::text).map(clean));
+    }
+
+    pub fn show_info(&mut self, message: &str, links: &[Value]) {
+        self.completed.push(String::new());
+        self.completed.push(clean(message));
+        for link in links {
+            let Some(url) = field(link, "url") else { continue; };
+            self.completed.push(match field(link, "label").filter(|label| !label.is_empty()) {
+                Some(label) => format!("{}: {}", clean(label), clean(url)),
+                None => clean(url),
+            });
+        }
+    }
+
+    pub fn show_prompt(&mut self, message: &str, placeholder: Option<&str>, manual: bool) {
+        self.completed.push(String::new());
+        self.completed.push(clean(message));
+        if let Some(placeholder) = placeholder.filter(|text| !text.is_empty()) {
+            self.completed.push(format!("e.g., {}", clean(placeholder)));
+        }
+        self.prompt = Some(String::new());
+        self.hint = if manual { "(Esc to cancel)" } else { "(Esc to cancel, Enter to submit)" };
+    }
+
+    pub fn input(&mut self, data: &str) -> Result<Option<String>, &'static str> {
+        if data == "\x1b" {
+            self.prompt = None;
+            return Err("Login cancelled");
+        }
+        if matches!(data, "\n" | "\r") {
+            let Some(value) = self.prompt.take() else { return Ok(None); };
+            self.completed.push(format!("> {}", clean(value.as_str())));
+            self.completed.push(String::from(self.hint));
+            return Ok(Some(value));
+        }
+        if let Some(prompt) = self.prompt.as_mut() {
+            if matches!(data, "\x7f" | "\x08") {
+                prompt.pop();
+            } else {
+                prompt.extend(data.chars().filter(|character| !character.is_control()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn render(&self, width: usize) -> Value {
+        let mut lines = vec![self.title.clone()];
+        lines.extend(self.completed.iter().cloned());
+        if let Some(prompt) = self.prompt.as_ref() {
+            lines.push(format!("> {}", prompt));
+            lines.push(String::from(self.hint));
+        }
+        Value::Array(lines.iter().map(|line| Value::Text(line.chars().take(width).collect())).collect())
+    }
+}
+
+fn clean(text: &str) -> String {
+    text.chars().map(|character| if character.is_control() { '�' } else { character }).collect()
+}

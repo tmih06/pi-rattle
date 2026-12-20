@@ -82,7 +82,8 @@ export class NativeSimulation {
                 } else {
                     if (request.method === "tool.run" || request.method === "bash.custom" || request.method === "cli.parse" || request.method === "settings.providerRetry" || request.method === "settings.memory.reload" || request.method === "extensions.loadInline" || request.method.startsWith("resources.") || request.method.startsWith("settings.disk.") || request.method === "text.splitBom" || request.method.startsWith("find.") || (request.method.startsWith("session.") &&
                         request.method !== "session.open" && request.method !== "session.applySettings")) this.operations++;
-                    if (request.method === "models.getProviderAuthStatus" || request.method === "models.openSelector") this.operations++;
+                    if (request.method === "models.getProviderAuthStatus" || request.method === "models.openSelector" ||
+                        request.method === "login.render") this.operations++;
                     request.resolve(response.result);
                 }
             } catch (error) {

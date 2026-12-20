@@ -61,6 +61,22 @@ model_picker="$suite/regressions/6999-models-json-hot-reload.test.ts"
         -e '/const { tui, renderedAfterRefresh } =/,/const rendered = stripAnsi/c\        const rendered = (await modelRuntime.openSelector(120)).join("\\n");'
 } >"$model_picker.native"
 mv "$model_picker.native" "$model_picker"
+cp "$root/tests/simulation-login.ts" "$suite"
+login="$suite/regressions/5433-extension-oauth-prompt-input.test.ts"
+{
+    printf '%s\n' 'import { describe, expect, test } from "vitest";' \
+        'import { createLoginDialog } from "../simulation-login.ts";'
+    sed -n '/^function countRenderedValue/,$p' "$login" | sed \
+        -e '/^[[:space:]]*beforeAll(/,/^[[:space:]]*});/d' \
+        -e '/^[[:space:]]*beforeEach(/,/^[[:space:]]*});/d' \
+        -e '/test(/s/, () => {$/, async () => {/' \
+        -e 's/const dialog = createDialog();/const dialog = await createLoginDialog("Prompt Repro");/' \
+        -e 's/^[[:space:]]*dialog.handleInput/\t\tawait dialog.handleInput/' \
+        -e 's/^[[:space:]]*dialog.show\(Auth\|Info\|Details\)/\t\tawait dialog.show\1/' \
+        -e 's/^[[:space:]]*dialog.showPrompt/\t\tvoid dialog.showPrompt/' \
+        -e 's/renderDialog(dialog)/(await dialog.render(120))/'
+} >"$login.native"
+mv "$login.native" "$login"
 cp "$root/tests/simulation-extension-realpath.ts" "$suite/regressions/8092-extension-realpath-jiti.test.ts"
 cp "$root/tests/simulation-extension-models.ts" "$suite/regressions/11156-pi-ai-models-virtual-module.test.ts"
 cp "$root/tests/simulation-extension-lazy.ts" "$suite/regressions/9540-extension-loader-lazy.test.ts"

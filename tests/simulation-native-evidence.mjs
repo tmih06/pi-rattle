@@ -177,6 +177,17 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "5433-extension-oauth-prompt-input.test.ts") {
+        if (title === "keeps previous prompt input stable when a later prompt is active") {
+            return ["login.showPrompt", "login.handleInput", "login.render"];
+        }
+        if (title === "keeps previous manual input stable when a later prompt is active") {
+            return ["login.showManualInput", "login.showPrompt", "login.handleInput", "login.render"];
+        }
+        if (title === "preserves auth instructions when showing a prompt") return ["login.showAuth", "login.showPrompt", "login.render"];
+        if (title === "preserves neutral information and links when showing a prompt") return ["login.showInfo", "login.showPrompt", "login.render"];
+        if (title === "preserves setup details when showing a prompt") return ["login.showDetails", "login.showPrompt", "login.render"];
+    }
     if (file === "6999-models-json-hot-reload.test.ts" &&
         title === "reloads models.json when opening /model") return ["models.get", "models.openSelector"];
     if (file === "print-mode-session-start-events.test.ts" &&

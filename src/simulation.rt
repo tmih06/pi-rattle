@@ -7,6 +7,7 @@ mod credentials;
 mod faux;
 mod http;
 mod json;
+mod login_dialog;
 mod mcp;
 mod model_selector;
 mod models;
@@ -42,6 +43,7 @@ fn main() -> u8 {
     let mut thinking_level = "off";
     let mut configured_auth = true;
     let mut greeted = false;
+    let mut login = None;
     let mut sse_decoder = sse::Decoder::new();
     let mut faux = faux::Provider::new();
     let mut session = agent::Session::new();
@@ -99,6 +101,15 @@ fn main() -> u8 {
                 })
                 .map_err(|message| ("PARAMS", message)),
             "close" => Ok(Value::Null),
+            "login.open" => match json::text(&params) {
+                Some(provider) => {
+                    login = Some(login_dialog::LoginDialog::new(provider));
+                    Ok(Value::Null)
+                }
+                None => Err(("PARAMS", "expected provider name")),
+            },
+            method if method.starts_with("login.") => login.as_mut().ok_or(("PROTOCOL", "login dialog is not open"))
+                .and_then(|dialog| login_request(dialog, method, &params).map_err(|message| ("LOGIN", message))),
             "cli.parse" => parse_cli(&params).map_err(|message| ("PARAMS", message)),
             "events.toJson" => agent::json_event(&params).map_err(|message| ("PARAMS", message)),
             "messages.toLlm" => match params {
@@ -624,6 +635,30 @@ fn journal_model(journal: &session_file::Journal, registry: &models::Registry) -
 }
 
 fn simulation_text(value: &str) -> Value { Value::Text(String::from(value)) }
+
+fn login_request(dialog: &mut login_dialog::LoginDialog, method: &str, params: &Value) -> Result<Value, &'static str> {
+    match method {
+        "login.showAuth" => dialog.show_auth(field(params, "url").ok_or("expected URL")?, field(params, "instructions")),
+        "login.showDetails" => {
+            let Value::Array(lines) = params else { return Err("expected detail lines"); };
+            dialog.show_details(lines);
+        }
+        "login.showInfo" => {
+            let links = match json::get(params, "links") { Some(Value::Array(links)) => links.as_slice(), _ => &[] };
+            dialog.show_info(field(params, "message").ok_or("expected message")?, links);
+        }
+        "login.showPrompt" | "login.showManualInput" => dialog.show_prompt(
+            field(params, "message").ok_or("expected message")?, field(params, "placeholder"), method == "login.showManualInput"),
+        "login.handleInput" => return dialog.input(json::text(params).ok_or("expected input")?)
+            .map(|value| value.map(Value::Text).unwrap_or(Value::Null)),
+        "login.render" => {
+            let Value::Number(width) = params else { return Err("expected render width"); };
+            return Ok(dialog.render(width.as_str().parse::<usize>().map_err(|_| "invalid render width")?));
+        }
+        _ => return Err("unknown login method"),
+    }
+    Ok(Value::Null)
+}
 
 fn custom_bash(params: &Value) -> Result<Value, &'static str> {
     let started = std::time::Instant::now();
