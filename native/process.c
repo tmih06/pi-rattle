@@ -14,6 +14,7 @@
 
 extern char **environ;
 typedef void (*pi_process_chunk)(void *, const char *, size_t);
+typedef int32_t (*pi_process_cancel)(void *);
 
 enum { EXIT_STDIO_GRACE_MS = 100 };
 
@@ -24,7 +25,7 @@ static int64_t monotonic_ms(void) {
 }
 
 int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
-                       pi_process_chunk chunk, void *context,
+                       pi_process_chunk chunk, pi_process_cancel cancel, void *context,
                        int32_t *exit_code, int64_t *exit_ms) {
     if (length == 0 || packed[length - 1] != 0) return -EINVAL;
     char *copy = malloc(length);
@@ -66,6 +67,7 @@ int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
     int64_t idle_deadline = 0;
     struct pollfd output = {fds[0], POLLIN, 0};
     while (!finished || output.fd >= 0) {
+        if (cancel && cancel(context)) { error = ECANCELED; break; }
         if (!finished) {
             pid_t waited = waitpid(pid, &status, WNOHANG);
             if (waited == pid) {
@@ -92,6 +94,7 @@ int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
             if (remaining <= 0) { error = ETIMEDOUT; break; }
             if (wait < 0 || remaining < wait) wait = remaining > INT_MAX ? INT_MAX : (int)remaining;
         }
+        if (cancel && (wait < 0 || wait > 25)) wait = 25;
         int ready = poll(&output, 1, wait);
         if (ready < 0) {
             if (errno == EINTR) continue;
@@ -113,6 +116,7 @@ int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
     if (error) {
         kill(-pid, SIGKILL);
         if (!finished) while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        if (error == ECANCELED) return -257;
         return error == ETIMEDOUT ? -256 : -error;
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);

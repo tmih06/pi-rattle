@@ -374,6 +374,18 @@ impl RpcInput {
         self.deferred.pop_front().or_else(|| self.lines.recv().ok()).transpose()
     }
 
+    fn poll_bash(&mut self) -> Result<bool, &'static str> {
+        while let Ok(line) = self.lines.try_recv() {
+            let request = line.as_ref().ok().and_then(|line| json::parse_record(line.as_str()).ok());
+            if let Some(request) = request.as_ref().filter(|request| field(request, "type") == Some("abort_bash")) {
+                rpc_response(json::get(request, "id"), "abort_bash", Ok(None))?;
+                return Ok(true);
+            }
+            self.deferred.push_back(line);
+        }
+        Ok(false)
+    }
+
     fn poll(&mut self, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>, retry: bool)
         -> Result<(bool, bool), &'static str> {
         while self.deferred.len() < 64 {
@@ -910,7 +922,41 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                 let data = if matches!(answer, Value::Null) { Value::Object(Vec::new()) } else { object([("text", answer)]) };
                 rpc_response(id, command, Ok(Some(data)))?;
             }
-            "abort" | "abort_retry" => rpc_response(id, command, Ok(None))?,
+            "bash" => {
+                let Some(shell_command) = field(&request, "command") else {
+                    rpc_response(id, command, Err("Expected a bash command"))?;
+                    continue;
+                };
+                let mut output_error = None;
+                let mut on_chunk = |bytes: &[u8]| {
+                    let delta = String::from_utf8_lossy(bytes);
+                    let mut event = vec![(String::from("type"), text("bash_execution_update"))];
+                    if let Some(id) = id { event.push((String::from("id"), id.clone())); }
+                    event.push((String::from("delta"), text(delta.as_ref())));
+                    if let Err(error) = write_json(&Value::Object(event)) { output_error = Some(error); }
+                };
+                let mut poll_error = None;
+                let rpc = transport.rpc.as_mut().unwrap();
+                let mut should_cancel = || match rpc.poll_bash() {
+                    Ok(cancelled) => cancelled,
+                    Err(error) => { poll_error = Some(error); true }
+                };
+                let result = tools::run_session_bash(shell_command, &settings, Some(&mut on_chunk), Some(&mut should_cancel));
+                if let Some(error) = output_error.or(poll_error) { return Err(error); }
+                match result {
+                    Ok(result) => {
+                        let mut fields = vec![(String::from("command"), text(shell_command)),
+                            (String::from("result"), result.clone())];
+                        if let Some(exclude) = json::get(&request, "excludeFromContext") {
+                            fields.push((String::from("excludeFromContext"), exclude.clone()));
+                        }
+                        let recorded = session.record_bash_result(&Value::Object(fields), Some(journal));
+                        rpc_response(id, command, recorded.map(|_| Some(result)))?;
+                    }
+                    Err(error) => rpc_response(id, command, Err(error.as_str()))?,
+                }
+            }
+            "abort" | "abort_retry" | "abort_bash" => rpc_response(id, command, Ok(None))?,
             "extension_ui_response" => (),
             _ => rpc_response(id, command, Err(format!("Unknown command: {}", command).as_str()))?,
         }

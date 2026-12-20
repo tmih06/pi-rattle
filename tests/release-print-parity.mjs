@@ -247,6 +247,41 @@ try {
             '$1"<normalized>"'),
         stderr,
     });
+    const bashExchange = async (file, prefix) => {
+        const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-session",
+            "--no-tools", "--thinking", "off", "--mode", "rpc"], options);
+        const done = new Promise((resolve, reject) => {
+            child.on("error", reject);
+            child.on("close", resolve);
+        });
+        const send = (request) => child.stdin.write(JSON.stringify(request) + "\n");
+        const records = [];
+        const lines = createInterface({ input: child.stdout });
+        lines.on("line", (line) => {
+            const record = JSON.parse(line);
+            records.push(record);
+            if (record.type === "response" && record.id === "done") {
+                send({ id: "cancelled", type: "bash", command: "printf waiting; sleep 15" });
+            } else if (record.type === "bash_execution_update" && record.id === "cancelled") {
+                send({ id: "abort-bash", type: "abort_bash" });
+            } else if (record.type === "response" && record.id === "cancelled") {
+                send({ id: "history", type: "get_messages" });
+                child.stdin.end();
+            }
+        });
+        send({ id: "done", type: "bash", command: "printf fixture; exit 7", excludeFromContext: true });
+        const timer = setTimeout(() => child.kill("SIGKILL"), 10000);
+        try { assert.equal(await done, 0); } finally { clearTimeout(timer); }
+        const replies = records.filter(({ type }) => type === "response");
+        assert.deepEqual(replies.find(({ id }) => id === "done").data,
+            { output: "fixture", exitCode: 7, cancelled: false, truncated: false });
+        assert.deepEqual(replies.find(({ id }) => id === "cancelled").data,
+            { output: "waiting", cancelled: true, truncated: false });
+        assert.equal(replies.find(({ id }) => id === "abort-bash").success, true);
+        assert.equal(replies.find(({ id }) => id === "history").data.messages[0].excludeFromContext, true);
+        return JSON.parse(JSON.stringify(records, (key, value) => key === "timestamp" ? "<normalized>" : value));
+    };
+    assert.deepEqual(await bashExchange(candidate, []), await bashExchange(process.execPath, [upstream]));
     for (const provider of ["mock-openai", "mock-anthropic"]) {
         const jsonArgs = ["--model", `${provider}/demo`, "--no-session", "--no-tools", "--thinking", "off", "--mode", "json", "hello"];
         const expectedJson = await execute(process.execPath, [upstream, ...jsonArgs], options);
@@ -873,7 +908,7 @@ try {
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
-    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, sequential RPC and active request abort; native read tool round trips; JSONL journal creation, resume, partial IDs, cross-project restore and fork; Responses SSE fixture passed");
+    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, sequential RPC and active request abort; native read tool round trips; Bash RPC and cancellation; JSONL journal creation, resume, partial IDs, cross-project restore and fork; Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

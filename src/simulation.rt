@@ -28,7 +28,6 @@ use std::path::PathBuf;
 use std::string::String;
 use std::string::ToString;
 use std::vec::Vec;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() -> u8 {
     let mut registry = None;
@@ -942,31 +941,15 @@ fn execute_bash(params: &Value, settings: &Value, journal: Option<&mut session_f
         let _ = io::write_all(1, json::stringify_record(&frame).as_bytes());
     };
     let callback: Option<&mut dyn FnMut(&[u8])> = if stream { Some(&mut on_chunk) } else { None };
-    let (code, output, truncated) = tools::run_session_bash(command, settings, callback)?;
-    let tail = tools::bash_tail(output.as_str());
-    let exclude = matches!(json::get(params, "excludeFromContext"), Some(Value::Bool(true)));
-    let result = vec![
-        (String::from("output"), Value::Text(String::from(tail))),
-        (String::from("exitCode"), Value::Number(code.to_string())),
-        (String::from("cancelled"), Value::Bool(false)),
-        (String::from("truncated"), Value::Bool(truncated || tail.len() != output.len())),
-    ];
-    let millis = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis()).unwrap_or(0);
-    let mut fields = result.clone();
-    fields.extend([
-        (String::from("role"), Value::Text(String::from("bashExecution"))),
-        (String::from("command"), Value::Text(String::from(command))),
-        (String::from("timestamp"), Value::Number(millis.to_string())),
-        (String::from("excludeFromContext"), Value::Bool(exclude)),
-    ]);
-    let message = Value::Object(fields);
-    let state = if let Some(journal) = journal {
-        journal.append(std::slice::from_ref(&message))?;
-        journal.state()
-    } else { Value::Null };
-    session.record_message(message);
-    Ok(Value::Object(vec![(String::from("result"), Value::Object(result)),
-        (String::from("messages"), session.snapshot()), (String::from("session"), state)]))
+    let result = tools::run_session_bash(command, settings, callback, None)?;
+    let recorded = session.record_bash_result(&Value::Object(vec![
+        (String::from("command"), simulation_text(command)),
+        (String::from("result"), result.clone()),
+        (String::from("excludeFromContext"), Value::Bool(is_true(params, "excludeFromContext"))),
+    ]), journal)?;
+    Ok(Value::Object(vec![(String::from("result"), result),
+        (String::from("messages"), session.snapshot()),
+        (String::from("session"), json::get(&recorded, "session").cloned().unwrap_or(Value::Null))]))
 }
 
 fn edit_session(method: &str, params: &Value, journal: Option<&mut session_file::Journal>, session: &mut agent::Session) -> Result<Value, &'static str> {
