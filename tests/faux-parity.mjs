@@ -413,8 +413,11 @@ try {
     const trustedResources = await native.request("resources.reload", withSkills);
     assert.deepEqual(trustedResources.skills.skills.map(({ name }) => name).sort(), ["package-skill", "project-skill", "user-skill"]);
     await native.request("settings.setProjectTrusted", false);
-    await writeFile(join(agentDir, "settings.json"), JSON.stringify({ prompts: ["-prompts/review.md"] }));
-    assert.deepEqual((await native.request("resources.reload", options)).prompts, { prompts: [], diagnostics: [] });
+    const revisedSettings = { prompts: ["-prompts/review.md"] };
+    await writeFile(join(agentDir, "settings.json"), JSON.stringify(revisedSettings));
+    const reloaded = await native.request("resources.reload", options);
+    assert.deepEqual(reloaded.prompts, { prompts: [], diagnostics: [] });
+    assert.deepEqual(reloaded.settings.globalSettings, revisedSettings);
 } finally {
     await native.close();
     await rm(work, { recursive: true, force: true });
