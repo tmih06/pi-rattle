@@ -7,9 +7,9 @@ import { createInterface } from "node:readline";
 import { expect } from "vitest";
 
 type Record = { id?: string; type: string; success?: boolean; error?: string; entry?: Entry;
-    data?: { entries?: Entry[]; sessionFile?: string; path?: string } };
-type Entry = { id: string; type: string; customType?: string; data?: string; message?: { role: string } };
-type Command = { type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string };
+    data?: { entries?: Entry[]; sessionFile?: string; path?: string; value?: unknown; isError?: boolean; error?: string } };
+type Entry = { id: string; type: string; customType?: string; data?: unknown; message?: { role: string } };
+type Command = { type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string; code?: string };
 
 export async function startRpc(options: { extension?: boolean; settings?: object; response?: string } = {}) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
@@ -101,7 +101,7 @@ export default function (pi: { on: Function; appendEntry: Function }) {
         .map((entry) => entry.data);
     await send({ type: "get_state" });
     return {
-        send, starts, streamedStartEntries, root, agent,
+        send, starts, streamedStartEntries, entries, records, root, agent,
         async promptOnce(message = "hello") {
             await send({ type: "prompt", message });
             await waitFor(({ type }) => type === "agent_settled");

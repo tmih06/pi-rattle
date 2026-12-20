@@ -63,16 +63,21 @@ static JSValue append(JSContext *ctx, JSValueConst self, int argc, JSValueConst 
     return JS_UNDEFINED;
 }
 
-static int settle(Extension *ext, JSValue result) {
+static JSPromiseStateEnum drain(Extension *ext, JSValue result) {
     JSContext *ctx = ext->ctx;
     int ok = !JS_IsException(result);
     while (ok && JS_IsJobPending(ext->runtime)) {
         JSContext *job_ctx;
         if (interrupted(ext->runtime, ext) || JS_ExecutePendingJob(ext->runtime, &job_ctx) < 0) ok = 0;
     }
-    JSPromiseStateEnum state = ok ? JS_PromiseState(ctx, result) : JS_PROMISE_REJECTED;
+    return ok ? JS_PromiseState(ctx, result) : JS_PROMISE_REJECTED;
+}
+
+static int settle(Extension *ext, JSValue result) {
+    JSPromiseStateEnum state = drain(ext, result);
+    JSContext *ctx = ext->ctx;
     JS_FreeValue(ctx, result);
-    return ok && (state == JS_PROMISE_NOT_A_PROMISE || state == JS_PROMISE_FULFILLED);
+    return state == JS_PROMISE_NOT_A_PROMISE || state == JS_PROMISE_FULFILLED;
 }
 
 void pi_extension_free(Extension *ext) {
@@ -157,4 +162,103 @@ int pi_extension_event(Extension *ext, const char *payload, size_t len, receive_
     ext->actions = JS_UNDEFINED;
     if (!ok) JS_FreeValue(ctx, JS_GetException(ctx));
     return ok ? 0 : -1;
+}
+
+typedef struct {
+    JSValue values;
+    JSValue changes;
+    uint32_t count;
+} ScriptStore;
+
+static JSValue script_load(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    (void)self;
+    if (!argc || !JS_IsString(argv[0])) return JS_ThrowTypeError(ctx, "Expected store key");
+    JSAtom key = JS_ValueToAtom(ctx, argv[0]);
+    if (key == JS_ATOM_NULL) return JS_EXCEPTION;
+    ScriptStore *store = JS_GetContextOpaque(ctx);
+    JSValue value = JS_GetProperty(ctx, store->values, key);
+    JS_FreeAtom(ctx, key);
+    if (JS_IsUndefined(value) || JS_IsException(value)) return value;
+    size_t size = 0;
+    const char *json = JS_ToCStringLen(ctx, &size, value);
+    JS_FreeValue(ctx, value);
+    if (!json) return JS_EXCEPTION;
+    JSValue result = JS_ParseJSON(ctx, json, size, "<stored value>");
+    JS_FreeCString(ctx, json);
+    return result;
+}
+
+static JSValue script_store(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    (void)self;
+    if (!argc || !JS_IsString(argv[0])) return JS_ThrowTypeError(ctx, "Expected store key");
+    ScriptStore *store = JS_GetContextOpaque(ctx);
+    JSAtom key = JS_ValueToAtom(ctx, argv[0]);
+    if (key == JS_ATOM_NULL) return JS_EXCEPTION;
+    JSValueConst value = argc > 1 ? argv[1] : JS_UNDEFINED;
+    JSValue encoded = JS_IsUndefined(value) ? JS_UNDEFINED : JS_JSONStringify(ctx, value, JS_UNDEFINED, JS_UNDEFINED);
+    if (JS_IsException(encoded) || (!JS_IsUndefined(value) && JS_IsUndefined(encoded))) {
+        JS_FreeAtom(ctx, key);
+        if (JS_IsException(encoded)) return encoded;
+        return JS_ThrowTypeError(ctx, "Store value is not JSON-serializable");
+    }
+    JSValue change = JS_NewArray(ctx);
+    int ok = !JS_IsException(change) &&
+        JS_SetPropertyUint32(ctx, change, 0, JS_DupValue(ctx, argv[0])) >= 0 &&
+        (JS_IsUndefined(value) || JS_SetPropertyUint32(ctx, change, 1, JS_DupValue(ctx, encoded)) >= 0) &&
+        JS_SetProperty(ctx, store->values, key, JS_DupValue(ctx, encoded)) >= 0;
+    JS_FreeValue(ctx, encoded);
+    JS_FreeAtom(ctx, key);
+    if (!ok) { JS_FreeValue(ctx, change); return JS_EXCEPTION; }
+    return JS_SetPropertyUint32(ctx, store->changes, store->count++, change) >= 0 ? JS_UNDEFINED : JS_EXCEPTION;
+}
+
+int pi_script_run(const char *source, size_t size, const char *state, size_t state_size,
+                  uint32_t timeout, receive_fn receive, void *output) {
+    Extension execution = {0};
+    execution.runtime = JS_NewRuntime();
+    if (!execution.runtime) return -1;
+    JS_SetMemoryLimit(execution.runtime, 32 * 1024 * 1024);
+    JS_SetMaxStackSize(execution.runtime, 512 * 1024);
+    execution.deadline = now_ms() + timeout;
+    JS_SetInterruptHandler(execution.runtime, interrupted, &execution);
+    JSContext *ctx = execution.ctx = JS_NewContext(execution.runtime);
+    if (!ctx) { JS_FreeRuntime(execution.runtime); return -1; }
+    ScriptStore store = {JS_ParseJSON(ctx, state, state_size, "<store>"), JS_NewArray(ctx), 0};
+    JS_SetContextOpaque(ctx, &store);
+    JSValue result = JS_EXCEPTION;
+    if (JS_IsObject(store.values) && !JS_IsException(store.changes) && JS_SetPrototype(ctx, store.values, JS_NULL) >= 0) {
+        JSValue fn = JS_Eval(ctx, source, size, "<codemode>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
+        if (JS_IsFunction(ctx, fn)) {
+            JSValue args[] = {JS_NewCFunction(ctx, script_load, "load", 1), JS_NewCFunction(ctx, script_store, "store", 2)};
+            result = JS_Call(ctx, fn, JS_UNDEFINED, 2, args);
+            JS_FreeValue(ctx, args[0]);
+            JS_FreeValue(ctx, args[1]);
+        }
+        JS_FreeValue(ctx, fn);
+    }
+    JSPromiseStateEnum settled = drain(&execution, result);
+    int ok = settled == JS_PROMISE_FULFILLED;
+    JSValue envelope = JS_NewObject(ctx);
+    if (ok) {
+        JSValue value = JS_PromiseResult(ctx, result);
+        ok = JS_SetPropertyStr(ctx, envelope, "value", value) >= 0 &&
+             JS_SetPropertyStr(ctx, envelope, "changes", JS_DupValue(ctx, store.changes)) >= 0;
+    }
+    int status = interrupted(execution.runtime, &execution) ? -2 : -1;
+    if (ok) {
+        JSValue encoded = JS_JSONStringify(ctx, envelope, JS_UNDEFINED, JS_UNDEFINED);
+        size_t length = 0;
+        const char *line = JS_ToCStringLen(ctx, &length, encoded);
+        if (interrupted(execution.runtime, &execution)) status = -2;
+        else if (line && length <= 1024 * 1024) { receive(output, line, length); status = 0; }
+        if (line) JS_FreeCString(ctx, line);
+        JS_FreeValue(ctx, encoded);
+    }
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, envelope);
+    JS_FreeValue(ctx, store.values);
+    JS_FreeValue(ctx, store.changes);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(execution.runtime);
+    return status;
 }
