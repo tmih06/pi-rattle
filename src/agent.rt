@@ -79,6 +79,14 @@ impl Session {
         self.messages = messages;
     }
 
+    pub fn record_message(&mut self, message: Value) {
+        self.messages.push(message);
+    }
+
+    pub fn snapshot(&self) -> Value {
+        Value::Array(self.messages.clone())
+    }
+
     pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, deferred: &mut VecDeque<Value>, mut journal: Option<&mut Journal>) -> Result<Value, &'static str> {
         let Value::Array(args) = args else { return Err("expected prompt arguments"); };
         if args.len() > 2 {
@@ -292,12 +300,14 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
             ("stopReason", text("error")), ("errorMessage", text(error))]),
     };
     if let Some(Value::Number(callback)) = json::get(&assistant, "callback") {
-        let messages = prior.iter().chain(current.iter()).map(|message| {
-            if json::get(message, "role").and_then(json::text) != Some("compactionSummary") { return message.clone(); }
+        let messages = prior.iter().chain(current.iter()).filter_map(|message| {
+            if json::get(message, "role").and_then(json::text) == Some("bashExecution") {
+                return bash_context(message);
+            }
+            if json::get(message, "role").and_then(json::text) != Some("compactionSummary") { return Some(message.clone()); }
             let summary = json::get(message, "summary").and_then(json::text).unwrap_or("");
             let content = format!("The conversation history before this point was compacted into the following summary:\n\n<summary>\n{}\n</summary>", summary);
-            object([("role", text("user")), ("content", Value::Array(vec![object([("type", text("text")),
-                ("text", Value::Text(content))])])), ("timestamp", json::get(message, "timestamp").cloned().unwrap_or(Value::Null))])
+            Some(context_text(message, content))
         }).collect();
         assistant = run_callback(callback, model, messages, control.faux.calls(), control)?;
     }
@@ -312,6 +322,29 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
         }
     }
     Ok(assistant)
+}
+
+fn context_text(message: &Value, content: String) -> Value {
+    object([("role", text("user")), ("content", Value::Array(vec![object([("type", text("text")),
+        ("text", Value::Text(content))])])), ("timestamp", json::get(message, "timestamp").cloned().unwrap_or(Value::Null))])
+}
+
+fn bash_context(message: &Value) -> Option<Value> {
+    if matches!(json::get(message, "excludeFromContext"), Some(Value::Bool(true))) { return None; }
+    let command = json::get(message, "command").and_then(json::text).unwrap_or("");
+    let output = json::get(message, "output").and_then(json::text).unwrap_or("");
+    let mut content = format!("Ran `{}`\n", command);
+    if output.is_empty() { content.push_str("(no output)"); }
+    else { content.push_str(format!("```\n{}\n```", output).as_str()); }
+    if matches!(json::get(message, "cancelled"), Some(Value::Bool(true))) {
+        content.push_str("\n\n(command cancelled)");
+    } else if let Some(Value::Number(code)) = json::get(message, "exitCode") {
+        if code.as_str() != "0" { content.push_str(format!("\n\nCommand exited with code {}", code).as_str()); }
+    }
+    if matches!(json::get(message, "truncated"), Some(Value::Bool(true))) {
+        content.push_str("\n\n[Output truncated]");
+    }
+    Some(context_text(message, content))
 }
 
 fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], native: &[Value], control: &mut Control<'_>) -> Result<(Vec<Value>, bool), &'static str> {

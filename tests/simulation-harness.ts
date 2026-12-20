@@ -149,6 +149,20 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "prompt") return prompt;
             if (key === "messages") return messages;
             if (key === "model") return model;
+            if (key === "executeBash") return async (
+                command: string,
+                onChunk?: (chunk: string) => void,
+                options?: { excludeFromContext?: boolean; id?: string; operations?: unknown },
+            ) => {
+                if (onChunk || options?.operations || options?.id !== undefined) {
+                    throw new Error("Unsupported native simulation: streaming or custom bash operations");
+                }
+                await write;
+                const snapshot = await native.request("session.executeBash", { command, excludeFromContext: options?.excludeFromContext });
+                journal = snapshot.session;
+                messages = snapshot.messages;
+                return snapshot.result;
+            };
             if (key === "setModel") return async (requested: typeof model, options?: { persist?: boolean }) => {
                 if (options?.persist) throw new Error("Unsupported native simulation: persisted model defaults");
                 await write;

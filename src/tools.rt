@@ -36,12 +36,29 @@ fn bash(args: &Value) -> Result<Value, String> {
         }
         _ => return Err(String::from("Invalid timeout")),
     };
-    let (code, output, truncated) = process::run(&["/bin/bash", "--noprofile", "--norc", "-c", command], timeout)
-        .map_err(String::from)?;
-    let mut display = String::new();
+    let (code, output, truncated) = run_bash(command, timeout).map_err(String::from)?;
+    let mut display = String::from(bash_tail(output.as_str()));
+    let shortened = display.len() != output.len();
+    if output.is_empty() { display.push_str("(no output)"); }
+    if truncated || shortened { display.push_str("\n\n[Output truncated]"); }
+    if code != 0 { display.push_str(format!("\n\nCommand exited with code {}", code).as_str()); }
+    let Value::Object(mut fields) = result(display, None) else { return Err(String::from("invalid bash result")); };
+    fields.push((String::from("isError"), Value::Bool(code != 0)));
+    fields.push((String::from("structuredContent"), Value::Object(vec![
+        (String::from("output"), Value::Text(output)),
+        (String::from("exit_code"), Value::Number(code.to_string())),
+        (String::from("truncated"), Value::Bool(truncated)),
+    ])));
+    Ok(Value::Object(fields))
+}
+
+pub fn run_bash(command: &str, timeout: i32) -> Result<(i32, String, bool), &'static str> {
+    process::run(&["/bin/bash", "--noprofile", "--norc", "-c", command], timeout)
+}
+
+pub fn bash_tail(source: &str) -> &str {
     let mut bytes = 0;
     let mut lines = 0;
-    let source = output.as_str();
     let trimmed = source.strip_suffix('\n').unwrap_or(source);
     for line in trimmed.rsplit('\n') {
         let addition = line.len() + if lines > 0 || trimmed.len() != source.len() { 1 } else { 0 };
@@ -54,18 +71,7 @@ fn bash(args: &Value) -> Result<Value, String> {
         while !source.is_char_boundary(start) { start += 1; }
         bytes = source.len() - start;
     }
-    display.push_str(&source[source.len() - bytes..]);
-    if display.is_empty() && output.is_empty() { display.push_str("(no output)"); }
-    if truncated || bytes != output.len() { display.push_str("\n\n[Output truncated]"); }
-    if code != 0 { display.push_str(format!("\n\nCommand exited with code {}", code).as_str()); }
-    let Value::Object(mut fields) = result(display, None) else { return Err(String::from("invalid bash result")); };
-    fields.push((String::from("isError"), Value::Bool(code != 0)));
-    fields.push((String::from("structuredContent"), Value::Object(vec![
-        (String::from("output"), Value::Text(output)),
-        (String::from("exit_code"), Value::Number(code.to_string())),
-        (String::from("truncated"), Value::Bool(truncated)),
-    ])));
-    Ok(Value::Object(fields))
+    &source[source.len() - bytes..]
 }
 
 fn grep(args: &Value) -> Result<Value, String> {

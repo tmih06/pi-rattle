@@ -27,6 +27,20 @@ try {
     assert.equal(content(bash), "stdoutstderr\n\nCommand exited with code 7");
     assert.equal(bash.structuredContent.exit_code, 7);
     await assert.rejects(run("bash", { command: "sleep 2", timeout: 0.02 }), /tool execution failed/);
+    await native.request("session.open", { path: join(directory, "session.jsonl") });
+    const execution = await native.request("session.executeBash", { command: "printf hello" });
+    assert.deepEqual(execution.result, { output: "hello", exitCode: 0, cancelled: false, truncated: false });
+    assert.equal(execution.messages.at(-1).role, "bashExecution");
+    assert.deepEqual(execution.session.entries.at(-1).message, execution.messages.at(-1));
+    await native.request("session.executeBash", { command: "printf hidden", excludeFromContext: true });
+    native.callbacks.set(1, ({ messages }) => {
+        assert.equal(messages[0].content[0].text, "Ran `printf hello`\n```\nhello\n```");
+        assert.equal(messages.length, 2);
+        return { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" };
+    });
+    await native.request("faux.setResponses", [{ callback: 1 }]);
+    const prompted = await native.request("session.prompt", ["continue"]);
+    assert.equal(prompted.messages.at(-1).content[0].text, "ok");
 } finally {
     try { await native.close(); } finally { rmSync(directory, { recursive: true, force: true }); }
 }
