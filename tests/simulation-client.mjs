@@ -18,6 +18,7 @@ export class NativeSimulation {
     operations = 0;
     replies = new Set();
     callbacks = new Map();
+    onBashFixture = () => { throw new Error("Unknown bash fixture"); };
     onEvent = (_event) => {};
     onTool = ({ name }, _signal, _update) => { throw new Error(`Tool ${name} not found`); };
 
@@ -38,6 +39,10 @@ export class NativeSimulation {
                 }
                 if (response.kind === "tool") {
                     void this.#answerTool(response);
+                    return;
+                }
+                if (response.kind === "bash_fixture") {
+                    void this.#answerBashFixture(response);
                     return;
                 }
                 if (response.kind === "event") {
@@ -73,7 +78,7 @@ export class NativeSimulation {
                     if (code === "TOOL" && request.method === "tool.run") this.operations++;
                     request.reject(new Error(code === "BUSY" ? message : `Native ${code}: ${message}`));
                 } else {
-                    if (request.method === "tool.run" || request.method === "cli.parse" || request.method === "settings.providerRetry" || request.method === "settings.memory.reload" || request.method === "extensions.loadInline" || request.method.startsWith("find.") || (request.method.startsWith("session.") &&
+                    if (request.method === "tool.run" || request.method === "bash.custom" || request.method === "cli.parse" || request.method === "settings.providerRetry" || request.method === "settings.memory.reload" || request.method === "extensions.loadInline" || request.method.startsWith("find.") || (request.method.startsWith("session.") &&
                         request.method !== "session.open" && request.method !== "session.applySettings")) this.operations++;
                     request.resolve(response.result);
                 }
@@ -122,6 +127,18 @@ export class NativeSimulation {
             send({ error: error instanceof Error ? error.message : String(error) });
         } finally {
             this.#toolSignals.delete(callback);
+        }
+    }
+
+    async #answerBashFixture({ callback, args }) {
+        const send = (frame) => {
+            if (!this.#fault && !this.#closed) this.#child.stdin.write(JSON.stringify({ callback, ...frame }) + "\n");
+        };
+        try {
+            const result = await this.onBashFixture(...args, (chunk) => send({ chunk: [...chunk] }));
+            send({ result });
+        } catch (error) {
+            send({ error: error instanceof Error ? error.message : String(error) });
         }
     }
 

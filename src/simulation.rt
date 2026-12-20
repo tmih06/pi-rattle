@@ -366,6 +366,7 @@ fn main() -> u8 {
             "find.customResult" => {
                 custom_find(&params).map_err(|message| ("TOOL", message))
             }
+            "bash.custom" => custom_bash(&params).map_err(|message| ("TOOL", message)),
             _ => Err(("UNSUPPORTED", method)),
         };
         let mut reply = Vec::new();
@@ -391,6 +392,48 @@ fn journal_model(journal: &session_file::Journal, registry: &models::Registry) -
 }
 
 fn simulation_text(value: &str) -> Value { Value::Text(String::from(value)) }
+
+fn custom_bash(params: &Value) -> Result<Value, &'static str> {
+    let Some(callback @ Value::Number(expected)) = json::get(params, "callback") else {
+        return Err("expected bash callback");
+    };
+    let args = json::get(params, "arguments").ok_or("expected bash arguments")?;
+    let command = field(args, "command").ok_or("expected bash command")?;
+    let cwd = std::env::current_dir().map_err(|_| "could not read working directory")?;
+    let request = Value::Object(vec![
+        (String::from("kind"), simulation_text("bash_fixture")),
+        (String::from("callback"), callback.clone()),
+        (String::from("args"), Value::Array(vec![simulation_text(command),
+            simulation_text(cwd.to_str().ok_or("invalid working directory")?),
+            json::get(args, "timeout").cloned().unwrap_or(Value::Null)])),
+    ]);
+    io::write_all(1, json::stringify_record(&request).as_bytes()).map_err(|_| "could not request bash callback")?;
+    let mut output = Vec::new();
+    let mut truncated = false;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if io::stdin().read_line(&mut line).map_err(|_| "could not read bash callback")? == 0 {
+            return Err("missing bash callback result");
+        }
+        let reply = json::parse_record(line.as_str()).map_err(|_| "invalid bash callback result")?;
+        if !matches!(json::get(&reply, "callback"), Some(Value::Number(actual)) if actual == expected) {
+            return Err("unexpected bash callback result");
+        }
+        if let Some(Value::Array(chunk)) = json::get(&reply, "chunk") {
+            for byte in chunk {
+                let Value::Number(byte) = byte else { return Err("invalid bash output byte"); };
+                let byte = byte.as_str().parse::<u8>().map_err(|_| "invalid bash output byte")?;
+                if output.len() < 1024 * 1024 { output.push(byte); } else { truncated = true; }
+            }
+            continue;
+        }
+        let Some(Value::Number(code)) = json::get(&reply, "result").and_then(|value| json::get(value, "exitCode"))
+            else { return Err("Command terminated without an exit code"); };
+        let code = code.as_str().parse::<i32>().map_err(|_| "invalid bash exit code")?;
+        return Ok(tools::bash_fixture_result(code, &output, truncated));
+    }
+}
 
 fn custom_find(params: &Value) -> Result<Value, &'static str> {
     let arguments = json::get(params, "arguments").ok_or("expected find arguments")?;
