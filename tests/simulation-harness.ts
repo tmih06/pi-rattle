@@ -1,4 +1,4 @@
-import { getCurrentSystemMessage, validateToolArguments } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentSystemMessage, validateToolArguments } from "@earendil-works/pi-ai";
 import { runToolCall } from "@earendil-works/pi-agent-core";
 import type { AgentToolCall, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
@@ -135,12 +135,35 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 getAllModels: () => models };
         },
         registerProvider(provider: string, config: ProviderConfig) {
-            if (config.streamSimple || config.images || config.classifiers || config.oauth ||
+            if (config.images || config.classifiers || config.oauth ||
                 config.refreshModels || config.getDefaultModelId) {
                 throw new Error("Unsupported native simulation: callable provider registration");
             }
-            write = write.then(async () => { catalog = await native.request("models.registerProvider", { provider, config }); });
+            const { streamSimple, ...fields } = config;
+            const streamCallback = streamSimple && ++nextCallback;
+            if (streamCallback && streamSimple) {
+                native.callbacks.set(streamCallback, async (...args: Parameters<typeof streamSimple>) => {
+                    const stream = streamSimple(...args);
+                    const events = [];
+                    for await (const event of stream) events.push(event);
+                    return { events, result: await stream.result() };
+                });
+            }
+            write = write.then(async () => {
+                catalog = await native.request("models.registerProvider", { provider, config: { ...fields, streamCallback } });
+            });
             void write.catch(() => {});
+        },
+        streamSimple(model: Model, context: unknown, options?: unknown) {
+            const stream = createAssistantMessageEventStream();
+            void write.then(() => native.request("models.streamFixture", { model, context, options })).then(({ events, result }) => {
+                for (const event of events) stream.push(event);
+                stream.end(result);
+            }).catch((error: unknown) => {
+                reportExtensionError("provider", error, model.provider);
+                stream.end();
+            });
+            return stream;
         },
         unregisterProvider(provider: string) {
             write = write.then(async () => { catalog = await native.request("models.unregisterProvider", provider); });
@@ -660,7 +683,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 throw new Error(`Unsupported native simulation: extension context ${String(key)}`);
             },
         });
-        const fixtureModelRegistry = new Proxy({ find: findModel }, {
+        const fixtureModelRegistry = new Proxy({
+            find: findModel,
+            stream: modelRuntime.streamSimple,
+            streamSimple: modelRuntime.streamSimple,
+        }, {
             get(target, key) {
                 if (key in target) return Reflect.get(target, key);
                 throw new Error(`Unsupported native simulation: extension model registry ${String(key)}`);
@@ -718,6 +745,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const fixtureAPI = new Proxy({
             setSessionName,
             getSessionName,
+            registerProvider: modelRuntime.registerProvider,
+            unregisterProvider: modelRuntime.unregisterProvider,
             registerTool(tool: Parameters<ExtensionAPI["registerTool"]>[0]) {
                 bridgedTools = true;
                 const previous = extensionTools.get(tool.name);

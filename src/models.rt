@@ -77,6 +77,43 @@ impl Registry {
         self.resolve_auth(provider, &Value::Null).unwrap_or(Value::Null)
     }
 
+    pub fn stream_fixture(&self, request: &Value) -> Result<(Value, Vec<Value>), &'static str> {
+        let model = self.resolve(json::get(request, "model").ok_or("expected model")?).ok_or("unknown model")?;
+        let provider = field(model, "provider").ok_or("expected provider")?;
+        let callback = self.extension(provider).and_then(|config| json::get(config, "streamCallback"))
+            .ok_or("no stream implementation registered for provider")?;
+        let transcript = json::get(request, "context").cloned().ok_or("expected provider context")?;
+        let options = json::get(request, "options").unwrap_or(&Value::Null);
+        let auth_request = object([
+            ("model", model.clone()),
+            ("apiKey", json::get(options, "apiKey").cloned().unwrap_or(Value::Null)),
+            ("env", json::get(options, "env").cloned().unwrap_or(Value::Null)),
+        ]);
+        let resolution = self.resolve_auth(provider, &auth_request)?;
+        let auth = json::get(&resolution, "auth").ok_or("provider is not configured")?;
+        let mut options_fields = match options {
+            Value::Object(fields) => fields.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(key) = json::get(auth, "apiKey") {
+            json::set_entry(&mut options_fields, String::from("apiKey"), key.clone());
+        }
+        let mut headers = match json::get(auth, "headers") {
+            Some(Value::Object(headers)) => headers.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(Value::Object(overrides)) = json::get(options, "headers") {
+            for (name, value) in overrides {
+                headers.retain(|(old, _)| !old.eq_ignore_ascii_case(name));
+                json::set_entry(&mut headers, name.clone(), value.clone());
+            }
+        }
+        if !headers.is_empty() {
+            json::set_entry(&mut options_fields, String::from("headers"), Value::Object(headers));
+        }
+        Ok((object([("callback", callback.clone())]), vec![model.clone(), transcript, Value::Object(options_fields)]))
+    }
+
     pub fn resolve_auth(&self, provider: &str, request: &Value) -> Result<Value, &'static str> {
         let config = self.extension(provider);
         let stored = provider == self.faux_provider.as_str() && self.faux_auth;
@@ -137,7 +174,7 @@ impl Registry {
     pub fn register_provider(&mut self, params: &Value) -> Result<Value, &'static str> {
         let name = field(params, "provider").filter(|name| !name.trim().is_empty()).ok_or("expected provider ID")?;
         let Some(Value::Object(config)) = json::get(params, "config") else { return Err("expected provider config"); };
-        if config.iter().any(|(name, _)| !matches!(name.as_str(), "name" | "api" | "baseUrl" | "apiKey" | "models" | "headers" | "authHeader")) {
+        if config.iter().any(|(name, _)| !matches!(name.as_str(), "name" | "api" | "baseUrl" | "apiKey" | "models" | "headers" | "authHeader" | "streamCallback")) {
             return Err("unsupported provider config field");
         }
         self.compose(name, &Value::Object(config.clone()))?;

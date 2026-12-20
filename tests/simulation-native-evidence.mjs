@@ -7,6 +7,7 @@ function certify(file, method, titles) {
 // File-wide entries are restricted to suites whose assertions all exercise
 // the same native entry point; mixed suites require individual case titles.
 certify("3302-find-path-glob.test.ts", "tool.run");
+certify("8964-extension-provider-streaming.test.ts", ["models.registerProvider", "models.streamFixture"]);
 certify("2781-skill-collision-precedence.test.ts", "resources.reload");
 certify("7187-malformed-package-manifest.test.ts", "resources.resolvePackages");
 certify("8328-zero-usage-auto-compaction.test.ts", "session.checkCompaction");
