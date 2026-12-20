@@ -4,6 +4,11 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 rattle_root=${RATTLE_ROOT:-../rattle/rattle}
 library_crates=core,os,access,heap,global,alloc,std
+case ${1:-} in
+    '') source=src/main.rt; output=build/pi ;;
+    --simulation) source=src/simulation.rt; output=build/pi-simulation ;;
+    *) printf 'Usage: %s [--simulation]\n' "$0" >&2; exit 2 ;;
+esac
 
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
     printf 'pi-rattle builds on Linux x86-64 only.\n' >&2
@@ -24,7 +29,7 @@ if [[ -n ${RATTLE_BOOTSTRAP_LIB_DIR:-} ]]; then
         objects+=("$path.object")
     done
     "$compiler" object --baseline --crate-name pi --library-crates "$library_crates" \
-        "${dependencies[@]}" --output "$work/pi.object" src/main.rt
+        "${dependencies[@]}" --output "$work/pi.object" "$source"
     "$compiler" link --unproved --crate-name pi --library-crates "$library_crates" \
         --output "$work/pi" "${objects[@]}" "$work/pi.object"
 else
@@ -42,7 +47,7 @@ else
         "global=$rattle_root/library/global/src/lib.rt,core" \
         "alloc=$rattle_root/library/alloc/src/lib.rt,core,global" \
         "std=$rattle_root/library/std/src/lib.rt,core,access,alloc,global,heap,os" \
-        "pi=src/main.rt,core,std"
+        "pi=$source,core,std"
 fi
-mv -fT -- "$work/pi" build/pi
-chmod +x build/pi
+mv -fT -- "$work/pi" "$output"
+chmod +x "$output"

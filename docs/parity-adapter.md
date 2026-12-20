@@ -1,6 +1,8 @@
-# Coding-agent simulation parity design
+# Coding-agent simulation parity
 
-Scope: Pi's AI, agent, coding-agent, TUI, MCP, codemode, and schema packages on Linux x86-64. Chord, Durable, P2, P4, and desktop apps are out of scope. This document describes a proposed adapter; none of the coding-agent simulations currently run against the Rattle binary.
+Scope: Pi's AI, agent, coding-agent, TUI, MCP, codemode, and schema packages on Linux x86-64. Chord, Durable, P2, P4, and desktop apps are out of scope.
+
+`./build.sh --simulation` builds a test-only binary with version negotiation, initialization, and shutdown over JSONL. `./tests/simulation-parity.sh` runs all 119 pinned files in a disposable checkout and writes individual results to `build/simulation-results.json`. Each active case probes the native binary. Files without a replaceable harness fail explicitly rather than running against Pi and inflating the native count. Harness-backed tests can send commands, but session operations, native fixtures, callback factories, and session observations are not implemented yet. The rest of this document describes the target adapter contract.
 
 ## Baseline and case inventory
 

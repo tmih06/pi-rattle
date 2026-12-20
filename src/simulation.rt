@@ -1,0 +1,69 @@
+#![dialect(Rust)]
+
+mod json;
+
+use json::Value;
+use std::io;
+use std::string::String;
+use std::vec::Vec;
+
+fn main() -> u8 {
+    let mut initialized = false;
+    let mut greeted = false;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match io::stdin().read_line(&mut line) {
+            Ok(0) => return 0,
+            Err(_) => return 1,
+            Ok(_) => (),
+        }
+        let request = match json::parse_record(line.as_str()) {
+            Ok(Value::Object(request)) => request,
+            _ => return 2,
+        };
+        let mut id = None;
+        let mut method = None;
+        let mut params = Value::Null;
+        for (key, value) in request {
+            match (key.as_str(), value) {
+                ("id", Value::Number(value)) => id = Some(value),
+                ("method", Value::Text(value)) => method = Some(value),
+                ("params", value) => params = value,
+                _ => (),
+            }
+        }
+        let (Some(id), Some(method)) = (id, method) else { return 2; };
+        let method = method.as_str();
+        let result = match method {
+            "hello" if !greeted && matches!(&params, Value::Number(version) if version.as_str() == "1") => {
+                greeted = true;
+                Ok(Value::Number(String::from("1")))
+            }
+            "hello" => Err(("PROTOCOL", "expected protocol version 1")),
+            _ if !greeted => Err(("PROTOCOL", "hello must be the first request")),
+            "init" if !initialized && matches!(&params, Value::Object(_)) => {
+                initialized = true;
+                Ok(Value::Null)
+            }
+            "close" => Ok(Value::Null),
+            _ if !initialized => Err(("PROTOCOL", "session is not initialized")),
+            _ => Err(("UNSUPPORTED", method)),
+        };
+        let mut reply = Vec::new();
+        reply.push((String::from("id"), Value::Number(id)));
+        match result {
+            Ok(value) => reply.push((String::from("result"), value)),
+            Err((code, message)) => {
+                let mut fields = Vec::new();
+                fields.push((String::from("code"), Value::Text(String::from(code))));
+                fields.push((String::from("message"), Value::Text(String::from(message))));
+                reply.push((String::from("error"), Value::Object(fields)));
+            }
+        }
+        if io::write_all(1, json::stringify_record(&Value::Object(reply)).as_bytes()).is_err() {
+            return 1;
+        }
+        if method == "close" && greeted { return 0; }
+    }
+}

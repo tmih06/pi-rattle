@@ -6,7 +6,7 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 | --- | --- |
 | CLI | Argument parsing, help, version, and selected input diagnostics; no agent execution. |
 | Data and settings | JSON/JSONL codec, scoped settings reads and writes with Pi-compatible lock directories, selected legacy migrations, and persisted project trust with ancestor lookup. CLI approval flags remain session-only; interactive trust prompts are not implemented. |
-| Parity | 19 native CLI differential cases against pinned Pi. The [simulation adapter](docs/parity-adapter.md) is design only. |
+| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 0/569 passed, 568 failed, 1 upstream skip (119 files). |
 | Agent, providers, RPC, TUI, MCP, codemode | Not implemented. |
 
 ## Build
@@ -25,5 +25,7 @@ git -C ../rattle switch --detach 3237c1496bb7566637d2bacf51c67d8c984d4e56
 The build script targets `build/pi` and requests Rattle `-O3 --whole-program --no-fallback`. The executable is an unproved build; it carries no Rattle verification claim. Set `RATTLE_ROOT` to the directory containing Rattle's `library/` and `build/` if the checkout is elsewhere, or `RATTLE_COMPILER` to override the compiler path.
 
 The CLI test needs a built [pinned Pi checkout](docs/parity-adapter.md), by default in `../pi`. While the full compiler is bootstrapping, `./tests/rust-preflight.sh` checks source behavior with Rust's standard library; it does not verify native Rattle compilation. Set `RATTLE_BOOTSTRAP_LIB_DIR` to Rattle's `build/stage2` after its standard library artifacts are available to build the CLI with the Stage 1 compiler, without optimization.
+
+Run `./build.sh --simulation && ./tests/simulation-parity.sh` to measure the upstream suite against the separate native test binary. The runner exits 1 for simulation failures and writes the full report to `build/simulation-results.json`.
 
 `./tests/ffi-build.sh && ./tests/ffi-smoke.sh` requests an independent optimized C archive linkage smoke test with the full compiler. With `RATTLE_BOOTSTRAP_LIB_DIR` and an explicit Stage 1 `RATTLE_COMPILER`, the smoke test exercises C linkage without Rattle optimization.

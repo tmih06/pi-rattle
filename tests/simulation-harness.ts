@@ -1,0 +1,79 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Harness, HarnessOptions } from "./harness-fixtures.ts";
+import { NativeSimulation } from "./simulation-client.mjs";
+
+export {
+    createTestUiContext, getAssistantTexts, getMessageText, getToolResult, getUserTexts,
+} from "./harness-fixtures.ts";
+export type { Harness, HarnessOptions } from "./harness-fixtures.ts";
+
+export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
+    const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
+    if (!state) throw new Error("Native simulation harness used outside a test");
+    const tempDir = mkdtempSync(join(tmpdir(), "pi-rattle-suite-"));
+    const native = new NativeSimulation(process.env.PI_RATTLE_SIMULATION, tempDir);
+    state.sessions.push(native);
+    let write = Promise.resolve<unknown>(undefined);
+    let closing: Promise<void> | undefined;
+    function cleanup() {
+        return closing ??= (async () => {
+            try {
+                await write;
+            } finally {
+                try {
+                    await native.close();
+                } finally {
+                    rmSync(tempDir, { recursive: true, force: true });
+                }
+            }
+        })();
+    }
+    state.cleanups.push(cleanup);
+    await native.hello();
+    await native.request("init", {
+        provider: options.provider,
+        models: options.models,
+        settings: options.settings,
+        initialActiveToolNames: options.initialActiveToolNames,
+        allowedToolNames: options.allowedToolNames,
+        excludedToolNames: options.excludedToolNames,
+        withConfiguredAuth: options.withConfiguredAuth,
+    });
+    if (options.tools || options.extensionFactories || options.resourceLoader || options.sessionManager || options.modelsJson) {
+        throw new Error("Unsupported native simulation: custom harness fixtures");
+    }
+    function enqueue(method: string, responses: unknown[]) {
+        write = write.then(() => {
+            if (responses.some((response) => typeof response === "function")) {
+                throw new Error("Unsupported native simulation: scripted response callback");
+            }
+            return native.request(method, responses);
+        });
+        void write.catch(() => {});
+    }
+    const session = new Proxy({}, {
+        get(_target, key) {
+            if (typeof key !== "string") return undefined;
+            if (key === "then") return undefined;
+            return async (...args: unknown[]) => {
+                await write;
+                return native.request(`session.${key}`, args);
+            };
+        },
+    });
+    const supported = {
+        session, tempDir,
+        setResponses: (responses: unknown[]) => enqueue("faux.setResponses", responses),
+        appendResponses: (responses: unknown[]) => enqueue("faux.appendResponses", responses),
+        cleanup: () => { void cleanup().catch(() => {}); },
+    };
+    return new Proxy(supported, {
+        get(target, key) {
+            if (key === "then") return undefined;
+            if (key in target) return Reflect.get(target, key);
+            throw new Error(`Unsupported native simulation: harness.${String(key)}`);
+        },
+    }) as unknown as Harness;
+}
