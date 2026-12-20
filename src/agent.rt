@@ -36,6 +36,8 @@ pub trait LiveTransport {
     fn restore_pending(&mut self, steer: VecDeque<Value>, follow_up: VecDeque<Value>);
     fn complete(&mut self, messages: &[Value], steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<Value, &'static str>;
     fn event(&mut self, event: Value) -> Result<(), &'static str>;
+    fn wait_retry(&mut self, delay: u64, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>)
+        -> Result<(bool, bool), &'static str>;
 }
 
 struct Retry {
@@ -1726,8 +1728,11 @@ impl<'a> Control<'a> {
 
  fn emit_delay(&mut self, event: Value, delay: u64) -> Result<(), &'static str> {
     if let Some(transport) = self.transport.as_mut() {
+        let retry = json::get(&event, "type").and_then(json::text) == Some("auto_retry_start");
         transport.event(event)?;
-        if delay > 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
+        if retry {
+            (self.aborted, self.retry_cancelled) = transport.wait_retry(delay, &mut self.steer, &mut self.follow_up)?;
+        } else if delay > 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
         return Ok(());
     }
     write_frame(object([("kind", text("event")), ("event", event), ("ack", Value::Bool(true)), ("delay", number(delay))]))?;

@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::string::{String, ToString};
 use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<u8, &'static str> {
@@ -295,7 +296,8 @@ impl RpcInput {
         self.deferred.pop_front().or_else(|| self.lines.recv().ok()).transpose()
     }
 
-    fn poll(&mut self, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<bool, &'static str> {
+    fn poll(&mut self, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>, retry: bool)
+        -> Result<(bool, bool), &'static str> {
         while self.deferred.len() < 64 {
             let Ok(line) = self.lines.try_recv() else { break; };
             let request = line.as_ref().ok().and_then(|line| json::parse_record(line.as_str()).ok());
@@ -307,7 +309,12 @@ impl RpcInput {
                 Some("abort") => {
                     let id = request.as_ref().and_then(|request| json::get(request, "id")).cloned();
                     self.aborts.push(id);
-                    return Ok(false);
+                    return Ok((true, false));
+                }
+                Some("abort_retry") => {
+                    let id = request.as_ref().and_then(|request| json::get(request, "id"));
+                    rpc_response(id, "abort_retry", Ok(None))?;
+                    if retry { return Ok((false, true)); }
                 }
                 Some(command @ ("prompt" | "steer" | "follow_up" | "clear_queue")) => {
                     let request = request.as_ref().unwrap();
@@ -346,7 +353,7 @@ impl RpcInput {
                 _ => self.deferred.push_back(line),
             }
         }
-        Ok(true)
+        Ok((false, false))
     }
 
     fn pending(&mut self, count: usize) {
@@ -387,13 +394,30 @@ impl LiveTransport for PrintTransport {
     fn complete(&mut self, messages: &[Value], steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<Value, &'static str> {
         let mut failure = None;
         let result = provider::chat_turn(&self.params, messages, &self.tools, &mut || {
-            match self.rpc.as_mut().map(|rpc| rpc.poll(steer, follow_up)).transpose() {
-                Ok(result) => result.unwrap_or(true),
+            match self.rpc.as_mut().map(|rpc| rpc.poll(steer, follow_up, false)).transpose() {
+                Ok(result) => !result.is_some_and(|(aborted, _)| aborted),
                 Err(error) => { failure = Some(error); false }
             }
         });
         if let Some(error) = failure { return Err(error); }
         result
+    }
+
+    fn wait_retry(&mut self, delay: u64, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>)
+        -> Result<(bool, bool), &'static str> {
+        let duration = Duration::from_millis(delay);
+        let Some(rpc) = self.rpc.as_mut() else {
+            std::thread::sleep(duration);
+            return Ok((false, false));
+        };
+        let start = Instant::now();
+        loop {
+            let (aborted, cancelled) = rpc.poll(steer, follow_up, true)?;
+            if aborted || cancelled { return Ok((aborted, cancelled)); }
+            let elapsed = start.elapsed().as_millis();
+            if elapsed >= delay as u128 { return Ok((false, false)); }
+            std::thread::sleep(Duration::from_millis((delay - elapsed as u64).min(10)));
+        }
     }
 
     fn event(&mut self, event: Value) -> Result<(), &'static str> {
@@ -661,7 +685,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, model: &Value, sections: &Val
                 let data = if matches!(answer, Value::Null) { Value::Object(Vec::new()) } else { object([("text", answer)]) };
                 rpc_response(id, command, Ok(Some(data)))?;
             }
-            "abort" => rpc_response(id, command, Ok(None))?,
+            "abort" | "abort_retry" => rpc_response(id, command, Ok(None))?,
             "extension_ui_response" => (),
             _ => rpc_response(id, command, Err(format!("Unknown command: {}", command).as_str()))?,
         }

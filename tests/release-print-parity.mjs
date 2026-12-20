@@ -73,6 +73,11 @@ const server = createServer(async (request, response) => {
     for await (const chunk of request) chunks.push(chunk);
     const path = new URL(request.url, "http://localhost").pathname;
     requests.push({ path, headers: request.headers, body: JSON.parse(Buffer.concat(chunks)) });
+    if (requests.at(-1).body.messages?.at(-1)?.content?.[0]?.text === "retry cancellation fixture") {
+        response.writeHead(429, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ error: { message: "rate limit fixture", type: "rate_limit_error" } }));
+        return;
+    }
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     if (path === "/v1/chat/completions") {
         const { messages } = requests.at(-1).body;
@@ -289,6 +294,44 @@ try {
         return normalize({ stdout: records.filter(({ type }) => type === "response").map(JSON.stringify).join("\n"), stderr: "" });
     };
     assert.deepEqual(await abortExchange(candidate, []), await abortExchange(process.execPath, [upstream]));
+    const cancelRetry = async (file, prefix) => {
+        await writeFile(join(agent, "settings.json"), JSON.stringify({
+            retry: { enabled: true, maxRetries: 1, baseDelayMs: 10000 },
+        }));
+        const before = requests.length;
+        const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-session", "--no-tools",
+            "--thinking", "off", "--mode", "rpc"], options);
+        const records = [];
+        let stderr = "";
+        child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+        const send = (data) => child.stdin.write(JSON.stringify(data) + "\n");
+        createInterface({ input: child.stdout }).on("line", (line) => {
+            const record = JSON.parse(line);
+            records.push(record);
+            if (record.type === "auto_retry_start") send({ id: "cancel", type: "abort_retry" });
+            if (record.type === "agent_settled") child.stdin.end();
+        });
+        send({ id: "prompt", type: "prompt", message: "retry cancellation fixture" });
+        const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+        try {
+            assert.equal(await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); }), 0, stderr);
+        } finally { clearTimeout(timer); }
+        assert.equal(stderr, "");
+        assert.equal(requests.length - before, 1);
+        const retry = records.find(({ type }) => type === "auto_retry_start");
+        assert.equal(retry.delayMs, 10000);
+        assert.deepEqual(records.find(({ type }) => type === "auto_retry_end"), {
+            type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled",
+        });
+        return records.find(({ id }) => id === "cancel");
+    };
+    const queueSettingsFile = join(agent, "settings.json");
+    const queueSettings = await readFile(queueSettingsFile);
+    try {
+        assert.deepEqual(await cancelRetry(candidate, []), await cancelRetry(process.execPath, [upstream]));
+    } finally {
+        await writeFile(queueSettingsFile, queueSettings);
+    }
     const queueExchange = async (file, prefix) => {
         requests.length = 0;
         const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-session", "--no-tools",
