@@ -91,6 +91,7 @@ fn main() -> u8 {
                 .map_err(|message| ("PARAMS", message)),
             "close" => Ok(Value::Null),
             "cli.parse" => parse_cli(&params).map_err(|message| ("PARAMS", message)),
+            "extensions.loadInline" => load_inline_extensions(&params).map_err(|message| ("EXTENSION", message)),
             "settings.providerRetry" => provider_retry(&params).map_err(|message| ("PARAMS", message)),
             "settings.memory.init" => match params {
                 Value::Object(initial) => {
@@ -400,6 +401,47 @@ fn journal_model(journal: &session_file::Journal, registry: &models::Registry) -
 }
 
 fn simulation_text(value: &str) -> Value { Value::Text(String::from(value)) }
+
+fn load_inline_extensions(params: &Value) -> Result<Value, &'static str> {
+    let Value::Array(factories) = params else { return Err("expected inline extension factories"); };
+    let mut extensions = Vec::new();
+    let mut errors = Vec::new();
+    let mut line = String::new();
+    for (index, factory) in factories.iter().enumerate() {
+        let name = field(factory, "name").map(String::from).unwrap_or_else(|| (index + 1).to_string());
+        let path = Value::Text(format!("<inline:{}>", name));
+        let callback = json::get(factory, "callback").ok_or("expected factory callback")?;
+        let request = Value::Object(vec![
+            (String::from("kind"), simulation_text("callback")),
+            (String::from("callback"), callback.clone()),
+            (String::from("args"), Value::Array(Vec::new())),
+        ]);
+        io::write_all(1, json::stringify_record(&request).as_bytes()).map_err(|_| "could not request extension factory")?;
+        line.clear();
+        if io::stdin().read_line(&mut line).map_err(|_| "could not read extension factory result")? == 0 {
+            return Err("missing extension factory result");
+        }
+        let reply = json::parse_record(line.as_str()).map_err(|_| "invalid extension factory result")?;
+        if !matches!((json::get(&reply, "callback"), callback), (Some(Value::Number(actual)), Value::Number(expected)) if actual == expected) {
+            return Err("unexpected extension factory result");
+        }
+        if json::get(&reply, "result").is_some() {
+            extensions.push(Value::Object(vec![
+                (String::from("path"), path),
+                (String::from("hidden"), Value::Bool(is_true(factory, "hidden"))),
+            ]));
+        } else {
+            errors.push(Value::Object(vec![
+                (String::from("path"), path),
+                (String::from("error"), simulation_text("failed to load extension")),
+            ]));
+        }
+    }
+    Ok(Value::Object(vec![
+        (String::from("extensions"), Value::Array(extensions)),
+        (String::from("errors"), Value::Array(errors)),
+    ]))
+}
 
 fn provider_retry(params: &Value) -> Result<Value, &'static str> {
     fn parse(params: &Value, key: &str) -> Result<storage::Object, &'static str> {

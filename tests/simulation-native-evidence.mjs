@@ -62,6 +62,7 @@ certify("3616-settings-inmemory-reload.test.ts", "settings.memory.reload", [
 ]);
 certify("11613-bash-timeout-after-shell-exit.test.ts", "tool.run");
 certify("8989-fork-compaction-label-boundary.test.ts", "session.fork");
+certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 
 export function nativeEvidence(file, title) {
     const rule = cases.get(file);
