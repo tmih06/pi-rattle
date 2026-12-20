@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use std::env;
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+pub fn build(cwd: &str, provider: &str, id: &str, name: &str, active: &[Value],
+             custom: Option<&str>, append: Option<&str>, context: Option<Value>) -> Value {
+    let tag = |name: &str, data: &str| Value::Text(format!("<{}>\n{}\n</{}>", name, data, name));
+    let mut sections = Vec::new();
+    if let Some(prompt) = custom.filter(|prompt| !prompt.is_empty()) {
+        sections.push((String::from("preamble"), Value::Text(String::from(prompt))));
+    } else {
+        let package = env::var("PI_PACKAGE_DIR").ok().filter(|path| !path.is_empty()).map(PathBuf::from)
+            .unwrap_or_else(|| env::current_exe().ok().and_then(|exe| exe.as_path().parent().map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from(cwd)));
+        let package = package.as_path().to_str().unwrap_or(cwd);
+        sections.push((String::from("preamble"), Value::Text(String::from("You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code."))));
+        let names: Vec<&str> = active.iter().filter_map(json::text).collect();
+        let mut snippets = Vec::new();
+        let mut rules = Vec::new();
+        if names.contains(&"bash") && !names.iter().any(|name| matches!(*name, "grep" | "find" | "ls")) {
+            rules.push("- Use bash for file operations like ls, rg, find");
+        }
+        for name in names {
+            let snippet = match name {
+                "read" => {
+                    rules.push("- Use read to examine files instead of cat or sed.");
+                    "Read file contents"
+                }
+                "edit" => {
+                    rules.push("- Use edit for targeted changes. Batch changes to one file in a single call.");
+                    rules.push("- Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.");
+                    "Make precise file edits with exact text replacement, including multiple disjoint edits in one call"
+                }
+                "bash" => {
+                    rules.push("- You can inspect PI_* environment variables for current model and session details.");
+                    "Execute bash commands (ls, grep, find, etc.)"
+                }
+                "write" => {
+                    rules.push("- Use write only for new files or complete rewrites.");
+                    "Create or overwrite files"
+                }
+                "ls" => "List directory contents",
+                "grep" => "Search file contents for patterns (respects .gitignore)",
+                "find" => "Find files by glob pattern (respects .gitignore)",
+                _ => continue,
+            };
+            snippets.push(format!("- {}: {}", name, snippet));
+        }
+        let snippets = if snippets.is_empty() { String::from("(none)") } else { snippets.join("\n") };
+        sections.push((String::from("tools"), tag("tools", format!("{}\n\nAdditional tools may be available.", snippets).as_str())));
+        rules.push("- Be concise in your responses");
+        rules.push("- Show file paths clearly when working with files");
+        sections.push((String::from("rules"), tag("rules", rules.join("\n").as_str())));
+        sections.push((String::from("docs"), tag("docs", format!("Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: {package}/README.md\n- Additional docs: {package}/docs\n- Examples: {package}/examples (extensions, custom tools, SDK)\n- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references.").as_str())));
+    }
+    if let Some(prompt) = append.filter(|prompt| !prompt.is_empty()) {
+        sections.push((String::from("addendum"), tag("addendum", prompt)));
+    }
+    if let Some(section) = context { sections.push((String::from("project_context"), section)); }
+    let details = if id == name { format!("provider: {}", provider) } else { format!("id: {}, provider: {}", id, provider) };
+    sections.push((String::from("model"), tag("model", format!("You are powered by the model {} ({}).", name, details).as_str())));
+    sections.push((String::from("cwd"), tag("cwd", cwd)));
+    Value::Object(sections)
+}

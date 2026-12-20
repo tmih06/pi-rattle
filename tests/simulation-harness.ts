@@ -67,6 +67,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         excludedToolNames: options.excludedToolNames,
         withConfiguredAuth: options.withConfiguredAuth,
         customTools: options.tools !== undefined,
+        fixtureTools: options.tools?.map(({ name, description, parameters }) => ({ name, description, parameters })),
         sequentialTools: options.tools?.filter((tool) => tool.executionMode === "sequential").map((tool) => tool.name),
     });
     const resources = options.resourceLoader;

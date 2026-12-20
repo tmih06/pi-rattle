@@ -15,6 +15,7 @@ pub struct Session {
     retry: Retry,
     tool_serial: u64,
     sequential_tools: Vec<Value>,
+    fixture_tools: Vec<Value>,
     steering_all: bool,
     follow_up_all: bool,
     native_tools: Vec<Value>,
@@ -45,7 +46,7 @@ struct Retry {
 impl Session {
     pub fn new() -> Self {
         Self { messages: Vec::new(), retry: Retry { enabled: true, attempts: 3, delay: 2000, max_delay: 60000 }, tool_serial: 0,
-            sequential_tools: Vec::new(), steering_all: false, follow_up_all: false,
+            sequential_tools: Vec::new(), fixture_tools: Vec::new(), steering_all: false, follow_up_all: false,
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
             tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, overflow_recovery_attempted: false,
             compact_overrides: Vec::new(), compaction_hooks: Value::Null, message_end_hook: Value::Null,
@@ -65,6 +66,9 @@ impl Session {
     }
 
     pub fn configure(&mut self, params: &Value) {
+        if let Some(Value::Array(tools)) = json::get(params, "fixtureTools") {
+            self.fixture_tools = tools.clone();
+        }
         if let Some(Value::Array(tools)) = json::get(params, "sequentialTools") {
             self.sequential_tools = tools.clone();
         }
@@ -336,10 +340,25 @@ impl Session {
         let timestamp = Value::Number(now.to_string());
         let mut current = Vec::new();
         let custom = args.get(1).and_then(|opts| json::get(opts, "customMessage")).and_then(custom_message);
-        if let Some(sections) = args.get(1).and_then(|opts| json::get(opts, "systemSections"))
-            .filter(|_| transport.is_some() && !self.messages.iter().any(is_system)) {
-            current.push(object([("role", text("system")), ("content", text("")), ("sections", sections.clone()),
-                ("timestamp", timestamp.clone())]));
+        let sections = args.get(1).and_then(|opts| json::get(opts, "systemSections")).cloned().or_else(|| {
+            if transport.is_some() || self.fixture_tools.is_empty() { return None; }
+            let cwd = std::env::current_dir().ok()?;
+            let cwd = cwd.as_path().to_str()?;
+            let provider = json::get(model, "provider").and_then(json::text)?;
+            let id = json::get(model, "id").and_then(json::text)?;
+            let name = json::get(model, "name").and_then(json::text).unwrap_or(id);
+            let names: Vec<Value> = self.fixture_tools.iter().filter_map(|tool| json::get(tool, "name").cloned()).collect();
+            Some(crate::system_prompt::build(cwd, provider, id, name, &names, None, None, None))
+        });
+        if let Some(sections) = sections.filter(|_| !self.messages.iter().any(is_system)) {
+            let mut system = object([("role", text("system")), ("content", text("")), ("sections", sections),
+                ("timestamp", timestamp.clone())]);
+            if self.tool_loadout.is_none() && !self.fixture_tools.is_empty() {
+                if let Value::Object(fields) = &mut system {
+                    fields.push((String::from("toolsAdded"), Value::Array(self.fixture_tools.clone())));
+                }
+            }
+            current.push(system);
         } else if transport.is_none() && self.messages.iter().all(|message| json::get(message, "role").and_then(json::text) == Some("custom")) {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }

@@ -212,6 +212,7 @@ export function nativeEvidence(file, title) {
     if (file === "agent-session-compaction.test.ts" && [
         "compacts after an oversized tool result in the same run (model override: false)",
         "compacts after an oversized tool result in the same run (model override: true)",
+        "includes steering queued during compaction in the resumed assistant request",
     ].includes(title)) return "session.prompt";
     if (file === "5217-compaction-reason.test.ts" && title === "reports manual reason for compact()") {
         return "session.summarize";
