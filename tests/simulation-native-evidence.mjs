@@ -197,8 +197,10 @@ export function nativeEvidence(file, title) {
         title === "rejects an RPC prompt while manual compaction is in progress") return ["session.summarize", "session.beginPromptPreflight"];
     if (file === "7253-manual-compact-during-response.test.ts" &&
         title === "persists the aborted response before running the requested manual compaction") return ["session.prompt", "session.abort", "session.summarize"];
-    if (file === "9178-tree-during-compaction.test.ts" &&
-        title === "rejects navigation before the active leaf can change") return ["session.summarize", "session.prepareTreeNavigation"];
+    if (file === "9178-tree-during-compaction.test.ts") {
+        if (title === "rejects navigation before the active leaf can change") return ["session.summarize", "session.prepareTreeNavigation"];
+        if (title === "rejects a second navigation while the first is waiting") return ["session.prepareTreeNavigation", "session.branch", "session.endTreeNavigation"];
+    }
     if (file === "9154-prompt-during-tree-navigation.test.ts") {
         const navigation = ["session.prepareTreeNavigation", "session.endTreeNavigation"];
         return [...navigation, title === "allows navigation from an extension command"
@@ -284,6 +286,8 @@ export function nativeEvidence(file, title) {
         "normalizes null content when loading custom message entries",
         "keeps valid message content untouched when loading session entries",
     ].includes(title)) return "session.entryMessages";
+    if (file === "lax-message-content.test.ts" &&
+        title === "normalizes null content in custom messages from extensions") return "session.addCustom";
     if (file === "3616-settings-inmemory-reload.test.ts" &&
         title === "preserves initial settings when DefaultResourceLoader reloads") return "resources.reload";
     if (["7290-json-stream-linear.test.ts", "7911-json-stream-usage.test.ts",
@@ -297,6 +301,14 @@ export function nativeEvidence(file, title) {
     ].includes(title)) return "session.prompt";
     if (file === "agent-session-boundaries.test.ts") {
         if ([
+            "preserves steering queue scheduling around a turn_end handoff",
+            "preserves follow-up queue scheduling around a turn_end handoff",
+            "preserves both queue scheduling around a turn_end handoff",
+            "keeps boundary input verbatim through threshold compaction when metadata follows it",
+            "keeps a pre-settlement follow-up deferred until the explicit continuation would stop",
+            "does not consume queued input when pre-settlement drafts leave system-only context",
+            "recovers an explicit overflow error after a retained boundary replacement",
+            "keeps follow-up work behind an automatic error retry",
             "commits a retain-none turn_end compaction and explicitly continues once",
             "refreshes canonical context before publishing boundary entry notifications",
             "continues from an agent_before_settle custom message before final settlement",
@@ -304,6 +316,9 @@ export function nativeEvidence(file, title) {
             "does not let an invalid explicit continuation suppress natural tool continuation",
             "persists custom context sent during pre-settlement before continuing",
         ].includes(title)) return ["session.prompt", "session.previewBoundary"];
+        if (title === "does not trigger threshold compaction from post-edit usage captured before a later compaction") {
+            return ["session.refreshContext", "session.checkCompaction"];
+        }
         if ([
             "omits a recoverable projected replacement by its source entry ID",
             "keeps omissions and does not retry when recovery compaction fails",
@@ -411,6 +426,15 @@ export function nativeEvidence(file, title) {
     if (file === "agent-session-compaction.test.ts" && title === "aborts an in-progress manual compaction and waits until the session is idle") {
         return ["session.summarize", "session.abort", "session.prompt"];
     }
+    if (file === "agent-session-compaction.test.ts" && title === "allows a queued prompt to start when manual compaction ends") {
+        return ["session.summarize", "session.prompt"];
+    }
+    if (file === "agent-session-tool-orchestration.test.ts" &&
+        title === "leaves results without nested calls unchanged") return "session.prompt";
+    if (file === "agent-session-prompt.test.ts" &&
+        title === "queues prompts released together from async input handlers") return ["session.beginPromptPreflight", "session.prompt"];
+    if (file === "agent-session-prompt.test.ts" &&
+        title === "keeps the same system prompt for every request of the run") return "session.prompt";
     if (file === "5217-compaction-reason.test.ts" && title === "reports manual reason for compact()") {
         return "session.summarize";
     }

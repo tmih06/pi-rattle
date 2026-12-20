@@ -388,7 +388,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let contextCallbacks: { context: number[]; context_with_system: number[] } | undefined;
     let routeModelCallback: number | undefined;
     let collectingCustom: CustomMessageEntryDraft[] | undefined;
-    let collectingAgentEndQueue: Promise<void>[] | undefined;
+    let collectingHookQueue: Promise<void>[] | undefined;
     let handlingBeforeStart = false;
     let settledTriggers: CustomMessageEntryDraft[] | undefined;
     let declaredTools: ToolLoadout["declared"] = [];
@@ -859,7 +859,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getMcpServers: () => [...mcpServers.values()],
             sendUserMessage(content: Parameters<ExtensionAPI["sendUserMessage"]>[0], options?: Parameters<ExtensionAPI["sendUserMessage"]>[1]) {
                 const delivery = session.sendUserMessage(content, options).catch((error) => reportExtensionError("sendUserMessage", error));
-                if (options?.deliverAs) collectingAgentEndQueue?.push(delivery);
+                if (options?.deliverAs) collectingHookQueue?.push(delivery);
             },
             sendMessage(message: Parameters<ExtensionAPI["sendMessage"]>[0], options?: Parameters<ExtensionAPI["sendMessage"]>[1]) {
                 const draft: CustomMessageEntryDraft = { ...message, type: "custom_message" };
@@ -1156,7 +1156,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 let entries: SessionBoundaryDraft[] = [];
                 let shouldContinue = false;
                 const pendingCustom: CustomMessageEntryDraft[] = [];
+                const queued: Promise<void>[] = [];
                 collectingCustom = pendingCustom;
+                collectingHookQueue = queued;
                 try {
                 for (const handler of [...handlers]) {
                     try {
@@ -1170,7 +1172,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 }
                 } finally {
                     collectingCustom = undefined;
+                    collectingHookQueue = undefined;
                 }
+                await Promise.all(queued);
                 return { entries, continue: shouldContinue, pendingCustom };
             });
             return callback;
@@ -1187,11 +1191,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             const pendingCustom: CustomMessageEntryDraft[] = [];
             const queued: Promise<void>[] = [];
             collectingCustom = pendingCustom;
-            collectingAgentEndQueue = queued;
+            collectingHookQueue = queued;
             try { await emit(agentEnds, event); }
             finally {
                 collectingCustom = undefined;
-                collectingAgentEndQueue = undefined;
+                collectingHookQueue = undefined;
             }
             await Promise.all(queued);
             return { pendingCustom };
@@ -1667,7 +1671,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         message: Parameters<Harness["session"]["sendCustomMessage"]>[0],
         options?: Parameters<Harness["session"]["sendCustomMessage"]>[1],
     ) {
-        const draft: CustomMessageEntryDraft = { ...message, type: "custom_message", content: message.content ?? [] };
+        const draft: CustomMessageEntryDraft = { ...message, type: "custom_message" };
         if (handlingBeforeStart && options?.deliverAs !== "nextTurn") {
             await native.request("session.addCustom", { draft });
             return;
