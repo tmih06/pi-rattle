@@ -153,43 +153,84 @@ fn append_line(output: &mut String, line: &str) -> bool {
 }
 
 fn read(args: &Value) -> Result<Value, String> {
-    let path = resolve(required(args, "path")?);
+    let spelling = required(args, "path")?;
+    let path = resolve(spelling);
     let data = file_text(&path)?;
     let data = data.as_str();
     let start = quantity(args, "offset", 1).saturating_sub(1);
     let limit = quantity(args, "limit", usize::MAX);
-    let mut lines = data.split('\n');
-    let mut out = String::new();
     let mut total = 0usize;
-    let mut count = 0usize;
-    let mut capped = false;
-    let mut capped_bytes = false;
-    while let Some(line) = lines.next() {
-        total += 1;
-        if total <= start || count == limit || capped { continue; }
-        let addition = line.len() + if count == 0 { 0 } else { 1 };
-        if count == 2000 || addition > MAX_BYTES - out.len() {
-            capped_bytes = count < 2000;
-            capped = true;
-            continue;
+    let mut position = 0usize;
+    let mut begin = 0usize;
+    let mut end = 0usize;
+    for line in data.split('\n') {
+        if total == start {
+            begin = position;
+            end = position;
         }
-        if count != 0 { out.push('\n'); }
-        out.push_str(line);
-        count += 1;
+        if total >= start && total - start < limit { end = position + line.len(); }
+        total += 1;
+        position += line.len() + 1;
     }
     if start >= total {
         return Err(format!("Offset {} is beyond end of file ({} lines total)", start + 1, total));
     }
-    if capped {
-        if count == 0 { return Err(String::from("The first selected line exceeds the 50KB limit")); }
-        let cap = if capped_bytes { " (50KB limit)" } else { "" };
-        out.push_str(format!("\n\n[Showing lines {}-{} of {}{}. Use offset={} to continue.]",
-            start + 1, start + count, total, cap, start + count + 1).as_str());
-    } else if start + count < total {
+    let selected = &data[begin..end];
+    let counted = selected.strip_suffix('\n').unwrap_or(selected);
+    let selected_lines = if selected.is_empty() { 0 } else { counted.split('\n').count() };
+    let mut out = String::new();
+    if selected_lines > 2000 || selected.len() > MAX_BYTES {
+        let mut count = 0usize;
+        let mut capped_bytes = false;
+        let first_line_bytes = counted.split('\n').next().unwrap_or("").len();
+        for line in counted.split('\n').take(2000) {
+            let addition = line.len() + if count == 0 { 0 } else { 1 };
+            if addition > MAX_BYTES - out.len() {
+                capped_bytes = true;
+                break;
+            }
+            if count != 0 { out.push('\n'); }
+            out.push_str(line);
+            count += 1;
+        }
+        let details = Value::Object(vec![(String::from("truncation"), Value::Object(vec![
+            (String::from("content"), Value::Text(out.clone())),
+            (String::from("truncated"), Value::Bool(true)),
+            (String::from("truncatedBy"), Value::Text(String::from(if capped_bytes { "bytes" } else { "lines" }))),
+            (String::from("totalLines"), Value::Number(selected_lines.to_string())),
+            (String::from("totalBytes"), Value::Number(selected.len().to_string())),
+            (String::from("outputLines"), Value::Number(count.to_string())),
+            (String::from("outputBytes"), Value::Number(out.len().to_string())),
+            (String::from("lastLinePartial"), Value::Bool(false)),
+            (String::from("firstLineExceedsLimit"), Value::Bool(count == 0)),
+            (String::from("maxLines"), Value::Number(String::from("2000"))),
+            (String::from("maxBytes"), Value::Number(MAX_BYTES.to_string())),
+        ]))]);
+        if count == 0 {
+            let display = start + 1;
+            out = format!("[Line {} is {}, exceeds 50.0KB limit. Use bash: sed -n '{}p' {} | head -c {}]",
+                display, format_size(first_line_bytes), display, spelling, MAX_BYTES);
+        } else {
+            let cap = if capped_bytes { " (50.0KB limit)" } else { "" };
+            out.push_str(format!("\n\n[Showing lines {}-{} of {}{}. Use offset={} to continue.]",
+                start + 1, start + count, total, cap, start + count + 1).as_str());
+        }
+        return Ok(result(out, Some(details)));
+    }
+    out.push_str(selected);
+    let count = (total - start).min(limit);
+    if start + count < total {
         out.push_str(format!("\n\n[{} more lines in file. Use offset={} to continue.]",
             total - start - count, start + count + 1).as_str());
     }
     Ok(result(out, None))
+}
+
+fn format_size(bytes: usize) -> String {
+    if bytes < 1024 { return format!("{}B", bytes); }
+    let (unit, suffix) = if bytes < 1024 * 1024 { (1024, "KB") } else { (1024 * 1024, "MB") };
+    let tenths = (bytes * 10 + unit / 2) / unit;
+    format!("{}.{}{}", tenths / 10, tenths % 10, suffix)
 }
 
 fn write(args: &Value) -> Result<Value, String> {

@@ -16,11 +16,24 @@ try {
     assert.equal(content(write), "Successfully wrote to src/note.txt");
     const read = await run("read", { path, offset: 2, limit: 1 });
     assert.equal(content(read), "beta\n\n[1 more lines in file. Use offset=3 to continue.]");
+    const long = "é".repeat(26 * 1024);
+    await run("write", { path: "oversize.log", content: long });
+    const oversized = await run("read", { path: "oversize.log" });
+    assert.equal(content(oversized), "[Line 1 is 52.0KB, exceeds 50.0KB limit. Use bash: sed -n '1p' oversize.log | head -c 51200]");
+    assert.equal(oversized.details.truncation.outputLines, 0);
+    assert.equal(oversized.details.truncation.totalBytes, 52 * 1024);
+    await run("write", { path: "line-limit.log", content: "x\n".repeat(2000) });
+    assert.equal(content(await run("read", { path: "line-limit.log" })), "x\n".repeat(2000));
+    const byteBound = "x".repeat(51 * 1024 - 1024) + "\n";
+    await run("write", { path: "byte-limit.log", content: byteBound });
+    const cut = await run("read", { path: "byte-limit.log" });
+    assert.equal(cut.details.truncation.truncatedBy, "lines");
+    assert.equal(cut.details.truncation.outputBytes, 50 * 1024);
     await run("edit", { path, edits: [{ oldText: "Alpha", newText: "alpha" }, { oldText: "gamma", newText: "GAMMA" }] });
     await assert.rejects(run("edit", { path, edits: [{ oldText: "alpha", newText: "bad" }, { oldText: "pha", newText: "worse" }] }),
         /tool execution failed/);
     assert.equal(readFileSync(join(directory, path), "utf8"), "alpha\nbeta\nGAMMA");
-    assert.equal(content(await run("ls", {})), "src/");
+    assert.equal(content(await run("ls", {})), "byte-limit.log\nline-limit.log\noversize.log\nsrc/");
     assert.equal(content(await run("grep", { pattern: "BETA", ignoreCase: true })), "src/note.txt:2: beta");
     assert.equal(content(await run("find", { pattern: "*.txt" })), path);
     const bash = await run("bash", { command: "printf stdout; printf stderr >&2; exit 7" });
