@@ -44,6 +44,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     if (options.tools || options.extensionFactories || options.resourceLoader || options.sessionManager || options.modelsJson) {
         throw new Error("Unsupported native simulation: custom harness fixtures");
     }
+    const events: Harness["events"] = [];
+    let messages: Harness["session"]["messages"] = [];
+    let pending = 0;
     function enqueue(method: string, responses: unknown[]) {
         write = write.then(() => {
             if (responses.some((response) => typeof response === "function")) {
@@ -53,10 +56,22 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         });
         void write.catch(() => {});
     }
+    function prompt(...args: unknown[]) {
+        const result = write.then(async () => {
+            const snapshot = await native.request("session.prompt", args);
+            messages = snapshot.messages;
+            events.push(...snapshot.events);
+            pending = snapshot.pending;
+        });
+        void result.catch(() => {});
+        return result;
+    }
     const session = new Proxy({}, {
         get(_target, key) {
             if (typeof key !== "string") return undefined;
             if (key === "then") return undefined;
+            if (key === "prompt") return prompt;
+            if (key === "messages") return messages;
             return async (...args: unknown[]) => {
                 await write;
                 return native.request(`session.${key}`, args);
@@ -65,6 +80,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     });
     const supported = {
         session, tempDir,
+        events,
+        eventsOfType: (type: string) => events.filter((event) => event.type === type),
+        getPendingResponseCount: () => pending,
         setResponses: (responses: unknown[]) => enqueue("faux.setResponses", responses),
         appendResponses: (responses: unknown[]) => enqueue("faux.appendResponses", responses),
         cleanup: () => { void cleanup().catch(() => {}); },

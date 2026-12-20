@@ -6,9 +6,10 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 | --- | --- |
 | CLI | Argument parsing, help, version, and selected input diagnostics; no agent execution. |
 | Data and settings | JSON/JSONL codec, scoped settings reads and writes with Pi-compatible lock directories, selected legacy migrations, and persisted project trust with ancestor lookup. CLI approval flags remain session-only; interactive trust prompts are not implemented. |
-| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 0/569 passed, 568 failed, 1 upstream skip (119 files). |
+| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 2/569 passed, 566 failed, 1 upstream skip (119 files). |
 | Providers | Faux model registry, literal response FIFO, SSE decoding, libcurl POST transport, and text-only OpenAI-compatible, Anthropic, and Google fixture adapters in the simulation binary. No live provider integration. |
-| Agent, RPC, TUI, MCP, codemode | Not implemented. |
+| Agent | Single-turn faux text prompts, transcript snapshots, and lifecycle events in the simulation binary. No streaming updates, queueing, retry, cancellation, or tool dispatch. |
+| RPC, TUI, MCP, codemode | Not implemented. |
 
 ## Build
 

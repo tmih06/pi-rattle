@@ -2,7 +2,7 @@
 
 Scope: Pi's AI, agent, coding-agent, TUI, MCP, codemode, and schema packages on Linux x86-64. Chord, Durable, P2, P4, and desktop apps are out of scope.
 
-`./build.sh --simulation` builds a test-only binary with version negotiation, initialization, and shutdown over JSONL. `./tests/simulation-parity.sh` runs all 119 pinned files in a disposable checkout and writes individual results to `build/simulation-results.json`. Each active case probes the native binary. Files without a replaceable harness fail explicitly rather than running against Pi and inflating the native count. Harness-backed tests can send commands, but session operations, native fixtures, callback factories, and session observations are not implemented yet. The rest of this document describes the target adapter contract.
+`./build.sh --simulation` builds a test-only binary with version negotiation, initialization, and shutdown over JSONL. `./tests/simulation-parity.sh` runs all 119 pinned files in a disposable checkout and writes individual results to `build/simulation-results.json`. Each active case probes the native binary. Files without a replaceable harness fail explicitly rather than running against Pi and inflating the native count. The replacement harness supports literal faux text prompts and mirrors native transcript and lifecycle events on completion. Callback factories and custom tool, extension, resource and session fixtures are not implemented yet. The rest of this document describes the target adapter contract.
 
 ## Baseline and case inventory
 

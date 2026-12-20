@@ -1,0 +1,69 @@
+#![dialect(Rust)]
+
+use crate::faux::Provider;
+use crate::json::{self, Value};
+use std::string::{String, ToString};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::vec::Vec;
+
+pub struct Session {
+    messages: Vec<Value>,
+}
+
+impl Session {
+    pub fn new() -> Self {
+        Self { messages: Vec::new() }
+    }
+
+    pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value) -> Result<Value, &'static str> {
+        let Value::Array(args) = args else { return Err("expected prompt arguments"); };
+        if args.len() != 1 {
+            return Err("prompt options are not supported");
+        }
+        let Some(prompt) = args.first().and_then(json::text) else { return Err("expected prompt text"); };
+        let Value::Object(mut assistant) = faux.next()? else { return Err("expected an assistant response"); };
+        let Value::Array(blocks) = json::get(&Value::Object(assistant.clone()), "content").cloned()
+            .unwrap_or(Value::Null) else { return Err("expected assistant content"); };
+        if !blocks.iter().all(|block| json::get(block, "type").and_then(json::text) == Some("text")) {
+            return Err("only text responses are supported");
+        }
+        for (target, source) in [("api", "api"), ("provider", "provider"), ("model", "id")] {
+            if let Some(value) = json::get(model, source) {
+                json::set_entry(&mut assistant, String::from(target), value.clone());
+            }
+        }
+        let assistant = Value::Object(assistant);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis()).unwrap_or(0);
+        let timestamp = Value::Number(now.to_string());
+        let mut current = Vec::new();
+        if self.messages.is_empty() {
+            current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
+        }
+        current.push(object([("role", text("user")), ("content", text(prompt)), ("timestamp", timestamp)]));
+        current.push(assistant.clone());
+        let mut events = Vec::new();
+        events.push(object([("type", text("agent_start"))]));
+        events.push(object([("type", text("turn_start"))]));
+        for message in &current {
+            events.push(object([("type", text("message_start")), ("message", message.clone())]));
+            events.push(object([("type", text("message_end")), ("message", message.clone())]));
+            self.messages.push(message.clone());
+        }
+        events.push(object([("type", text("turn_end")), ("message", assistant), ("toolResults", Value::Array(Vec::new()))]));
+        events.push(object([("type", text("agent_end")), ("messages", Value::Array(current))]));
+        events.push(object([("type", text("agent_settled")), ("aborted", Value::Bool(false))]));
+        Ok(object([
+            ("messages", Value::Array(self.messages.clone())),
+            ("events", Value::Array(events)),
+            ("pending", Value::Number(faux.pending().to_string())),
+        ]))
+    }
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(String::from(value))
+}
+
+fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    Value::Object(entries.into_iter().map(|(key, value)| (String::from(key), value)).collect())
+}
