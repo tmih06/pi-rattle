@@ -34,4 +34,6 @@ Run upstream test files unchanged where possible from a disposable copy of the p
 
 The harness is not a drop-in shim for every test: some cases spy on methods, inspect object identity or module state, use closures that capture live objects, or import concrete TypeScript classes. Preserve those assertions with narrowly mapped native tests where a wire proxy cannot express them. For extension-loading or code-mode cases, run the actual native compatibility path; a Node callback fixture is not evidence that the production path works.
 
+The runner redirects the imports of `createFindToolDefinition` in regressions 3302, 3303, and 12066 to `simulation-find.ts`. It preserves the original assertions and their filesystem fixtures, and requires a completed native `tool.run` for each passing case.
+
 Start with one prompt/stream/settlement case, then FIFO response factories and tool callbacks, then queues, retries and abort, followed by sessions, compaction, extensions, MCP, and codemode. Each batch adds its case mappings and runs both the original baseline and the candidate checks. Parity claims require all mapped assertions to pass, not just agreement on final text.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NativeSimulation } from "./simulation-client.mjs";
@@ -42,6 +42,18 @@ try {
     assert.equal(content(await run("ls", {})), "byte-limit.log\nline-limit.log\noversize.log\nsrc/");
     assert.equal(content(await run("grep", { pattern: "BETA", ignoreCase: true })), "src/note.txt:2: beta");
     assert.equal(content(await run("find", { pattern: "*.txt" })), path);
+    const project = join(directory, "src", "Upper[1]");
+    mkdirSync(join(project, "src"), { recursive: true });
+    mkdirSync(join(project, "lib"));
+    writeFileSync(join(project, "src", "A.ts"), "");
+    writeFileSync(join(project, "lib", "b.ts"), "");
+    symlinkSync(project, join(directory, "linked-project"));
+    assert.equal(content(await run("find", { path: "linked-project", pattern: "./src/**/*.ts" })), "src/A.ts");
+    assert.equal(content(await run("find", { path: project, pattern: "upper[1]/**/*.ts" })), "No files found matching pattern");
+    assert.equal(content(await run("find", { path: project, pattern: "src/a.ts" })), "src/A.ts");
+    const limitedFind = await run("find", { path: project, pattern: "**/*.ts", limit: 1 });
+    assert.equal(limitedFind.details.resultLimitReached, 1);
+    assert.match(content(limitedFind), /\[1 results limit reached\. Use limit=2 for more, or refine pattern\]$/);
     const bash = await run("bash", { command: "printf stdout; printf stderr >&2; exit 7" });
     assert.equal(content(bash), "stdoutstderr\n\nCommand exited with code 7");
     assert.equal(bash.structuredContent.exit_code, 7);

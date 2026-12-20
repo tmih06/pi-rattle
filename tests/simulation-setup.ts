@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import { NativeSimulation } from "./simulation-client.mjs";
 
 const key = Symbol.for("pi-rattle.simulation.case");
-const replacement = fileURLToPath(new URL("./harness.ts", import.meta.url));
+const replacements = new Set(["./harness.ts", "./simulation-find.ts"].map((path) =>
+    fileURLToPath(new URL(path, import.meta.url))));
 
 beforeEach(async ({ task }) => {
     const probe = new NativeSimulation(process.env.PI_RATTLE_SIMULATION, process.cwd());
@@ -15,9 +16,9 @@ beforeEach(async ({ task }) => {
         await probe.close();
     }
     const file = task.file.filepath;
-    const imports = readFileSync(file, "utf8").matchAll(/from\s+["'](\.{1,2}\/[^"']*harness\.ts)["']/g);
-    if (![...imports].some(([, specifier]) => resolve(dirname(file), specifier) === replacement)) {
-        throw new Error("Unsupported native simulation: case file uses no replaceable harness");
+    const imports = readFileSync(file, "utf8").matchAll(/from\s+["'](\.{1,2}\/[^"']+)["']/g);
+    if (![...imports].some(([, specifier]) => replacements.has(resolve(dirname(file), specifier)))) {
+        throw new Error("Unsupported native simulation: case file uses no native adapter");
     }
     Reflect.set(globalThis, key, { sessions: [], cleanups: [] });
 });
@@ -30,10 +31,10 @@ afterEach(async () => {
         await Promise.all(state.cleanups.map((cleanup: () => Promise<void>) => cleanup()));
     } finally {
         if (state.sessions.length === 0) {
-            throw new Error("Unsupported native simulation: case did not use the replacement harness");
+            throw new Error("Unsupported native simulation: case did not use a native adapter");
         }
         if (!state.sessions.some((native: NativeSimulation) => native.operations > 0)) {
-            throw new Error("Unsupported native simulation: no native session operation completed");
+            throw new Error("Unsupported native simulation: no native operation completed");
         }
     }
 });

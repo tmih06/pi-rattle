@@ -119,25 +119,59 @@ fn grep(args: &Value) -> Result<Value, String> {
 }
 
 fn find(args: &Value) -> Result<Value, String> {
-    let pattern = required(args, "pattern")?;
-    let path = search_path(args);
+    let mut pattern = required(args, "pattern")?;
+    while let Some(relative) = pattern.strip_prefix("./") { pattern = relative; }
+    let requested = resolve(json::get(args, "path").and_then(json::text).filter(|path| !path.is_empty()).unwrap_or("."));
+    let root = fs::canonicalize(&requested).unwrap_or(requested);
+    let path = root.as_path().to_string_lossy();
     let limit = quantity(args, "limit", 1000).max(1);
     let search_limit = limit.saturating_add(1).to_string();
-    let mut argv = vec!["fd", "--hidden", "--no-require-git", "--color", "never", "--glob",
+    let mut argv = vec!["fd", "--hidden", "--color", "never", "--glob",
         "--max-results", search_limit.as_str()];
-    if pattern.contains('/') { argv.push("--full-path"); }
-    argv.extend_from_slice(&["--", pattern, path.as_str()]);
+    let mut dir = Some(root.as_path());
+    while let Some(current) = dir {
+        if fs::metadata(current.join(".git")).is_ok() { break; }
+        dir = current.parent();
+    }
+    if dir.is_none() { argv.push("--no-require-git"); }
+    let mut anchored = String::new();
+    if pattern.contains('/') {
+        argv.push("--full-path");
+        if !pattern.starts_with('/') {
+            if !pattern.chars().any(|ch| ch.is_uppercase()) { argv.push("--ignore-case"); }
+            for ch in path.as_ref().chars() {
+                if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}') { anchored.push('\\'); }
+                anchored.push(ch);
+            }
+            if !anchored.as_str().ends_with('/') { anchored.push('/'); }
+            anchored.push_str(pattern);
+            pattern = anchored.as_str();
+        }
+    }
+    argv.extend_from_slice(&["--", pattern, path.as_ref()]);
     let (code, output, truncated) = process::run(&argv, 30000).map_err(String::from)?;
     if code != 0 { return Err(output); }
-    if output.is_empty() { return Ok(result(String::from("No files found"), None)); }
+    if output.is_empty() { return Ok(result(String::from("No files found matching pattern"), None)); }
     let mut display = String::new();
-    for line in output.as_str().lines().take(limit) {
+    let prefix = format!("{}/", path.as_ref().strip_suffix('/').unwrap_or(path.as_ref()));
+    let mut lines = output.as_str().lines().filter(|line| !line.is_empty());
+    let mut byte_limit = false;
+    for line in lines.by_ref().take(limit) {
         let line = line.strip_prefix("./").unwrap_or(line);
-        let line = line.strip_prefix(path.as_str()).and_then(|name| name.strip_prefix('/')).unwrap_or(line);
-        if !append_line(&mut display, line) { break; }
+        let line = line.strip_prefix(prefix.as_str()).unwrap_or(line);
+        if !byte_limit && !append_line(&mut display, line) { byte_limit = true; }
     }
-    if truncated { display.push_str("\n\n[Output truncated]"); }
-    Ok(result(display, None))
+    byte_limit = byte_limit || truncated;
+    let mut details = None;
+    if lines.next().is_some() {
+        display.push_str(format!("\n\n[{} results limit reached. Use limit={} for more, or refine pattern", limit, limit.saturating_mul(2)).as_str());
+        if byte_limit { display.push_str(format!(". {} limit reached", format_size(MAX_BYTES)).as_str()); }
+        display.push(']');
+        details = Some(Value::Object(vec![(String::from("resultLimitReached"), Value::Number(limit.to_string()))]));
+    } else if byte_limit {
+        display.push_str(format!("\n\n[{} limit reached]", format_size(MAX_BYTES)).as_str());
+    }
+    Ok(result(display, details))
 }
 
 fn search_path(args: &Value) -> String {
