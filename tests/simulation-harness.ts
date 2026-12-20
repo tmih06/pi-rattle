@@ -56,13 +56,30 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         throw new Error(`Unsupported native simulation: custom harness fixtures (${kinds.filter((kind) => options[kind] !== undefined).join(", ")})`);
     }
     let journal = await native.request("session.open", { path: join(tempDir, "session.jsonl") });
-    type MessageEntry = {
-        type: "message"; id: string; parentId: string | null; timestamp: string;
-        message: Parameters<Harness["sessionManager"]["appendMessage"]>[0];
-    };
-    const pendingEntries = new Map<string, MessageEntry>();
+    type SessionEntry = ReturnType<Harness["sessionManager"]["getEntries"]>[number];
+    const pendingEntries = new Map<string, SessionEntry>();
     const entries = () => [...journal.entries, ...pendingEntries.values()];
     const leafId = () => Array.from(pendingEntries.keys()).at(-1) ?? journal.leafId;
+    function getBranch(fromId?: string) {
+        const byId = new Map<string, SessionEntry>(entries().map((entry: SessionEntry) => [entry.id, entry]));
+        const branch: SessionEntry[] = [];
+        for (let entry = byId.get(fromId ?? leafId()); entry; entry = entry.parentId ? byId.get(entry.parentId) : undefined) {
+            branch.push(entry);
+        }
+        return branch.reverse();
+    }
+    function appendEntry(method: string, makeEntry: (base: Pick<SessionEntry, "id" | "parentId" | "timestamp">) => SessionEntry, params: object) {
+        let id: string;
+        do { id = randomUUID().replaceAll("-", "").slice(0, 8); }
+        while (pendingEntries.has(id) || journal.entries.some((entry: SessionEntry) => entry.id === id));
+        pendingEntries.set(id, makeEntry({ id, parentId: leafId(), timestamp: new Date().toISOString() }));
+        write = write.then(async () => {
+            journal = await native.request(method, { entryId: id, ...params });
+            pendingEntries.delete(id);
+        });
+        void write.catch(() => {});
+        return id;
+    }
     const models: Harness["models"] = await native.request("models.list");
     const getModel = (id?: string) => id === undefined ? models[0] : models.find((model) => model.id === id);
     type Model = Harness["models"][number];
@@ -523,24 +540,29 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getLeafEntry: () => entries().find((entry: { id: string }) => entry.id === leafId()),
             getEntry: (id: string) => entries().find((entry: { id: string }) => entry.id === id),
             getEntries: entries,
+            getBranch,
             getEntryCount: () => entries().length,
-            buildSessionContext: () => ({
-                messages: [...journal.messages, ...Array.from(pendingEntries.values(), (entry) => entry.message)],
-                thinkingLevel: journal.thinkingLevel,
-                model: journal.model,
-            }),
-            appendMessage: (message: Parameters<Harness["sessionManager"]["appendMessage"]>[0]) => {
-                let id: string;
-                do { id = randomUUID().replaceAll("-", "").slice(0, 8); }
-                while (pendingEntries.has(id) || journal.entries.some((entry: { id: string }) => entry.id === id));
-                message = structuredClone(message);
-                pendingEntries.set(id, { type: "message", id, parentId: leafId(), timestamp: new Date().toISOString(), message });
-                write = write.then(async () => {
-                    journal = await native.request("session.appendMessage", { entryId: id, message });
-                    pendingEntries.delete(id);
+            buildSessionContext: () => {
+                const pendingMessages = [...pendingEntries.values()].map((entry) => {
+                    if (entry.type !== "message") throw new Error("Unsupported native simulation: synchronous context projection with pending journal metadata");
+                    return entry.message;
                 });
-                void write.catch(() => {});
-                return id;
+                return { messages: [...journal.messages, ...pendingMessages], thinkingLevel: journal.thinkingLevel, model: journal.model };
+            },
+            appendMessage: (message: Parameters<Harness["sessionManager"]["appendMessage"]>[0]) => {
+                message = structuredClone(message);
+                return appendEntry("session.appendMessage", (base) => ({ ...base, type: "message", message }), { message });
+            },
+            appendContextEdit: (...[targetId, replacement]: Parameters<Harness["sessionManager"]["appendContextEdit"]>) => {
+                replacement = structuredClone(replacement);
+                return appendEntry("session.appendContextEdit", (base) => ({ ...base, type: "context_edit", targetId, replacement }),
+                    { targetId, replacement });
+            },
+            appendCompaction: (...[summary, firstKeptEntryId, tokensBefore, details, fromHook, usage]:
+                Parameters<Harness["sessionManager"]["appendCompaction"]>) => {
+                const fields = structuredClone({ summary, firstKeptEntryId, tokensBefore, details, fromHook, usage });
+                return appendEntry("session.appendCompaction", (base) =>
+                    ({ ...base, ...fields, type: "compaction", firstKeptEntryId: firstKeptEntryId ?? base.id }), fields);
             },
         }, {
             get(target, key) {

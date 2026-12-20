@@ -52,6 +52,26 @@ try {
         return prompted.session;
     }, { path: seededPath });
     await useSession((_native, opened) => assert.deepEqual(opened, seeded), { path: seededPath });
+    const metadataPath = join(directory, "metadata.jsonl");
+    const metadata = await useSession(async (native) => {
+        const add = (entryId, message) => native.request("session.appendMessage", { entryId, message });
+        const answer = fauxAssistantMessage("raw answer");
+        await add("a", { role: "user", content: "raw question", timestamp: 1 });
+        await add("b", answer);
+        const edited = await native.request("session.appendContextEdit", {
+            entryId: "c", targetId: "b", replacement: { content: "edited answer" },
+        });
+        assert.deepEqual(edited.messages[1].content, [{ type: "text", text: "edited answer" }]);
+        assert.deepEqual(edited.entries[1].message, answer);
+        const state = await native.request("session.appendCompaction", {
+            entryId: "d", summary: "checkpoint", firstKeptEntryId: "b", tokensBefore: 50,
+        });
+        assert.equal(state.entries.at(-1).firstKeptEntryId, "b");
+        assert.deepEqual(state.messages.map(({ role }) => role), ["compactionSummary", "assistant"]);
+        assert.deepEqual(state.messages[1].content, edited.messages[1].content);
+        return state;
+    }, { path: metadataPath });
+    await useSession((_native, opened) => assert.deepEqual(opened, metadata), { path: metadataPath });
     await useSession(async (native) => {
         const getState = () => native.request("session.getModelState");
         await native.request("session.setModelThinkingLevel", { provider: "faux", id: "second", level: "low" });
