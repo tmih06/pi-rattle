@@ -163,6 +163,10 @@ certify("7048-compaction-truncated-summary.test.ts", "session.summarize");
 certify("3982-message-end-cost-override.test.ts", "session.prompt");
 certify("tree-during-streaming.test.ts", ["session.prompt", "session.checkTreeNavigation"]);
 certify("11227-recovery-omits-tool-results.test.ts", ["session.appendMessage", "session.prompt"]);
+certify("6363-agent-settled-event.test.ts", "session.prompt", [
+    "emits one agent_settled event after automatic retry finishes",
+    "settles only after follow-ups queued by agent_end handlers run",
+]);
 certify("1717-2113-agent-session-event-settlement.test.ts", "session.prompt", [
     "keeps persisted assistant/toolResult message order when extension message_end handlers yield",
 ]);
@@ -172,6 +176,10 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "6363-agent-settled-event.test.ts" &&
+        title === "extension command waitForIdle waits for session-level settlement") {
+        return ["session.prompt", "session.resolveCommand", "session.waitForIdle"];
+    }
     if (file === "11451-thinking-level-after-tree-navigation.test.ts" &&
         title === "does not record a level that only differs from the branch by clamping") {
         return ["session.setThinkingLevel", "session.appendThinkingLevelChange", "session.prompt"];

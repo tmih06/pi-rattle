@@ -389,6 +389,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let contextCallbacks: { context: number[]; context_with_system: number[] } | undefined;
     let routeModelCallback: number | undefined;
     let collectingCustom: CustomMessageEntryDraft[] | undefined;
+    let collectingAgentEndQueue: Promise<void>[] | undefined;
     let handlingBeforeStart = false;
     let settledTriggers: CustomMessageEntryDraft[] | undefined;
     let declaredTools: ToolLoadout["declared"] = [];
@@ -843,6 +844,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                         const context = new Proxy(hookContext, {
                             get(target, key) {
                                 if (key === "getSystemPromptOptions") return () => basePromptOptions;
+                                if (key === "waitForIdle") return extensionBindings?.commandContextActions?.waitForIdle ??
+                                    (() => native.request("session.waitForIdle"));
                                 return Reflect.get(target, key);
                             },
                         });
@@ -854,7 +857,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             },
             getMcpServers: () => [...mcpServers.values()],
             sendUserMessage(content: Parameters<ExtensionAPI["sendUserMessage"]>[0], options?: Parameters<ExtensionAPI["sendUserMessage"]>[1]) {
-                void session.sendUserMessage(content, options).catch((error) => reportExtensionError("sendUserMessage", error));
+                const delivery = session.sendUserMessage(content, options).catch((error) => reportExtensionError("sendUserMessage", error));
+                if (options?.deliverAs) collectingAgentEndQueue?.push(delivery);
             },
             sendMessage(message: Parameters<ExtensionAPI["sendMessage"]>[0], options?: Parameters<ExtensionAPI["sendMessage"]>[1]) {
                 const draft: CustomMessageEntryDraft = { ...message, type: "custom_message" };
@@ -1212,9 +1216,15 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         agentEndCallback = agentEnds.size ? ++nextCallback : undefined;
         if (agentEndCallback !== undefined) native.callbacks.set(agentEndCallback, async (event: AgentEndEvent) => {
             const pendingCustom: CustomMessageEntryDraft[] = [];
+            const queued: Promise<void>[] = [];
             collectingCustom = pendingCustom;
+            collectingAgentEndQueue = queued;
             try { await emit(agentEnds, event); }
-            finally { collectingCustom = undefined; }
+            finally {
+                collectingCustom = undefined;
+                collectingAgentEndQueue = undefined;
+            }
+            await Promise.all(queued);
             return { pendingCustom };
         });
         turnStartCallback = turnStarts.size > 0 ? ++nextCallback : undefined;
@@ -1712,7 +1722,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         get model() { return model; },
         get sessionManager() { return supported.sessionManager; },
         setSessionName,
-        waitForIdle: agent.waitForIdle,
+        async waitForIdle() { await native.request("session.waitForIdle"); },
         executeBash,
         recordBashResult,
         abortBash() {
