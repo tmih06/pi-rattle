@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -120,4 +121,74 @@ int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
         return error == ETIMEDOUT ? -256 : -error;
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+int32_t pi_duplex_open(const char *packed, size_t length, int32_t *child) {
+    if (!length || packed[length - 1] || !packed[0]) return -1;
+    char *argv[65] = {0};
+    size_t count = 0;
+    for (size_t i = 0; i < length; i += strlen(packed + i) + 1) {
+        if (count == 64) return -1;
+        argv[count++] = (char *)packed + i;
+    }
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds)) return -1;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attrs;
+    int error = posix_spawn_file_actions_init(&actions);
+    int actions_ready = !error;
+    if (!error) error = posix_spawnattr_init(&attrs);
+    int attrs_ready = !error;
+    if (!error) error = posix_spawn_file_actions_adddup2(&actions, fds[1], STDIN_FILENO);
+    if (!error) error = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    if (!error) error = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    if (!error) error = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP);
+    if (!error) error = posix_spawnattr_setpgroup(&attrs, 0);
+    pid_t pid;
+    if (!error) error = posix_spawnp(&pid, argv[0], &actions, &attrs, argv, environ);
+    if (attrs_ready) posix_spawnattr_destroy(&attrs);
+    if (actions_ready) posix_spawn_file_actions_destroy(&actions);
+    close(fds[1]);
+    if (error) { close(fds[0]); return -1; }
+    *child = pid;
+    return fds[0];
+}
+
+static int duplex_ready(int fd, short events, int64_t deadline) {
+    struct pollfd pollfd = {fd, events, 0};
+    for (;;) {
+        int64_t remaining = deadline - monotonic_ms();
+        if (remaining <= 0) return 0;
+        int result = poll(&pollfd, 1, (int)remaining);
+        if (result < 0 && errno == EINTR) continue;
+        return result > 0;
+    }
+}
+
+int32_t pi_duplex_write(int32_t fd, const char *bytes, size_t size) {
+    int64_t deadline = monotonic_ms() + 10000;
+    while (size && duplex_ready(fd, POLLOUT, deadline)) {
+        ssize_t sent = send(fd, bytes, size, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (sent <= 0) return -1;
+        bytes += sent;
+        size -= (size_t)sent;
+    }
+    return size ? -1 : 0;
+}
+
+int32_t pi_duplex_read(int32_t fd, char *bytes, size_t size) {
+    int64_t deadline = monotonic_ms() + 10000;
+    while (duplex_ready(fd, POLLIN, deadline)) {
+        ssize_t count = recv(fd, bytes, size, MSG_DONTWAIT);
+        if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        return (int32_t)count;
+    }
+    return -1;
+}
+
+void pi_duplex_close(int32_t fd, int32_t child) {
+    close(fd);
+    kill(-child, SIGKILL);
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
 }

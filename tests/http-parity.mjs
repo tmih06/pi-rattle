@@ -54,8 +54,8 @@ try {
     assert.deepEqual(requests, [{ method: "POST", contentType: "application/json", body }]);
     await assert.rejects(native.request("http.postSse", { url: "file:///dev/null" }), /transfer failed/);
     const endpoint = url.replace("/fixture", "/mcp");
-    assert.deepEqual(await native.request("mcp.httpTools", { url: endpoint }), [{ name: "search" }, { name: "read" }]);
-    assert.deepEqual(await native.request("mcp.httpTools", { url: endpoint, name: "search", arguments: { query: "hello" } }),
+    assert.deepEqual(await native.request("mcp.tools", { url: endpoint }), [{ name: "search" }, { name: "read" }]);
+    assert.deepEqual(await native.request("mcp.tools", { url: endpoint, name: "search", arguments: { query: "hello" } }),
         { content: [{ type: "text", text: "hello" }] });
     assert.deepEqual(mcpRequests.map(({ message }) => message.method), [
         "initialize", "notifications/initialized", "tools/list", "tools/list",
@@ -66,6 +66,23 @@ try {
         assert.equal(headers["mcp-session-id"], "fixture-session");
         if (message.method === "notifications/initialized") assert.equal(message.id, undefined);
     }
+    const stdio = { command: process.execPath, args: ["-e", `
+        const rl = require("node:readline").createInterface({ input: process.stdin });
+        let initialized = false;
+        rl.on("line", (line) => {
+            const { method, id, params } = JSON.parse(line);
+            if (method === "notifications/initialized" && id === undefined) { initialized = true; return; }
+            const result = method === "initialize" ? { protocolVersion: "2025-06-18" }
+                : !initialized ? null
+                : method === "tools/list" ? { tools: [{ name: "echo" }] }
+                : { content: [{ type: "text", text: params.arguments.text }] };
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/message" }) + "\\n");
+            process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+        });
+    `] };
+    assert.deepEqual(await native.request("mcp.tools", stdio), [{ name: "echo" }]);
+    assert.deepEqual(await native.request("mcp.tools", { ...stdio, name: "echo", arguments: { text: "hello" } }),
+        { content: [{ type: "text", text: "hello" }] });
 } finally {
     try {
         await native.close();
@@ -75,3 +92,4 @@ try {
 }
 console.log("HTTP fixture: native POST, SSE differential and protocol restriction passed");
 console.log("MCP HTTP fixture: native initialize, session headers, paginated tools/list and tools/call passed");
+console.log("MCP stdio fixture: native initialize, notification handling, tools/list and tools/call passed");
