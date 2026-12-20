@@ -165,6 +165,24 @@ for (const options of [{}, {
         const started = await native.request("session.prompt", ["start hook"]);
         assert.equal(started.messages.at(-2).customType, "fixture");
         assert.equal(started.messages.at(-2).role, "custom");
+        await native.request("extension.setBeforeStartHook", null);
+        await native.request("session.setToolLoadout", {
+            tools: [{ name: "echo" }], modelTools: [], missingTool: 25,
+        });
+        native.callbacks.set(25, (name) => {
+            assert.equal(name, "unavailable");
+            return "Use echo instead";
+        });
+        native.onTool = () => ({ content: [{ type: "text", text: "echo executed" }] });
+        native.callbacks.set(26, ({ messages }) => {
+            assert.deepEqual(messages[0].toolsAdded, []);
+            return fauxAssistantMessage([...calls.slice(0, 1),
+                { type: "toolCall", id: "unknown", name: "unavailable", arguments: {} }], { stopReason: "toolUse" });
+        });
+        await native.request("faux.setResponses", [{ callback: 26 }, third]);
+        const projected = await native.request("session.prompt", ["project tools"]);
+        assert.deepEqual(projected.messages.slice(-3, -1).map(({ content, isError }) => [content[0].text, isError]),
+            [["echo executed", false], ["Use echo instead", true]]);
     } finally {
         await native.close();
     }

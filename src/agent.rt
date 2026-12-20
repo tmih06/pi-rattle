@@ -477,7 +477,8 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
             Some(context_text(message, content))
         }).collect();
         if let Some(loadout) = control.tool_loadout.as_ref() {
-            let tools = json::get(loadout, "tools").cloned().unwrap_or(Value::Array(Vec::new()));
+            let tools = json::get(loadout, "modelTools").or_else(|| json::get(loadout, "tools"))
+                .cloned().unwrap_or(Value::Array(Vec::new()));
             let prompt = control.run_system_prompt.as_ref().map(|prompt| text(prompt.as_str()))
                 .or_else(|| json::get(loadout, "systemPrompt").cloned()).unwrap_or(text(""));
             messages.insert(0, object([("role", text("system")), ("content", prompt),
@@ -553,7 +554,11 @@ fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], nati
         let local = if !control.aborted && builtin {
             tools::run(name, &args)
         } else if loadout.is_some() && tool.is_none() {
-            Some(Err(format!("Tool {} not found", name)))
+            let callback = loadout.as_ref().and_then(|loadout| json::get(loadout, "missingTool")).cloned();
+            let error = if let Some(callback @ Value::Number(_)) = callback {
+                control.extension_hook(callback, text(name))?
+            } else { Value::Null };
+            Some(Err(json::text(&error).map(String::from).unwrap_or_else(|| format!("Tool {} not found", name))))
         } else { None };
         if !control.aborted && local.is_none() {
             write_frame(object([("kind", text("tool")), ("callback", callback.clone()), ("toolCall", block.clone())]))?;
@@ -883,6 +888,13 @@ fn set_tool_loadout(loadout: &mut Option<Value>, params: &Value) -> Result<Value
     let Some(Value::Array(tools)) = json::get(params, "tools") else { return Err("expected tool declarations"); };
     if tools.iter().any(|tool| json::get(tool, "name").and_then(json::text).is_none()) {
         return Err("expected tool name");
+    }
+    if let Some(model_tools) = json::get(params, "modelTools") {
+        let Value::Array(model_tools) = model_tools else { return Err("expected model tool declarations"); };
+        if model_tools.iter().any(|tool| {
+            let name = json::get(tool, "name").and_then(json::text);
+            name.is_none() || !tools.iter().any(|declared| json::get(declared, "name").and_then(json::text) == name)
+        }) { return Err("expected active model tool name"); }
     }
     *loadout = Some(params.clone());
     Ok(Value::Null)

@@ -6,9 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { PromptOptions } from "../../src/core/agent-session.ts";
-import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult } from "../../src/core/extensions/types.ts";
+import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, ToolLoadout } from "../../src/core/extensions/types.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
+import { wrapToolDefinition } from "../../src/core/tools/tool-definition-wrapper.ts";
 import type { Harness, HarnessOptions } from "./harness-fixtures.ts";
 import { NativeSimulation } from "./simulation-client.mjs";
 
@@ -111,31 +112,82 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let systemPrompt = "";
     let runSystemPrompt: string | undefined;
     let bridgedTools = false;
+    let nextCallback = 0;
+    let missingToolCallback: number | undefined;
+    let declaredTools: ToolLoadout["declared"] = [];
+    let hiddenDeclarations = new Set<string>();
+    const getExposure = (name: string) => extensionTools.get(name)?.exposure ?? "direct";
+    function registeredTools() {
+        const available = new Map<string, NonNullable<HarnessOptions["tools"]>[number] | Parameters<ExtensionAPI["registerTool"]>[0]>(
+            options.tools ? tools : builtins,
+        );
+        for (const [name, tool] of extensionTools) available.set(name, tool);
+        return [...available.values()].filter((tool) => enabled(tool.name));
+    }
+    function getToolLoadout(): ToolLoadout {
+        const registered = registeredTools().map((tool) => {
+            const definition = extensionTools.get(tool.name) ?? (!options.tools ? builtins.get(tool.name) : undefined);
+            return definition ? wrapToolDefinition(definition) : tools.get(tool.name)!;
+        });
+        const active = new Set(activeToolNames);
+        return {
+            registered,
+            declared: activeToolNames.flatMap((name) => registered.filter((tool) => tool.name === name)),
+            callable: registered.filter(({ name }) => {
+                const exposure = getExposure(name);
+                return exposure === "codemode" || exposure === "deferred" || (exposure === "direct" && active.has(name));
+            }),
+            getExposure,
+            getNamespace: (name) => extensionTools.get(name)?.namespace,
+            getPromptGuidelines: (name) => extensionTools.get(name)?.promptGuidelines ?? [],
+        };
+    }
+    const extensionErrorListeners = new Set<(error: { event: string; error: string }) => void>();
+    const getAllTools = () => registeredTools().map((tool) => ({
+        ...tool, exposure: getExposure(tool.name), namespace: extensionTools.get(tool.name)?.namespace,
+        promptGuidelines: extensionTools.get(tool.name)?.promptGuidelines,
+    }));
+    function reportExtensionError(event: string, cause: unknown) {
+        const error = cause instanceof Error ? cause.message : String(cause);
+        for (const listener of extensionErrorListeners) listener({ event, error });
+    }
     const promptOptions = () => normalizeBuildSystemPromptOptions({
         cwd: tempDir,
         selectedTools: activeToolNames,
+        hiddenTools: [...hiddenDeclarations],
         toolSnippets: Object.fromEntries([...builtins, ...extensionTools].flatMap(([name, tool]) =>
             tool.promptSnippet ? [[name, tool.promptSnippet]] : [])),
+        toolGuidelines: Object.fromEntries([...extensionTools].flatMap(([name, tool]) =>
+            tool.promptGuidelines ? [[name, tool.promptGuidelines]] : [])),
     });
     function applyToolLoadout() {
-        const declarations = activeToolNames.flatMap((name) => {
-            const extension = extensionTools.get(name);
-            const custom = tools.get(name);
-            const builtin = options.tools ? undefined : builtins.get(name);
-            const tool = extension ?? custom ?? builtin;
-            return tool ? [{
-                name, description: tool.description, parameters: tool.parameters,
-                builtin: tool === builtin, executionMode: tool.executionMode,
-            }] : [];
+        const loadout = getToolLoadout();
+        hiddenDeclarations = new Set();
+        const descriptions = new Map<string, string>();
+        for (const { name } of loadout.declared) {
+            try {
+                const changes = extensionTools.get(name)?.prepareLoadout?.(loadout);
+                for (const [name, description] of Object.entries(changes?.descriptions ?? {})) descriptions.set(name, description);
+                for (const name of changes?.hiddenDeclarations ?? []) hiddenDeclarations.add(name);
+            } catch (error) {
+                reportExtensionError("prepare_loadout", error);
+            }
+        }
+        declaredTools = loadout.declared.map((tool) => ({ ...tool, description: descriptions.get(tool.name) ?? tool.description }));
+        const declarations = declaredTools.map((tool) => {
+            const { name, description, parameters, executionMode } = tool;
+            return { name, description, parameters, executionMode, builtin: !options.tools && !extensionTools.has(name) && builtins.has(name) };
         });
         systemPrompt = buildSystemPrompt({ ...promptOptions(), selectedTools: declarations.map(({ name }) => name) });
-        const params = { tools: declarations, systemPrompt };
+        const params = { tools: declarations, modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
+            systemPrompt, missingTool: missingToolCallback };
         write = write.then(() => native.request("session.setToolLoadout", params));
         void write.catch(() => {});
     }
     function setActiveTools(names: string[]) {
         bridgedTools = true;
-        activeToolNames = [...new Set(names)].filter((name) => enabled(name) &&
+        const requested = new Set(names);
+        activeToolNames = [...new Set([...activeToolNames.filter((name) => requested.has(name)), ...names])].filter((name) => enabled(name) && getExposure(name) !== "hidden" &&
             (extensionTools.has(name) || tools.has(name) || (!options.tools && builtins.has(name))));
         applyToolLoadout();
     }
@@ -168,6 +220,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let messages: Harness["session"]["messages"] = [];
     const agent = {
         state: {
+            get tools() { return declaredTools; },
             get model() { return model; },
             set model(next: Model | undefined) {
                 model = next;
@@ -230,7 +283,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         events.push(event);
         for (const listener of listeners) listener(event);
     };
-    let nextCallback = 0;
     if (options.extensionFactories) {
         type Handler<Event, Result> = (event: Event, context: unknown) => Result | undefined | Promise<Result | undefined>;
         type CompactHandler = Handler<SessionBeforeCompactEvent, SessionBeforeCompactResult>;
@@ -246,16 +298,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         });
         const fixtureAPI = new Proxy({
             registerTool(tool: Parameters<ExtensionAPI["registerTool"]>[0]) {
-                if (tool.prepareLoadout || tool.directCallError || tool.namespace ||
-                    (tool.exposure && tool.exposure !== "direct" && tool.exposure !== "model-only")) {
-                    throw new Error("Unsupported native simulation: extension tool orchestration");
-                }
                 if (isStreaming) throw new Error("Unsupported native simulation: dynamic extension tool registration");
                 extensionTools.set(tool.name, tool);
-                if (enabled(tool.name) && tool.defaultActive !== false && !activeToolNames.includes(tool.name)) activeToolNames.push(tool.name);
+                const exposure = getExposure(tool.name);
+                if (enabled(tool.name) && tool.defaultActive !== false && (exposure === "direct" || exposure === "model-only") &&
+                    !activeToolNames.includes(tool.name)) activeToolNames.push(tool.name);
             },
             setActiveTools,
             getActiveTools: () => [...activeToolNames],
+            getAllTools,
+            getSettings: () => structuredClone(modelSettings),
             on(event: string, handler: CompactHandler | MessageHandler | StartHandler) {
                 if (event === "session_before_compact") {
                     handlers.add(handler as CompactHandler);
@@ -279,6 +331,27 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }) as unknown as ExtensionAPI;
         for (const input of options.extensionFactories) {
             await (typeof input === "function" ? input : input.factory)(fixtureAPI);
+        }
+        if (options.allowedToolNames) {
+            for (const { name } of registeredTools()) {
+                const exposure = getExposure(name);
+                if ((exposure === "direct" || exposure === "model-only") && !activeToolNames.includes(name)) activeToolNames.push(name);
+            }
+        }
+        if ([...extensionTools.values()].some((tool) => tool.directCallError)) {
+            missingToolCallback = ++nextCallback;
+            native.callbacks.set(missingToolCallback, (missing: string) => {
+                const loadout = getToolLoadout();
+                for (const { name } of loadout.declared) {
+                    try {
+                        const error = extensionTools.get(name)?.directCallError?.(missing, loadout);
+                        if (error !== undefined) return error;
+                    } catch (error) {
+                        reportExtensionError("direct_call_error", error);
+                    }
+                }
+                return null;
+            });
         }
         if (extensionTools.size > 0) {
             bridgedTools = true;
@@ -407,6 +480,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "messages") return messages;
             if (key === "agent") return agent;
             if (key === "getActiveToolNames") return () => [...activeToolNames];
+            if (key === "getCallableToolNames") return () => getToolLoadout().callable.map(({ name }) => name);
+            if (key === "getAllTools") return getAllTools;
+            if (key === "extensionRunner") return {
+                onError: (listener: Parameters<typeof extensionErrorListeners.add>[0]) => {
+                    extensionErrorListeners.add(listener);
+                    return () => extensionErrorListeners.delete(listener);
+                },
+            };
             if (key === "setActiveToolsByName") return setActiveTools;
             if (key === "systemPrompt" && (bridgedTools || runSystemPrompt !== undefined)) return runSystemPrompt ?? systemPrompt;
             if (key === "getLastAssistantText") return () => lastAssistantText;
