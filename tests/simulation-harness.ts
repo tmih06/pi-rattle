@@ -621,6 +621,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const faux = { state: { callCount: 0 } };
     let onSessionName: (event: { type: "session_info_changed"; name: string | undefined }) => void = () => {};
     native.onEvent = (event: Harness["events"][number] | { type: "bash_output_bytes"; streamToken: number; data: number[] } |
+        { type: "journal_delta"; delta: { entries: SessionEntry[]; leafId: string | null } } |
         { type: "session_info_changed"; name: string | null; session: typeof journal } |
         { type: "message_start" | "message_end"; message: Harness["session"]["messages"][number]; session: typeof journal } |
         { type: "extension_error"; event: string; error: string }) => {
@@ -630,6 +631,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
         if (event.type === "bash_output_bytes") {
             bashStreams.get(event.streamToken)?.(event.data);
+            return;
+        }
+        if (event.type === "journal_delta") {
+            journal = { ...journal, entries: [...journal.entries, ...event.delta.entries], leafId: event.delta.leafId };
             return;
         }
         if (event.type === "entry_appended" && "session" in event) {
@@ -1610,8 +1615,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
     }
     async function navigateTree(targetId: string, options: NonNullable<Parameters<Harness["session"]["navigateTree"]>[1]> = {}) {
-        if (isStreaming || preflightCount > 0) throw new Error("Wait for the current response to finish before navigating the session tree.");
-        if (isCompacting || navigation) throw new Error("Wait for the current compaction or tree navigation to finish before navigating the session tree.");
+        if (preflightCount > 0) throw new Error("Wait for the current response to finish before navigating the session tree.");
+        if (navigation) throw new Error("Wait for the current compaction or tree navigation to finish before navigating the session tree.");
+        await native.request("session.checkTreeNavigation");
         const controller = new AbortController();
         navigation = controller;
         try {

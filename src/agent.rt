@@ -567,11 +567,19 @@ impl Session {
                 }
             }
             control.reasoning = route_level.clone();
-            if control.transport.is_some() {
-                if let Some(journal) = journal.as_deref_mut() {
-                    journal.append(&self.messages[previous..])?;
-                    journal.append(&additions)?;
-                    previous = self.messages.len() + additions.len();
+            if let Some(journal) = journal.as_deref_mut() {
+                let unpersisted = previous.min(self.messages.len());
+                let persisted_additions = previous - unpersisted;
+                let leaf = journal.leaf_entry().and_then(|entry| json::get(entry, "id")).and_then(json::text).map(String::from);
+                journal.append(&self.messages[unpersisted..])?;
+                journal.append(&additions[persisted_additions..])?;
+                previous = self.messages.len() + additions.len();
+                if control.transport.is_none() {
+                    if let Some(delta) = journal.entries_since(leaf.as_deref()) {
+                        if matches!(json::get(&delta, "entries"), Some(Value::Array(entries)) if !entries.is_empty()) {
+                            control.emit(object([("type", text("journal_delta")), ("delta", delta)]))?;
+                        }
+                    }
                 }
             }
             let mut assistant = if control.aborted { aborted(Value::Object(Vec::new())) }
@@ -1862,6 +1870,14 @@ impl<'a> Control<'a> {
             Some("session.prepareUserMessage") => {
                 let params = json::get(&reply, "params").unwrap_or(&Value::Null);
                 respond(id, prepare_user_message(params))?;
+            }
+            Some("session.checkTreeNavigation") => {
+                let message = if self.compaction_only {
+                    "Wait for the current compaction or tree navigation to finish before navigating the session tree."
+                } else {
+                    "Wait for the current response to finish before navigating the session tree."
+                };
+                write_frame(object([("id", id), ("error", object([("code", text("BUSY")), ("message", text(message))]))]))?;
             }
             Some("session.recordBashResult") if !self.compaction_only => {
                 let result = bash_execution_message(json::get(&reply, "params").unwrap_or(&Value::Null)).map(|message| {
