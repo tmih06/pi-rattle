@@ -1126,10 +1126,31 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (navigation === controller) navigation = undefined;
         }
     }
-    const session = new Proxy({ get model() { return model; } }, {
-        get(target, key) {
+    const session = new Proxy({
+        get model() { return model; },
+        _runAutoCompaction(reason: "threshold" | "overflow", willRetry: boolean) {
+            return compactSession(undefined, { reason, willRetry });
+        },
+        async _checkCompaction(this: { _runAutoCompaction: (reason: "threshold" | "overflow", willRetry: boolean) => Promise<unknown> }, message: unknown, skipAborted = true) {
+            await write;
+            const boundary = getBranch().findLast((entry) => entry.type === "compaction");
+            const result = await native.request("session.checkCompaction", { message, skipAborted,
+                compactedAt: boundary ? Date.parse(boundary.timestamp) : undefined });
+            if (!result) return false;
+            if (result.errorMessage) {
+                const event = { type: "compaction_end", reason: "overflow", aborted: false,
+                    willRetry: false, errorMessage: result.errorMessage } as const;
+                events.push(event);
+                for (const listener of listeners) listener(event);
+                return false;
+            }
+            return this._runAutoCompaction(result.reason, result.willRetry);
+        },
+    }, {
+        get(target, key, receiver) {
             if (typeof key !== "string") return undefined;
             if (key === "then") return undefined;
+            if (key in target) return Reflect.get(target, key, receiver);
             if (key === "prompt") return prompt;
             if (key === "sendCustomMessage") return async (
                 message: Parameters<Harness["session"]["sendCustomMessage"]>[0],
@@ -1234,7 +1255,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 });
                 void write.catch(() => {});
             };
-            if (key === "model") return Reflect.get(target, key);
             if (key === "thinkingLevel") return thinkingLevel;
             if (key === "getAvailableThinkingLevels") return getAvailableThinkingLevels;
             if (key === "supportsThinking") return () => !!model?.reasoning;
@@ -1263,8 +1283,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return { model, thinkingLevel, isScoped: snapshot.isScoped };
             };
             if (key === "compact") return (instructions?: string) => compactSession(instructions);
-            if (key === "_runAutoCompaction") return (reason: "threshold" | "overflow", willRetry: boolean) =>
-                compactSession(undefined, { reason, willRetry });
             if (key === "executeBash") return async (
                 command: string,
                 onChunk?: (chunk: string) => void,

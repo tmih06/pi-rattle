@@ -22,6 +22,7 @@ pub struct Session {
     compact_enabled: bool,
     compact_reserve: u64,
     compact_keep: u64,
+    overflow_recovery_attempted: bool,
     compaction_hooks: Value,
     message_end_hook: Value,
     before_start_hook: Value,
@@ -39,7 +40,7 @@ impl Session {
         Self { messages: Vec::new(), retry: Retry { enabled: true, attempts: 3, delay: 2000, max_delay: 60000 }, tool_serial: 0,
             sequential_tools: Vec::new(), steering_all: false, follow_up_all: false,
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
-            tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000,
+            tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, overflow_recovery_attempted: false,
             compaction_hooks: Value::Null, message_end_hook: Value::Null, before_start_hook: Value::Null }
     }
 
@@ -91,6 +92,58 @@ impl Session {
             self.retry.delay = setting(retry, "baseDelayMs", self.retry.delay);
             self.retry.max_delay = setting(retry, "maxAgentDelayMs", self.retry.max_delay);
         }
+    }
+
+    pub fn check_compaction(&mut self, params: &Value, model: Option<&Value>) -> Value {
+        let Some(message) = json::get(params, "message") else { return Value::Null; };
+        let stop = json::get(message, "stopReason").and_then(json::text).unwrap_or("");
+        let cutoff = setting(params, "compactedAt", 0);
+        if !self.compact_enabled || (stop == "aborted" && !matches!(json::get(params, "skipAborted"), Some(Value::Bool(false)))) ||
+            (cutoff > 0 && setting(message, "timestamp", 0) <= cutoff) {
+            return Value::Null;
+        }
+        let model = model.unwrap_or(&Value::Null);
+        let window = setting(model, "contextWindow", 0);
+        let usage = json::get(message, "usage").unwrap_or(&Value::Null);
+        let input = setting(usage, "input", 0).saturating_add(setting(usage, "cacheRead", 0));
+        let output = setting(usage, "output", 0);
+        let provider = json::get(message, "provider").and_then(json::text);
+        let same_model = provider.is_some() && provider == json::get(model, "provider").and_then(json::text) &&
+            json::get(message, "model").and_then(json::text) == json::get(model, "id").and_then(json::text);
+        let overflow = same_model && ((stop == "error" && context_overflow(json::get(message, "errorMessage").and_then(json::text).unwrap_or(""))) ||
+            (window > 0 && ((stop == "stop" && input > window) ||
+                (stop == "length" && output == 0 && input >= window.saturating_sub(window / 100)))));
+        let truncated = same_model && stop == "length" && output < setting(model, "maxTokens", 0);
+        if overflow || truncated {
+            let will_retry = stop != "stop";
+            if will_retry && self.overflow_recovery_attempted {
+                return object([("errorMessage", text(if overflow {
+                    "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
+                } else { "Truncated response recovery failed after one compact-and-retry attempt." }))]);
+            }
+            if will_retry { self.overflow_recovery_attempted = true; }
+            return object([("reason", text("overflow")), ("willRetry", Value::Bool(will_retry))]);
+        }
+        let direct = usage_tokens(message);
+        let tokens = if stop == "error" || direct == 0 {
+            let mut total: u64 = 0;
+            for candidate in self.messages.iter().rev() {
+                let candidate_stop = json::get(candidate, "stopReason").and_then(json::text).unwrap_or("");
+                if json::get(candidate, "role").and_then(json::text) == Some("assistant") && candidate_stop != "error" && candidate_stop != "aborted" {
+                    let tokens = usage_tokens(candidate);
+                    if tokens > 0 {
+                        if cutoff > 0 && setting(candidate, "timestamp", 0) <= cutoff { return Value::Null; }
+                        total = total.saturating_add(tokens);
+                        break;
+                    }
+                }
+                total = total.saturating_add(session_file::estimate(candidate));
+            }
+            total
+        } else { direct };
+        if window > 0 && tokens > window.saturating_sub(self.compact_reserve) {
+            object([("reason", text("threshold")), ("willRetry", Value::Bool(false))])
+        } else { Value::Null }
     }
 
     pub fn set_compaction_hooks(&mut self, hooks: Value) {
@@ -156,6 +209,7 @@ impl Session {
     }
 
     pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, thinking: &str, deferred: &mut VecDeque<Value>, mut journal: Option<&mut Journal>) -> Result<Value, &'static str> {
+        self.overflow_recovery_attempted = false;
         let Value::Array(args) = args else { return Err("expected prompt arguments"); };
         if args.len() > 2 {
             return Err("prompt options are not supported");
@@ -474,15 +528,19 @@ impl Session {
 fn threshold_tokens(messages: &[Value], model: &Value, reserve: u64) -> Option<u64> {
     let assistant = messages.iter().rev().find(|message| json::get(message, "role").and_then(json::text) == Some("assistant"))?;
     if json::get(assistant, "stopReason").and_then(json::text) != Some("stop") { return None; }
-    let usage = json::get(assistant, "usage").unwrap_or(&Value::Null);
-    let total = setting(usage, "totalTokens", 0);
-    let tokens = if total > 0 { total } else {
-        ["input", "output", "cacheRead", "cacheWrite"].into_iter()
-            .fold(0u64, |sum, key| sum.saturating_add(setting(usage, key, 0)))
-    };
+    let tokens = usage_tokens(assistant);
     let tokens = if tokens > 0 { tokens } else { messages.iter().map(session_file::estimate).sum() };
     let window = setting(model, "contextWindow", 0);
     if window > 0 && tokens > window.saturating_sub(reserve) { Some(tokens) } else { None }
+}
+
+fn usage_tokens(assistant: &Value) -> u64 {
+    let usage = json::get(assistant, "usage").unwrap_or(&Value::Null);
+    let total = setting(usage, "totalTokens", 0);
+    if total > 0 { total } else {
+        ["input", "output", "cacheRead", "cacheWrite"].into_iter()
+            .fold(0u64, |sum, key| sum.saturating_add(setting(usage, key, 0)))
+    }
 }
 
 fn generate_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
