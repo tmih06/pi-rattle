@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -29,9 +29,14 @@ async function rpcExchange(file, args, options) {
         const event = JSON.parse(line);
         if (event.type === "agent_settled" && ++settled === 1) send({ id: "second", type: "prompt", message: "hello again" });
         else if (event.type === "agent_settled") send({ id: "messages", type: "get_messages" });
-        if (event.type === "response" && event.id === "messages") child.stdin.end();
+        if (event.type !== "response") return;
+        if (event.id === "before") send({ id: "steer-mode", type: "set_steering_mode", mode: "all" });
+        if (event.id === "steer-mode") send({ id: "follow-up-mode", type: "set_follow_up_mode", mode: "all" });
+        if (event.id === "follow-up-mode") send({ id: "first", type: "prompt", message: "hello" });
+        if (event.id === "messages") send({ id: "after", type: "get_state" });
+        if (event.id === "after") child.stdin.end();
     });
-    send({ id: "first", type: "prompt", message: "hello" });
+    send({ id: "before", type: "get_state" });
     const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
     try { await done; } finally { clearTimeout(timer); }
     return { stdout, stderr };
@@ -198,7 +203,7 @@ try {
     requests.length = 0;
     const normalize = ({ stdout, stderr }) => ({
         stdout: stdout.trimEnd().split("\n").map((line) => JSON.parse(line, (key, value) =>
-            ["id", "responseId", "timestamp", "durationMs"].includes(key) ? "<normalized>" : value)),
+            ["id", "responseId", "sessionId", "timestamp", "durationMs"].includes(key) ? "<normalized>" : value)),
         stderr,
     });
     for (const provider of ["mock-openai", "mock-anthropic"]) {
@@ -207,9 +212,14 @@ try {
         const actualJson = await execute(candidate, jsonArgs, options);
         assert.deepEqual(normalize(actualJson), normalize(expectedJson), provider);
         const rpcArgs = ["--model", `${provider}/demo`, "--no-session", "--no-tools", "--thinking", "off", "--mode", "rpc"];
+        const settingsFile = join(agent, "settings.json");
+        await rm(settingsFile, { force: true });
         const expectedRpc = await rpcExchange(process.execPath, [upstream, ...rpcArgs], options);
+        const expectedSettings = JSON.parse(await readFile(settingsFile, "utf8"));
+        await rm(settingsFile, { force: true });
         const actualRpc = await rpcExchange(candidate, rpcArgs, options);
         assert.deepEqual(normalize(actualRpc), normalize(expectedRpc), `${provider} RPC`);
+        assert.deepEqual(JSON.parse(await readFile(settingsFile, "utf8")), expectedSettings, `${provider} RPC settings`);
     }
     requests.length = 0;
     const parent = join(work, "parent");

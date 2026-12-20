@@ -4,10 +4,10 @@ use crate::agent::{LiveTransport, Session};
 use crate::cli::Args;
 use crate::credentials::resolve_key;
 use crate::json::{self, Value};
-use crate::{context_files, provider, session_file, storage, tools};
+use crate::{context_files, provider, session_file, settings as config, storage, tools};
 use std::{env, fs, io};
 use std::path::PathBuf;
-use std::string::String;
+use std::string::{String, ToString};
 use std::vec::Vec;
 
 pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, &'static str> {
@@ -52,18 +52,30 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
     let mut fields = [
         ("api", api), ("baseUrl", url), ("model", id), ("prompt", prompt), ("apiKey", key.as_str()),
     ].into_iter().map(|(name, value)| (String::from(name), Value::Text(String::from(value)))).collect::<Vec<_>>();
-    if matches!(name, "opencode" | "opencode-go") {
-        let id = match args.value("--session-id") {
-            Some(id) => String::from(id),
-            None => {
-                let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create OpenCode session ID")?;
-                String::from(uuid.trim())
-            }
-        };
-        fields.push((String::from("opencodeSession"), Value::Text(id)));
+    let opencode = matches!(name, "opencode" | "opencode-go");
+    let rpc_id = if rpc || opencode { Some(session_id(args)?) } else { None };
+    if opencode {
+        if let Some(id) = &rpc_id {
+            fields.push((String::from("opencodeSession"), text(id.trim())));
+        }
     }
     fields.push((String::from("provider"), text(name)));
     fields.push((String::from("modelName"), text(model.and_then(|model| field(model, "name")).unwrap_or(id))));
+    let rpc_model = object([
+        ("id", text(id)), ("name", text(model.and_then(|model| field(model, "name")).unwrap_or(id))),
+        ("provider", text(name)), ("baseUrl", text(url)),
+        ("input", model.and_then(|model| json::get(model, "input")).cloned().unwrap_or_else(|| Value::Array(vec![text("text")]))),
+        ("cost", model.and_then(|model| json::get(model, "cost")).cloned().unwrap_or_else(|| {
+            let zero = Value::Number(String::from("0"));
+            object([("input", zero.clone()), ("output", zero.clone()), ("cacheRead", zero.clone()), ("cacheWrite", zero)])
+        })),
+        ("api", text(api)),
+        ("reasoning", model.and_then(|model| json::get(model, "reasoning")).cloned().unwrap_or(Value::Bool(false))),
+        ("contextWindow", model.and_then(|model| json::get(model, "contextWindow")).cloned()
+            .unwrap_or_else(|| Value::Number(String::from("128000")))),
+        ("maxTokens", model.and_then(|model| json::get(model, "maxTokens")).cloned()
+            .unwrap_or_else(|| Value::Number(String::from("16384")))),
+    ]);
     if let Some(tokens @ Value::Number(_)) = model.and_then(|model| json::get(model, "maxTokens")) {
         fields.push((String::from("maxTokens"), tokens.clone()));
     }
@@ -73,8 +85,9 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
     if json_output && !agent_api { return Err("JSON print is not supported for this provider API"); }
     if rpc {
         if !agent_api { return Err("RPC is not supported for this provider API"); }
-        let (mut session, model, sections, mut transport) = open_agent(args, agent_dir, params, &settings, true)?;
-        return run_rpc(&mut session, &model, &sections, &mut transport);
+        let (mut session, _, sections, mut transport) = open_agent(args, agent_dir, params, &settings, true)?;
+        let id = rpc_id.ok_or("Could not create RPC session ID")?;
+        return run_rpc(&mut session, &rpc_model, &sections, &mut transport, id.trim(), agent_dir);
     }
     let answer = if agent_api {
         run_agent(args, agent_dir, params, &settings, prompt, json_output)?
@@ -143,10 +156,7 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompt: &str, json_output: bool) -> Result<Value, &'static str> {
     let (mut session, model, sections, mut transport) = open_agent(args, agent_dir, params, settings, json_output)?;
     if json_output {
-        let uuid = match args.value("--session-id") {
-            Some(id) => String::from(id),
-            None => fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?,
-        };
+        let uuid = session_id(args)?;
         write_json(&session_file::ephemeral_header(uuid.trim())?)?;
     }
     let state = session.live_prompt(&Value::Array(vec![text(prompt), object([
@@ -157,6 +167,13 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         }
     }
     Ok(json::get(&state, "lastAssistantText").cloned().filter(|value| json::text(value).is_some()).unwrap_or_else(|| text("")))
+}
+
+fn session_id(args: &Args<'_>) -> Result<String, &'static str> {
+    match args.value("--session-id") {
+        Some(id) => Ok(String::from(id)),
+        None => fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID"),
+    }
 }
 
 fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>, &str>) -> Result<(), &'static str> {
@@ -173,7 +190,9 @@ fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>,
     write_json(&Value::Object(fields))
 }
 
-fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &mut PrintTransport) -> Result<u8, &'static str> {
+fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &mut PrintTransport, session_id: &str,
+           agent_dir: &PathBuf) -> Result<u8, &'static str> {
+    let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     let mut line = String::new();
     loop {
         line.clear();
@@ -200,6 +219,31 @@ fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &m
                     ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]), model, transport)?;
             }
             "get_messages" => rpc_response(id, command, Ok(Some(object([("messages", Value::Array(session.messages().to_vec()))]))))?,
+            "get_state" => {
+                let queue = session.queue_modes();
+                let compaction = session.compaction_snapshot();
+                let state = object([
+                    ("model", model.clone()), ("thinkingLevel", text("off")),
+                    ("isStreaming", Value::Bool(false)), ("isCompacting", Value::Bool(false)),
+                    ("steeringMode", json::get(&queue, "steeringMode").cloned().unwrap_or(Value::Null)),
+                    ("followUpMode", json::get(&queue, "followUpMode").cloned().unwrap_or(Value::Null)),
+                    ("sessionId", text(session_id)),
+                    ("autoCompactionEnabled", json::get(&compaction, "enabled").cloned().unwrap_or(Value::Bool(true))),
+                    ("messageCount", Value::Number(session.messages().len().to_string())),
+                    ("pendingMessageCount", Value::Number(String::from("0"))),
+                ]);
+                rpc_response(id, command, Ok(Some(state)))?;
+            }
+            "set_steering_mode" | "set_follow_up_mode" => {
+                let (method, key) = if command == "set_steering_mode" { ("session.setSteeringMode", "steeringMode") }
+                    else { ("session.setFollowUpMode", "followUpMode") };
+                let mode = json::get(&request, "mode").cloned().unwrap_or(Value::Null);
+                let result = session.queue_mode(method, &Value::Array(vec![mode])).and_then(|mode| {
+                    config::update(agent_dir, &cwd, config::Scope::Global,
+                        vec![config::Update::Field(String::from(key), mode)]).map(|_| None)
+                });
+                rpc_response(id, command, result)?;
+            }
             "get_last_assistant_text" => {
                 let answer = Session::last_assistant_text(session.messages());
                 let data = if matches!(answer, Value::Null) { Value::Object(Vec::new()) } else { object([("text", answer)]) };
