@@ -37,6 +37,10 @@ cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,s
 cp "$root/tests/simulation-json-event.ts" "$suite"
 cp "$root/tests/simulation-rpc-extension.ts" "$suite"
 cp "$root/tests/simulation-print-extension.ts" "$suite"
+sed -i -e 's/options.onData(typeof chunk === "string" ? Buffer.from(chunk) : chunk);/await options.onData(typeof chunk === "string" ? Buffer.from(chunk) : chunk);/' \
+    -e 's/harness.session.isBashRunning/await harness.session.isBashRunning/g' \
+    -e 's/harness.session.abortBash();/await harness.session.abortBash();/g' \
+    "$suite/agent-session-bash-persistence.test.ts"
 print_start="$suite/print-mode-session-start-events.test.ts"
 {
     printf '%s\n' 'import { describe, expect, test } from "vitest";' 'import type { ExtensionAPI } from "../../src/index.ts";' \

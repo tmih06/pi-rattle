@@ -288,6 +288,20 @@ export function nativeEvidence(file, title) {
         title === "persists user, assistant, toolResult, and custom messages in order") return ["session.addCustom", "session.prompt"];
     if (file === "agent-session-bash-persistence.test.ts" &&
         title === "persists aborted assistant messages") return ["session.abort", "session.prompt"];
+    if (file === "agent-session-bash-persistence.test.ts" && [
+        "cancels running bash commands with abortBash",
+        "keeps newer bash execution tracked when an older execution finishes",
+        "aborts all active bash executions",
+    ].includes(title)) return ["session.abortCustomBash", "session.finishCustomBash", "session.isCustomBashRunning"];
+    if (file === "agent-session-bash-persistence.test.ts" && [
+        "records bash output through custom operations",
+        "streams bash output to the callback and session events",
+        "strips a color reset split inside its parameters",
+        "strips a color code split right after ESC",
+        "strips an OSC sequence split before its terminator",
+        "flushes an incomplete multi-byte character at the end of output",
+        "does not hold back output behind a long unterminated sequence",
+    ].includes(title)) return ["session.customBashChunk", "session.finishCustomBash"];
     if (file === "agent-session-prompt.test.ts" && [
         "queues a custom message sent while before_agent_start runs into the starting run",
         "includes a custom message sent without triggerTurn while the run starts in its first request",

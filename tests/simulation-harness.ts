@@ -8,7 +8,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
-import { executeBashWithOperations, type BashResult } from "../../src/core/bash-executor.ts";
+import type { BashResult } from "../../src/core/bash-executor.ts";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent, SessionCompactFailedEvent, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
 import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventResult, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
@@ -603,7 +603,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let pending = 0;
     let isStreaming = false;
     const pendingPrompts = new Set<Promise<unknown>>();
-    const activeBash = new Set<AbortController>();
+    const bashSignals = new Map<number, AbortController>();
     const bashStreams = new Map<number, (delta: string) => void>();
     let hasPendingBashMessages = false;
     let promptSignal: AbortController | undefined;
@@ -1571,16 +1571,44 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
         if (options?.operations) {
             const controller = new AbortController();
-            activeBash.add(controller);
+            const token = ++nextCallback;
+            const begin = native.request("session.beginCustomBash", {
+                command, streamToken: token, excludeFromContext: options.excludeFromContext,
+            });
+            const chunks: Promise<unknown>[] = [begin];
+            void begin.catch(() => {});
+            let accepting = true;
+            let exitCode: number | null = null;
+            let failure: { error: unknown } | undefined;
+            bashStreams.set(token, emitChunk);
+            bashSignals.set(token, controller);
             try {
-                const result = await executeBashWithOperations(command, tempDir, options.operations, {
-                    signal: controller.signal,
-                    onChunk: emitChunk,
-                });
-                await recordBashResult(command, result, options);
-                return result;
+                try {
+                    ({ exitCode } = await options.operations.exec(command, tempDir, {
+                        signal: controller.signal,
+                        onData(data) {
+                            if (!accepting) return;
+                            const chunk = native.request("session.customBashChunk", { streamToken: token, chunk: [...data] });
+                            void chunk.catch(() => {});
+                            chunks.push(chunk);
+                            return chunk;
+                        },
+                    }));
+                } catch (error) {
+                    failure = { error };
+                } finally {
+                    accepting = false;
+                }
+                await Promise.all(chunks);
+                await write;
+                const snapshot = await native.request("session.finishCustomBash", { streamToken: token, exitCode, failed: !!failure });
+                if (snapshot === null) throw failure?.error;
+                journal = snapshot.session;
+                messages = snapshot.messages;
+                return snapshot.result;
             } finally {
-                activeBash.delete(controller);
+                bashStreams.delete(token);
+                bashSignals.delete(token);
             }
         }
         await write;
@@ -1697,10 +1725,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         async waitForIdle() { await native.request("session.waitForIdle"); },
         executeBash,
         recordBashResult,
-        abortBash() {
-            for (const controller of activeBash) controller.abort();
+        async abortBash() {
+            const tokens = await native.request("session.abortCustomBash") as number[];
+            for (const token of tokens) bashSignals.get(token)?.abort();
         },
-        get isBashRunning() { return activeBash.size > 0; },
+        get isBashRunning() { return native.request("session.isCustomBashRunning"); },
         get hasPendingBashMessages() { return hasPendingBashMessages; },
         _runAutoCompaction(reason: "threshold" | "overflow", willRetry: boolean) {
             return compactSession(undefined, { reason, willRetry });

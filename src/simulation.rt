@@ -27,7 +27,7 @@ mod trust;
 
 use json::Value;
 use models::field;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::string::String;
@@ -53,6 +53,7 @@ fn main() -> u8 {
     let mut faux = faux::Provider::new();
     let mut session = agent::Session::new();
     let mut journal: Option<session_file::Journal> = None;
+    let mut bash_runs = BTreeMap::new();
     let mut deferred = VecDeque::new();
     let mut line = String::new();
     loop {
@@ -551,6 +552,10 @@ fn main() -> u8 {
             },
             "session.recordBashResult" => session.record_bash_result(&params, journal.as_mut())
                 .map_err(|message| ("SESSION", message)),
+            "session.beginCustomBash" | "session.customBashChunk" | "session.finishCustomBash" |
+            "session.abortCustomBash" | "session.isCustomBashRunning" =>
+                session_custom_bash(method, &params, &mut bash_runs, journal.as_mut(), &mut session)
+                    .map_err(|message| ("SESSION", message)),
             "session.addCustom" => session.add_custom(&params, journal.as_mut())
                 .map_err(|message| ("SESSION", message)),
             "session.summarize" | "session.autoCompact" => {
@@ -1037,19 +1042,95 @@ fn execute_bash(params: &Value, settings: &Value, journal: Option<&mut session_f
     let command = json::get(params, "command").and_then(json::text).ok_or("expected bash command")?;
     let stream = is_true(params, "stream");
     let token = json::get(params, "streamToken").cloned().unwrap_or(Value::Null);
-    let mut on_chunk = |delta: &str| {
-        let event = Value::Object(vec![(String::from("type"), simulation_text("bash_output")),
-            (String::from("streamToken"), token.clone()), (String::from("delta"), simulation_text(delta))]);
-        let frame = Value::Object(vec![(String::from("kind"), simulation_text("event")),
-            (String::from("event"), event)]);
-        let _ = io::write_all(1, json::stringify_record(&frame).as_bytes());
-    };
+    let mut on_chunk = |delta: &str| { let _ = emit_bash_delta(&token, delta); };
     let callback: Option<&mut dyn FnMut(&str)> = if stream { Some(&mut on_chunk) } else { None };
     let result = tools::run_session_bash(command, settings, callback, None)?;
+    record_bash(session, journal, command, result, is_true(params, "excludeFromContext")).map_err(String::from)
+}
+
+fn emit_bash_delta(token: &Value, delta: &str) -> Result<(), &'static str> {
+    if delta.is_empty() { return Ok(()); }
+    let event = Value::Object(vec![(String::from("type"), simulation_text("bash_output")),
+        (String::from("streamToken"), token.clone()), (String::from("delta"), simulation_text(delta))]);
+    let frame = Value::Object(vec![(String::from("kind"), simulation_text("event")),
+        (String::from("event"), event)]);
+    io::write_all(1, json::stringify_record(&frame).as_bytes()).map_err(|_| "could not emit Bash output")
+}
+
+#[derive(Drop)]
+struct CustomBash {
+    command: String,
+    exclude: bool,
+    decoder: bash_output::Decoder,
+    output: String,
+    truncated: bool,
+    cancelled: bool,
+}
+
+impl CustomBash {
+    fn append(&mut self, delta: &str) {
+        self.output.push_str(delta);
+        if self.output.len() > 1024 * 1024 {
+            let mut start = self.output.len() - 1024 * 1024;
+            while !self.output.is_char_boundary(start) { start += 1; }
+            self.output = String::from(&self.output[start..]);
+            self.truncated = true;
+        }
+    }
+}
+
+fn session_custom_bash(method: &str, params: &Value, runs: &mut BTreeMap<usize, CustomBash>,
+                       journal: Option<&mut session_file::Journal>, session: &mut agent::Session) -> Result<Value, &'static str> {
+    if method == "session.abortCustomBash" {
+        let mut tokens = Vec::new();
+        for (token, run) in runs.iter_mut() {
+            if !run.cancelled { tokens.push(Value::Number(token.to_string())); }
+            run.cancelled = true;
+        }
+        return Ok(Value::Array(tokens));
+    }
+    if method == "session.isCustomBashRunning" { return Ok(Value::Bool(!runs.is_empty())); }
+    let Some(token @ Value::Number(key)) = json::get(params, "streamToken") else { return Err("expected Bash stream token"); };
+    let key = key.as_str().parse::<usize>().map_err(|_| "invalid Bash stream token")?;
+    if method == "session.beginCustomBash" {
+        let command = field(params, "command").ok_or("expected bash command")?;
+        if runs.contains_key(&key) { return Err("duplicate Bash stream token"); }
+        runs.insert(key, CustomBash { command: String::from(command), exclude: is_true(params, "excludeFromContext"),
+            decoder: bash_output::Decoder::default(), output: String::new(), truncated: false, cancelled: false });
+        return Ok(Value::Null);
+    }
+    if method == "session.customBashChunk" {
+        let run = runs.get_mut(&key).ok_or("unknown Bash stream token")?;
+        let Some(Value::Array(chunk)) = json::get(params, "chunk") else { return Err("expected Bash output bytes"); };
+        let mut bytes = Vec::new();
+        for byte in chunk {
+            let Value::Number(byte) = byte else { return Err("invalid Bash output byte"); };
+            bytes.push(byte.as_str().parse::<u8>().map_err(|_| "invalid Bash output byte")?);
+        }
+        let delta = run.decoder.push(&bytes);
+        run.append(delta.as_str());
+        emit_bash_delta(token, delta.as_str())?;
+        return Ok(Value::Null);
+    }
+    let mut run = runs.remove(&key).ok_or("unknown Bash stream token")?;
+    if is_true(params, "failed") && !run.cancelled { return Ok(Value::Null); }
+    let code = match json::get(params, "exitCode") {
+        Some(Value::Number(code)) => Some(code.as_str().parse::<i32>().map_err(|_| "invalid Bash exit code")?),
+        _ => None,
+    };
+    let delta = run.decoder.finish();
+    run.append(delta.as_str());
+    emit_bash_delta(token, delta.as_str())?;
+    let result = tools::session_bash_result(code, run.cancelled, run.output.as_str(), run.truncated);
+    record_bash(session, journal, run.command.as_str(), result, run.exclude)
+}
+
+fn record_bash(session: &mut agent::Session, journal: Option<&mut session_file::Journal>, command: &str,
+               result: Value, exclude: bool) -> Result<Value, &'static str> {
     let recorded = session.record_bash_result(&Value::Object(vec![
         (String::from("command"), simulation_text(command)),
         (String::from("result"), result.clone()),
-        (String::from("excludeFromContext"), Value::Bool(is_true(params, "excludeFromContext"))),
+        (String::from("excludeFromContext"), Value::Bool(exclude)),
     ]), journal)?;
     Ok(Value::Object(vec![(String::from("result"), result),
         (String::from("messages"), session.snapshot()),

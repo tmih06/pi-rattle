@@ -15,13 +15,14 @@ export async function printWithExtension(factory: (pi: never) => void, messages:
     const evidence = { operations: 0, replies: new Set<string>() };
     state.sessions.push(evidence);
     const path = join(root, "fixture.ts");
-    await writeFile(path, `export default (${factory.toString()});\n`);
+    await writeFile(path, `const factory: (pi: never) => void = (${factory.toString()});\nexport default factory;\n`);
     await writeFile(join(root, "models.json"), JSON.stringify({ providers: { fixture: {
         api: "openai-completions", baseUrl: "http://127.0.0.1:1/v1",
         apiKey: "offline-test", models: [{ id: "demo" }],
     } } }));
     const child = run(binary, ["--agent-dir", root, "--model", "fixture/demo",
-        "--extension", path, "--no-tools", "--no-session", "--mode", "json", ...messages], { cwd: root, timeout: 4000 });
+        "--extension", path, "--no-tools", "--no-session", "--mode", "json", ...messages],
+        { cwd: root, env: { HOME: root, PATH: "" }, timeout: 4000 });
     child.child.stdin?.end();
     const { stdout } = await child;
     const output = stdout.trim().split("\n").map((line) => JSON.parse(line));
