@@ -88,6 +88,19 @@ try {
         assert.equal(snapshot.messages.at(-1).command, command);
         assert.equal(snapshot.messages.at(-1).excludeFromContext, true);
         assert.deepEqual(SessionManager.open(bashPath).buildSessionContext().messages, snapshot.messages);
+        const result = { output: "recorded", exitCode: 0, cancelled: false, truncated: false };
+        const idle = await native.request("session.recordBashResult", { command: "idle", result });
+        assert.equal(idle.pending, false);
+        assert.equal(idle.messages.at(-1).output, result.output);
+        native.callbacks.set(37, async () => {
+            assert.deepEqual(await native.request("session.recordBashResult", { command: "during", result }), { pending: true });
+            return fauxAssistantMessage("finished");
+        });
+        await native.request("faux.setResponses", [{ callback: 37 }]);
+        const finished = await native.request("session.prompt", ["run"]);
+        assert.deepEqual(finished.messages.slice(-3).map(({ role }) => role), ["user", "assistant", "bashExecution"]);
+        assert.equal(finished.messages.at(-1).command, "during");
+        assert.deepEqual(SessionManager.open(bashPath).buildSessionContext().messages, finished.messages);
     }, { path: bashPath, settings: {
         shellPath: "/bin/sh", shellCommandPrefix: "PI_BASH_TEST=prefix",
     } });

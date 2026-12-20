@@ -115,6 +115,12 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-bash-persistence.test.ts" && [
+        "records bash results immediately while idle",
+        "does not emit message_end for bash execution messages",
+    ].includes(title)) return "session.recordBashResult";
+    if (file === "agent-session-bash-persistence.test.ts" &&
+        title === "defers bash results while streaming and flushes them before the next prompt") return ["session.recordBashResult", "session.prompt"];
     if (file === "agent-session-prompt.test.ts" && [
         "queues a custom message sent while before_agent_start runs into the starting run",
         "includes a custom message sent without triggerTurn while the run starts in its first request",

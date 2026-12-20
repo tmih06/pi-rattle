@@ -156,6 +156,16 @@ impl Session {
         self.messages.push(message);
     }
 
+    pub fn record_bash_result(&mut self, params: &Value, journal: Option<&mut Journal>) -> Result<Value, &'static str> {
+        let message = bash_execution_message(params)?;
+        let state = if let Some(journal) = journal {
+            journal.append(std::slice::from_ref(&message))?;
+            journal.state()
+        } else { Value::Null };
+        self.record_message(message);
+        Ok(object([("session", state), ("messages", self.snapshot()), ("pending", Value::Bool(false))]))
+    }
+
     pub fn add_custom(&mut self, params: &Value, journal: Option<&mut Journal>) -> Result<Value, &'static str> {
         let draft = json::get(params, "draft").ok_or("expected custom message draft")?;
         let message = custom_message(draft).ok_or("expected custom message")?;
@@ -594,6 +604,7 @@ impl Session {
         for message in additions {
             self.messages.push(message);
         }
+        self.messages.append(&mut control.pending_bash);
         let journal_snapshot = if let Some(journal) = journal {
             journal.append(&self.messages[previous..])?;
             if self.compact_enabled && !control.aborted {
@@ -1340,6 +1351,7 @@ struct Control<'a> {
     keep_callback_on_abort: bool,
     starting: bool,
     starting_messages: Vec<Value>,
+    pending_bash: Vec<Value>,
     tool_replies: Vec<Value>,
 }
 
@@ -1348,7 +1360,7 @@ impl<'a> Control<'a> {
         compaction_hooks: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
     Self { deferred, faux, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
         compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, compacting: false, compaction_only: false, compaction_aborted: false,
-        keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), tool_replies: Vec::new() }
+        keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(), tool_replies: Vec::new() }
  }
 
  fn loadout_hook(&self, kind: &str) -> Option<Value> {
@@ -1497,6 +1509,13 @@ impl<'a> Control<'a> {
             Some("session.inputStep") => {
                 let params = json::get(&reply, "params").unwrap_or(&Value::Null);
                 respond(id, input_step(params, !self.compaction_only))?;
+            }
+            Some("session.recordBashResult") if !self.compaction_only => {
+                let result = bash_execution_message(json::get(&reply, "params").unwrap_or(&Value::Null)).map(|message| {
+                    self.pending_bash.push(message);
+                    object([("pending", Value::Bool(true))])
+                });
+                respond(id, result)?;
             }
             Some("session.addCustom") if self.starting && !matches!(
                 json::get(&reply, "params").and_then(|params| json::get(params, "nextTurn")), Some(Value::Bool(true))
@@ -1663,6 +1682,23 @@ fn same_callback(expected: Option<&Value>, actual: Option<&Value>) -> bool {
         (Some(Value::Text(expected)), Some(Value::Text(actual))) => expected == actual,
         _ => false,
     }
+}
+
+fn bash_execution_message(params: &Value) -> Result<Value, &'static str> {
+    let command = json::get(params, "command").and_then(json::text).ok_or("expected bash command")?;
+    let Some(Value::Object(result)) = json::get(params, "result") else { return Err("expected bash result"); };
+    let millis = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis()).unwrap_or(0);
+    let mut fields = vec![(String::from("role"), text("bashExecution")),
+        (String::from("command"), text(command)), (String::from("timestamp"), Value::Number(millis.to_string()))];
+    for (key, value) in result {
+        if matches!(key.as_str(), "output" | "exitCode" | "cancelled" | "truncated" | "fullOutputPath" | "fullOutputError") {
+            fields.push((key.clone(), value.clone()));
+        }
+    }
+    if let Some(exclude) = json::get(params, "excludeFromContext") {
+        fields.push((String::from("excludeFromContext"), exclude.clone()));
+    }
+    Ok(Value::Object(fields))
 }
 
 fn custom_message(draft: &Value) -> Option<Value> {

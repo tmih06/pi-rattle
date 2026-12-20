@@ -467,7 +467,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const pendingPrompts = new Set<Promise<unknown>>();
     const activeBash = new Set<AbortController>();
     const bashStreams = new Map<number, (bytes: number[]) => void>();
-    const pendingBash: Extract<Harness["session"]["messages"][number], { role: "bashExecution" }>[] = [];
+    let hasPendingBashMessages = false;
     let promptSignal: AbortController | undefined;
     let isCompacting = false;
     let compactionSignal: AbortController | undefined;
@@ -1326,7 +1326,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             }
             messages = snapshot.messages;
             journal = snapshot.session;
-            for (const message of pendingBash.splice(0)) appendBashMessage(message);
+            hasPendingBashMessages = false;
             await write;
             pending = snapshot.pending;
             faux.state.callCount = snapshot.calls;
@@ -1389,17 +1389,20 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (compactionRun === run) compactionRun = undefined;
         }
     }
-    function appendBashMessage(message: (typeof pendingBash)[number]) {
-        messages = [...messages, message];
-        appendEntry("session.appendMessage", (base) => ({ ...base, type: "message", message }), { message });
-        write = write.then(async () => { journal = await native.request("session.refreshContext"); });
-        void write.catch(() => {});
-    }
     function recordBashResult(command: string, result: BashResult, options?: { excludeFromContext?: boolean }) {
-        const message = { role: "bashExecution", command, ...result, timestamp: Date.now(),
-            excludeFromContext: options?.excludeFromContext } as const;
-        if (isStreaming) pendingBash.push(message);
-        else appendBashMessage(message);
+        const recorded = write.then(async () => {
+            const snapshot = await native.request("session.recordBashResult", {
+                command, result, excludeFromContext: options?.excludeFromContext,
+            });
+            hasPendingBashMessages = snapshot.pending;
+            if (!snapshot.pending) {
+                journal = snapshot.session;
+                messages = snapshot.messages;
+            }
+        });
+        write = recorded;
+        void recorded.catch(() => {});
+        return recorded;
     }
     async function executeBash(command: string, onChunk?: (chunk: string) => void,
         options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations }) {
@@ -1417,8 +1420,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     signal: controller.signal,
                     onChunk: emitChunk,
                 });
-                recordBashResult(command, result, options);
-                if (!isStreaming) await write;
+                await recordBashResult(command, result, options);
                 return result;
             } finally {
                 activeBash.delete(controller);
@@ -1549,7 +1551,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             for (const controller of activeBash) controller.abort();
         },
         get isBashRunning() { return activeBash.size > 0; },
-        get hasPendingBashMessages() { return pendingBash.length > 0; },
+        get hasPendingBashMessages() { return hasPendingBashMessages; },
         _runAutoCompaction(reason: "threshold" | "overflow", willRetry: boolean) {
             return compactSession(undefined, { reason, willRetry });
         },
