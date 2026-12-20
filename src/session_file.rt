@@ -361,9 +361,54 @@ impl Journal {
         self.write_entry("session_info", vec![(String::from("name"), text(name))], now(), String::from(id))
     }
 
+    pub fn append_label(&mut self, id: &str, target: &str, label: Option<&str>) -> Result<(), &'static str> {
+        if !self.by_id.contains_key(target) { return Err("session entry not found"); }
+        if id.is_empty() || self.by_id.contains_key(id) { return Err("invalid or duplicate session entry ID"); }
+        let mut fields = vec![(String::from("targetId"), text(target))];
+        if let Some(label) = label { fields.push((String::from("label"), text(label))); }
+        self.write_entry("label", fields, now(), String::from(id))
+    }
+
     pub fn fork(&self, target: &str, path: &str) -> Result<Journal, &'static str> {
         let index = *self.by_id.get(target).ok_or("session entry not found")?;
-        Journal::create(PathBuf::from(path), Some(&self.path), &self.entries_to(Some(index)))
+        let mut entries = Vec::new();
+        let mut replacements = HashMap::new();
+        let mut pending = Vec::new();
+        let mut parent = Value::Null;
+        for entry in self.entries_to(Some(index)) {
+            let id = field(entry, "id").ok_or("missing session entry ID")?;
+            let kind = field(entry, "type");
+            if kind == Some("label") {
+                pending.push(id);
+                continue;
+            }
+            for label in pending.drain(..) { replacements.insert(label, id); }
+            let Value::Object(mut fields) = entry.clone() else { return Err("invalid session entry"); };
+            json::set_entry(&mut fields, String::from("parentId"), parent);
+            if kind == Some("compaction") {
+                if let Some(kept) = field(entry, "firstKeptEntryId").and_then(|id| replacements.get(id)) {
+                    json::set_entry(&mut fields, String::from("firstKeptEntryId"), text(*kept));
+                }
+            }
+            entries.push(Value::Object(fields));
+            parent = text(id);
+        }
+        let retained: HashMap<&str, ()> = entries.iter().filter_map(|entry| field(entry, "id").map(|id| (id, ()))).collect();
+        let mut labels = Vec::new();
+        for entry in self.entries.iter().rev() {
+            if field(entry, "type") != Some("label") { continue; }
+            let Some(target) = field(entry, "targetId") else { continue; };
+            if !retained.contains_key(target) || labels.iter().any(|(id, _)| *id == target) { continue; }
+            labels.push((target, entry));
+        }
+        for (_, entry) in labels.into_iter().rev() {
+            if !field(entry, "label").is_some_and(|label| !label.is_empty()) { continue; }
+            let Value::Object(mut fields) = entry.clone() else { return Err("invalid label entry"); };
+            json::set_entry(&mut fields, String::from("parentId"), parent);
+            parent = text(field(entry, "id").ok_or("missing session entry ID")?);
+            entries.push(Value::Object(fields));
+        }
+        Journal::create(PathBuf::from(path), Some(&self.path), &entries.iter().collect::<Vec<_>>())
     }
 
     pub fn state(&self) -> Value {

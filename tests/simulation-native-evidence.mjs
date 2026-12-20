@@ -57,6 +57,7 @@ certify("7497-session-discovery-symlink.test.ts", "session.discover");
 certify("7269-cli-end-of-options.test.ts", "cli.parse");
 certify("7572-provider-retry-settings-merge.test.ts", "settings.providerRetry");
 certify("11613-bash-timeout-after-shell-exit.test.ts", "tool.run");
+certify("8989-fork-compaction-label-boundary.test.ts", "session.fork");
 
 export function nativeEvidence(file, title) {
     const rule = cases.get(file);

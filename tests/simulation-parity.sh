@@ -32,7 +32,7 @@ done
 suite="$copy/packages/coding-agent/test/suite"
 mv "$suite/harness.ts" "$suite/harness-fixtures.ts"
 cp "$root/tests/simulation-harness.ts" "$suite/harness.ts"
-cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,simulation-native-evidence.mjs,simulation-session-discovery.ts,simulation-cli.ts,simulation-settings.ts,simulation-bash.ts} "$suite"
+cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,simulation-native-evidence.mjs,simulation-session-discovery.ts,simulation-cli.ts,simulation-settings.ts,simulation-bash.ts,simulation-session-fork.ts} "$suite"
 sed -i 's|from "../../../src/core/tools/find.ts"|from "../simulation-find.ts"|' \
     "$suite/regressions/"{3302-find-path-glob,3303-find-nested-gitignore,6104-find-root-relativization,12066-find-ancestor-glob}.test.ts
 sed -i -e 's/it(\(.*\), () => {/it(\1, async () => {/' -e 's/expect(relativizeFindResultPath(/expect(await relativizeFindResultPath(/' \
@@ -49,6 +49,12 @@ sed -i -e 's|from "../../../src/core/settings-manager.ts"|from "../simulation-se
     "$suite/regressions/7572-provider-retry-settings-merge.test.ts"
 sed -i 's|from "../../../src/core/tools/bash.ts"|from "../simulation-bash.ts"|' \
     "$suite/regressions/11613-bash-timeout-after-shell-exit.test.ts"
+sed -i -e 's|import { type CompactionEntry, SessionManager } from "../../../src/core/session-manager.ts";|import type { CompactionEntry } from "../../../src/core/session-manager.ts";\nimport { SessionManager } from "../simulation-session-fork.ts";|' \
+    -e 's/it("preserves compaction context when a fork removes the boundary label", () => {/it("preserves compaction context when a fork removes the boundary label", async () => {/' \
+    -e 's/= SessionManager.inMemory()/= await SessionManager.inMemory()/' \
+    -e 's/= session.append/= await session.append/' \
+    -e 's/session.createBranchedSession(/await session.createBranchedSession(/' \
+    "$suite/regressions/8989-fork-compaction-label-boundary.test.ts"
 sed -i '/globals: true,/a\            setupFiles: [fileURLToPath(new URL("./test/suite/simulation-setup.ts", import.meta.url))],' \
     "$copy/packages/coding-agent/vitest.config.ts"
 cd "$copy"
