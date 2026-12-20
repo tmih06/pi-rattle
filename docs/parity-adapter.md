@@ -1,0 +1,33 @@
+# Coding-agent simulation parity design
+
+Scope: Pi's AI, agent, coding-agent, TUI, MCP, codemode, and schema packages on Linux x86-64. Chord, Durable, P2, P4, and desktop apps are out of scope. This document describes a proposed adapter; the Phase 1 binary does not run any of these tests.
+
+## Baseline and case inventory
+
+Pin Pi to `0d3807b86c1c1a1f2fd97c91e79192ce8fe3a327`. Run its `./test.sh` wrapper with this Vitest command to retain the isolated home and lack of real credentials (use `fd` 10.5.1 on PATH):
+
+```sh
+./test.sh node node_modules/vitest/dist/cli.js --run \
+    --project @earendil-works/pi-coding-agent --project pi-coding-agent-isolated \
+    packages/coding-agent/test/suite
+```
+
+The baseline is 119 files, 568 passed, one upstream skip. Track all 569 cases by upstream file and full test name, with each mapped to its original assertions on the adapter, a named equivalent Rattle test, or the documented upstream skip. Track unsupported cases as failures until implemented, not as new skips. An upstream revision change requires an inventory and expectation review.
+
+## Two paths through the same native harness
+
+1. **Public behavior:** run the release `pi --mode rpc` and print entry points under an isolated home with local scripted HTTP/SSE providers. Run the same fixtures against pinned Pi. Compare command IDs, replies, error messages, tool results, ordered session events, JSONL files, and exit codes; use a PTY for interactive fixtures. Exclude only documented nondeterminism such as timestamps, generated IDs, and temporary paths while preserving their consistency within a run. A successful RPC `prompt` reply is admission, not completion; observe the corresponding `agent_settled` event.
+2. **In-process simulation behavior:** build a separate, test-only `pi` with a private versioned JSONL protocol over stdio. It runs the same native session, agent loop, tools, and event machinery, with dependencies injected for faux providers, clocks, and callback fixtures. There is one child process and isolated working directory per harness, with no real provider endpoints or credentials. Stdout is reserved for protocol records and stderr for diagnostics. Do not compile the private protocol into the release executable.
+
+## TypeScript harness adapter
+
+Run upstream test files unchanged where possible from a disposable copy of the pinned tree, replacing imports of `packages/coding-agent/test/suite/harness.ts` with an adapter that retains its API for supported cases. Use original model and response fixture builders; do not run TypeScript session or agent implementations in the candidate path. Keep Node as a driver for Vitest fixtures and callbacks only.
+
+- `createHarness(options)` starts the native test binary, negotiates protocol version, initializes models, settings, tools, resources and session fixtures, and subscribes before exposing the session proxy. Use tagged request, response, event and callback records with correlation IDs; preserve per-session event order. Expose unsupported operations as explicit errors.
+- Queue `setResponses` and `appendResponses` in call order and acknowledge them before starting a session operation. The native faux provider owns FIFO consumption, emitted chunks, call counts, deferred state and cancellation. Responses can be literal assistant messages or callback IDs. When a response factory is selected, the child requests it with the transcript, stream options, provider state and request model; the driver invokes the original fixture and returns its value or error. Callback replies must be serviced while a command is pending to avoid deadlocks. Use this bridge for serializable tool and fixture callbacks too.
+- Mirror synchronous observations (`events`, `eventsOfType`, `getModel`, `getPendingResponseCount`, and readable session state) from ordered snapshots or deltas published by the native process before the related operation resolves. Flush queued mutations before prompts; do not infer results or event order from test inputs. Match the session API's completion boundaries, including prompt promises and queue admission, so the adapter does not hide timing regressions.
+- Cleanup drains protocol work and shuts down the child, enforcing a timeout, checking stderr and exit status, and removing the fixture directory. EOF or malformed responses fail the case, including when no requests remain.
+
+The harness is not a drop-in shim for every test: some cases spy on methods, inspect object identity or module state, use closures that capture live objects, or import concrete TypeScript classes. Preserve those assertions with narrowly mapped native tests where a wire proxy cannot express them. For extension-loading or code-mode cases, run the actual native compatibility path; a Node callback fixture is not evidence that the production path works.
+
+Start with one prompt/stream/settlement case, then FIFO response factories and tool callbacks, then queues, retries and abort, followed by sessions, compaction, extensions, MCP, and codemode. Each batch adds its case mappings and runs both the original baseline and the candidate checks. Parity claims require all mapped assertions to pass, not just agreement on final text.
