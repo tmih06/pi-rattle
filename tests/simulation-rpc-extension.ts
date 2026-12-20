@@ -13,7 +13,8 @@ type Entry = { id: string; type: string; customType?: string; data?: unknown; me
 type Command = { type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string; code?: string;
     position?: "at" };
 
-export async function startRpc(options: { extension?: boolean | ((root: string) => Promise<string>); settings?: object; response?: string } = {}) {
+export async function startRpc(options: { extension?: boolean | ((root: string) => Promise<string>); settings?: object;
+    response?: string; session?: "memory" | "custom" } = {}) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     const binary = process.env.PI_RATTLE_RELEASE;
     if (!state || !binary) throw new Error("Native release RPC fixture unavailable");
@@ -61,6 +62,8 @@ export default function (pi: { on: Function; appendEntry: Function }) {
 }
 `);
     const child = spawn(binary, ["--agent-dir", agent, "--model", "fixture/demo", "--no-tools",
+        ...(options.session === "memory" ? ["--no-session"] :
+            options.session === "custom" ? ["--session-dir", join(root, "custom-sessions")] : []),
         ...(options.extension === false ? [] : ["--extension", entryPath]), "--mode", "rpc"], { cwd: root });
     const records: Record[] = [];
     let stderr = "";

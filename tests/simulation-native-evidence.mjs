@@ -20,6 +20,11 @@ certify("8092-extension-realpath-jiti.test.ts", "rpc.get_entries");
 certify("agent-session-runtime.test.ts", ["rpc.fork", "rpc.get_entries"], [
     "reports why an unflushed session cannot be forked",
     "duplicates the current active branch when forking at the current position",
+    "duplicates the current active branch in-memory when forking at the current position",
+]);
+const runtimeFork = new Map([
+    ["keeps a custom session directory across resume, new session and fork", ["rpc.new_session", "rpc.switch_session", "rpc.fork"]],
+    ["throws when forking with an invalid entry id", "rpc.fork"],
 ]);
 certify("agent-session-codemode.test.ts", ["rpc.codemode", "rpc.get_entries"], [
     "persists store() writes as custom entries for later calls",
@@ -146,6 +151,7 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-runtime.test.ts" && runtimeFork.has(title)) return runtimeFork.get(title);
     if (file === "agent-session-prompt.test.ts" && title === "sendUserMessage while idle triggers a turn") {
         return ["session.prepareUserMessage", "session.prompt"];
     }
