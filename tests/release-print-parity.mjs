@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -210,6 +210,27 @@ try {
         const expectedRpc = await rpcExchange(process.execPath, [upstream, ...rpcArgs], options);
         const actualRpc = await rpcExchange(candidate, rpcArgs, options);
         assert.deepEqual(normalize(actualRpc), normalize(expectedRpc), `${provider} RPC`);
+    }
+    requests.length = 0;
+    const parent = join(work, "parent");
+    const project = join(parent, "project");
+    await mkdir(project, { recursive: true });
+    await writeFile(join(agent, "AGENTS.md"), "\uFEFFglobal instructions");
+    await symlink(join(agent, "AGENTS.md"), join(parent, "AGENTS.md"));
+    await writeFile(join(project, "AGENTS.md"), "shadowed instructions");
+    await writeFile(join(project, "AGENTS.override.md"), "project instructions");
+    const contextArgs = ["--model", "mock-openai/demo", "--no-session", "--no-tools", "--thinking", "off", "--mode", "json", "hello"];
+    for (const disabled of [false, true]) {
+        const args = disabled ? ["-nc", ...contextArgs] : contextArgs;
+        const contextOptions = { ...options, cwd: project };
+        const expected = await execute(process.execPath, [upstream, ...args], contextOptions);
+        const actual = await execute(candidate, args, contextOptions);
+        assert.deepEqual(normalize(actual), normalize(expected), "context file differential");
+        const system = requests.at(-1).body.messages[0].content;
+        assert.equal(system.includes("project instructions"), !disabled);
+        assert.equal(system.includes("global instructions"), !disabled);
+        assert.equal(system.includes("shadowed instructions"), false);
+        assert.equal(system.split("global instructions").length, disabled ? 1 : 2);
     }
     requests.length = 0;
     const result = await execute(candidate, ["--model", "opencode-go/demo", "--no-session", "--no-tools", "-p", "hello"], options);

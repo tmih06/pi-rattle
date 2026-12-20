@@ -4,7 +4,7 @@ use crate::agent::{LiveTransport, Session};
 use crate::cli::Args;
 use crate::credentials::resolve_key;
 use crate::json::{self, Value};
-use crate::{provider, session_file, storage, tools};
+use crate::{context_files, provider, session_file, storage, tools};
 use std::{env, fs, io};
 use std::path::PathBuf;
 use std::string::String;
@@ -73,11 +73,11 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
     if json_output && !agent_api { return Err("JSON print is not supported for this provider API"); }
     if rpc {
         if !agent_api { return Err("RPC is not supported for this provider API"); }
-        let (mut session, model, sections, mut transport) = open_agent(args, params, &settings, true)?;
+        let (mut session, model, sections, mut transport) = open_agent(args, agent_dir, params, &settings, true)?;
         return run_rpc(&mut session, &model, &sections, &mut transport);
     }
     let answer = if agent_api {
-        run_agent(args, params, &settings, prompt, json_output)?
+        run_agent(args, agent_dir, params, &settings, prompt, json_output)?
     } else {
         provider::text_completion(&params, &mut |_| true)?
     };
@@ -107,7 +107,7 @@ fn write_json(value: &Value) -> Result<(), &'static str> {
     if crate::write(1, json::stringify_record(value).as_str()) { Ok(()) } else { Err("Could not write JSON output") }
 }
 
-fn open_agent(args: &Args<'_>, params: Value, settings: &Value, json_output: bool)
+fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, json_output: bool)
     -> Result<(Session, Value, Value, PrintTransport), &'static str> {
     let enabled = !args.has("--no-tools") && !args.has("--no-builtin-tools");
     let names = if enabled { args.value("--tools").unwrap_or("read,bash,edit,write") } else { "" };
@@ -133,15 +133,15 @@ fn open_agent(args: &Args<'_>, params: Value, settings: &Value, json_output: boo
         }
     }
     let mut session = Session::new();
-    let sections = system_sections(args, &params, &active)?;
+    let sections = system_sections(args, agent_dir, &params, &active)?;
     session.configure(&object([("initialActiveToolNames", Value::Array(active)), ("settings", settings.clone())]));
     let model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text(api)),
         ("provider", text(field(&params, "provider").ok_or("No provider configured")?))]);
     Ok((session, model, sections, PrintTransport { params, tools: definitions, json_output }))
 }
 
-fn run_agent(args: &Args<'_>, params: Value, settings: &Value, prompt: &str, json_output: bool) -> Result<Value, &'static str> {
-    let (mut session, model, sections, mut transport) = open_agent(args, params, settings, json_output)?;
+fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompt: &str, json_output: bool) -> Result<Value, &'static str> {
+    let (mut session, model, sections, mut transport) = open_agent(args, agent_dir, params, settings, json_output)?;
     if json_output {
         let uuid = match args.value("--session-id") {
             Some(id) => String::from(id),
@@ -212,9 +212,9 @@ fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &m
     }
 }
 
-fn system_sections(args: &Args<'_>, params: &Value, active: &[Value]) -> Result<Value, &'static str> {
-    let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
-    let cwd = cwd.as_path().to_str().ok_or("Invalid working directory")?;
+fn system_sections(args: &Args<'_>, agent_dir: &PathBuf, params: &Value, active: &[Value]) -> Result<Value, &'static str> {
+    let project = env::current_dir().map_err(|_| "Could not read working directory")?;
+    let cwd = project.as_path().to_str().ok_or("Invalid working directory")?;
     let tag = |name: &str, data: &str| Value::Text(format!("<{}>\n{}\n</{}>", name, data, name));
     let mut sections = Vec::new();
     if let Some(prompt) = args.value("--system-prompt").filter(|prompt| !prompt.is_empty()) {
@@ -266,6 +266,11 @@ fn system_sections(args: &Args<'_>, params: &Value, active: &[Value]) -> Result<
     }
     if let Some(prompt) = args.value("--append-system-prompt").filter(|prompt| !prompt.is_empty()) {
         sections.push((String::from("addendum"), tag("addendum", prompt)));
+    }
+    if !args.has("--no-context-files") {
+        if let Some(section) = context_files::section(agent_dir, &project) {
+            sections.push((String::from("project_context"), section));
+        }
     }
     let provider = field(params, "provider").ok_or("No provider configured")?;
     let id = field(params, "model").ok_or("No model configured")?;

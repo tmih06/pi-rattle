@@ -1,0 +1,89 @@
+#![dialect(Rust)]
+
+use crate::json::Value;
+use std::fs;
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+struct Context {
+    path: PathBuf,
+    content: String,
+}
+
+fn context_file(dir: &PathBuf) -> Option<Context> {
+    for name in ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"] {
+        let path = dir.join(name);
+        if !fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) { continue; }
+        if let Ok(content) = fs::read_to_string(&path) {
+            let body = content.strip_prefix('\u{feff}').unwrap_or(content.as_str());
+            return Some(Context { path, content: String::from(body) });
+        }
+    }
+    None
+}
+
+fn shadowed_file(cwd: &PathBuf) -> Option<PathBuf> {
+    let mut current = Some(cwd.as_path());
+    while let Some(dir) = current {
+        let git = dir.join(".git");
+        current = dir.parent();
+        let Ok(metadata) = fs::metadata(&git) else { continue; };
+        if !metadata.is_file() { return None; }
+        let pointer = fs::read_to_string(&git).ok()?;
+        let Some(gitdir) = pointer.trim().strip_prefix("gitdir: ") else { continue; };
+        let gitdir = dir.join(gitdir.trim());
+        if !fs::exists(gitdir.join("HEAD")).ok()? { return None; }
+        let common = fs::read_to_string(gitdir.join("commondir")).ok()?;
+        let common = fs::canonicalize(gitdir.join(common.trim())).ok()?;
+        let main = common.as_path().parent()?;
+        if common.as_path() != main.join(".git").as_path() { return None; }
+        let worktree = fs::canonicalize(dir).ok()?;
+        if worktree.as_path() == main || !worktree.as_path().starts_with(main) { return None; }
+        let file = context_file(&PathBuf::from(dir))?;
+        return Some(main.join(file.path.as_path().file_name()?));
+    }
+    None
+}
+
+fn discover(agent: &PathBuf, cwd: &PathBuf) -> Vec<Context> {
+    let global = context_file(agent);
+    let mut seen = Vec::new();
+    if let Some(file) = global.as_ref() {
+        seen.push(fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone()));
+    }
+    let shadowed = shadowed_file(cwd);
+    let mut ancestors = Vec::new();
+    let mut current = Some(cwd.as_path());
+    while let Some(dir) = current {
+        current = dir.parent();
+        let Some(file) = context_file(&PathBuf::from(dir)) else { continue; };
+        if let (Some(shadowed), Ok(canonical_dir), Some(name)) = (&shadowed, fs::canonicalize(dir), file.path.as_path().file_name()) {
+            if canonical_dir.join(name).as_path() == shadowed.as_path() { continue; }
+        }
+        let key = fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
+        if seen.iter().any(|path: &PathBuf| path.as_path() == key.as_path()) { continue; }
+        seen.push(key);
+        ancestors.push(file);
+    }
+    ancestors.reverse();
+    global.into_iter().chain(ancestors).collect()
+}
+
+pub fn snapshot(agent: &PathBuf, cwd: &PathBuf) -> Value {
+    Value::Array(discover(agent, cwd).into_iter().filter_map(|file| {
+        Some(Value::Object(vec![(String::from("path"), Value::Text(String::from(file.path.as_path().to_str()?))),
+            (String::from("content"), Value::Text(file.content))]))
+    }).collect())
+}
+
+pub fn section(agent: &PathBuf, cwd: &PathBuf) -> Option<Value> {
+    let mut section = String::from("Project-specific instructions and guidelines:");
+    let mut found = false;
+    for file in discover(agent, cwd) {
+        let Some(path) = file.path.as_path().to_str() else { continue; };
+        section.push_str(format!("\n\n<project_instructions path=\"{}\">\n{}\n</project_instructions>", path, file.content).as_str());
+        found = true;
+    }
+    found.then(|| Value::Text(format!("<project_context>\n{}\n</project_context>", section)))
+}
