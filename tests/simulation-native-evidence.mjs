@@ -112,6 +112,7 @@ certify("3616-settings-inmemory-reload.test.ts", "settings.memory.reload", [
     "preserves initial settings after an unrelated setter, flush, and reload",
 ]);
 certify("11613-bash-timeout-after-shell-exit.test.ts", "tool.run");
+certify("5303-bash-output-truncation.test.ts", "tool.run");
 certify("5208-late-bash-output.test.ts", "bash.custom");
 certify("8989-fork-compaction-label-boundary.test.ts", "session.fork");
 certify("agent-session-bash-persistence.test.ts", "session.executeBash", [

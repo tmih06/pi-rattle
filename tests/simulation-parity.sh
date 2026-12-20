@@ -87,6 +87,7 @@ sed -i -e 's|from "../../../src/core/settings-manager.ts"|from "../simulation-se
     "$suite/regressions/8337-utf8-bom-parsing.test.ts"
 sed -i 's|from "../../../src/core/tools/bash.ts"|from "../simulation-bash.ts"|' \
     "$suite/regressions/"{11613-bash-timeout-after-shell-exit,5208-late-bash-output}.test.ts
+cp "$root/tests/simulation-bash-drain.ts" "$suite/regressions/5303-bash-output-truncation.test.ts"
 sed -i -e 's|import { type CompactionEntry, SessionManager } from "../../../src/core/session-manager.ts";|import type { CompactionEntry } from "../../../src/core/session-manager.ts";\nimport { SessionManager } from "../simulation-session-fork.ts";|' \
     -e 's/it("preserves compaction context when a fork removes the boundary label", () => {/it("preserves compaction context when a fork removes the boundary label", async () => {/' \
     -e 's/= SessionManager.inMemory()/= await SessionManager.inMemory()/' \
