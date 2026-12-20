@@ -8,6 +8,7 @@ function certify(file, method, titles) {
 // the same native entry point; mixed suites require individual case titles.
 certify("3302-find-path-glob.test.ts", "tool.run");
 certify("2781-skill-collision-precedence.test.ts", "resources.discoverSkills");
+certify("7187-malformed-package-manifest.test.ts", "resources.resolvePackages");
 certify("8328-zero-usage-auto-compaction.test.ts", "session.checkCompaction");
 certify("agent-session-compaction.test.ts", "session.summarize", [
     "throws when compacting without a model",

@@ -67,6 +67,74 @@ fn resolve(base: &PathBuf, spelling: &str) -> PathBuf {
     if path.as_path().is_absolute() { path } else { base.join(path) }
 }
 
+fn package_root(base: &PathBuf, source: &str) -> Option<PathBuf> {
+    if let Some(specifier) = source.strip_prefix("npm:") {
+        let name = specifier.get(1..)?.find('@').map_or(specifier, |index| &specifier[..index + 1]);
+        let parts: Vec<&str> = name.split('/').collect();
+        if parts.len() != if name.starts_with('@') { 2 } else { 1 } { return None; }
+        if parts.iter().any(|part| part.is_empty() || *part == "." || *part == "..") { return None; }
+        return Some(base.join("npm").join("node_modules").join(name));
+    }
+    if source.starts_with('/') || source.starts_with('.') || source.starts_with("~/") {
+        Some(resolve(base, source))
+    } else { None }
+}
+
+fn manifest_paths(root: &PathBuf, manifest: &Value, resource: &str) -> Vec<PathBuf> {
+    let config = json::get(manifest, "pi").unwrap_or(&Value::Null);
+    if !["skills", "prompts", "extensions", "themes"].iter().any(|field| json::get(config, field).is_some()) {
+        return vec![root.join(resource)];
+    }
+    array(config, resource).iter().filter_map(json::text)
+        .filter(|path| !path.starts_with('!') && !path.starts_with('+') && !path.starts_with('-'))
+        .map(|path| resolve(root, path)).collect()
+}
+
+pub fn resolve_packages(params: &Value) -> Result<Value, &'static str> {
+    let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
+    let settings = json::get(params, "settings").ok_or("expected package settings")?;
+    let mut skills = Vec::new();
+    let mut prompts = Vec::new();
+    for package in array(settings, "packages") {
+        let Some(source) = json::text(package).or_else(|| field(package, "source")) else { continue; };
+        let Some(root) = package_root(&agent, source) else { continue; };
+        let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+        let mut loader = Loader { skills: Vec::new(), diagnostics: Vec::new(), loaded: Vec::new() };
+        for path in manifest_paths(&root, &manifest, "skills") {
+            loader.scan(&path, true, "user", &mut Vec::new());
+        }
+        skills.extend(loader.skills.iter().filter_map(|skill| field(skill, "filePath"))
+            .map(|path| object([("path", text(path))])));
+        for path in manifest_paths(&root, &manifest, "prompts") {
+            collect_prompts(&path, &mut prompts, &mut Vec::new());
+        }
+    }
+    Ok(object([("skills", Value::Array(skills)), ("prompts", Value::Array(prompts))]))
+}
+
+fn collect_prompts(path: &PathBuf, prompts: &mut Vec<Value>, ancestors: &mut Vec<PathBuf>) {
+    let Ok(stat) = fs::metadata(path) else { return; };
+    let Ok(real) = fs::canonicalize(path) else { return; };
+    if stat.is_file() {
+        if let Some(file) = real.as_path().to_str().filter(|file| file.ends_with(".md")) {
+            if !prompts.iter().any(|prompt| field(prompt, "path") == Some(file)) {
+                prompts.push(object([("path", text(file))]));
+            }
+        }
+        return;
+    }
+    if !stat.is_dir() || ancestors.iter().any(|ancestor| ancestor.as_path() == real.as_path()) { return; }
+    let Ok(entries) = fs::read_dir(path) else { return; };
+    let mut children: Vec<String> = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.') && name != "node_modules").collect();
+    children.sort();
+    ancestors.push(real);
+    for child in children {
+        collect_prompts(&path.join(child.as_str()), prompts, ancestors);
+    }
+    ancestors.pop();
+}
+
 pub fn discover(params: &Value) -> Result<Value, &'static str> {
     let cwd = PathBuf::from(field(params, "cwd").ok_or("expected working directory")?);
     let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
@@ -86,21 +154,13 @@ pub fn discover(params: &Value) -> Result<Value, &'static str> {
     for (base, settings, scope) in [(&project, &project_settings, "project"), (&agent, &user_settings, "user")] {
         for package in array(settings, "packages") {
             let Some(source) = json::text(package).or_else(|| field(package, "source")) else { continue; };
-            if !source.starts_with('/') && !source.starts_with('.') && !source.starts_with("~/") { continue; }
-            let root = resolve(base, source);
+            let Some(root) = package_root(base, source) else { continue; };
             let Ok(real) = fs::canonicalize(&root) else { continue; };
             if visited.iter().any(|other: &PathBuf| other.as_path() == real.as_path()) { continue; }
             visited.push(real);
             let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
-            let config = json::get(&manifest, "pi").unwrap_or(&Value::Null);
-            if json::get(config, "skills").is_none() {
-                loader.scan(&root.join("skills"), true, scope, &mut Vec::new());
-            } else {
-                for entry in array(config, "skills") {
-                    if let Some(path) = json::text(entry) {
-                        loader.scan(&resolve(&root, path), true, scope, &mut Vec::new());
-                    }
-                }
+            for path in manifest_paths(&root, &manifest, "skills") {
+                loader.scan(&path, true, scope, &mut Vec::new());
             }
         }
     }
