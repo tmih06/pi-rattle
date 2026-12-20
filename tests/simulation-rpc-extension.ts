@@ -15,6 +15,7 @@ type Command = { type: string; message?: string; sessionPath?: string; entryId?:
     position?: "at"; command?: string; cwdOverride?: string };
 
 export async function startRpc(options: { extension?: boolean | ((root: string) => Promise<string>); settings?: object;
+    esbuild?: (root: string) => Promise<string>;
     response?: string; session?: "memory" | "custom"; defaultModel?: boolean } = {}) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     const binary = process.env.PI_RATTLE_RELEASE;
@@ -64,10 +65,14 @@ export default function (pi: { on: Function; appendEntry: Function }) {
     });
 }
 `);
+    const esbuild = options.esbuild ? await options.esbuild(root) : undefined;
     const child = spawn(binary, ["--agent-dir", agent, ...(options.defaultModel ? [] : ["--model", "fixture/demo"]), "--no-tools",
         ...(options.session === "memory" ? ["--no-session"] :
             options.session === "custom" ? ["--session-dir", join(root, "custom-sessions")] : []),
-        ...(options.extension === false ? [] : ["--extension", entryPath]), "--mode", "rpc"], { cwd: root });
+        ...(options.extension === false ? [] : ["--extension", entryPath]), "--mode", "rpc"], {
+        cwd: root,
+        ...(esbuild ? { env: { ...process.env, PI_TEST_REAL_ESBUILD: process.env.PI_RATTLE_ESBUILD, PI_RATTLE_ESBUILD: esbuild } } : {}),
+    });
     const records: Record[] = [];
     let stderr = "";
     let serial = 0;
