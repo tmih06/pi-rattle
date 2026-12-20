@@ -126,6 +126,10 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "8537-custom-message-tool-result-ordering.test.ts" &&
+        title === "produces an llm history where every tool result follows its tool call") {
+        return ["session.prompt", "session.addCustom", "messages.toLlm"];
+    }
     if (file === "agent-session-compaction-model-overrides.test.ts" &&
         title === "uses model token settings for manual compaction and extension preparation") return "session.summarize";
     if (file === "lax-message-content.test.ts" && [

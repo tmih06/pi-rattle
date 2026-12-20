@@ -1021,33 +1021,7 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
         Some(messages) => (messages.as_slice(), &[][..]),
         None => (prior, current),
     };
-    let mut messages: Vec<Value> = history.iter().chain(input.iter()).filter_map(|message| {
-        if json::get(message, "role").and_then(json::text) == Some("custom") {
-            let mut message = message.clone();
-            let content = match json::get(&message, "content") {
-                Some(Value::Text(value)) => Value::Array(vec![object([("type", text("text")), ("text", Value::Text(value.clone()))])]),
-                Some(value @ Value::Array(_)) => value.clone(),
-                _ => Value::Array(Vec::new()),
-            };
-            if let Value::Object(fields) = &mut message {
-                json::set_entry(fields, String::from("role"), text("user"));
-                json::set_entry(fields, String::from("content"), content);
-                fields.retain(|(key, _)| matches!(key.as_str(), "role" | "content" | "timestamp"));
-            }
-            return Some(message);
-        }
-        if json::get(message, "role").and_then(json::text) == Some("bashExecution") {
-            return bash_context(message);
-        }
-        if json::get(message, "role").and_then(json::text) == Some("branchSummary") {
-            let summary = json::get(message, "summary").and_then(json::text).unwrap_or("");
-            return Some(context_text(message, format!("The following is a summary of a branch that this conversation came back from:\n\n<summary>\n{}\n</summary>", summary)));
-        }
-        if json::get(message, "role").and_then(json::text) != Some("compactionSummary") { return Some(message.clone()); }
-        let summary = json::get(message, "summary").and_then(json::text).unwrap_or("");
-        let content = format!("The conversation history before this point was compacted into the following summary:\n\n<summary>\n{}\n</summary>", summary);
-        Some(context_text(message, content))
-    }).collect();
+    let mut messages: Vec<Value> = history.iter().chain(input.iter()).filter_map(llm_message).collect();
     if transformed.is_none() { prepare_request_system(&mut messages, control); }
     let live = control.transport.is_some();
     let result = match control.transport.as_mut() {
@@ -1078,6 +1052,37 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
         }
     }
     Ok(assistant)
+}
+
+pub fn llm_message(message: &Value) -> Option<Value> {
+    match json::get(message, "role").and_then(json::text)? {
+        "custom" => {
+            let mut message = message.clone();
+            let content = match json::get(&message, "content") {
+                Some(Value::Text(value)) => Value::Array(vec![object([("type", text("text")), ("text", Value::Text(value.clone()))])]),
+                Some(value @ Value::Array(_)) => value.clone(),
+                _ => Value::Array(Vec::new()),
+            };
+            if let Value::Object(fields) = &mut message {
+                json::set_entry(fields, String::from("role"), text("user"));
+                json::set_entry(fields, String::from("content"), content);
+                fields.retain(|(key, _)| matches!(key.as_str(), "role" | "content" | "timestamp"));
+            }
+            Some(message)
+        }
+        "bashExecution" => bash_context(message),
+        "branchSummary" => {
+            let summary = json::get(message, "summary").and_then(json::text).unwrap_or("");
+            Some(context_text(message, format!("The following is a summary of a branch that this conversation came back from:\n\n<summary>\n{}\n</summary>", summary)))
+        }
+        "compactionSummary" => {
+            let summary = json::get(message, "summary").and_then(json::text).unwrap_or("");
+            let content = format!("The conversation history before this point was compacted into the following summary:\n\n<summary>\n{}\n</summary>", summary);
+            Some(context_text(message, content))
+        }
+        "system" | "user" | "assistant" | "toolResult" => Some(message.clone()),
+        _ => None,
+    }
 }
 
 fn is_system(message: &Value) -> bool {

@@ -34,6 +34,9 @@ mv "$suite/harness.ts" "$suite/harness-fixtures.ts"
 cp "$root/tests/simulation-harness.ts" "$suite/harness.ts"
 cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,simulation-native-evidence.mjs,simulation-session-discovery.ts,simulation-cli.ts,simulation-settings.ts,simulation-bash.ts,simulation-session-fork.ts,simulation-inline-extensions.ts,simulation-resources.ts} "$suite"
 cp "$root/tests/simulation-json-event.ts" "$suite"
+sed -i -e 's|from "../../../src/core/messages.ts"|from "../simulation-json-event.ts"|' \
+    -e 's/= convertToLlm(/= await convertToLlm(/' \
+    "$suite/regressions/8537-custom-message-tool-result-ordering.test.ts"
 sed -i -e 's|from "../../../src/modes/json-event.ts"|from "../simulation-json-event.ts"|' \
     -e 's/expect(toJsonEvent(/expect(await toJsonEvent(/' -e 's/= toJsonEvent(update);/= await toJsonEvent(update);/' \
     -e 's/sessionUpdates.map((event) => toJsonEvent(event))/await Promise.all(sessionUpdates.map(toJsonEvent))/' \

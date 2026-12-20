@@ -4,6 +4,14 @@ import { NativeSimulation } from "./simulation-client.mjs";
 const connections = new WeakMap<object, Promise<NativeSimulation>>();
 
 export async function toJsonEvent(event: unknown) {
+    return request("events.toJson", event);
+}
+
+export async function convertToLlm(messages: unknown) {
+    return request("messages.toLlm", messages);
+}
+
+async function request(method: string, payload: unknown) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     if (!state) throw new Error("Native JSON event projection used outside a test");
     let connection = connections.get(state);
@@ -14,5 +22,5 @@ export async function toJsonEvent(event: unknown) {
         connection = native.hello().then(() => native);
         connections.set(state, connection);
     }
-    return (await connection).request("events.toJson", event);
+    return (await connection).request(method, payload);
 }
