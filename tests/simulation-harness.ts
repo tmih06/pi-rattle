@@ -44,6 +44,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         allowedToolNames: options.allowedToolNames,
         excludedToolNames: options.excludedToolNames,
         withConfiguredAuth: options.withConfiguredAuth,
+        customTools: options.tools !== undefined,
         sequentialTools: options.tools?.filter((tool) => tool.executionMode === "sequential").map((tool) => tool.name),
     });
     if (options.extensionFactories || options.resourceLoader || options.sessionManager || options.modelsJson) {

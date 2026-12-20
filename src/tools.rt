@@ -1,0 +1,295 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::process;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+const MAX_BYTES: usize = 50 * 1024;
+const MAX_INPUT: u64 = 16 * 1024 * 1024;
+
+pub fn run(name: &str, args: &Value) -> Option<Result<Value, String>> {
+    let result = match name {
+        "read" => read(args),
+        "write" => write(args),
+        "edit" => edit(args),
+        "ls" => list(args),
+        "bash" => bash(args),
+        "grep" => grep(args),
+        "find" => find(args),
+        _ => return None,
+    };
+    Some(result)
+}
+
+fn bash(args: &Value) -> Result<Value, String> {
+    let command = required(args, "command")?;
+    let timeout = match json::get(args, "timeout") {
+        None => 0,
+        Some(Value::Number(value)) => {
+            let seconds = value.as_str().parse::<f64>().map_err(|_| String::from("Invalid timeout"))?;
+            if seconds <= 0.0 || seconds > 2147483.647 { return Err(String::from("Invalid timeout")); }
+            ((seconds * 1000.0) as i32).max(1)
+        }
+        _ => return Err(String::from("Invalid timeout")),
+    };
+    let (code, output, truncated) = process::run(&["/bin/bash", "--noprofile", "--norc", "-c", command], timeout)
+        .map_err(String::from)?;
+    let mut display = String::new();
+    let mut bytes = 0;
+    let mut lines = 0;
+    let source = output.as_str();
+    let trimmed = source.strip_suffix('\n').unwrap_or(source);
+    for line in trimmed.rsplit('\n') {
+        let addition = line.len() + if lines > 0 || trimmed.len() != source.len() { 1 } else { 0 };
+        if lines == 2000 || addition > MAX_BYTES - bytes { break; }
+        bytes += addition;
+        lines += 1;
+    }
+    if bytes == 0 && !source.is_empty() {
+        let mut start = source.len().saturating_sub(MAX_BYTES);
+        while !source.is_char_boundary(start) { start += 1; }
+        bytes = source.len() - start;
+    }
+    display.push_str(&source[source.len() - bytes..]);
+    if display.is_empty() && output.is_empty() { display.push_str("(no output)"); }
+    if truncated || bytes != output.len() { display.push_str("\n\n[Output truncated]"); }
+    if code != 0 { display.push_str(format!("\n\nCommand exited with code {}", code).as_str()); }
+    let Value::Object(mut fields) = result(display, None) else { return Err(String::from("invalid bash result")); };
+    fields.push((String::from("isError"), Value::Bool(code != 0)));
+    fields.push((String::from("structuredContent"), Value::Object(vec![
+        (String::from("output"), Value::Text(output)),
+        (String::from("exit_code"), Value::Number(code.to_string())),
+        (String::from("truncated"), Value::Bool(truncated)),
+    ])));
+    Ok(Value::Object(fields))
+}
+
+fn grep(args: &Value) -> Result<Value, String> {
+    let pattern = required(args, "pattern")?;
+    let path = search_path(args);
+    let limit = quantity(args, "limit", 100).max(1);
+    let context = quantity(args, "context", 0).to_string();
+    let mut argv = vec!["rg", "--json", "--hidden", "--no-require-git", "--context", context.as_str()];
+    if matches!(json::get(args, "ignoreCase"), Some(Value::Bool(true))) { argv.push("--ignore-case"); }
+    if matches!(json::get(args, "literal"), Some(Value::Bool(true))) { argv.push("--fixed-strings"); }
+    if let Some(glob) = json::get(args, "glob").and_then(json::text) {
+        argv.push("--glob");
+        argv.push(glob.strip_prefix("./").unwrap_or(glob));
+    }
+    argv.extend_from_slice(&["--", pattern, path.as_str()]);
+    let (code, output, truncated) = process::run(&argv, 30000).map_err(String::from)?;
+    if code == 1 { return Ok(result(String::from("No matches found"), None)); }
+    if code != 0 { return Err(output); }
+    let mut matches = 0;
+    let mut display = String::new();
+    for line in output.as_str().lines() {
+        let Ok(event) = json::parse(line) else { continue; };
+        let kind = json::get(&event, "type").and_then(json::text);
+        if kind == Some("match") {
+            if matches == limit { break; }
+            matches += 1;
+        } else if kind != Some("context") {
+            continue;
+        }
+        let Some(data) = json::get(&event, "data") else { continue; };
+        let Some(name) = json::get(data, "path").and_then(|path| json::get(path, "text")).and_then(json::text) else { continue; };
+        let Some(Value::Number(number)) = json::get(data, "line_number") else { continue; };
+        let Some(content) = json::get(data, "lines").and_then(|lines| json::get(lines, "text")).and_then(json::text) else { continue; };
+        let name = name.strip_prefix("./").unwrap_or(name);
+        let name = name.strip_prefix(path.as_str()).and_then(|name| name.strip_prefix('/')).unwrap_or(name);
+        let separator = if kind == Some("match") { ":" } else { "-" };
+        let content = content.trim_end_matches(['\r', '\n']);
+        let end = content.char_indices().nth(500).map(|(index, _)| index).unwrap_or(content.len());
+        let entry = format!("{}{}{}{} {}{}", name, separator, number, separator, &content[..end],
+            if end < content.len() { "..." } else { "" });
+        if !append_line(&mut display, entry.as_str()) { break; }
+    }
+    if truncated { display.push_str("\n\n[Output truncated]"); }
+    Ok(result(display, None))
+}
+
+fn find(args: &Value) -> Result<Value, String> {
+    let pattern = required(args, "pattern")?;
+    let path = search_path(args);
+    let limit = quantity(args, "limit", 1000).max(1);
+    let search_limit = limit.saturating_add(1).to_string();
+    let mut argv = vec!["fd", "--hidden", "--no-require-git", "--color", "never", "--glob",
+        "--max-results", search_limit.as_str()];
+    if pattern.contains('/') { argv.push("--full-path"); }
+    argv.extend_from_slice(&["--", pattern, path.as_str()]);
+    let (code, output, truncated) = process::run(&argv, 30000).map_err(String::from)?;
+    if code != 0 { return Err(output); }
+    if output.is_empty() { return Ok(result(String::from("No files found"), None)); }
+    let mut display = String::new();
+    for line in output.as_str().lines().take(limit) {
+        let line = line.strip_prefix("./").unwrap_or(line);
+        let line = line.strip_prefix(path.as_str()).and_then(|name| name.strip_prefix('/')).unwrap_or(line);
+        if !append_line(&mut display, line) { break; }
+    }
+    if truncated { display.push_str("\n\n[Output truncated]"); }
+    Ok(result(display, None))
+}
+
+fn search_path(args: &Value) -> String {
+    resolve(json::get(args, "path").and_then(json::text).filter(|path| !path.is_empty()).unwrap_or("."))
+        .as_path().to_string_lossy().into_owned()
+}
+
+fn append_line(output: &mut String, line: &str) -> bool {
+    if line.len() + 1 > MAX_BYTES - output.len() { return false; }
+    if !output.is_empty() { output.push('\n'); }
+    output.push_str(line);
+    true
+}
+
+fn read(args: &Value) -> Result<Value, String> {
+    let path = resolve(required(args, "path")?);
+    let data = file_text(&path)?;
+    let data = data.as_str();
+    let start = quantity(args, "offset", 1).saturating_sub(1);
+    let limit = quantity(args, "limit", usize::MAX);
+    let mut lines = data.split('\n');
+    let mut out = String::new();
+    let mut total = 0usize;
+    let mut count = 0usize;
+    let mut capped = false;
+    let mut capped_bytes = false;
+    while let Some(line) = lines.next() {
+        total += 1;
+        if total <= start || count == limit || capped { continue; }
+        let addition = line.len() + if count == 0 { 0 } else { 1 };
+        if count == 2000 || addition > MAX_BYTES - out.len() {
+            capped_bytes = count < 2000;
+            capped = true;
+            continue;
+        }
+        if count != 0 { out.push('\n'); }
+        out.push_str(line);
+        count += 1;
+    }
+    if start >= total {
+        return Err(format!("Offset {} is beyond end of file ({} lines total)", start + 1, total));
+    }
+    if capped {
+        if count == 0 { return Err(String::from("The first selected line exceeds the 50KB limit")); }
+        let cap = if capped_bytes { " (50KB limit)" } else { "" };
+        out.push_str(format!("\n\n[Showing lines {}-{} of {}{}. Use offset={} to continue.]",
+            start + 1, start + count, total, cap, start + count + 1).as_str());
+    } else if start + count < total {
+        out.push_str(format!("\n\n[{} more lines in file. Use offset={} to continue.]",
+            total - start - count, start + count + 1).as_str());
+    }
+    Ok(result(out, None))
+}
+
+fn write(args: &Value) -> Result<Value, String> {
+    let spelling = required(args, "path")?;
+    let data = required(args, "content")?;
+    let path = resolve(spelling);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() { fs::create_dir_all(parent).map_err(|error| error.to_string())?; }
+    }
+    fs::write(&path, data.as_bytes()).map_err(|error| error.to_string())?;
+    Ok(result(format!("Successfully wrote to {}", spelling), None))
+}
+
+fn edit(args: &Value) -> Result<Value, String> {
+    let spelling = required(args, "path")?;
+    let path = resolve(spelling);
+    let original = file_text(&path)?;
+    let edits = match json::get(args, "edits") {
+        Some(Value::Array(edits)) if !edits.is_empty() => edits.as_slice(),
+        None => std::slice::from_ref(args),
+        _ => return Err(String::from("expected one or more edits")),
+    };
+    let mut replacements = Vec::new();
+    for edit in edits {
+        let old = required(edit, "oldText")?;
+        let new = required(edit, "newText")?;
+        if old.is_empty() { return Err(String::from("oldText must not be empty")); }
+        let mut matches = original.as_str().match_indices(old);
+        let Some((start, _)) = matches.next() else { return Err(format!("Could not find the exact text in {}.", spelling)); };
+        if matches.next().is_some() { return Err(format!("The text must match exactly once in {}.", spelling)); }
+        replacements.push((start, start + old.len(), new));
+    }
+    replacements.sort_by_key(|replacement| replacement.0);
+    let mut output = String::new();
+    let mut offset = 0;
+    for (start, end, new) in &replacements {
+        if *start < offset { return Err(String::from("Edits must not overlap")); }
+        output.push_str(&original.as_str()[offset..*start]);
+        output.push_str(new);
+        offset = *end;
+    }
+    output.push_str(&original.as_str()[offset..]);
+    if output == original { return Err(String::from("No changes made")); }
+    fs::write(&path, output.as_bytes()).map_err(|error| error.to_string())?;
+    Ok(result(format!("Successfully replaced {} block(s) in {}.", replacements.len(), spelling), None))
+}
+
+fn list(args: &Value) -> Result<Value, String> {
+    let path = resolve(json::get(args, "path").and_then(json::text).filter(|path| !path.is_empty()).unwrap_or("."));
+    let entries = fs::read_dir(&path).map_err(|error| error.to_string())?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let Ok(metadata) = entry.metadata() else { continue; };
+        let Ok(mut name) = entry.file_name().into_string() else { continue; };
+        if metadata.is_dir() { name.push('/'); }
+        names.push((name.as_str().to_lowercase(), name));
+    }
+    names.sort_by(|left, right| left.0.cmp(&right.0));
+    let limit = quantity(args, "limit", 500).max(1);
+    if names.is_empty() { return Ok(result(String::from("(empty directory)"), None)); }
+    let mut out = String::new();
+    for (_, name) in names.iter().take(limit) {
+        if name.len() + 1 > MAX_BYTES - out.len() { break; }
+        if !out.is_empty() { out.push('\n'); }
+        out.push_str(name.as_str());
+    }
+    if names.len() > limit {
+        out.push_str(format!("\n\n[{} entries limit reached. Use limit={} for more]", limit, limit.saturating_mul(2)).as_str());
+        return Ok(result(out, Some(Value::Object(vec![(String::from("entryLimitReached"), Value::Number(limit.to_string()))]))));
+    }
+    Ok(result(out, None))
+}
+
+fn file_text(path: &PathBuf) -> Result<String, String> {
+    let stat = fs::metadata(path).map_err(|error| error.to_string())?;
+    if !stat.is_file() || stat.len() > MAX_INPUT { return Err(String::from("expected a regular text file of at most 16 MiB")); }
+    fs::read_to_string(path).map_err(|error| error.to_string())
+}
+
+fn resolve(path: &str) -> PathBuf {
+    if path == "~" || path.starts_with("~/") {
+        if let Some(home) = env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            if path == "~" { return home; }
+            return home.join(&path[2..]);
+        }
+    }
+    PathBuf::from(path)
+}
+
+fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    json::get(args, key).and_then(json::text).ok_or_else(|| format!("expected string parameter {}", key))
+}
+
+fn quantity(args: &Value, key: &str, default: usize) -> usize {
+    match json::get(args, key) {
+        Some(Value::Number(value)) => value.as_str().parse::<usize>().unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn result(output: String, details: Option<Value>) -> Value {
+    let content = Value::Object(vec![(String::from("type"), Value::Text(String::from("text"))),
+        (String::from("text"), Value::Text(output))]);
+    let mut fields = vec![(String::from("content"), Value::Array(vec![content]))];
+    if let Some(details) = details { fields.push((String::from("details"), details)); }
+    Value::Object(fields)
+}
