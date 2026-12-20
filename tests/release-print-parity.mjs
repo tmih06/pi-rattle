@@ -93,6 +93,19 @@ const server = createServer(async (request, response) => {
         ] : anthropic;
         for (const event of events) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
         response.end();
+    } else if (path === "/v1beta/models/demo:streamGenerateContent") {
+        const { contents } = requests.at(-1).body;
+        const parts = contents.at(-1).parts;
+        const chunks = parts[0].text === "read fixture" ? [
+            { candidates: [{ content: { role: "model", parts: [{ functionCall: {
+                name: "read", args: { path: "fixture.txt" },
+            } }] }, finishReason: "STOP" }] },
+        ] : [
+            { candidates: [{ content: { role: "model", parts: [{ text: "hé" }] } }] },
+            { candidates: [{ content: { role: "model", parts: [{ text: "llo" }] }, finishReason: "STOP" }] },
+        ];
+        for (const chunk of chunks) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        response.end();
     } else if (path === "/v1/responses") {
         response.end('data: {"type":"response.output_text.delta","delta":"héllo"}\n\n'
             + 'data: {"type":"response.completed"}\n\n');
@@ -107,6 +120,7 @@ try {
     await writeFile(join(agent, "models.json"), JSON.stringify({ providers: {
         "mock-openai": { baseUrl, api: "openai-completions", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
         "mock-anthropic": { baseUrl: origin, api: "anthropic-messages", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
+        "mock-google": { baseUrl: `${origin}/v1beta`, api: "google-generative-ai", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
         "opencode-go": { baseUrl, api: "openai-responses", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
     } }));
     const options = { cwd: work, timeout: 20000, env: {
@@ -167,6 +181,21 @@ try {
         assert.equal(block.content, "release tool fixture");
     }
     requests.length = 0;
+    const googleToolArgs = toolArgs.map((arg) => arg === "mock-openai/demo" ? "mock-google/demo" : arg);
+    const expectedGoogleTool = await execute(process.execPath, [upstream, ...googleToolArgs], options);
+    assert.deepEqual(await execute(candidate, googleToolArgs, options), expectedGoogleTool);
+    assert.equal(expectedGoogleTool.stdout, "héllo\n");
+    assert.equal(requests.length, 4);
+    for (const request of requests) {
+        assert.equal(request.path, "/v1beta/models/demo:streamGenerateContent");
+        assert.equal(request.headers["x-goog-api-key"], "fixture");
+        assert.deepEqual(request.body.tools[0].functionDeclarations.map(({ name }) => name), ["read"]);
+    }
+    for (const request of [requests[1], requests[3]]) {
+        assert.deepEqual(request.body.contents.at(-2).parts, [{ functionCall: { name: "read", args: { path: "fixture.txt" } } }]);
+        assert.deepEqual(request.body.contents.at(-1).parts, [{ functionResponse: { name: "read", response: { output: "release tool fixture" } } }]);
+    }
+    requests.length = 0;
     const normalize = ({ stdout, stderr }) => ({
         stdout: stdout.trimEnd().split("\n").map((line) => JSON.parse(line, (key, value) =>
             ["id", "responseId", "timestamp", "durationMs"].includes(key) ? "<normalized>" : value)),
@@ -193,7 +222,7 @@ try {
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
-    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, sequential RPC, and native read tool round trips; Responses SSE fixture passed");
+    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, and sequential RPC; OpenAI-compatible, Anthropic, and Google native read tool round trips; Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

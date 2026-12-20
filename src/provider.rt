@@ -46,13 +46,7 @@ pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Re
             }
         }
         "google-generative-ai" => {
-            if model.is_empty() || !model.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
-                || byte == b'.') {
-                return Err("invalid Google model id");
-            }
-            url.push_str("/models/");
-            url.push_str(model);
-            url.push_str(":streamGenerateContent?alt=sse");
+            url = google_url(base, model)?;
             headers.push_str("x-goog-api-key: ");
             body.push(entry("contents", Value::Array([object([
                 ("role", text("user")),
@@ -113,14 +107,20 @@ pub fn chat_turn(params: &Value, transcript: &[Value], tools: &[Value]) -> Resul
     let base_url = field(params, "baseUrl")?.trim_end_matches('/');
     let key = field(params, "apiKey")?;
     if key.contains('\r') || key.contains('\n') || key.contains('\0') { return Err("invalid API key"); }
-    let anthropic = field(params, "api")? == "anthropic-messages";
+    let api = field(params, "api")?;
+    let anthropic = api == "anthropic-messages";
+    let google = api == "google-generative-ai";
     let mut headers = String::from("Content-Type: application/json\nAccept: text/event-stream\n");
-    headers.push_str(if anthropic { "anthropic-version: 2023-06-01\nx-api-key: " } else { "Authorization: Bearer " });
+    headers.push_str(if anthropic { "anthropic-version: 2023-06-01\nx-api-key: " }
+        else if google { "x-goog-api-key: " } else { "Authorization: Bearer " });
     headers.push_str(key);
     let mut messages = Vec::new();
     let mut system = Vec::new();
     for message in transcript {
-        if anthropic {
+        if google {
+            if field(message, "role").ok() == Some("system") { system.push(system_text(message)); }
+            else if let Some(message) = google_message(message, model) { messages.push(message); }
+        } else if anthropic {
             if field(message, "role").ok() == Some("system") {
                 system.push(system_text(message));
             } else if let Some(message) = anthropic_message(message) {
@@ -141,23 +141,39 @@ pub fn chat_turn(params: &Value, transcript: &[Value], tools: &[Value]) -> Resul
             }
         } else if let Some(message) = openai_message(message) { messages.push(message); }
     }
-    let mut body = vec![entry("model", text(model)), entry("stream", Value::Bool(true)),
-        entry("messages", Value::Array(messages))];
-    if !tools.is_empty() { body.push(entry("tools", Value::Array(tools.to_vec()))); }
+    let mut body = if google { vec![entry("contents", Value::Array(messages))] } else {
+        vec![entry("model", text(model)), entry("stream", Value::Bool(true)), entry("messages", Value::Array(messages))]
+    };
+    if !tools.is_empty() {
+        let definitions = Value::Array(tools.to_vec());
+        body.push(entry("tools", if google { Value::Array(vec![object([("functionDeclarations", definitions)])]) } else { definitions }));
+    }
     if anthropic {
         body.push(entry("max_tokens", json::get(params, "maxTokens").cloned().unwrap_or_else(|| integer(16384))));
         if !system.is_empty() { body.push(entry("system", Value::Text(system.join("\n\n")))); }
     }
+    if google {
+        if !system.is_empty() {
+            body.push(entry("systemInstruction", object([("parts", Value::Array(vec![object([
+                ("text", Value::Text(system.join("\n\n"))),
+            ])]))])));
+        }
+        if let Some(tokens) = json::get(params, "maxTokens") {
+            body.push(entry("generationConfig", object([("maxOutputTokens", tokens.clone())])));
+        }
+    }
     let mut response = ChatResponse { content: String::new(), text_deltas: Vec::new(), tools: Vec::new(),
-        reason: None, raw_reason: None, id: None, response_model: None, anthropic_usage: None, anth_text_index: None };
+        reason: None, raw_reason: None, id: None, response_model: None, anthropic_usage: None, anth_text_index: None,
+        google_usage: None };
     let mut stream_error = None;
     let url = if anthropic {
         format!("{}{}/messages", base_url, if base_url.ends_with("/v1") { "" } else { "/v1" })
-    } else { format!("{}/chat/completions", base_url) };
+    } else if google { google_url(base_url, model)? } else { format!("{}/chat/completions", base_url) };
     let status = http::post_sse_with(url.as_str(), headers.as_str(), json::stringify(&Value::Object(body)).as_str(),
         &mut |status, event| {
             if !(200..300).contains(&status) || event.data.is_empty() || event.data.as_str() == "[DONE]" { return true; }
-            let update = if anthropic { response.update_anthropic(event.data.as_str()) } else { response.update(event.data.as_str()) };
+            let update = if anthropic { response.update_anthropic(event.data.as_str()) }
+                else if google { response.update_google(event.data.as_str()) } else { response.update(event.data.as_str()) };
             match update {
                 Ok(()) => true,
                 Err(error) => { stream_error = Some(error); false }
@@ -166,6 +182,52 @@ pub fn chat_turn(params: &Value, transcript: &[Value], tools: &[Value]) -> Resul
     if let Some(error) = stream_error { return Err(error); }
     check_status(status.map_err(|_| "transfer failed")?)?;
     response.finish(model, started.elapsed().as_millis())
+}
+
+fn google_url(base: &str, model: &str) -> Result<String, &'static str> {
+    if model.is_empty() || !model.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')) {
+        return Err("invalid Google model id");
+    }
+    Ok(format!("{}/models/{}:streamGenerateContent?alt=sse", base, model))
+}
+
+fn google_message(message: &Value, model: &str) -> Option<Value> {
+    let with_id = model.starts_with("claude-") || model.starts_with("gpt-oss-") ||
+        model.strip_prefix("gemini-").and_then(|version| version.split(|ch| matches!(ch, '.' | '-')).next())
+            .and_then(|major| major.parse::<u32>().ok()).is_some_and(|major| major >= 3);
+    let mut parts = Vec::new();
+    let role = match field(message, "role").ok()? {
+        "user" => {
+            parts.push(object([("text", Value::Text(message_text(message)))]));
+            "user"
+        }
+        "assistant" => {
+            if matches!(field(message, "stopReason").ok(), Some("error" | "aborted")) { return None; }
+            let Some(Value::Array(blocks)) = json::get(message, "content") else { return None; };
+            for block in blocks {
+                if field(block, "type").ok() == Some("toolCall") {
+                    let mut call = vec![entry("name", json::get(block, "name")?.clone()),
+                        entry("args", json::get(block, "arguments")?.clone())];
+                    if with_id { call.push(entry("id", json::get(block, "id")?.clone())); }
+                    parts.push(object([("functionCall", Value::Object(call))]));
+                } else if let Ok(content) = field(block, "text") {
+                    if !content.trim().is_empty() { parts.push(object([("text", text(content))])); }
+                }
+            }
+            "model"
+        }
+        "toolResult" => {
+            let key = if matches!(json::get(message, "isError"), Some(Value::Bool(true))) { "error" } else { "output" };
+            let mut result = vec![entry("name", json::get(message, "toolName")?.clone()),
+                entry("response", object([(key, Value::Text(message_text(message)))]))];
+            if with_id { result.push(entry("id", json::get(message, "toolCallId")?.clone())); }
+            parts.push(object([("functionResponse", Value::Object(result))]));
+            "user"
+        }
+        _ => return None,
+    };
+    if parts.is_empty() { return None; }
+    Some(object([("role", text(role)), ("parts", Value::Array(parts))]))
 }
 
 fn message_text(message: &Value) -> String {
@@ -251,6 +313,7 @@ struct ChatResponse {
     response_model: Option<String>,
     anthropic_usage: Option<([u64; 5], [u64; 5])>,
     anth_text_index: Option<usize>,
+    google_usage: Option<Value>,
 }
 
 struct ChatCall {
@@ -262,6 +325,60 @@ struct ChatCall {
 }
 
 impl ChatResponse {
+    fn update_google(&mut self, data: &str) -> Result<(), &'static str> {
+        let payload = json::parse(data).map_err(|_| "invalid provider SSE payload")?;
+        if json::get(&payload, "error").is_some()
+            || json::get(&payload, "promptFeedback").and_then(|feedback| json::get(feedback, "blockReason")).is_some() {
+            return Err("provider stream returned an error");
+        }
+        if self.id.is_none() { self.id = field(&payload, "responseId").ok().map(String::from); }
+        if let Some(candidate) = first(&payload, "candidates") {
+            if let Some(Value::Array(parts)) = json::get(candidate, "content").and_then(|content| json::get(content, "parts")) {
+                for part in parts {
+                    if !matches!(json::get(part, "thought"), Some(Value::Bool(true))) {
+                        if let Ok(content) = field(part, "text") {
+                            if !content.is_empty() { self.content.push_str(content); self.text_deltas.push(text(content)); }
+                        }
+                    }
+                    if let Some(call) = json::get(part, "functionCall") {
+                        let name = field(call, "name")?;
+                        let index = self.tools.len();
+                        let id = field(call, "id").ok()
+                            .filter(|id| !id.is_empty() && !self.tools.iter().any(|call| call.id.as_str() == *id))
+                            .map(String::from).unwrap_or_else(|| {
+                                let stamp = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_nanos()).unwrap_or(0);
+                                format!("{}_{}_{}", name, stamp, index + 1)
+                            });
+                        self.tools.push(ChatCall { index, id, name: String::from(name), arguments: String::new(),
+                            initial_arguments: json::get(call, "args").cloned() });
+                    }
+                }
+            }
+            if let Ok(reason) = field(candidate, "finishReason") {
+                self.reason = Some(match reason {
+                    "STOP" if !self.tools.is_empty() => "toolUse",
+                    "STOP" => "stop",
+                    "MAX_TOKENS" | "CONTINUATION" => "length",
+                    _ => "error",
+                });
+                self.raw_reason = Some(String::from(reason));
+            }
+        }
+        if let Some(usage) = json::get(&payload, "usageMetadata") {
+            let tokens = |key| numeric(json::get(usage, key)).unwrap_or(0);
+            let cached = tokens("cachedContentTokenCount");
+            let reasoning = tokens("thoughtsTokenCount");
+            let mut fields = usage_value([tokens("promptTokenCount").saturating_sub(cached),
+                tokens("candidatesTokenCount").saturating_add(reasoning), cached, 0, 0], false);
+            if let Value::Object(entries) = &mut fields {
+                json::set_entry(entries, String::from("totalTokens"), integer(tokens("totalTokenCount")));
+                json::set_entry(entries, String::from("reasoning"), integer(reasoning));
+            }
+            self.google_usage = Some(fields);
+        }
+        Ok(())
+    }
+
     fn update_anthropic(&mut self, data: &str) -> Result<(), &'static str> {
         let payload = json::parse(data).map_err(|_| "invalid provider SSE payload")?;
         let kind = field(&payload, "type")?;
@@ -367,7 +484,7 @@ impl ChatResponse {
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis()).unwrap_or(0);
         let (initial, usage) = match self.anthropic_usage {
             Some((initial, usage)) => (usage_value(initial, true), usage_value(usage, true)),
-            None => (usage_value([0; 5], false), usage_value([0; 5], false)),
+            None => (usage_value([0; 5], false), self.google_usage.unwrap_or_else(|| usage_value([0; 5], false))),
         };
         let mut fields = vec![entry("role", text("assistant")), entry("content", Value::Array(blocks)),
             entry("usage", usage), entry("stopReason", text(reason)), entry("timestamp", Value::Number(timestamp.to_string()))];
