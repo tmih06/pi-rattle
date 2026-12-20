@@ -721,6 +721,33 @@ try {
     const defaultDir = join(agent, "sessions", `--${work.slice(1).replaceAll("/", "-")}--`);
     const configuredDir = join(work, "custom sessions");
     const modelArgs = ["--model", "mock-openai/demo", "--no-tools", "--thinking", "off"];
+    const commandsProject = join(work, "command-project");
+    const projectPrompts = join(commandsProject, ".pi", "prompts");
+    const userSkills = join(agent, "skills", "fixture-skill");
+    await mkdir(projectPrompts, { recursive: true });
+    await mkdir(userSkills, { recursive: true });
+    await writeFile(join(projectPrompts, "fixture-prompt.md"), "---\ndescription: Project fixture\n---\nProject body\n");
+    await writeFile(join(userSkills, "SKILL.md"), "---\nname: fixture-skill\ndescription: User fixture\n---\nUser body\n");
+    const extraPrompt = join(commandsProject, "extra.md");
+    await writeFile(extraPrompt, "---\ndescription: Explicit fixture\n---\nExtra body\n");
+    const commandList = async (file, prefix, flags) => {
+        const result = await execute(file, [...prefix, ...modelArgs, "--mode", "rpc", "--no-session", "--no-extensions", ...flags],
+            { ...options, cwd: commandsProject }, '{"id":"commands","type":"get_commands"}\n');
+        assert.equal(result.stderr, "");
+        const response = JSON.parse(result.stdout);
+        assert.equal(response.success, true, JSON.stringify(response));
+        return response.data.commands;
+    };
+    for (const [flags, names] of [
+        [["--approve"], ["fixture-prompt", "skill:fixture-skill"]],
+        [["--no-approve"], ["skill:fixture-skill"]],
+        [["--approve", "--no-skills", "--no-prompt-templates", "--prompt-template", extraPrompt], ["extra"]],
+    ]) {
+        const expected = await commandList(process.execPath, [upstream], flags);
+        assert.deepEqual(expected.map(({ name }) => name), names);
+        assert.deepEqual(await commandList(candidate, [], flags), expected);
+    }
+    await rm(join(agent, "skills"), { recursive: true, force: true });
     const journalReplay = async (file, prefix, directory, flags) => {
         await rm(directory, { recursive: true, force: true });
         const idle = await execute(file, [...prefix, ...modelArgs, ...flags, "--mode", "rpc"], options);

@@ -5,7 +5,7 @@ use crate::cli::Args;
 use crate::credentials::{resolve_key, resolve_key_with_env};
 use crate::json::{self, Value};
 use crate::session_file::{self, Journal, SessionMatch};
-use crate::{context_files, models, provider, settings as config, storage, tools};
+use crate::{context_files, models, provider, settings as config, skill_resources, storage, tools};
 use std::{env, fs, io};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<u8, &'static str> {
+pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut trusted: bool) -> Result<u8, &'static str> {
     let rpc = args.value("--mode") == Some("rpc");
     if !rpc && args.messages.is_empty() && args.files.is_empty() { return Ok(0); }
     let prompt = match args.messages.as_slice() {
@@ -41,9 +41,10 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<
                         project, path, launch.as_path().to_str().unwrap_or("")).as_str());
                     return Ok(1);
                 }
-                let trusted = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
+                let override_trust = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
                     .map(|flag| flag.0 == "--approve");
-                let loaded = config::load(agent_dir, &target, trusted);
+                let loaded = config::load(agent_dir, &target, override_trust);
+                trusted = loaded.trusted;
                 for message in &loaded.warnings {
                     crate::write(2, format!("Warning: {}\n", message).as_str());
                 }
@@ -89,7 +90,7 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<
         };
         session.restore(journal.messages());
         return run_rpc(args, &mut session, rpc_model, sections, &mut transport, id.trim(), agent_dir,
-            path, &mut journal, settings);
+            path, &mut journal, settings, trusted);
     }
     let answer = if agent_api {
         run_agent(args, agent_dir, params, &settings, prompt, json_output, saved.as_mut().map(|(_, journal)| journal))?
@@ -599,9 +600,33 @@ fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>,
     write_json(&Value::Object(fields))
 }
 
+fn rpc_commands(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, trusted: bool) -> Result<Value, &'static str> {
+    let paths = |name| Value::Array(args.flags.iter().filter(|flag| flag.0 == name)
+        .filter_map(|flag| flag.1).map(text).collect());
+    let params = object([("agentDir", text(agent_dir.as_path().to_str().ok_or("Invalid agent directory")?)),
+        ("cwd", text(cwd.as_path().to_str().ok_or("Invalid working directory")?)),
+        ("noPromptTemplates", Value::Bool(args.has("--no-prompt-templates"))),
+        ("noSkills", Value::Bool(args.has("--no-skills"))),
+        ("promptPaths", paths("--prompt-template")), ("skillPaths", paths("--skill"))]);
+    let (global, project) = config::resource_settings(agent_dir, cwd, trusted);
+    let prompts = skill_resources::discover_prompts(&params, trusted, &global, &project)?;
+    let skills = skill_resources::discover(&params, trusted, &global, &project)?;
+    let mut commands = Vec::new();
+    for (key, resources, source) in [("prompts", &prompts, "prompt"), ("skills", &skills, "skill")] {
+        let Some(Value::Array(resources)) = json::get(resources, key) else { continue; };
+        for resource in resources {
+            let Some(name) = field(resource, "name") else { continue; };
+            let name = if source == "skill" { Value::Text(format!("skill:{}", name)) } else { text(name) };
+            commands.push(object([("name", name), ("description", text(field(resource, "description").unwrap_or(""))),
+                ("source", text(source)), ("sourceInfo", json::get(resource, "sourceInfo").cloned().unwrap_or(Value::Null))]));
+        }
+    }
+    Ok(object([("commands", Value::Array(commands))]))
+}
+
 fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut sections: Value, transport: &mut PrintTransport,
            initial_id: &str, agent_dir: &PathBuf, mut path: Option<String>, journal: &mut Journal,
-           mut settings: Value) -> Result<u8, &'static str> {
+           mut settings: Value, mut trusted: bool) -> Result<u8, &'static str> {
     let mut cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     let mut active_id = String::from(initial_id);
     transport.rpc = Some(RpcInput::new());
@@ -619,6 +644,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
             rpc.steer.len() + rpc.follow_up.len()
         };
         match command {
+            "get_commands" => rpc_response(id, command, rpc_commands(args, agent_dir, &cwd, trusted).map(Some))?,
             "prompt" => {
                 let Some(prompt) = field(&request, "message") else {
                     rpc_response(id, command, Err("Expected a prompt message"))?;
@@ -714,9 +740,9 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                             target.as_path().to_str().unwrap_or(""), target_path, cwd.as_path().to_str().unwrap_or("")));
                     }
                     let next_id = String::from(field(next.header(), "id").ok_or("Invalid session ID")?);
-                    let trusted = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
+                    let override_trust = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
                         .map(|flag| flag.0 == "--approve");
-                    let loaded = config::load(agent_dir, &target, trusted);
+                    let loaded = config::load(agent_dir, &target, override_trust);
                     let next_settings = Value::Object(loaded.values);
                     let (mut params, next_model) = model_parameters(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()))?;
                     if !field(&params, "api").is_some_and(supports_agent) { return Err(String::from("RPC is not supported for this provider API")); }
@@ -748,6 +774,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     model = next_model;
                     sections = next_sections;
                     settings = next_settings;
+                    trusted = loaded.trusted;
                     cwd = target;
                     active_id = next_id;
                     path = Some(String::from(target_path));

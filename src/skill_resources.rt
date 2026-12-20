@@ -101,7 +101,7 @@ pub fn resolve_packages(params: &Value) -> Result<Value, &'static str> {
         let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
         let mut loader = Loader { skills: Vec::new(), diagnostics: Vec::new(), loaded: Vec::new() };
         for path in manifest_paths(&root, &manifest, "skills") {
-            loader.scan(&path, true, "user", &mut Vec::new());
+            loader.scan(&path, true, ("user", source, "package", Some(&root)), &mut Vec::new());
         }
         skills.extend(loader.skills.iter().filter_map(|skill| field(skill, "filePath"))
             .map(|path| object([("path", text(path))])));
@@ -235,9 +235,6 @@ pub fn discover_prompts(params: &Value, trusted: bool, global: &Value, project_s
     let cwd = PathBuf::from(field(params, "cwd").ok_or("expected working directory")?);
     let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
     let mut loader = PromptLoader { prompts: Vec::new(), diagnostics: Vec::new(), loaded: Vec::new() };
-    for path in array(params, "promptPaths").iter().filter_map(json::text) {
-        loader.scan(&resolve(&cwd, path.trim()), &cwd, "temporary", "local", &[]);
-    }
     if !matches!(json::get(params, "noPromptTemplates"), Some(Value::Bool(true))) {
         let project = cwd.join(".pi");
         let mut packages = Vec::new();
@@ -263,6 +260,12 @@ pub fn discover_prompts(params: &Value, trusted: bool, global: &Value, project_s
                 loader.load(&PathBuf::from(path), &root, scope, source.as_str(), "package", &[]);
             }
         }
+    }
+    for path in array(params, "promptPaths").iter().filter_map(json::text) {
+        let path = resolve(&cwd, path.trim());
+        let base = if fs::metadata(&path).is_ok_and(|stat| stat.is_dir()) { path.clone() }
+            else { path.as_path().parent().map(PathBuf::from).unwrap_or_else(|| cwd.clone()) };
+        loader.scan(&path, &base, "temporary", "local", &[]);
     }
     Ok(object([("prompts", Value::Array(loader.prompts)), ("diagnostics", Value::Array(loader.diagnostics))]))
 }
@@ -348,29 +351,11 @@ pub fn discover(params: &Value, trusted: bool, user_settings: &Value, project_se
     let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
     let project = cwd.join(".pi");
     let mut loader = Loader { skills: Vec::new(), diagnostics: Vec::new(), loaded: Vec::new() };
-    for (base, settings, scope) in [(&project, project_settings, "project"), (&agent, user_settings, "user")] {
-        if scope == "project" && !trusted { continue; }
-        for entry in array(settings, "skills") {
-            if let Some(path) = json::text(entry).filter(|path| !path.starts_with('!') && !path.starts_with('+') && !path.starts_with('-')) {
-                loader.scan(&resolve(base, path), true, scope, &mut Vec::new());
-            }
-        }
-        loader.scan(&base.join("skills"), true, scope, &mut Vec::new());
+    if !matches!(json::get(params, "noSkills"), Some(Value::Bool(true))) {
+        loader.discover_default(&project, &agent, trusted, user_settings, project_settings);
     }
-    let mut visited = Vec::new();
-    for (base, settings, scope) in [(&project, project_settings, "project"), (&agent, user_settings, "user")] {
-        if scope == "project" && !trusted { continue; }
-        for package in array(settings, "packages") {
-            let Some(source) = json::text(package).or_else(|| field(package, "source")) else { continue; };
-            let Some(root) = package_root(base, source) else { continue; };
-            let Ok(real) = fs::canonicalize(&root) else { continue; };
-            if visited.iter().any(|other: &PathBuf| other.as_path() == real.as_path()) { continue; }
-            visited.push(real);
-            let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
-            for path in manifest_paths(&root, &manifest, "skills") {
-                loader.scan(&path, true, scope, &mut Vec::new());
-            }
-        }
+    for path in array(params, "skillPaths").iter().filter_map(json::text) {
+        loader.scan(&resolve(&cwd, path.trim()), true, ("temporary", "local", "top-level", None), &mut Vec::new());
     }
     Ok(object([("skills", Value::Array(loader.skills)), ("diagnostics", Value::Array(loader.diagnostics))]))
 }
@@ -382,11 +367,37 @@ struct Loader {
 }
 
 impl Loader {
-    fn scan(&mut self, path: &PathBuf, allow_markdown: bool, scope: &str, ancestors: &mut Vec<PathBuf>) {
+    fn discover_default(&mut self, project: &PathBuf, agent: &PathBuf, trusted: bool, user_settings: &Value, project_settings: &Value) {
+      for (base, settings, scope) in [(project, project_settings, "project"), (agent, user_settings, "user")] {
+        if scope == "project" && !trusted { continue; }
+        for entry in array(settings, "skills") {
+            if let Some(path) = json::text(entry).filter(|path| !path.starts_with('!') && !path.starts_with('+') && !path.starts_with('-')) {
+                self.scan(&resolve(base, path), true, (scope, "local", "top-level", None), &mut Vec::new());
+            }
+        }
+        self.scan(&base.join("skills"), true, (scope, "auto", "top-level", Some(base)), &mut Vec::new());
+      }
+      let mut visited = Vec::new();
+      for (base, settings, scope) in [(project, project_settings, "project"), (agent, user_settings, "user")] {
+        if scope == "project" && !trusted { continue; }
+        for package in array(settings, "packages") {
+            let Some(source) = json::text(package).or_else(|| field(package, "source")) else { continue; };
+            let Some(root) = package_root(base, source) else { continue; };
+            let Ok(real) = fs::canonicalize(&root) else { continue; };
+            if visited.iter().any(|other: &PathBuf| other.as_path() == real.as_path()) { continue; }
+            visited.push(real);
+            let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+            for path in manifest_paths(&root, &manifest, "skills") {
+                self.scan(&path, true, (scope, source, "package", Some(&root)), &mut Vec::new());
+            }
+        }
+      }
+    }
+    fn scan(&mut self, path: &PathBuf, allow_markdown: bool, source: (&str, &str, &str, Option<&PathBuf>), ancestors: &mut Vec<PathBuf>) {
         let Ok(stat) = fs::metadata(path) else { return; };
         if stat.is_file() {
             if allow_markdown && path.as_path().to_str().is_some_and(|name| name.ends_with(".md")) {
-                self.load(path, scope);
+                self.load(path, source);
             }
             return;
         }
@@ -395,7 +406,7 @@ impl Loader {
         if ancestors.iter().any(|entry| entry.as_path() == real.as_path()) { return; }
         let skill = path.join("SKILL.md");
         if fs::metadata(&skill).is_ok_and(|metadata| metadata.is_file()) {
-            self.load(&skill, scope);
+            self.load(&skill, source);
             return;
         }
         let Ok(entries) = fs::read_dir(path) else { return; };
@@ -410,15 +421,15 @@ impl Loader {
         for name in children {
             let child = path.join(name.as_str());
             if fs::metadata(&child).is_ok_and(|metadata| metadata.is_dir()) {
-                self.scan(&child, false, scope, ancestors);
+                self.scan(&child, false, source, ancestors);
             } else if allow_markdown && name.ends_with(".md") {
-                self.load(&child, scope);
+                self.load(&child, source);
             }
         }
         ancestors.pop();
     }
 
-    fn load(&mut self, path: &PathBuf, scope: &str) {
+    fn load(&mut self, path: &PathBuf, source: (&str, &str, &str, Option<&PathBuf>)) {
         let Some(file) = path.as_path().to_str() else { return; };
         let Some(base) = path.as_path().parent() else { return; };
         let Some(base_dir) = base.to_str() else { return; };
@@ -438,7 +449,8 @@ impl Loader {
         }
         self.loaded.push(real);
         self.skills.push(object([("name", text(name)), ("description", text(description)), ("filePath", text(file)),
-            ("baseDir", text(base_dir)), ("sourceInfo", object([("source", text("local")), ("scope", text(scope)), ("baseDir", text(base_dir))])),
+            ("baseDir", text(base_dir)), ("sourceInfo", object([("path", text(file)), ("source", text(source.1)), ("scope", text(source.0)),
+                ("origin", text(source.2)), ("baseDir", text(source.3.and_then(|path| path.as_path().to_str()).unwrap_or(base_dir)))])),
             ("disableModelInvocation", Value::Bool(matches!(json::get(&fields, "disable-model-invocation"), Some(Value::Bool(true)))))]));
     }
 }

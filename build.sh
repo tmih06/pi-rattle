@@ -25,11 +25,8 @@ link_native() {
     read -r -a curl_libs <<<"${CURL_LIBS:--lcurl}"
     read -r -a yaml_cflags <<<"${YAML_CFLAGS:-}"
     read -r -a yaml_libs <<<"${YAML_LIBS:--lyaml}"
-    local sources=(native/http.c native/process.c native/session.c) libs=("${curl_libs[@]}")
-    if [[ $source == src/simulation.rt ]]; then
-        sources+=(native/yaml.c)
-        libs+=("${yaml_libs[@]}")
-    fi
+    local sources=(native/http.c native/process.c native/session.c native/yaml.c)
+    local libs=("${curl_libs[@]}" "${yaml_libs[@]}")
     "${CC:-cc}" -std=c11 -O3 -Wall -Wextra -Werror "${curl_cflags[@]}" "${yaml_cflags[@]}" \
         "$work/imports.o" "${sources[@]}" \
         "${libs[@]}" -o "$work/image"
