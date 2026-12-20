@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { realpathSync } from "node:fs";
-import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { NativeSimulation } from "./simulation-client.mjs";
 
@@ -343,4 +344,32 @@ for (const options of [{}, {
         await native.close();
     }
 }
-console.log("Faux fixtures: model registry, FIFO, callbacks, live deltas, queueing, abort, and parallel tools passed");
+const work = await mkdtemp(join(tmpdir(), "pi-rattle-prompts-"));
+const native = new NativeSimulation(binary, work);
+try {
+    const agentDir = join(work, "agent");
+    const globalPrompts = join(agentDir, "prompts");
+    const projectPrompts = join(work, ".pi", "prompts");
+    await Promise.all([globalPrompts, projectPrompts].map((path) => mkdir(path, { recursive: true })));
+    await writeFile(join(globalPrompts, "review.md"), "User review");
+    await writeFile(join(projectPrompts, "review.md"), '---\ndescription: Project review\nargument-hint: "<target>"\n---\nReview $1');
+    await native.hello();
+    await native.request("init", {});
+    const options = { cwd: work, agentDir, noSkills: true };
+    const trusted = (await native.request("resources.reload", options)).prompts;
+    assert.equal(trusted.prompts.length, 1);
+    assert.equal(trusted.prompts[0].description, "Project review");
+    assert.equal(trusted.prompts[0].argumentHint, "<target>");
+    assert.equal(trusted.diagnostics[0].collision.loserPath, join(globalPrompts, "review.md"));
+    assert.equal((await native.request("prompt.expand", { text: "/review change", prompts: trusted.prompts })).text,
+        "Review change");
+    await native.request("settings.setProjectTrusted", false);
+    const untrusted = (await native.request("resources.reload", options)).prompts;
+    assert.deepEqual(untrusted.prompts.map(({ content }) => content), ["User review"]);
+    await writeFile(join(agentDir, "settings.json"), JSON.stringify({ prompts: ["-prompts/review.md"] }));
+    assert.deepEqual((await native.request("resources.reload", options)).prompts, { prompts: [], diagnostics: [] });
+} finally {
+    await native.close();
+    await rm(work, { recursive: true, force: true });
+}
+console.log("Faux fixtures: model registry, FIFO, callbacks, live deltas, queueing, abort, parallel tools, and local prompt discovery passed");

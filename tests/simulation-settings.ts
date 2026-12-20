@@ -68,7 +68,7 @@ export const SettingsManager = {
                 await pending;
                 const resources = await native.request("resources.reload", options);
                 snapshot = resources.settings;
-                return resources.skills;
+                return resources;
             },
             getDefaultThinkingLevel: () => snapshot.defaultThinkingLevel,
             getImageAutoResize: () => snapshot.imageAutoResize,

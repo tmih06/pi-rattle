@@ -24,21 +24,29 @@ export class DefaultPackageManager {
 }
 
 export class DefaultResourceLoader {
-    private snapshot: { skills: Array<{ name: string; description: string; filePath: string }>;
-        diagnostics: Array<{ type: string; collision?: { name: string; loserPath: string } }> } | undefined;
+    private snapshot: {
+        skills: { skills: Array<{ name: string; description: string; filePath: string }>; diagnostics: Diagnostics };
+        prompts: { prompts: Array<{ name: string; description: string; filePath: string; content: string }>; diagnostics: Diagnostics };
+    } | undefined;
 
-    constructor(private readonly options: { cwd: string; agentDir: string; noSkills?: boolean;
+    constructor(private readonly options: { cwd: string; agentDir: string; noSkills?: boolean; noPromptTemplates?: boolean; promptPaths?: string[];
         settingsManager?: { reloadResources(options: object): Promise<NonNullable<DefaultResourceLoader["snapshot"]>> } }) {}
 
     async reload() {
         const { settingsManager, ...options } = this.options;
         this.snapshot = settingsManager
             ? await settingsManager.reloadResources(options)
-            : (await request("resources.reload", options)).skills;
+            : await request("resources.reload", options);
     }
 
     getSkills() {
         if (!this.snapshot) throw new Error("Call reload() before getSkills()");
-        return this.snapshot;
+        return this.snapshot.skills;
+    }
+    getPrompts() {
+        if (!this.snapshot) throw new Error("Call reload() before getPrompts()");
+        return this.snapshot.prompts;
     }
 }
+
+type Diagnostics = Array<{ type: string; collision?: { name: string; loserPath: string } }>;

@@ -135,6 +135,104 @@ fn collect_prompts(path: &PathBuf, prompts: &mut Vec<Value>, ancestors: &mut Vec
     ancestors.pop();
 }
 
+pub fn discover_prompts(params: &Value, trusted: bool) -> Result<Value, &'static str> {
+    let cwd = PathBuf::from(field(params, "cwd").ok_or("expected working directory")?);
+    let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
+    let mut loader = PromptLoader { prompts: Vec::new(), diagnostics: Vec::new(), loaded: Vec::new() };
+    for path in array(params, "promptPaths").iter().filter_map(json::text) {
+        loader.scan(&resolve(&cwd, path.trim()), &cwd, "temporary", "local", &[]);
+    }
+    if !matches!(json::get(params, "noPromptTemplates"), Some(Value::Bool(true))) {
+        let project = cwd.join(".pi");
+        for (base, scope) in [(&project, "project"), (&agent, "user")] {
+            if scope == "project" && !trusted { continue; }
+            let config = Value::Object(storage::read(&base.join("settings.json"), false).unwrap_or_default());
+            let paths = array(&config, "prompts");
+            for path in paths.iter().filter_map(json::text).filter(|path| !matches!(path.as_bytes().first(), Some(b'!' | b'+' | b'-'))) {
+                loader.scan(&resolve(base, path), base, scope, "local", paths);
+            }
+            loader.scan(&base.join("prompts"), base, scope, "auto", paths);
+        }
+    }
+    Ok(object([("prompts", Value::Array(loader.prompts)), ("diagnostics", Value::Array(loader.diagnostics))]))
+}
+
+struct PromptLoader {
+    prompts: Vec<Value>,
+    diagnostics: Vec<Value>,
+    loaded: Vec<PathBuf>,
+}
+
+impl PromptLoader {
+    fn scan(&mut self, path: &PathBuf, base: &PathBuf, scope: &str, source: &str, settings: &[Value]) {
+        let Ok(stat) = fs::metadata(path) else { return; };
+        if stat.is_file() {
+            self.load(path, base, scope, source, settings);
+        } else if stat.is_dir() {
+            let Ok(entries) = fs::read_dir(path) else { return; };
+            let mut names: Vec<String> = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| !name.starts_with('.') && name.ends_with(".md")).collect();
+            names.sort();
+            for name in names {
+                let child = path.join(name.as_str());
+                if fs::metadata(&child).is_ok_and(|stat| stat.is_file()) {
+                    self.load(&child, base, scope, source, settings);
+                }
+            }
+        }
+    }
+
+    fn load(&mut self, path: &PathBuf, base: &PathBuf, scope: &str, source: &str, settings: &[Value]) {
+        let Some(file) = path.as_path().to_str() else { return; };
+        let Some(name) = file.rsplit('/').next().and_then(|name| name.strip_suffix(".md")) else { return; };
+        let relative = path.as_path().strip_prefix(base).ok().and_then(|path| path.to_str()).unwrap_or(file);
+        let exact = |pattern: &str| {
+            let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+            pattern == file || pattern == relative
+        };
+        if settings.iter().filter_map(json::text).any(|rule| rule.strip_prefix('-').is_some_and(|pattern| exact(pattern))) { return; }
+        let excludes = settings.iter().filter_map(json::text).filter_map(|rule| rule.strip_prefix('!'))
+            .any(|pattern| exact(pattern) || pattern == file.rsplit('/').next().unwrap_or(""));
+        if excludes && !settings.iter().filter_map(json::text).any(|rule| rule.strip_prefix('+').is_some_and(|pattern| exact(pattern))) { return; }
+        let Ok(real) = fs::canonicalize(path) else { return; };
+        if self.loaded.iter().any(|previous| previous.as_path() == real.as_path()) { return; }
+        self.loaded.push(real);
+        let parsed = fs::read_to_string(path).map_err(|_| "failed to read prompt template file")
+            .and_then(|raw| parse_frontmatter(raw.as_str()));
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                self.diagnostics.push(object([("type", text("warning")), ("message", text(message)), ("path", text(file))]));
+                return;
+            }
+        };
+        if let Some(winner) = self.prompts.iter().find(|prompt| field(prompt, "name") == Some(name)) {
+            self.diagnostics.push(object([("type", text("collision")), ("message", Value::Text(format!("name \"/{}\" collision", name))),
+                ("path", text(file)), ("collision", object([("resourceType", text("prompt")), ("name", text(name)),
+                    ("winnerPath", text(field(winner, "filePath").unwrap_or(""))), ("loserPath", text(file))]))]));
+            return;
+        }
+        let body = field(&parsed, "body").unwrap_or("");
+        let frontmatter = json::get(&parsed, "frontmatter").unwrap_or(&Value::Null);
+        let description = field(frontmatter, "description").filter(|value| !value.is_empty()).map(String::from)
+            .unwrap_or_else(|| {
+                let line = body.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+                let mut chars = line.chars();
+                let mut result: String = chars.by_ref().take(60).collect();
+                if chars.next().is_some() { result.push_str("..."); }
+                result
+            });
+        let mut prompt = vec![(String::from("name"), text(name)), (String::from("description"), Value::Text(description))];
+        if let Some(hint) = field(frontmatter, "argument-hint").filter(|hint| !hint.is_empty()) {
+            prompt.push((String::from("argumentHint"), text(hint)));
+        }
+        prompt.extend([(String::from("content"), text(body)), (String::from("filePath"), text(file)),
+            (String::from("sourceInfo"), object([("path", text(file)), ("source", text(source)), ("scope", text(scope)),
+                ("origin", text("top-level")), ("baseDir", text(base.as_path().to_str().unwrap_or("")))]))]);
+        self.prompts.push(Value::Object(prompt));
+    }
+}
+
 pub fn discover(params: &Value) -> Result<Value, &'static str> {
     let cwd = PathBuf::from(field(params, "cwd").ok_or("expected working directory")?);
     let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
