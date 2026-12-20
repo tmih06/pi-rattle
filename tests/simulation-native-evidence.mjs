@@ -209,6 +209,10 @@ export function nativeEvidence(file, title) {
         "notifies extensions when auto-compaction fails",
         "auto-compacts with a custom streamFn when registry auth is absent",
     ].includes(title)) return "session.autoCompact";
+    if (file === "agent-session-compaction.test.ts" && [
+        "compacts after an oversized tool result in the same run (model override: false)",
+        "compacts after an oversized tool result in the same run (model override: true)",
+    ].includes(title)) return "session.prompt";
     if (file === "5217-compaction-reason.test.ts" && title === "reports manual reason for compact()") {
         return "session.summarize";
     }
