@@ -1714,20 +1714,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 content: Parameters<Harness["session"]["sendUserMessage"]>[0],
                 options?: Parameters<Harness["session"]["sendUserMessage"]>[1],
             ) => {
-                if (typeof content === "string") {
-                    await prompt(content, { streamingBehavior: options?.deliverAs,
-                        expandPromptTemplates: options?.expandPromptTemplates ?? false, source: "extension" });
-                } else {
-                    const text: string[] = [];
-                    const images: NonNullable<PromptOptions["images"]> = [];
-                    for (const part of content) {
-                        if (part.type === "text") text.push(part.text);
-                        else images.push(part);
-                    }
-                    await prompt(text.join("\n"), { images: images.length ? images : undefined,
-                        streamingBehavior: options?.deliverAs,
-                        expandPromptTemplates: options?.expandPromptTemplates ?? false, source: "extension" });
-                }
+                await write;
+                const [text, promptOptions]: [string, PromptOptions] =
+                    await native.request("session.prepareUserMessage", { content, options });
+                await prompt(text, promptOptions);
             };
             if (key === "messages") return messages;
             if (key === "resourceLoader" && resources) return resources;

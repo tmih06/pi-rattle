@@ -1763,6 +1763,10 @@ impl<'a> Control<'a> {
                 let params = json::get(&reply, "params").unwrap_or(&Value::Null);
                 respond(id, input_step(params, !self.compaction_only))?;
             }
+            Some("session.prepareUserMessage") => {
+                let params = json::get(&reply, "params").unwrap_or(&Value::Null);
+                respond(id, prepare_user_message(params))?;
+            }
             Some("session.recordBashResult") if !self.compaction_only => {
                 let result = bash_execution_message(json::get(&reply, "params").unwrap_or(&Value::Null)).map(|message| {
                     self.pending_bash.push(message);
@@ -2033,6 +2037,35 @@ fn custom_message(draft: &Value) -> Option<Value> {
         json::set_entry(&mut message, String::from("content"), Value::Array(Vec::new()));
     }
     Some(Value::Object(message))
+}
+
+pub fn prepare_user_message(params: &Value) -> Result<Value, &'static str> {
+    let mut images = Vec::new();
+    let prompt = match json::get(params, "content") {
+        Some(Value::Text(text)) => text.clone(),
+        Some(Value::Array(parts)) => {
+            let mut text = Vec::new();
+            for part in parts {
+                match json::get(part, "type").and_then(json::text) {
+                    Some("text") => text.push(json::get(part, "text").and_then(json::text).ok_or("expected text content")?),
+                    Some("image") => images.push(part.clone()),
+                    _ => return Err("expected text or image content"),
+                }
+            }
+            text.join("\n")
+        }
+        _ => return Err("expected user message content"),
+    };
+    let options = json::get(params, "options").unwrap_or(&Value::Null);
+    let mut fields = vec![
+        (String::from("source"), text("extension")),
+        (String::from("expandPromptTemplates"), Value::Bool(matches!(json::get(options, "expandPromptTemplates"), Some(Value::Bool(true))))),
+    ];
+    if !images.is_empty() { fields.push((String::from("images"), Value::Array(images))); }
+    if let Some(delivery) = json::get(options, "deliverAs") {
+        fields.push((String::from("streamingBehavior"), delivery.clone()));
+    }
+    Ok(Value::Array(vec![Value::Text(prompt), Value::Object(fields)]))
 }
 
 pub fn user_message(prompt: &str, options: Option<&Value>) -> Value {

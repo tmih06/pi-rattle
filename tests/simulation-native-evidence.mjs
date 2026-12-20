@@ -127,6 +127,9 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-prompt.test.ts" && title === "sendUserMessage while idle triggers a turn") {
+        return ["session.prepareUserMessage", "session.prompt"];
+    }
     if (file === "8537-custom-message-tool-result-ordering.test.ts" &&
         title === "produces an llm history where every tool result follows its tool call") {
         return ["session.prompt", "session.addCustom", "messages.toLlm"];
