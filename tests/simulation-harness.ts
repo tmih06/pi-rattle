@@ -1979,6 +1979,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 });
                 return { messages: [...journal.messages, ...pendingMessages], thinkingLevel: journal.thinkingLevel, model: journal.model };
             },
+            buildSessionProjection: () => write.then(() => native.request("session.buildSessionProjection")),
             appendMessage: (message: Parameters<Harness["sessionManager"]["appendMessage"]>[0]) => {
                 message = structuredClone(message);
                 return appendEntry("session.appendMessage", (base) => ({ ...base, type: "message", message }), { message });

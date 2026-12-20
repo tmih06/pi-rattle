@@ -745,6 +745,32 @@ impl Journal {
         self.projected_messages().into_iter().map(|(_, message)| message).collect()
     }
 
+    pub fn projection(&self) -> Value {
+        let branch = self.branch_entries();
+        let compacted = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"));
+        let first_kept = compacted.and_then(|index| field(branch[index], "firstKeptEntryId"))
+            .and_then(|id| branch.iter().position(|entry| field(entry, "id") == Some(id)))
+            .or(compacted).unwrap_or(0);
+        let projected = self.projected_messages();
+        let mut by_owner = HashMap::<usize, Vec<Value>>::new();
+        for (owner, message) in &projected {
+            by_owner.entry(*owner).or_default().push(message.clone());
+        }
+        let entries = compacted.into_iter().chain((first_kept..branch.len()).filter(|&index| {
+            compacted != Some(index) && !compacted.is_some_and(|compact| index < compact &&
+                field(branch[index], "type") == Some("message") &&
+                json::get(branch[index], "message").and_then(|message| field(message, "role")) == Some("system"))
+        })).map(|index| {
+            let messages = by_owner.remove(&index).unwrap_or_default();
+            object([("sourceEntry", branch[index].clone()), ("messages", Value::Array(messages))])
+        }).collect();
+        let model = self.model().map(|(provider, id)| object([("provider", text(provider)), ("modelId", text(id))]))
+            .unwrap_or(Value::Null);
+        object([("entries", Value::Array(entries)),
+            ("messages", Value::Array(projected.into_iter().map(|(_, message)| message).collect())),
+            ("model", model), ("thinkingLevel", text(self.thinking_level().unwrap_or("off")))])
+    }
+
     pub fn context_usage(&self, model: Option<&Value>, registry: &crate::models::Registry) -> Value {
         let messages = self.projected_messages();
         let assistant = |message: &Value| field(message, "role") == Some("assistant") &&

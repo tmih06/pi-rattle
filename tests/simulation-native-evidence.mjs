@@ -221,6 +221,10 @@ export function nativeEvidence(file, title) {
         "gives a distinct queued follow-up its own length-recovery budget",
     ].includes(title)) return "session.prompt";
     if (file === "agent-session-boundaries.test.ts") {
+        if ([
+            "omits a recoverable projected replacement by its source entry ID",
+            "keeps omissions and does not retry when recovery compaction fails",
+        ].includes(title)) return ["session.prompt", "session.buildSessionProjection"];
         if (title === "does not treat retained pre-compaction assistant usage as post-compaction usage") {
             return ["session.refreshContext", "session.getContextUsage"];
         }
