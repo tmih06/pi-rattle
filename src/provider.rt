@@ -5,7 +5,7 @@ use crate::json::{self, Value};
 use crate::sse::Event;
 use std::string::String;
 use std::string::ToString;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
 pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Result<Value, &'static str> {
@@ -108,6 +108,7 @@ fn check_status(status: i32) -> Result<(), &'static str> {
 }
 
 pub fn openai_turn(params: &Value, transcript: &[Value], tools: &[Value]) -> Result<Value, &'static str> {
+    let started = Instant::now();
     let model = field(params, "model")?;
     let base_url = field(params, "baseUrl")?.trim_end_matches('/');
     let key = field(params, "apiKey")?;
@@ -124,7 +125,8 @@ pub fn openai_turn(params: &Value, transcript: &[Value], tools: &[Value]) -> Res
     let mut body = vec![entry("model", text(model)), entry("stream", Value::Bool(true)),
         entry("messages", Value::Array(messages))];
     if !tools.is_empty() { body.push(entry("tools", Value::Array(tools.to_vec()))); }
-    let mut response = ChatResponse { content: String::new(), tools: Vec::new(), reason: None };
+    let mut response = ChatResponse { content: String::new(), text_deltas: Vec::new(), tools: Vec::new(),
+        reason: None, raw_reason: None, id: None, response_model: None };
     let mut stream_error = None;
     let url = format!("{}/chat/completions", base_url);
     let status = http::post_sse_with(url.as_str(), headers.as_str(), json::stringify(&Value::Object(body)).as_str(),
@@ -137,7 +139,7 @@ pub fn openai_turn(params: &Value, transcript: &[Value], tools: &[Value]) -> Res
         });
     if let Some(error) = stream_error { return Err(error); }
     check_status(status.map_err(|_| "transfer failed")?)?;
-    response.finish()
+    response.finish(model, started.elapsed().as_millis())
 }
 
 fn message_text(message: &Value) -> String {
@@ -154,7 +156,12 @@ fn message_text(message: &Value) -> String {
 
 fn openai_message(message: &Value) -> Option<Value> {
     let role = field(message, "role").ok()?;
-    let content = Value::Text(message_text(message));
+    let content = if role == "system" {
+        if let Some(Value::Object(sections)) = json::get(message, "sections") {
+            let pieces: Vec<&str> = sections.iter().filter_map(|(_, value)| json::text(value)).collect();
+            Value::Text(pieces.join("\n\n"))
+        } else { Value::Text(message_text(message)) }
+    } else { Value::Text(message_text(message)) };
     match role {
         "user" => Some(object([("role", text(role)), ("content", content)])),
         "system" if json::text(&content).is_some_and(|content| !content.is_empty()) =>
@@ -180,8 +187,12 @@ fn openai_message(message: &Value) -> Option<Value> {
 
 struct ChatResponse {
     content: String,
+    text_deltas: Vec<Value>,
     tools: Vec<ChatCall>,
     reason: Option<&'static str>,
+    raw_reason: Option<String>,
+    id: Option<String>,
+    response_model: Option<String>,
 }
 
 struct ChatCall {
@@ -195,13 +206,21 @@ impl ChatResponse {
     fn update(&mut self, data: &str) -> Result<(), &'static str> {
         let payload = json::parse(data).map_err(|_| "invalid provider SSE payload")?;
         if json::get(&payload, "error").is_some() { return Err("provider stream returned an error"); }
+        if self.id.is_none() { self.id = field(&payload, "id").ok().map(String::from); }
+        if self.response_model.is_none() { self.response_model = field(&payload, "model").ok().map(String::from); }
         let Some(choice) = first(&payload, "choices") else { return Ok(()); };
         if let Ok(reason) = field(choice, "finish_reason") {
+            self.raw_reason = Some(String::from(reason));
             self.reason = Some(match reason { "length" => "length", "tool_calls" => "toolUse", "stop" => "stop",
                 _ => return Err("unsupported provider stop reason") });
         }
         let Some(delta) = json::get(choice, "delta") else { return Ok(()); };
-        if let Ok(content) = field(delta, "content") { self.content.push_str(content); }
+        if let Ok(content) = field(delta, "content") {
+            if !content.is_empty() {
+                self.content.push_str(content);
+                self.text_deltas.push(text(content));
+            }
+        }
         if let Some(Value::Array(calls)) = json::get(delta, "tool_calls") {
             for call in calls {
                 let Some(Value::Number(index)) = json::get(call, "index") else { return Err("tool call index missing"); };
@@ -221,7 +240,7 @@ impl ChatResponse {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Value, &'static str> {
+    fn finish(mut self, model: &str, duration: u128) -> Result<Value, &'static str> {
         let reason = self.reason.ok_or("provider stream ended without a stop reason")?;
         let mut blocks = Vec::new();
         if !self.content.is_empty() { blocks.push(object([("type", text("text")), ("text", Value::Text(self.content))])); }
@@ -234,9 +253,26 @@ impl ChatResponse {
                 ("arguments", arguments)]));
         }
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis()).unwrap_or(0);
-        Ok(object([("role", text("assistant")), ("content", Value::Array(blocks)), ("stopReason", text(reason)),
-            ("timestamp", Value::Number(timestamp.to_string()))]))
+        let mut fields = vec![entry("role", text("assistant")), entry("content", Value::Array(blocks)),
+            entry("usage", empty_usage()), entry("stopReason", text(reason)), entry("timestamp", Value::Number(timestamp.to_string()))];
+        if let Some(id) = self.id { fields.push(entry("responseId", Value::Text(id))); }
+        if let Some(name) = self.response_model.filter(|name| !name.is_empty() && name != model) {
+            fields.push(entry("responseModel", Value::Text(name)));
+        }
+        if let Some(reason) = self.raw_reason { fields.push(entry("rawStopReason", Value::Text(reason))); }
+        fields.push(entry("durationMs", Value::Number(duration.to_string())));
+        fields.push(entry("thinkingLevel", text("off")));
+        fields.push(entry("_textDeltas", Value::Array(self.text_deltas)));
+        Ok(Value::Object(fields))
     }
+}
+
+fn empty_usage() -> Value {
+    let zero = Value::Number(String::from("0"));
+    let cost = object([("input", zero.clone()), ("output", zero.clone()), ("cacheRead", zero.clone()),
+        ("cacheWrite", zero.clone()), ("total", zero.clone())]);
+    object([("input", zero.clone()), ("output", zero.clone()), ("cacheRead", zero.clone()),
+        ("cacheWrite", zero.clone()), ("totalTokens", zero), ("cost", cost)])
 }
 
 fn decode_text(api: &str, event: &Event, output: &mut String, emit: &mut dyn FnMut(&str) -> bool) -> Result<(), &'static str> {

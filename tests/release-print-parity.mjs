@@ -78,7 +78,7 @@ try {
     } }));
     const options = { cwd: work, timeout: 20000, env: {
         HOME: work, PATH: process.env.PATH, NO_COLOR: "1", PI_OFFLINE: "1", FIXTURE_KEY: "fixture",
-        PI_CODING_AGENT_DIR: agent,
+        PI_CODING_AGENT_DIR: agent, PI_PACKAGE_DIR: resolve(upstream, "../.."),
     } };
     for (const [provider, path, header, auth] of [
         ["mock-openai", "/v1/chat/completions", "authorization", "Bearer fixture"],
@@ -119,6 +119,16 @@ try {
         assert.deepEqual(JSON.parse(call.function.arguments), { path: "fixture.txt" });
     }
     requests.length = 0;
+    const jsonArgs = ["--model", "mock-openai/demo", "--no-session", "--no-tools", "--thinking", "off", "--mode", "json", "hello"];
+    const expectedJson = await execute(process.execPath, [upstream, ...jsonArgs], options);
+    const actualJson = await execute(candidate, jsonArgs, options);
+    const normalize = ({ stdout, stderr }) => ({
+        stdout: stdout.trimEnd().split("\n").map((line) => JSON.parse(line, (key, value) =>
+            ["id", "responseId", "timestamp", "durationMs"].includes(key) ? "<normalized>" : value)),
+        stderr,
+    });
+    assert.deepEqual(normalize(actualJson), normalize(expectedJson));
+    requests.length = 0;
     const result = await execute(candidate, ["--model", "opencode-go/demo", "--no-session", "--no-tools", "-p", "hello"], options);
     assert.equal(result.stdout, "héllo\n");
     assert.equal(result.stderr, "");
@@ -129,7 +139,7 @@ try {
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
-    console.log("Release print parity: OpenAI-compatible and Anthropic stdout/stderr matched pinned Pi; native read tool round trip and Responses SSE fixture passed");
+    console.log("Release print parity: OpenAI-compatible and Anthropic text, OpenAI-compatible JSONL events, native read tool round trip, and Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

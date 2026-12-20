@@ -304,7 +304,10 @@ impl Session {
         let timestamp = Value::Number(now.to_string());
         let mut current = Vec::new();
         let custom = args.get(1).and_then(|opts| json::get(opts, "customMessage")).and_then(custom_message);
-        if self.messages.iter().all(|message| json::get(message, "role").and_then(json::text) == Some("custom")) {
+        if let Some(sections) = args.get(1).and_then(|opts| json::get(opts, "systemSections")).filter(|_| transport.is_some()) {
+            current.push(object([("role", text("system")), ("content", text("")), ("sections", sections.clone()),
+                ("timestamp", timestamp.clone())]));
+        } else if transport.is_none() && self.messages.iter().all(|message| json::get(message, "role").and_then(json::text) == Some("custom")) {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
         if let Some(message) = custom.as_ref() {
@@ -1285,13 +1288,21 @@ fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Optio
         Ok((message, terminate))
 }
 
-fn stream_assistant(assistant: Value, control: &mut Control<'_>) -> Result<Value, &'static str> {
+fn stream_assistant(mut assistant: Value, control: &mut Control<'_>) -> Result<Value, &'static str> {
     if control.aborted {
         control.emit_message("message_start", &assistant)?;
         return Ok(assistant);
     }
+    let deltas = if control.transport.is_some() {
+        if let Value::Object(fields) = &mut assistant {
+            fields.iter().position(|(key, _)| key == "_textDeltas").map(|index| fields.remove(index).1)
+        } else { None }
+    } else { None };
     let Some(Value::Array(blocks)) = json::get(&assistant, "content") else { return Err("expected assistant content"); };
     let Value::Object(mut fields) = assistant.clone() else { return Err("expected an assistant response"); };
+    if control.transport.is_some() {
+        fields.retain(|(key, _)| !matches!(key.as_str(), "responseId" | "responseModel" | "rawStopReason" | "thinkingLevel" | "durationMs"));
+    }
     json::set_entry(&mut fields, String::from("stopReason"), text("pending"));
     json::set_entry(&mut fields, String::from("content"), Value::Array(Vec::new()));
     control.emit_message("message_start", &Value::Object(fields.clone()))?;
@@ -1315,6 +1326,14 @@ fn stream_assistant(assistant: Value, control: &mut Control<'_>) -> Result<Value
         if tool {
             content[index] = block.clone();
             update(control, &mut fields, &content, index, delta, Some(("delta", Value::Text(json::stringify(&value)))))?;
+        } else if let (0, "text", Some(Value::Array(deltas))) = (index, key, &deltas) {
+            let mut partial_text = String::new();
+            for delta_value in deltas {
+                partial_text.push_str(json::text(delta_value).ok_or("expected text delta")?);
+                json::set_entry(&mut initial, String::from(key), text(partial_text.as_str()));
+                content[index] = Value::Object(initial.clone());
+                update(control, &mut fields, &content, index, delta, Some(("delta", delta_value.clone())))?;
+            }
         } else {
             let source = json::text(&value).ok_or("expected block text")?;
             let mut offset = 0;

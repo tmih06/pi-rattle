@@ -4,7 +4,7 @@ use crate::agent::{LiveTransport, Session};
 use crate::cli::Args;
 use crate::credentials::resolve_key;
 use crate::json::{self, Value};
-use crate::{provider, storage, tools};
+use crate::{provider, session_file, storage, tools};
 use std::{env, fs};
 use std::path::PathBuf;
 use std::string::String;
@@ -57,20 +57,25 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
         };
         fields.push((String::from("opencodeSession"), Value::Text(id)));
     }
+    fields.push((String::from("provider"), text(name)));
+    fields.push((String::from("modelName"), text(model.and_then(|model| field(model, "name")).unwrap_or(id))));
     let params = Value::Object(fields);
+    let json_output = args.value("--mode") == Some("json");
+    if json_output && api != "openai-completions" { return Err("JSON print is only supported with OpenAI Chat Completions"); }
     let answer = if api == "openai-completions" {
-        run_openai(args, params, &settings, *prompt)?
+        run_openai(args, params, &settings, *prompt, json_output)?
     } else {
         provider::text_completion(&params, &mut |_| true)?
     };
     let answer = json::text(&answer).ok_or("Provider did not return text")?;
-    if !answer.is_empty() && (!crate::write(1, answer) || !crate::write(1, "\n")) { return Ok(1); }
+    if !json_output && !answer.is_empty() && (!crate::write(1, answer) || !crate::write(1, "\n")) { return Ok(1); }
     Ok(0)
 }
 
 struct OpenAiTransport {
     params: Value,
     tools: Vec<Value>,
+    json_output: bool,
 }
 
 impl LiveTransport for OpenAiTransport {
@@ -78,10 +83,17 @@ impl LiveTransport for OpenAiTransport {
         provider::openai_turn(&self.params, messages, &self.tools)
     }
 
-    fn event(&mut self, _event: Value) -> Result<(), &'static str> { Ok(()) }
+    fn event(&mut self, event: Value) -> Result<(), &'static str> {
+        if self.json_output { write_json(&crate::agent::json_event(&event)?)?; }
+        Ok(())
+    }
 }
 
-fn run_openai(args: &Args<'_>, params: Value, settings: &Value, prompt: &str) -> Result<Value, &'static str> {
+fn write_json(value: &Value) -> Result<(), &'static str> {
+    if crate::write(1, json::stringify_record(value).as_str()) { Ok(()) } else { Err("Could not write JSON output") }
+}
+
+fn run_openai(args: &Args<'_>, params: Value, settings: &Value, prompt: &str, json_output: bool) -> Result<Value, &'static str> {
     let enabled = !args.has("--no-tools") && !args.has("--no-builtin-tools");
     let names = if enabled { args.value("--tools").unwrap_or("read,bash,edit,write") } else { "" };
     let excluded = args.value("--exclude-tools").unwrap_or("");
@@ -97,16 +109,90 @@ fn run_openai(args: &Args<'_>, params: Value, settings: &Value, prompt: &str) ->
         }
     }
     let mut session = Session::new();
+    let sections = system_sections(args, &params, &active)?;
     session.configure(&object([("initialActiveToolNames", Value::Array(active)), ("settings", settings.clone())]));
-    let model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text("openai-completions"))]);
-    let mut transport = OpenAiTransport { params, tools: definitions };
-    let state = session.live_prompt(&Value::Array(vec![text(prompt)]), &model, &mut transport)?;
+    let model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text("openai-completions")),
+        ("provider", text(field(&params, "provider").ok_or("No provider configured")?))]);
+    if json_output {
+        let uuid = match args.value("--session-id") {
+            Some(id) => String::from(id),
+            None => fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?,
+        };
+        write_json(&session_file::ephemeral_header(uuid.trim())?)?;
+    }
+    let mut transport = OpenAiTransport { params, tools: definitions, json_output };
+    let state = session.live_prompt(&Value::Array(vec![text(prompt), object([
+        ("textBlock", Value::Bool(true)), ("systemSections", sections)])]), &model, &mut transport)?;
     if let Some(Value::Array(messages)) = json::get(&state, "messages") {
         if let Some(last) = messages.last().filter(|message| field(message, "role") == Some("assistant")) {
             if field(last, "stopReason") == Some("error") { return Err("Provider request failed"); }
         }
     }
     Ok(json::get(&state, "lastAssistantText").cloned().filter(|value| json::text(value).is_some()).unwrap_or_else(|| text("")))
+}
+
+fn system_sections(args: &Args<'_>, params: &Value, active: &[Value]) -> Result<Value, &'static str> {
+    let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+    let cwd = cwd.as_path().to_str().ok_or("Invalid working directory")?;
+    let tag = |name: &str, data: &str| Value::Text(format!("<{}>\n{}\n</{}>", name, data, name));
+    let mut sections = Vec::new();
+    if let Some(prompt) = args.value("--system-prompt").filter(|prompt| !prompt.is_empty()) {
+        sections.push((String::from("preamble"), text(prompt)));
+    } else {
+        let package = env::var("PI_PACKAGE_DIR").ok().filter(|path| !path.is_empty()).map(PathBuf::from)
+            .unwrap_or_else(|| env::current_exe().ok().and_then(|exe| exe.as_path().parent().map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from(cwd)));
+        let package = package.as_path().to_str().ok_or("Invalid package directory")?;
+        sections.push((String::from("preamble"), text("You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.")));
+        let names: Vec<&str> = active.iter().filter_map(json::text).collect();
+        let mut snippets = Vec::new();
+        let mut rules = Vec::new();
+        if names.contains(&"bash") && !names.iter().any(|name| matches!(*name, "grep" | "find" | "ls")) {
+            rules.push("- Use bash for file operations like ls, rg, find");
+        }
+        for name in names {
+            let snippet = match name {
+                "read" => {
+                    rules.push("- Use read to examine files instead of cat or sed.");
+                    "Read file contents"
+                }
+                "edit" => {
+                    rules.push("- Use edit for targeted changes. Batch changes to one file in a single call.");
+                    rules.push("- Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.");
+                    "Make precise file edits with exact text replacement, including multiple disjoint edits in one call"
+                }
+                "bash" => {
+                    rules.push("- You can inspect PI_* environment variables for current model and session details.");
+                    "Execute bash commands (ls, grep, find, etc.)"
+                }
+                "write" => {
+                    rules.push("- Use write only for new files or complete rewrites.");
+                    "Create or overwrite files"
+                }
+                "ls" => "List directory contents",
+                "grep" => "Search file contents for patterns (respects .gitignore)",
+                "find" => "Find files by glob pattern (respects .gitignore)",
+                _ => continue,
+            };
+            snippets.push(format!("- {}: {}", name, snippet));
+        }
+        let snippets = if snippets.is_empty() { String::from("(none)") } else { snippets.join("\n") };
+        sections.push((String::from("tools"), tag("tools", format!("{}\n\nAdditional tools may be available.", snippets).as_str())));
+        rules.push("- Be concise in your responses");
+        rules.push("- Show file paths clearly when working with files");
+        sections.push((String::from("rules"), tag("rules", rules.join("\n").as_str())));
+        sections.push((String::from("docs"), tag("docs", format!("Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: {package}/README.md\n- Additional docs: {package}/docs\n- Examples: {package}/examples (extensions, custom tools, SDK)\n- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references.").as_str())));
+    }
+    if let Some(prompt) = args.value("--append-system-prompt").filter(|prompt| !prompt.is_empty()) {
+        sections.push((String::from("addendum"), tag("addendum", prompt)));
+    }
+    let provider = field(params, "provider").ok_or("No provider configured")?;
+    let id = field(params, "model").ok_or("No model configured")?;
+    let name = field(params, "modelName").unwrap_or(id);
+    let details = if id == name { format!("provider: {}", provider) } else { format!("id: {}, provider: {}", id, provider) };
+    sections.push((String::from("model"), tag("model", format!("You are powered by the model {} ({}).", name, details).as_str())));
+    sections.push((String::from("cwd"), tag("cwd", cwd)));
+    Ok(Value::Object(sections))
 }
 
 fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {

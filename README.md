@@ -4,7 +4,7 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 
 | Area | Current state |
 | --- | --- |
-| CLI | Argument parsing, help, version, and selected input diagnostics. Single-prompt text print supports native built-in tool turns with OpenAI Chat Completions; other provider paths are text-only. JSON print, RPC, and release session persistence are not implemented. |
+| CLI | Argument parsing, help, version, and selected input diagnostics. Single-prompt text print supports native built-in tool turns with OpenAI Chat Completions; other provider paths are text-only. OpenAI Chat Completions JSON print emits a session header and agent events; the differential covers a tool-free text turn with normalized IDs and timing. RPC and release session persistence are not implemented. |
 | Data and settings | JSON/JSONL codec, scoped settings reads and writes with Pi-compatible lock directories, selected legacy migrations, and persisted project trust with ancestor lookup. CLI approval flags remain session-only; interactive trust prompts are not implemented. |
 | Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 178/569 credited, 184 uncredited Vitest passes, 206 failed, 1 upstream skip (119 files). |
 | Providers | Faux model registry, literal and callback-based response FIFO, and libcurl HTTP/TLS transport. Native text streaming covers OpenAI Chat Completions and Responses, Anthropic Messages, and Google Gemini SSE. Text print reads selected models and API keys from CLI flags, environment, or local configuration; full catalog and OAuth parity are not implemented. |
