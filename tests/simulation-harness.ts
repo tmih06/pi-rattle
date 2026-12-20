@@ -10,7 +10,7 @@ import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-sess
 import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
 import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventResult, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
 import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult, SessionTreeEvent } from "../../src/core/extensions/types.ts";
-import type { SessionBoundaryDraft, TurnEndEvent, TurnEndEventResult } from "../../src/core/extensions/types.ts";
+import type { AgentBeforeSettleEvent, AgentEndEvent, AgentStartEvent, CustomMessageEntryDraft, SessionBoundaryDraft, TurnEndEvent, TurnEndEventResult } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { buildSessionProjection } from "../../src/core/session-manager.ts";
 import { createToolNameMatcher, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
@@ -162,6 +162,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let afterToolCallback: number | undefined;
     let turnStartCallback: number | undefined;
     let turnEndCallback: number | undefined;
+    let beforeSettleCallback: number | undefined;
+    let agentStartCallback: number | undefined;
+    let agentEndCallback: number | undefined;
+    let collectingCustom: CustomMessageEntryDraft[] | undefined;
+    let settledTriggers: CustomMessageEntryDraft[] | undefined;
     let declaredTools: ToolLoadout["declared"] = [];
     let hiddenDeclarations = new Set<string>();
     const getExposure = (name: string) => extensionTools.get(name)?.exposure ?? "direct";
@@ -233,7 +238,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         systemPrompt = buildSystemPrompt({ ...basePromptOptions, selectedTools: declarations.map(({ name }) => name) });
         const params = { tools: declarations, modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
             systemPrompt, missingTool: missingToolCallback, beforeTool: beforeToolCallback, afterTool: afterToolCallback,
-            turnStart: turnStartCallback, turnEnd: turnEndCallback };
+            turnStart: turnStartCallback, turnEnd: turnEndCallback, beforeSettle: beforeSettleCallback,
+            agentStart: agentStartCallback, agentEnd: agentEndCallback };
         write = write.then(() => native.request("session.setToolLoadout", params));
         void write.catch(() => {});
     }
@@ -360,6 +366,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const toolResults = new Set<ToolResultHandler>();
         const turnStarts = new Set<Handler<TurnStartEvent, void>>();
         const turnEnds = new Set<Handler<TurnEndEvent, TurnEndEventResult>>();
+        const settleBoundaries = new Set<Handler<AgentBeforeSettleEvent, TurnEndEventResult>>();
+        const agentStarts = new Set<Handler<AgentStartEvent, void>>();
+        const agentEnds = new Set<Handler<AgentEndEvent, void>>();
         const mcpChanges = new Set<Handler<McpServersChangeEvent, void>>();
         const inputHandlers = new Set<Handler<InputEvent, InputEventResult>>();
         const treePreflights = new Set<Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult>>();
@@ -375,6 +384,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             get mode() { return extensionBindings?.mode ?? "print"; },
             get modelRegistry() { return fixtureModelRegistry; },
             get sessionManager() { return supported.sessionManager; },
+            isIdle: () => !isStreaming && !isCompacting && !navigation,
             getSystemPrompt: () => runSystemPrompt ?? systemPrompt,
             get signal() { return promptSignal?.signal; },
             abort() {
@@ -456,6 +466,18 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             sendUserMessage(content: Parameters<ExtensionAPI["sendUserMessage"]>[0], options?: Parameters<ExtensionAPI["sendUserMessage"]>[1]) {
                 void session.sendUserMessage(content, options).catch((error) => reportExtensionError("sendUserMessage", error));
             },
+            sendMessage(message: Parameters<ExtensionAPI["sendMessage"]>[0], options?: Parameters<ExtensionAPI["sendMessage"]>[1]) {
+                const draft: CustomMessageEntryDraft = { ...message, type: "custom_message" };
+                if (!options?.triggerTurn && !options?.deliverAs && collectingCustom) {
+                    collectingCustom.push(draft);
+                } else if (options?.triggerTurn && settledTriggers) {
+                    settledTriggers.push(draft);
+                } else if (options?.triggerTurn && !isStreaming) {
+                    void prompt("", undefined, false, draft).catch((error) => reportExtensionError("sendMessage", error));
+                } else {
+                    throw new Error("Unsupported native simulation: extension custom message delivery");
+                }
+            },
             registerToolRenderer(resolver: ToolRendererResolver) {
                 toolRenderers.push(resolver);
             },
@@ -508,6 +530,21 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     const registered = handler as Handler<TurnEndEvent, TurnEndEventResult>;
                     turnEnds.add(registered);
                     return () => { turnEnds.delete(registered); };
+                }
+                if (event === "agent_before_settle") {
+                    const registered = handler as Handler<AgentBeforeSettleEvent, TurnEndEventResult>;
+                    settleBoundaries.add(registered);
+                    return () => { settleBoundaries.delete(registered); };
+                }
+                if (event === "agent_start") {
+                    const registered = handler as Handler<AgentStartEvent, void>;
+                    agentStarts.add(registered);
+                    return () => { agentStarts.delete(registered); };
+                }
+                if (event === "agent_end") {
+                    const registered = handler as Handler<AgentEndEvent, void>;
+                    agentEnds.add(registered);
+                    return () => { agentEnds.delete(registered); };
                 }
                 if (event === "mcp_servers_change") {
                     const registered = handler as Handler<McpServersChangeEvent, void>;
@@ -631,19 +668,26 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             });
         }
         const hadLoadoutHooks = beforeToolCallback !== undefined || afterToolCallback !== undefined ||
-            turnStartCallback !== undefined || turnEndCallback !== undefined;
-        turnEndCallback = turnEnds.size > 0 ? ++nextCallback : undefined;
-        if (turnEndCallback !== undefined) {
-            native.callbacks.set(turnEndCallback, async ({ session: snapshot, pendingMessages, ...base }) => {
+            turnStartCallback !== undefined || turnEndCallback !== undefined || beforeSettleCallback !== undefined ||
+            agentStartCallback !== undefined || agentEndCallback !== undefined;
+        function registerBoundary<Event extends TurnEndEvent | AgentBeforeSettleEvent>(
+            type: Event["type"], handlers: Set<Handler<Event, TurnEndEventResult>>,
+        ) {
+            if (!handlers.size) return undefined;
+            const callback = ++nextCallback;
+            native.callbacks.set(callback, async ({ session: snapshot, pendingMessages, ...base }) => {
                 if (base.invalidContinuation) {
-                    reportExtensionError("turn_end", new Error("turn_end requested continuation without runnable model context"));
+                    reportExtensionError(type, new Error(`${type} requested continuation without runnable model context`));
                     return null;
                 }
                 journal = snapshot;
                 messages = snapshot.messages;
                 let entries: SessionBoundaryDraft[] = [];
                 let shouldContinue = false;
-                for (const handler of [...turnEnds]) {
+                const pendingCustom: CustomMessageEntryDraft[] = [];
+                collectingCustom = pendingCustom;
+                try {
+                for (const handler of [...handlers]) {
                     try {
                         let parentId = snapshot.leafId;
                         const previews = entries.map((entry) => {
@@ -656,20 +700,40 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                         });
                         const projection = buildSessionProjection([...snapshot.entries, ...previews], parentId);
                         const llmMessages = convertToLlm(projection.messages);
-                        const canContinue = pendingMessages.length > 0 ||
+                        const canContinue = (pendingMessages.length > 0 && (type === "turn_end" || llmMessages.at(-1)?.role === "assistant")) ||
+                            pendingMessages.some((message) => message.role === "custom") ||
                             (llmMessages.some((message) => message.role !== "system") && llmMessages.at(-1)?.role !== "assistant");
                         const result = await handler({ ...base, entries, continue: shouldContinue, context: {
                             contextEntries: projection.entries, contextMessages: projection.messages, llmMessages, pendingMessages, canContinue,
-                        } }, hookContext);
+                        } } as Event, hookContext);
                         entries = result?.entries ?? entries;
                         shouldContinue = result?.continue ?? shouldContinue;
                     } catch (error) {
-                        reportExtensionError("turn_end", error);
+                        reportExtensionError(type, error);
                     }
                 }
-                return { entries, continue: shouldContinue };
+                } finally {
+                    collectingCustom = undefined;
+                }
+                return { entries, continue: shouldContinue, pendingCustom };
             });
+            return callback;
         }
+        turnEndCallback = registerBoundary("turn_end", turnEnds);
+        beforeSettleCallback = registerBoundary("agent_before_settle", settleBoundaries);
+        agentStartCallback = agentStarts.size ? ++nextCallback : undefined;
+        if (agentStartCallback !== undefined) native.callbacks.set(agentStartCallback, async (event: AgentStartEvent) => {
+            await emit(agentStarts, event);
+            return null;
+        });
+        agentEndCallback = agentEnds.size ? ++nextCallback : undefined;
+        if (agentEndCallback !== undefined) native.callbacks.set(agentEndCallback, async (event: AgentEndEvent) => {
+            const pendingCustom: CustomMessageEntryDraft[] = [];
+            collectingCustom = pendingCustom;
+            try { await emit(agentEnds, event); }
+            finally { collectingCustom = undefined; }
+            return { pendingCustom };
+        });
         turnStartCallback = turnStarts.size > 0 ? ++nextCallback : undefined;
         if (turnStartCallback !== undefined) {
             native.callbacks.set(turnStartCallback, async (event: TurnStartEvent) => {
@@ -724,7 +788,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             });
         }
         if (extensionTools.size > 0 || beforeToolCallback !== undefined || afterToolCallback !== undefined ||
-            turnStartCallback !== undefined || turnEndCallback !== undefined || hadLoadoutHooks) {
+            turnStartCallback !== undefined || turnEndCallback !== undefined || beforeSettleCallback !== undefined ||
+            agentStartCallback !== undefined || agentEndCallback !== undefined || hadLoadoutHooks) {
             bridgedTools = true;
             applyToolLoadout();
         }
@@ -801,7 +866,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         });
         void write.catch(() => {});
     }
-    function prompt(input: string, options?: PromptOptions, directQueue = false) {
+    function prompt(input: string, options?: PromptOptions, directQueue = false, customMessage?: CustomMessageEntryDraft) {
         const result = nextTurn().then(async () => {
             await write;
             if (options?.expandPromptTemplates !== false && input.startsWith("/")) {
@@ -818,7 +883,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (navigation) throw new Error("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.");
             preflightCount++;
             try {
-                if (prepareInput) {
+                if (prepareInput && !customMessage) {
                     const prepared = await prepareInput({ type: "input", text: input, images: options?.images,
                         source: options?.source ?? "interactive",
                         streamingBehavior: isStreaming || directQueue ? options?.streamingBehavior : undefined });
@@ -836,7 +901,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 isStreaming = true;
                 onStarted = () => options?.preflightResult?.("started");
             }
-            const snapshot = await native.request("session.prompt", [input, { ...options, textBlock: true }]).catch((error) => {
+            const snapshot = await native.request("session.prompt", [input, { ...options, textBlock: true, customMessage }]).catch((error) => {
                 if (onStarted) {
                     onStarted = undefined;
                     isStreaming = false;
@@ -857,7 +922,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             lastAssistantText = snapshot.lastAssistantText ?? undefined;
             const settled = settledEvent;
             settledEvent = undefined;
-            if (settled) await afterSettled?.(settled);
+            if (settled && afterSettled) {
+                const triggers: CustomMessageEntryDraft[] = [];
+                settledTriggers = triggers;
+                try { await afterSettled(settled); }
+                finally { settledTriggers = undefined; }
+                for (const draft of triggers) await prompt("", undefined, false, draft);
+            }
         });
         void result.catch(() => {});
         return result;

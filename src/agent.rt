@@ -167,7 +167,15 @@ impl Session {
         if self.messages.is_empty() {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
-        current.push(user_message(prompt, args.get(1)));
+        if let Some(Value::Object(fields)) = args.get(1).and_then(|opts| json::get(opts, "customMessage")) {
+            let mut message = fields.clone();
+            message.retain(|(key, _)| key != "type");
+            json::set_entry(&mut message, String::from("role"), text("custom"));
+            json::set_entry(&mut message, String::from("timestamp"), timestamp.clone());
+            current.push(Value::Object(message));
+        } else {
+            current.push(user_message(prompt, args.get(1)));
+        }
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
         if let callback @ Value::Number(_) = self.before_start_hook.clone() {
@@ -195,7 +203,8 @@ impl Session {
         let mut recovered = false;
         let mut run_start = self.messages.len();
         let mut turn = 0u64;
-        control.emit(object([("type", text("agent_start"))]))?;
+        let mut pending_custom = Vec::new();
+        control.start_run()?;
         loop {
             control.emit(object([("type", text("turn_start"))]))?;
             if !control.aborted {
@@ -253,6 +262,7 @@ impl Session {
                             control.emit(object([("type", text("entry_appended")), ("entry", entry), ("session", journal.state())]))?;
                         }
                     }
+                    if let Some(Value::Array(entries)) = json::get(&reply, "pendingCustom") { pending_custom.extend(entries.iter().cloned()); }
                     previous = self.messages.len();
                     let requested = matches!(json::get(&reply, "continue"), Some(Value::Bool(true)));
                     continue_boundary = requested && (!control.steer.is_empty() || !control.follow_up.is_empty() || self.messages.iter().rev()
@@ -275,7 +285,12 @@ impl Session {
                 }
             }
             let run_messages = self.messages[run_start..].iter().chain(additions.iter()).cloned().collect();
-            control.emit(object([("type", text("agent_end")), ("messages", Value::Array(run_messages)), ("willRetry", Value::Bool(will_retry))]))?;
+            let end = object([("type", text("agent_end")), ("messages", Value::Array(run_messages)), ("willRetry", Value::Bool(will_retry))]);
+            control.emit(end.clone())?;
+            if let Some(callback) = control.loadout_hook("agentEnd") {
+                let reply = control.extension_hook(callback, end)?;
+                if let Some(Value::Array(entries)) = json::get(&reply, "pendingCustom") { pending_custom.extend(entries.iter().cloned()); }
+            }
             if self.compact_enabled && !control.aborted && overflow && !recovered {
                 if let Some(journal) = journal.as_deref_mut() {
                     self.messages.append(&mut additions);
@@ -294,7 +309,7 @@ impl Session {
                             current = Vec::new();
                             run_start = previous;
                             turn = 0;
-                            control.emit(object([("type", text("agent_start"))]))?;
+                            control.start_run()?;
                             continue;
                         }
                     }
@@ -305,6 +320,59 @@ impl Session {
                     let final_error = if control.aborted { "Retry cancelled" } else { error };
                     control.emit(object([("type", text("auto_retry_end")), ("success", Value::Bool(false)),
                         ("attempt", number(attempt)), ("finalError", text(final_error))]))?;
+                }
+                if let Some(journal) = journal.as_deref_mut() {
+                    let boundary = control.loadout_hook("beforeSettle");
+                    if boundary.is_some() || !pending_custom.is_empty() {
+                        self.messages.append(&mut additions);
+                        journal.append(&self.messages[previous..])?;
+                        let mut explicit = false;
+                        if let Some(callback) = boundary.as_ref() {
+                            let mut pending: Vec<Value> = control.steer.iter().chain(control.follow_up.iter()).cloned().collect();
+                            for custom in &pending_custom {
+                                if let Value::Object(mut fields) = custom.clone() {
+                                    json::set_entry(&mut fields, String::from("role"), text("custom"));
+                                    pending.push(Value::Object(fields));
+                                }
+                            }
+                            let outcome = if control.aborted { "aborted" } else if failed { "error" } else { "completed" };
+                            control.keep_callback_on_abort = true;
+                            let reply = control.extension_hook(callback.clone(), object([("type", text("agent_before_settle")),
+                                ("outcome", text(outcome)), ("session", journal.state()), ("pendingMessages", Value::Array(pending))]));
+                            control.keep_callback_on_abort = false;
+                            let reply = reply?;
+                            explicit = matches!(json::get(&reply, "continue"), Some(Value::Bool(true)));
+                            if let Some(Value::Array(entries)) = json::get(&reply, "entries") {
+                                let appended = journal.append_boundary(entries)?;
+                                for entry in appended {
+                                    control.emit(object([("type", text("entry_appended")), ("entry", entry), ("session", journal.state())]))?;
+                                }
+                            }
+                            if let Some(Value::Array(entries)) = json::get(&reply, "pendingCustom") { pending_custom.extend(entries.iter().cloned()); }
+                        }
+                        journal.append_boundary(&pending_custom)?;
+                        pending_custom.clear();
+                        self.messages = journal.messages();
+                        previous = self.messages.len();
+                        if !control.aborted {
+                            let final_role = self.messages.iter().rev()
+                                .find_map(|message| json::get(message, "role").and_then(json::text).filter(|role| *role != "system"));
+                            let from_context = final_role.is_some_and(|role| role != "assistant") && explicit;
+                            let queued = if final_role == Some("assistant") { control.take_queued(false)? } else { Vec::new() };
+                            if from_context || !queued.is_empty() {
+                                current = queued;
+                                run_start = previous;
+                                turn = 0;
+                                control.start_run()?;
+                                continue;
+                            }
+                            if explicit {
+                                if let Some(callback) = boundary {
+                                    control.extension_hook(callback, object([("invalidContinuation", Value::Bool(true))]))?;
+                                }
+                            }
+                        }
+                    }
                 }
                 break;
             }
@@ -328,7 +396,7 @@ impl Session {
             run_start = self.messages.len();
             turn = 0;
             current = Vec::new();
-            control.emit(object([("type", text("agent_start"))]))?;
+            control.start_run()?;
         }
         for message in additions {
             self.messages.push(message);
@@ -843,6 +911,7 @@ struct Control<'a> {
     compacting: bool,
     compaction_only: bool,
     compaction_aborted: bool,
+    keep_callback_on_abort: bool,
     tool_replies: Vec<Value>,
 }
 
@@ -850,7 +919,22 @@ impl<'a> Control<'a> {
  fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
         compaction_hooks: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
     Self { deferred, faux, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
-        compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, compacting: false, compaction_only: false, compaction_aborted: false, tool_replies: Vec::new() }
+        compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, compacting: false, compaction_only: false, compaction_aborted: false,
+        keep_callback_on_abort: false, tool_replies: Vec::new() }
+ }
+
+ fn loadout_hook(&self, kind: &str) -> Option<Value> {
+    self.tool_loadout.as_ref().and_then(|loadout| json::get(loadout, kind))
+        .filter(|callback| matches!(callback, Value::Number(_))).cloned()
+ }
+
+ fn start_run(&mut self) -> Result<(), &'static str> {
+    let event = object([("type", text("agent_start"))]);
+    self.emit(event.clone())?;
+    if let Some(callback) = self.loadout_hook("agentStart") {
+        self.extension_hook(callback, event)?;
+    }
+    Ok(())
  }
 
  fn compaction_cancelled(&self) -> bool {
@@ -969,7 +1053,7 @@ impl<'a> Control<'a> {
                 if method == Some("session.abort") { self.aborted = true; }
                 self.retry_cancelled = true;
                 write_frame(object([("id", id), ("result", Value::Null)]))?;
-                if callback.is_some() && self.aborted { return Ok(None); }
+                if callback.is_some() && self.aborted && !self.keep_callback_on_abort { return Ok(None); }
             }
             Some("session.abortCompaction") => {
                 if self.compacting { self.compaction_aborted = true; }
