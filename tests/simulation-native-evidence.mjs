@@ -115,6 +115,17 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-boundaries.test.ts" && [
+        "finishes retry bookkeeping when a retry receives a nonretryable error",
+        "marks the exhausted retry run as final",
+    ].includes(title)) return "session.prompt";
+    if (file === "agent-session-boundaries.test.ts" &&
+        title === "commits pre-settlement drafts but suppresses continuation when aborted during the hook") return ["session.abort", "session.prompt"];
+    if (file === "9340-9777-auto-compaction-cancellation.test.ts") {
+        if (title === "does not start post-run auto-compaction after abort") return ["session.abort", "session.prompt"];
+        if (title === "cancels synchronously from compaction_start") return ["session.abortCompaction", "session.autoCompact"];
+        if (title === "reports extension cancellation as aborted") return "session.autoCompact";
+    }
     if (file === "agent-session-bash-persistence.test.ts" && [
         "records bash results immediately while idle",
         "does not emit message_end for bash execution messages",
