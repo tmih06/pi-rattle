@@ -60,7 +60,7 @@ try {
     await writeFile(join(agent, "models.json"), JSON.stringify({ providers: {
         "mock-openai": { baseUrl, api: "openai-completions", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
         "mock-anthropic": { baseUrl: origin, api: "anthropic-messages", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
-        "mock-responses": { baseUrl, api: "openai-responses", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
+        "opencode-go": { baseUrl, api: "openai-responses", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
     } }));
     const options = { cwd: work, timeout: 20000, env: {
         HOME: work, PATH: process.env.PATH, NO_COLOR: "1", PI_OFFLINE: "1", FIXTURE_KEY: "fixture",
@@ -86,13 +86,16 @@ try {
             })).filter(({ role }) => role === "user"), [{ role: "user", content: "hello" }]);
         }
     }
-    const result = await execute(candidate, ["--model", "mock-responses/demo", "--no-session", "--no-tools", "-p", "hello"], options);
+    const result = await execute(candidate, ["--model", "opencode-go/demo", "--no-session", "--no-tools", "-p", "hello"], options);
     assert.equal(result.stdout, "héllo\n");
     assert.equal(result.stderr, "");
     assert.equal(requests.length, 1);
     assert.equal(requests[0].path, "/v1/responses");
     assert.equal(requests[0].headers.authorization, "Bearer fixture");
-    assert.deepEqual(requests[0].body, { model: "demo", stream: true, input: "hello" });
+    assert.match(requests[0].headers["x-opencode-session"], /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/);
+    assert.deepEqual(requests[0].body, {
+        model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
+    });
     console.log("Release print parity: OpenAI-compatible and Anthropic stdout/stderr matched pinned Pi; Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));

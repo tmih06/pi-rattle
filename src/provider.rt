@@ -17,6 +17,14 @@ pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Re
     }
     let mut url = String::from(base);
     let mut headers = String::from("Content-Type: application/json\nAccept: text/event-stream\n");
+    if let Some(id) = json::get(params, "opencodeSession").and_then(json::text) {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_') {
+            return Err("invalid OpenCode session ID");
+        }
+        headers.push_str("x-opencode-session: ");
+        headers.push_str(id);
+        headers.push('\n');
+    }
     let mut body = Vec::new();
     match api {
         "openai-completions" | "anthropic-messages" => {
@@ -54,7 +62,11 @@ pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Re
             headers.push_str("Authorization: Bearer ");
             body.push(entry("model", text(model)));
             body.push(entry("stream", Value::Bool(true)));
-            body.push(entry("input", text(prompt)));
+            body.push(entry("store", Value::Bool(false)));
+            body.push(entry("input", Value::Array(vec![object([
+                ("role", text("user")),
+                ("content", Value::Array(vec![object([("type", text("input_text")), ("text", text(prompt))])])),
+            ])])));
         }
         _ => return Err("unsupported provider API"),
     }
@@ -76,8 +88,14 @@ pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Re
         });
     if let Some(error) = stream_error { return Err(error); }
     let status = status.map_err(|_| "transfer failed")?;
-    if !(200..300).contains(&status) {
-        return Err("provider rejected request");
+    match status {
+        200..=299 => (),
+        400 => return Err("provider rejected request (HTTP 400)"),
+        401 => return Err("provider rejected request (HTTP 401)"),
+        403 => return Err("provider rejected request (HTTP 403)"),
+        404 => return Err("provider rejected request (HTTP 404)"),
+        429 => return Err("provider rejected request (HTTP 429)"),
+        _ => return Err("provider rejected request"),
     }
     Ok(Value::Text(output))
 }

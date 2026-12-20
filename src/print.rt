@@ -3,7 +3,7 @@
 use crate::cli::Args;
 use crate::json::{self, Value};
 use crate::{provider, storage};
-use std::env;
+use std::{env, fs};
 use std::path::PathBuf;
 use std::string::String;
 use std::vec::Vec;
@@ -42,10 +42,20 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
         .or_else(|| defaults.and_then(|(_, _, variable)| env::var(variable).ok()).filter(|value| !value.is_empty()))
         .or_else(|| spec.and_then(|spec| field(spec, "apiKey")).and_then(resolve_key))
         .filter(|value| !value.is_empty()).ok_or("No API key found for the selected provider")?;
-    let params = Value::Object([
+    let mut fields = [
         ("api", api), ("baseUrl", url), ("model", id), ("prompt", *prompt), ("apiKey", key.as_str()),
-    ].into_iter().map(|(name, value)| (String::from(name), Value::Text(String::from(value)))).collect::<Vec<_>>());
-    let answer = provider::text_completion(&params, &mut |_| true)?;
+    ].into_iter().map(|(name, value)| (String::from(name), Value::Text(String::from(value)))).collect::<Vec<_>>();
+    if matches!(name, "opencode" | "opencode-go") {
+        let id = match args.value("--session-id") {
+            Some(id) => String::from(id),
+            None => {
+                let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create OpenCode session ID")?;
+                String::from(uuid.trim())
+            }
+        };
+        fields.push((String::from("opencodeSession"), Value::Text(id)));
+    }
+    let answer = provider::text_completion(&Value::Object(fields), &mut |_| true)?;
     let answer = json::text(&answer).ok_or("Provider did not return text")?;
     if !answer.is_empty() && (!crate::write(1, answer) || !crate::write(1, "\n")) { return Ok(1); }
     Ok(0)
