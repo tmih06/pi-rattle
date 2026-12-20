@@ -4,7 +4,7 @@ use crate::json::{self, Value};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::str;
@@ -31,6 +31,28 @@ pub fn discover(root: &str) -> Value {
     sessions.sort_by(|left, right| field(right, "modified").cmp(&field(left, "modified"))
         .then_with(|| field(right, "path").cmp(&field(left, "path"))));
     Value::Array(sessions)
+}
+
+pub fn find_session(directory: &PathBuf, cwd: &str, id: Option<&str>) -> Option<PathBuf> {
+    let mut newest = None;
+    for entry in fs::read_dir(directory).ok()? {
+        let Ok(entry) = entry else { continue; };
+        let path = entry.path();
+        if !path.as_path().to_str().is_some_and(|path| path.ends_with(".jsonl")) { continue; }
+        let Ok(stat) = fs::metadata(&path) else { continue; };
+        if !stat.is_file() { continue; }
+        let Ok(modified) = stat.modified() else { continue; };
+        if newest.as_ref().is_some_and(|(previous, _)| modified <= *previous) { continue; }
+        let Ok(file) = fs::File::open(&path) else { continue; };
+        let mut line = String::new();
+        if BufReader::new(file.take(1024 * 1024)).read_line(&mut line).is_err() { continue; }
+        let Ok(header) = json::parse_record(line.as_str()) else { continue; };
+        if field(&header, "type") != Some("session") || field(&header, "cwd") != Some(cwd) { continue; }
+        let Some(header_id) = field(&header, "id") else { continue; };
+        if id.is_some_and(|id| id != header_id) { continue; }
+        newest = Some((modified, path));
+    }
+    newest.map(|(_, path)| path)
 }
 
 fn session_info(path: &PathBuf, spelling: &str) -> Option<Value> {
@@ -97,7 +119,7 @@ unsafe extern "C" {
 }
 
 pub struct Journal {
-    file: fs::File,
+    file: Option<fs::File>,
     path: PathBuf,
     header: Value,
     entries: Vec<Value>,
@@ -108,6 +130,17 @@ pub struct Journal {
 
 impl Journal {
     pub fn header(&self) -> &Value { &self.header }
+
+    pub fn pending(directory: &PathBuf, id: &str) -> Result<Journal, &'static str> {
+        let header = ephemeral_header(id)?;
+        let stamp = field(&header, "timestamp").ok_or("missing session timestamp")?;
+        let stamp = stamp.replace(':', "-").replace('.', "-");
+        Ok(Journal::new(None, directory.join(format!("{}_{}.jsonl", stamp, id)), header))
+    }
+
+    pub fn path(&self) -> &PathBuf { &self.path }
+
+    pub fn is_pending(&self) -> bool { self.file.is_none() }
 
     pub fn name(&self) -> Option<&str> {
         self.entries.iter().rev().find(|entry| field(entry, "type") == Some("session_info"))
@@ -134,7 +167,7 @@ impl Journal {
                 }
                 if !input.as_str().ends_with('\n') { return Err("incomplete session file"); }
                 let file = options.open(&path).map_err(|_| "could not open session file")?;
-                let mut journal = Journal::new(file, path, header);
+                let mut journal = Journal::new(Some(file), path, header);
                 for line in lines {
                     let entry = json::parse_record(line).map_err(|_| "invalid session entry")?;
                     journal.index(entry)?;
@@ -146,7 +179,7 @@ impl Journal {
         }
     }
 
-    fn new(file: fs::File, path: PathBuf, header: Value) -> Journal {
+    fn new(file: Option<fs::File>, path: PathBuf, header: Value) -> Journal {
         Journal { file, path, header, entries: Vec::new(), by_id: HashMap::new(), leaf: None, serial: 0 }
     }
 
@@ -166,7 +199,7 @@ impl Journal {
         let mut options = fs::OpenOptions::new();
         options.append(true).create_new(true).mode(0o600);
         let file = options.open(&path).map_err(|_| "could not create session file")?;
-        let mut journal = Journal::new(file, path, Value::Object(fields));
+        let mut journal = Journal::new(Some(file), path, Value::Object(fields));
         if let Err(error) = journal.write_initial(entries) {
             let _ = fs::remove_file(&journal.path);
             return Err(error);
@@ -175,10 +208,11 @@ impl Journal {
     }
 
     fn write_initial(&mut self, entries: &[&Value]) -> Result<(), &'static str> {
-        self.file.write_all(json::stringify_record(&self.header).as_bytes()).map_err(|_| "could not write session header")?;
+        let file = self.file.as_mut().ok_or("missing session file")?;
+        file.write_all(json::stringify_record(&self.header).as_bytes()).map_err(|_| "could not write session header")?;
         for entry in entries {
             self.index((*entry).clone())?;
-            self.file.write_all(json::stringify_record(entry).as_bytes()).map_err(|_| "could not write session entry")?;
+            self.file.as_mut().unwrap().write_all(json::stringify_record(entry).as_bytes()).map_err(|_| "could not write session entry")?;
         }
         Ok(())
     }
@@ -328,7 +362,26 @@ impl Journal {
         fields.push((String::from("parentId"), self.leaf_id()));
         fields.push((String::from("timestamp"), timestamp(millis)?));
         let entry = Value::Object(fields);
-        self.file.write_all(json::stringify_record(&entry).as_bytes()).map_err(|_| "could not append session entry")?;
+        if self.by_id.contains_key(field(&entry, "id").unwrap_or("")) { return Err("duplicate session entry ID"); }
+        if self.file.is_none() && kind == "message" &&
+            matches!(json::get(&entry, "message").and_then(|message| field(message, "role")), Some("user" | "assistant")) {
+            let parent = self.path.as_path().parent().ok_or("missing session directory")?;
+            fs::create_dir_all(parent).map_err(|_| "could not create session directory")?;
+            let mut options = fs::OpenOptions::new();
+            options.append(true).create_new(true).mode(0o600);
+            let mut file = options.open(&self.path).map_err(|_| "could not create session file")?;
+            let result = file.write_all(json::stringify_record(&self.header).as_bytes()).and_then(|_| {
+                for entry in &self.entries { file.write_all(json::stringify_record(entry).as_bytes())?; }
+                file.write_all(json::stringify_record(&entry).as_bytes())
+            });
+            if result.is_err() {
+                let _ = fs::remove_file(&self.path);
+                return Err("could not write initial session entries");
+            }
+            self.file = Some(file);
+        } else if let Some(file) = self.file.as_mut() {
+            file.write_all(json::stringify_record(&entry).as_bytes()).map_err(|_| "could not append session entry")?;
+        }
         self.index(entry)
     }
 

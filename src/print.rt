@@ -19,10 +19,10 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
         [prompt] => *prompt,
         _ => return Err("Only one prompt is supported in text mode"),
     };
-    if !args.files.is_empty() || args.has("--resume") || args.has("--continue") || args.value("--fork").is_some() {
+    if !args.files.is_empty() || args.has("--resume") || args.value("--fork").is_some() {
         return Err("Attachments and session selection are not supported in this mode");
     }
-    let mut saved = open_saved_session(args)?;
+    let mut saved = open_saved_session(args, agent_dir, &settings)?;
     let saved_model = saved.as_ref().and_then(|(_, journal)| journal.model());
     let models = Value::Object(storage::read(&agent_dir.join("models.json"), true)?);
     let credentials = Value::Object(storage::read(&agent_dir.join("auth.json"), true)?);
@@ -108,8 +108,15 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
     let params = Value::Object(fields);
     let json_output = args.value("--mode") == Some("json");
     let agent_api = matches!(api, "openai-completions" | "anthropic-messages" | "google-generative-ai");
-    if saved.is_some() && !agent_api { return Err("Saved sessions are not supported for this provider API"); }
+    if args.value("--session").is_some() && saved.is_some() && !agent_api { return Err("Saved sessions are not supported for this provider API"); }
     if json_output && !agent_api { return Err("JSON print is not supported for this provider API"); }
+    if let Some((_, journal)) = saved.as_mut() {
+        if journal.is_pending() {
+            journal.append_model(field(&params, "provider").ok_or("No provider selected")?,
+                field(&params, "model").ok_or("No model selected")?)?;
+            journal.append_thinking_level("off")?;
+        }
+    }
     if rpc {
         if !agent_api { return Err("RPC is not supported for this provider API"); }
         let (mut session, _, sections, mut transport) = open_agent(args, agent_dir, params, &settings, true)?;
@@ -127,21 +134,53 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
     Ok(0)
 }
 
-fn open_saved_session(args: &Args<'_>) -> Result<Option<(String, Journal)>, &'static str> {
+fn absolute_path(path: &str, cwd: &PathBuf) -> Result<PathBuf, &'static str> {
+    if let Some(relative) = path.strip_prefix("~/") {
+        Ok(env::home_dir().ok_or("Could not resolve session path")?.join(relative))
+    } else { Ok(cwd.join(path)) }
+}
+
+fn open_saved_session(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value)
+    -> Result<Option<(String, Journal)>, &'static str> {
     if args.has("--no-session") { return Ok(None); }
-    let Some(path) = args.value("--session").filter(|path| !path.is_empty()) else { return Ok(None); };
-    if !path.contains('/') && !path.ends_with(".jsonl") { return Err("Session lookup by ID is not supported"); }
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
-    let path = if let Some(relative) = path.strip_prefix("~/") {
-        env::home_dir().ok_or("Could not resolve session path")?.join(relative)
-    } else { cwd.join(path) };
-    let path = fs::canonicalize(&path).map_err(|_| "Could not find session file")?;
-    let path = path.as_path().to_str().ok_or("Invalid session path")?;
-    let journal = Journal::open(path)?;
-    if field(journal.header(), "cwd") != cwd.as_path().to_str() {
+    let spelling = cwd.as_path().to_str().ok_or("Invalid working directory")?;
+    let env_dir = env::var("PI_CODING_AGENT_SESSION_DIR").ok();
+    let override_dir = args.value("--session-dir").filter(|path| !path.is_empty())
+        .or_else(|| env_dir.as_ref().map(|path| path.as_str()).filter(|path| !path.is_empty()))
+        .or_else(|| field(settings, "sessionDir").filter(|path| !path.is_empty()));
+    let directory = if let Some(path) = override_dir { absolute_path(path, &cwd)? } else {
+        let project: String = spelling.strip_prefix('/').unwrap_or(spelling).chars().map(|ch| {
+            if matches!(ch, '/' | '\\' | ':') { '-' } else { ch }
+        }).collect();
+        cwd.join(agent_dir).join("sessions").join(format!("--{}--", project))
+    };
+    let explicit = args.value("--session").filter(|path| !path.is_empty());
+    let custom_id = args.value("--session-id");
+    let existing = if let Some(path) = explicit {
+        if path.contains('/') || path.contains('\\') || path.ends_with(".jsonl") {
+            Some(fs::canonicalize(absolute_path(path, &cwd)?).map_err(|_| "Could not find session file")?)
+        } else {
+            Some(session_file::find_session(&directory, spelling, Some(path)).ok_or("Could not find session file")?)
+        }
+    } else if args.has("--continue") {
+        session_file::find_session(&directory, spelling, None)
+    } else if custom_id.is_some() {
+        session_file::find_session(&directory, spelling, custom_id)
+    } else { None };
+    let journal = if let Some(path) = existing {
+        Journal::open(path.as_path().to_str().ok_or("Invalid session path")?)?
+    } else {
+        if let Some(id) = custom_id.filter(|_| !args.has("--continue")) {
+            crate::write(2, format!("Warning: No project session found with id '{}'; creating a new session with that id.\n", id).as_str());
+        }
+        Journal::pending(&directory, session_id(args)?.trim())?
+    };
+    if field(journal.header(), "cwd") != Some(spelling) {
         return Err("Sessions from another working directory are not supported");
     }
-    Ok(Some((String::from(path), journal)))
+    let path = String::from(journal.path().as_path().to_str().ok_or("Invalid session path")?);
+    Ok(Some((path, journal)))
 }
 
 struct PrintTransport {

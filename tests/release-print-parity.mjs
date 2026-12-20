@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -289,6 +289,36 @@ try {
     const expectedSavedRpc = await replayRpc(process.execPath, [upstream]);
     const actualSavedRpc = await replayRpc(candidate, []);
     assert.deepEqual(actualSavedRpc, expectedSavedRpc, "Resume explicit JSONL session in RPC");
+    const defaultDir = join(agent, "sessions", `--${work.slice(1).replaceAll("/", "-")}--`);
+    const configuredDir = join(work, "custom sessions");
+    const modelArgs = ["--model", "mock-openai/demo", "--no-tools", "--thinking", "off"];
+    const journalReplay = async (file, prefix, directory, flags) => {
+        await rm(directory, { recursive: true, force: true });
+        const idle = await execute(file, [...prefix, ...modelArgs, ...flags, "--mode", "rpc"], options);
+        assert.deepEqual(idle, { stdout: "", stderr: "" });
+        assert.deepEqual(await readdir(directory).catch((error) => {
+            if (error.code !== "ENOENT") throw error;
+            return [];
+        }), []);
+        const start = await execute(file, [...prefix, ...modelArgs, ...flags, "--mode", "json", "first prompt"], options);
+        const [name, ...extra] = await readdir(directory);
+        assert.equal(extra.length, 0);
+        const header = JSON.parse(start.stdout.split("\n")[0]);
+        assert.equal(name, `${header.timestamp.replace(/[:.]/g, "-")}_${header.id}.jsonl`);
+        const continued = await execute(file, [...prefix, ...flags, "--continue", "--no-tools", "--thinking", "off", "--mode", "json", "second prompt"], options);
+        assert.deepEqual(await readdir(directory), [name]);
+        assert.deepEqual(JSON.parse(continued.stdout.split("\n")[0]), header);
+        const entries = (await readFile(join(directory, name), "utf8")).trimEnd().split("\n").map(JSON.parse);
+        assert.ok(entries.some((entry) => entry.type === "model_change" && entry.modelId === "demo"));
+        assert.deepEqual(entries.filter(({ type, message }) => type === "message" && message.role === "user")
+            .map(({ message }) => message.content[0].text), ["first prompt", "second prompt"]);
+        return [normalize(start), normalize(continued)];
+    };
+    for (const [directory, flags] of [[defaultDir, []], [configuredDir, ["--session-dir", configuredDir]]]) {
+        const expected = await journalReplay(process.execPath, [upstream], directory, flags);
+        const actual = await journalReplay(candidate, [], directory, flags);
+        assert.deepEqual(actual, expected, "Default session creation and --continue");
+    }
     requests.length = 0;
     const parent = join(work, "parent");
     const project = join(parent, "project");
@@ -322,7 +352,7 @@ try {
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
-    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, and sequential RPC; native read tool round trips; explicit JSONL session resume in print and RPC; Responses SSE fixture passed");
+    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, and sequential RPC; native read tool round trips; JSONL journal creation and resume; Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });
