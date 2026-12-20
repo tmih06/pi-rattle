@@ -20,7 +20,14 @@ printf '%s\n' \
     '}' \
     'fn status(written: bool) -> u8 { if written { 0 } else { 1 } }' \
     'fn error(message: &str) -> u8 { eprintln!("Error: {message}"); 1 }' >>"$work/main.rs"
-rustc --edition 2024 -A dead_code "$work/main.rs" -o "$work/pi"
-rustc --test --edition 2024 -A dead_code "$work/main.rs" -o "$work/unit-tests"
+read -r -a curl_cflags <<<"${CURL_CFLAGS:-}"
+read -r -a curl_libs <<<"${CURL_LIBS:--lcurl}"
+"${CC:-cc}" -std=c11 "${curl_cflags[@]}" -c native/http.c -o "$work/http.o"
+link=(-C "link-arg=$work/http.o")
+for flag in "${curl_libs[@]}"; do
+    link+=(-C "link-arg=$flag")
+done
+rustc --edition 2024 -A dead_code "${link[@]}" "$work/main.rs" -o "$work/pi"
+rustc --test --edition 2024 -A dead_code "${link[@]}" "$work/main.rs" -o "$work/unit-tests"
 "$work/unit-tests"
 PI_CANDIDATE="$PWD/$work/pi" tests/cli-parity.sh

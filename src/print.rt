@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+use crate::cli::Args;
+use crate::json::{self, Value};
+use crate::{provider, storage};
+use std::env;
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, &'static str> {
+    if args.messages.is_empty() && args.files.is_empty() { return Ok(0); }
+    let [prompt] = args.messages.as_slice() else { return Err("Only one prompt is supported in text mode"); };
+    if !args.files.is_empty() || args.value("--session").is_some() || args.has("--resume") || args.has("--continue") {
+        return Err("Attachments and saved sessions are not implemented in text mode");
+    }
+    let models = Value::Object(storage::read(&agent_dir.join("models.json"), true)?);
+    let credentials = Value::Object(storage::read(&agent_dir.join("auth.json"), true)?);
+    let selected = args.value("--model").or_else(|| field(&settings, "defaultModel"))
+        .ok_or("No model selected; use --model provider/model")?;
+    let qualified = selected.split_once('/').filter(|(name, _)| {
+        builtin(name, "").is_some() || configured(&models, name).is_some()
+    });
+    let name = args.value("--provider").or_else(|| qualified.map(|(name, _)| name))
+        .or_else(|| field(&settings, "defaultProvider")).ok_or("No provider selected; use --provider")?;
+    let id = qualified.filter(|(prefix, _)| *prefix == name).map(|(_, id)| id).unwrap_or(selected);
+    let spec = configured(&models, name);
+    let model = spec.and_then(|spec| match json::get(spec, "models") {
+        Some(Value::Array(models)) => models.iter().find(|model| field(model, "id") == Some(id)),
+        _ => None,
+    });
+    let defaults = builtin(name, id);
+    if model.is_none() && defaults.is_none() { return Err("Model not found"); }
+    let api = model.and_then(|model| field(model, "api")).or_else(|| spec.and_then(|spec| field(spec, "api")))
+        .or_else(|| defaults.map(|(api, _, _)| api)).ok_or("No API configured for model")?;
+    let url = model.and_then(|model| field(model, "baseUrl")).or_else(|| spec.and_then(|spec| field(spec, "baseUrl")))
+        .or_else(|| defaults.map(|(_, url, _)| url)).ok_or("No base URL configured for model")?;
+    let stored = json::get(&credentials, name)
+        .filter(|credential| field(credential, "type") == Some("api_key"))
+        .and_then(|credential| field(credential, "key")).and_then(resolve_key);
+    let key = args.value("--api-key").map(String::from).or(stored)
+        .or_else(|| defaults.and_then(|(_, _, variable)| env::var(variable).ok()).filter(|value| !value.is_empty()))
+        .or_else(|| spec.and_then(|spec| field(spec, "apiKey")).and_then(resolve_key))
+        .filter(|value| !value.is_empty()).ok_or("No API key found for the selected provider")?;
+    let params = Value::Object([
+        ("api", api), ("baseUrl", url), ("model", id), ("prompt", *prompt), ("apiKey", key.as_str()),
+    ].into_iter().map(|(name, value)| (String::from(name), Value::Text(String::from(value)))).collect::<Vec<_>>());
+    let answer = provider::text_completion(&params, &mut |_| true)?;
+    let answer = json::text(&answer).ok_or("Provider did not return text")?;
+    if !answer.is_empty() && (!crate::write(1, answer) || !crate::write(1, "\n")) { return Ok(1); }
+    Ok(0)
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    json::get(value, key).and_then(json::text)
+}
+
+fn configured<'a>(models: &'a Value, name: &str) -> Option<&'a Value> {
+    json::get(models, "providers").and_then(|providers| json::get(providers, name))
+}
+
+fn builtin(provider: &str, model: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match provider {
+        "openai" => Some(("openai-responses", "https://api.openai.com/v1", "OPENAI_API_KEY")),
+        "anthropic" => Some(("anthropic-messages", "https://api.anthropic.com", "ANTHROPIC_API_KEY")),
+        "google" => Some(("google-generative-ai", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY")),
+        "opencode-go" if model.is_empty() || model == "muse-ember-1.1" =>
+            Some(("openai-responses", "https://opencode.ai/inference/go/openai/v1", "OPENCODE_API_KEY")),
+        _ => None,
+    }
+}
+
+fn resolve_key(value: &str) -> Option<String> {
+    if value.starts_with('!') { return None; }
+    let mut rest = value;
+    let mut resolved = String::new();
+    while let Some((prefix, suffix)) = rest.split_once('$') {
+        resolved.push_str(prefix);
+        rest = suffix;
+        if rest.starts_with('$') || rest.starts_with('!') {
+            resolved.push_str(&rest[..1]);
+            rest = &rest[1..];
+            continue;
+        }
+        let (name, tail) = match rest.strip_prefix('{').and_then(|text| text.split_once('}')) {
+            Some((name, tail)) if !name.is_empty() && env_name_len(name) == name.len() => (name, tail),
+            _ if env_name_len(rest) > 0 => rest.split_at(env_name_len(rest)),
+            _ => { resolved.push('$'); continue; }
+        };
+        let substitution = env::var(name).ok().filter(|value| !value.is_empty())?;
+        resolved.push_str(substitution.as_str());
+        rest = tail;
+    }
+    resolved.push_str(rest);
+    Some(resolved)
+}
+
+fn env_name_len(text: &str) -> usize {
+    text.bytes().enumerate().take_while(|(index, byte)| {
+        byte.is_ascii_alphabetic() || *byte == b'_' || (*index > 0 && byte.is_ascii_digit())
+    }).count()
+}

@@ -29,6 +29,7 @@ pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Re
                 url.push_str("/chat/completions");
                 headers.push_str("Authorization: Bearer ");
             } else {
+                if !base.ends_with("/v1") { url.push_str("/v1"); }
                 url.push_str("/messages");
                 headers.push_str("anthropic-version: 2023-06-01\nx-api-key: ");
                 body.push(entry("max_tokens", Value::Number(String::from("1024"))));
@@ -47,6 +48,13 @@ pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Re
                 ("role", text("user")),
                 ("parts", Value::Array([object([("text", text(prompt))])].into_iter().collect())),
             ])].into_iter().collect())));
+        }
+        "openai-responses" => {
+            url.push_str("/responses");
+            headers.push_str("Authorization: Bearer ");
+            body.push(entry("model", text(model)));
+            body.push(entry("stream", Value::Bool(true)));
+            body.push(entry("input", text(prompt)));
         }
         _ => return Err("unsupported provider API"),
     }
@@ -101,6 +109,11 @@ fn decode_text(api: &str, event: &Event, output: &mut String, emit: &mut dyn FnM
                     _ => (),
                 }
             }
+            "openai-responses" => match json::get(&payload, "type").and_then(json::text) {
+                Some("response.output_text.delta") => append(output, &payload, "delta", emit)?,
+                Some("response.failed" | "response.incomplete") => return Err("provider stream did not complete"),
+                _ => (),
+            },
             _ => {
                 if let Some(Value::Array(parts)) = first(&payload, "candidates")
                     .and_then(|candidate| json::get(candidate, "content")).and_then(|content| json::get(content, "parts")) {

@@ -1,0 +1,100 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+
+const exec = promisify(execFile);
+function execute(file, args, options) {
+    const result = exec(file, args, options);
+    result.child.stdin.end();
+    return result;
+}
+const upstream = resolve(process.env.PI_ROOT ?? "../pi", "packages/coding-agent/dist/cli.js");
+const candidate = resolve(process.env.PI_CANDIDATE ?? "build/pi");
+const work = await mkdtemp(join(tmpdir(), "pi-release-print-"));
+const agent = join(work, "agent");
+const requests = [];
+const openai = (delta, finish_reason = null) => ({
+    id: "chatcmpl-fixture", object: "chat.completion.chunk", created: 74, model: "demo",
+    choices: [{ index: 0, delta, finish_reason }],
+});
+const anthropic = [
+    { type: "message_start", message: {
+        id: "msg_fixture", type: "message", role: "assistant", model: "demo", content: [], stop_reason: null,
+        stop_sequence: null, usage: { input_tokens: 3, output_tokens: 0 },
+    } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hé" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "llo" } },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } },
+    { type: "message_stop" },
+];
+const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const path = new URL(request.url, "http://localhost").pathname;
+    requests.push({ path, headers: request.headers, body: JSON.parse(Buffer.concat(chunks)) });
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (path === "/v1/chat/completions") {
+        for (const chunk of [openai({ role: "assistant", content: "hé" }),
+            openai({ content: "llo" }), openai({}, "stop")]) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        response.end("data: [DONE]\n\n");
+    } else if (path === "/v1/messages") {
+        for (const event of anthropic) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        response.end();
+    } else if (path === "/v1/responses") {
+        response.end('data: {"type":"response.output_text.delta","delta":"héllo"}\n\n'
+            + 'data: {"type":"response.completed"}\n\n');
+    } else response.end();
+});
+
+try {
+    await mkdir(agent);
+    await new Promise((done) => server.listen(0, "127.0.0.1", done));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const baseUrl = `${origin}/v1`;
+    await writeFile(join(agent, "models.json"), JSON.stringify({ providers: {
+        "mock-openai": { baseUrl, api: "openai-completions", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
+        "mock-anthropic": { baseUrl: origin, api: "anthropic-messages", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
+        "mock-responses": { baseUrl, api: "openai-responses", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
+    } }));
+    const options = { cwd: work, timeout: 20000, env: {
+        HOME: work, PATH: process.env.PATH, NO_COLOR: "1", PI_OFFLINE: "1", FIXTURE_KEY: "fixture",
+        PI_CODING_AGENT_DIR: agent,
+    } };
+    for (const [provider, path, header, auth] of [
+        ["mock-openai", "/v1/chat/completions", "authorization", "Bearer fixture"],
+        ["mock-anthropic", "/v1/messages", "x-api-key", "fixture"],
+    ]) {
+        const args = ["--model", `${provider}/demo`, "--no-session", "--no-tools", "--thinking", "off", "-p", "hello"];
+        const expected = await execute(process.execPath, [upstream, ...args], options);
+        const actual = await execute(candidate, args, options);
+        assert.equal(expected.stdout, "héllo\n");
+        assert.deepEqual(actual, expected);
+        assert.equal(requests.length, 2);
+        for (const request of requests.splice(0)) {
+            assert.equal(request.path, path);
+            assert.equal(request.headers[header], auth);
+            assert.equal(request.body.model, "demo");
+            assert.equal(request.body.stream, true);
+            assert.deepEqual(request.body.messages.map(({ role, content }) => ({
+                role, content: typeof content === "string" ? content : content.map(({ text }) => text).join(""),
+            })).filter(({ role }) => role === "user"), [{ role: "user", content: "hello" }]);
+        }
+    }
+    const result = await execute(candidate, ["--model", "mock-responses/demo", "--no-session", "--no-tools", "-p", "hello"], options);
+    assert.equal(result.stdout, "héllo\n");
+    assert.equal(result.stderr, "");
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].path, "/v1/responses");
+    assert.equal(requests[0].headers.authorization, "Bearer fixture");
+    assert.deepEqual(requests[0].body, { model: "demo", stream: true, input: "hello" });
+    console.log("Release print parity: OpenAI-compatible and Anthropic stdout/stderr matched pinned Pi; Responses SSE fixture passed");
+} finally {
+    await new Promise((done) => server.close(done));
+    await rm(work, { recursive: true, force: true });
+}
