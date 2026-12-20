@@ -277,9 +277,18 @@ try {
         });
         const events = [];
         native.onEvent = (event) => events.push(event);
-        native.callbacks.set(3, ({ messages }) => {
+        native.callbacks.set(4, () => ({
+            auth: { apiKey: "fixture-key", baseUrl: "https://enterprise.invalid/v1" },
+            env: { REGION: "fixture" },
+        }));
+        const { models: [current] } = await native.request("models.snapshot");
+        await native.request("models.registerProvider", { provider: current.provider, config: { authCallback: 4 } });
+        native.callbacks.set(3, ({ messages }, options, _state, model) => {
             assert.match(messages.at(-1).content, /Keep track of decisions/);
             assert.match(messages.at(-1).content, /old request/);
+            assert.equal(model.baseUrl, "https://enterprise.invalid/v1");
+            assert.equal(options.apiKey, "fixture-key");
+            assert.deepEqual(options.env, { REGION: "fixture" });
             return fauxAssistantMessage("manual checkpoint");
         });
         const terminated = fauxAssistantMessage("", { stopReason: "error", errorMessage: "terminated" });

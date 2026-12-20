@@ -147,7 +147,8 @@ impl Registry {
             Value::Object(fields) => fields.clone(),
             _ => Vec::new(),
         };
-        if let Some(key) = json::get(auth, "apiKey") {
+        if let Some(key) = json::get(options, "apiKey").filter(|key| json::text(key).is_some())
+            .or_else(|| json::get(auth, "apiKey")) {
             json::set_entry(&mut options_fields, String::from("apiKey"), key.clone());
         }
         let mut headers = match json::get(auth, "headers") {
@@ -163,7 +164,20 @@ impl Registry {
         if !headers.is_empty() {
             json::set_entry(&mut options_fields, String::from("headers"), Value::Object(headers));
         }
-        Ok((object([("callback", callback.clone())]), vec![model.clone(), transcript, Value::Object(options_fields)]))
+        let mut env = match json::get(&resolution, "env") {
+            Some(Value::Object(env)) => env.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(Value::Object(overrides)) = json::get(options, "env") {
+            for (name, value) in overrides {
+                json::set_entry(&mut env, name.clone(), value.clone());
+            }
+        }
+        if !env.is_empty() {
+            json::set_entry(&mut options_fields, String::from("env"), Value::Object(env));
+        }
+        Ok((object([("callback", callback.clone())]),
+            vec![model_with_auth(model, Some(auth)), transcript, Value::Object(options_fields)]))
     }
 
     pub fn resolve_auth(&self, provider: &str, request: &Value) -> Result<Value, &'static str> {
@@ -380,6 +394,14 @@ impl Registry {
         self.models.push(Model { provider: String::from(provider), id: String::from(id), fields: Value::Object(fields) });
         Ok(())
     }
+}
+
+pub fn model_with_auth(model: &Value, auth: Option<&Value>) -> Value {
+    let mut model = model.clone();
+    if let (Value::Object(fields), Some(url)) = (&mut model, auth.and_then(|auth| field(auth, "baseUrl"))) {
+        json::set_entry(fields, String::from("baseUrl"), text(url));
+    }
+    model
 }
 
 fn resolve_headers(value: Option<&Value>, env: Option<&Value>, headers: &mut Vec<(String, Value)>,
