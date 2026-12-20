@@ -188,11 +188,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let emitLifecycle: (event: SessionStartEvent | SessionShutdownEvent) => Promise<void> = async () => {};
     const toolRenderers: ToolRendererResolver[] = [];
     const pendingNamespaces = new Map<string, PendingNamespace>();
-    const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
+    const commands: { name: string; callback: number }[] = [];
     const mcpServers = new Map<string, RegisteredMcpServer>();
     const reportedMcpServers = new Set<string>();
     const noUi = createTestUiContext();
-    let runCommand: (name: string, args: string) => Promise<boolean> = async () => false;
     let prepareInput: ((event: InputEvent) => Promise<{ text: string; images: InputEvent["images"] } | undefined>) | undefined;
     let preflightCount = 0;
     let navigation: AbortController | undefined;
@@ -631,22 +630,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 for (const handler of [...sessionShutdowns]) await handler(event, hookContext);
             }
         };
-        runCommand = async (name, args) => {
-            const command = commands.get(name);
-            if (!command) return false;
-            try {
-                const commandContext = new Proxy(hookContext, {
-                    get(target, key) {
-                        if (key === "getSystemPromptOptions") return () => basePromptOptions;
-                        return Reflect.get(target, key);
-                    },
-                });
-                await command.handler(args, commandContext as unknown as ExtensionCommandContext);
-            } catch (error) {
-                reportExtensionError("command", error, `command:${name}`);
-            }
-            return true;
-        };
         const fixtureAPI = new Proxy({
             setSessionName,
             getSessionName,
@@ -670,7 +653,21 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getSettings: () => structuredClone(modelSettings),
             registerCommand(name: string, command: Parameters<ExtensionAPI["registerCommand"]>[1]) {
                 if (!name || typeof command?.handler !== "function") throw new Error("Invalid extension command");
-                if (!commands.has(name)) commands.set(name, command);
+                const callback = ++nextCallback;
+                commands.push({ name, callback });
+                native.callbacks.set(callback, async (args: string) => {
+                    try {
+                        const context = new Proxy(hookContext, {
+                            get(target, key) {
+                                if (key === "getSystemPromptOptions") return () => basePromptOptions;
+                                return Reflect.get(target, key);
+                            },
+                        });
+                        await command.handler(args, context as unknown as ExtensionCommandContext);
+                    } catch (error) {
+                        reportExtensionError("command", error, `command:${name}`);
+                    }
+                });
             },
             getMcpServers: () => [...mcpServers.values()],
             sendUserMessage(content: Parameters<ExtensionAPI["sendUserMessage"]>[0], options?: Parameters<ExtensionAPI["sendUserMessage"]>[1]) {
@@ -1234,13 +1231,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     function prompt(input: string, options?: PromptOptions, directQueue = false, customMessage?: CustomMessageEntryDraft) {
         const result = nextTurn().then(async () => {
             await write;
-            if (options?.expandPromptTemplates !== false && input.startsWith("/")) {
-                const space = input.indexOf(" ");
-                const name = space === -1 ? input.slice(1) : input.slice(1, space);
-                if (directQueue && commands.has(name)) {
-                    throw new Error(`Extension command "/${name}" cannot be queued. Use prompt() or execute the command when not streaming.`);
-                }
-                if (!directQueue && await runCommand(name, space === -1 ? "" : input.slice(space + 1))) {
+            if ((directQueue || options?.expandPromptTemplates !== false) && commands.length) {
+                const command = await native.request("session.resolveCommand", { text: input, commands, queue: directQueue });
+                if (command?.error) throw new Error(command.error);
+                if (command) {
+                    await native.callbacks.get(command.callback)?.(command.args);
                     options?.preflightResult?.("handled");
                     return;
                 }
@@ -1596,7 +1591,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 extensionTools.clear();
                 toolRenderers.length = 0;
                 pendingNamespaces.clear();
-                commands.clear();
+                for (const { callback } of commands.splice(0)) native.callbacks.delete(callback);
                 mcpServers.clear();
                 reportedMcpServers.clear();
                 await installExtensions(true);

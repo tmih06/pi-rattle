@@ -100,6 +100,11 @@ certify("agent-session-bash-persistence.test.ts", "session.executeBash", [
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-queue.test.ts" && [
+        "dispatches extension commands immediately when prompted while idle",
+        "throws when queueing an extension command with steer",
+        "throws when queueing an extension command with followUp",
+    ].includes(title)) return "session.resolveCommand";
     if (file === "8337-utf8-bom-parsing.test.ts") {
         return ["text.splitBom", "resources.parseFrontmatter", "settings.disk.load", "settings.disk.update"];
     }

@@ -1401,6 +1401,10 @@ impl<'a> Control<'a> {
                 respond(id, result)?;
             }
             Some("faux.pending") => respond(id, Ok(Value::Number(self.faux.pending().to_string())))?,
+            Some("session.resolveCommand") => {
+                let params = json::get(&reply, "params").unwrap_or(&Value::Null);
+                respond(id, Ok(resolve_command(params)))?;
+            }
             Some("session.setSteeringMode" | "session.setFollowUpMode") => {
                 let mode = if method == Some("session.setSteeringMode") { &mut *self.steering_all } else { &mut *self.follow_up_all };
                 let result = set_queue_mode(mode, json::get(&reply, "params").unwrap_or(&Value::Null));
@@ -1486,6 +1490,20 @@ fn queued_text(message: &Value) -> Value {
         Some(Value::Array(parts)) => parts.first().and_then(|part| json::get(part, "text")).cloned().unwrap_or(Value::Null),
         _ => Value::Null,
     }
+}
+
+pub fn resolve_command(params: &Value) -> Value {
+    let Some(input) = json::get(params, "text").and_then(json::text).and_then(|text| text.strip_prefix('/')) else {
+        return Value::Null;
+    };
+    let (name, args) = input.split_once(' ').unwrap_or((input, ""));
+    let Some(Value::Array(commands)) = json::get(params, "commands") else { return Value::Null; };
+    let Some(callback) = commands.iter().find(|command| json::get(command, "name").and_then(json::text) == Some(name))
+        .and_then(|command| json::get(command, "callback")) else { return Value::Null; };
+    if matches!(json::get(params, "queue"), Some(Value::Bool(true))) {
+        return object([("error", Value::Text(format!("Extension command \"/{}\" cannot be queued. Use prompt() or execute the command when not streaming.", name)))]);
+    }
+    object([("callback", callback.clone()), ("args", text(args))])
 }
 
 fn set_queue_mode(mode: &mut bool, args: &Value) -> Result<Value, &'static str> {
