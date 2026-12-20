@@ -7,7 +7,7 @@ function certify(file, method, titles) {
 // File-wide entries are restricted to suites whose assertions all exercise
 // the same native entry point; mixed suites require individual case titles.
 certify("3302-find-path-glob.test.ts", "tool.run");
-certify("2781-skill-collision-precedence.test.ts", "resources.discoverSkills");
+certify("2781-skill-collision-precedence.test.ts", "resources.reload");
 certify("7187-malformed-package-manifest.test.ts", "resources.resolvePackages");
 certify("8328-zero-usage-auto-compaction.test.ts", "session.checkCompaction");
 certify("agent-session-compaction.test.ts", "session.summarize", [
@@ -115,6 +115,8 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "3616-settings-inmemory-reload.test.ts" &&
+        title === "preserves initial settings when DefaultResourceLoader reloads") return "resources.reload";
     if (["7290-json-stream-linear.test.ts", "7911-json-stream-usage.test.ts",
         "7925-toolcall-start-metadata.test.ts"].includes(file)) return ["session.prompt", "events.toJson"];
     if (file === "agent-session-boundaries.test.ts" && [

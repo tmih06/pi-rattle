@@ -27,10 +27,14 @@ export class DefaultResourceLoader {
     private snapshot: { skills: Array<{ name: string; description: string; filePath: string }>;
         diagnostics: Array<{ type: string; collision?: { name: string; loserPath: string } }> } | undefined;
 
-    constructor(private readonly options: { cwd: string; agentDir: string }) {}
+    constructor(private readonly options: { cwd: string; agentDir: string; noSkills?: boolean;
+        settingsManager?: { reloadResources(options: object): Promise<NonNullable<DefaultResourceLoader["snapshot"]>> } }) {}
 
     async reload() {
-        this.snapshot = await request("resources.discoverSkills", this.options);
+        const { settingsManager, ...options } = this.options;
+        this.snapshot = settingsManager
+            ? await settingsManager.reloadResources(options)
+            : (await request("resources.reload", options)).skills;
     }
 
     getSkills() {

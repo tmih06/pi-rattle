@@ -53,6 +53,7 @@ sed -i -e 's|from "../../../src/core/settings-manager.ts"|from "../simulation-se
     -e 's/expect(settingsManager.getProviderRetrySettings()/expect(await settingsManager.getProviderRetrySettings()/' \
     "$suite/regressions/7572-provider-retry-settings-merge.test.ts"
 sed -i -e 's|from "../../../src/core/settings-manager.ts"|from "../simulation-settings.ts"|' \
+    -e 's|from "../../../src/core/resource-loader.ts"|from "../simulation-resources.ts"|' \
     -e 's/= SettingsManager.inMemory(/= await SettingsManager.inMemory(/' \
     "$suite/regressions/3616-settings-inmemory-reload.test.ts"
 sed -i -e 's|from "../../../src/core/settings-manager.ts"|from "../simulation-settings.ts"|' \

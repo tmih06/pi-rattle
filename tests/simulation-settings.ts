@@ -64,6 +64,12 @@ export const SettingsManager = {
                 await pending;
                 snapshot = await native.request("settings.memory.reload");
             },
+            async reloadResources(options: object) {
+                await pending;
+                const resources = await native.request("resources.reload", options);
+                snapshot = resources.settings;
+                return resources.skills;
+            },
             getDefaultThinkingLevel: () => snapshot.defaultThinkingLevel,
             getImageAutoResize: () => snapshot.imageAutoResize,
             getCompactionEnabled: () => snapshot.compactionEnabled,
