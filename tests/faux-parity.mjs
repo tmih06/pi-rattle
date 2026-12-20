@@ -364,8 +364,12 @@ try {
     await writeFile(join(work, "AGENTS.md"), "Project context");
     await writeFile(join(globalPrompts, "review.md"), "User review");
     await writeFile(join(projectPrompts, "review.md"), '---\ndescription: Project review\nargument-hint: "<target>"\n---\nReview $1');
-    await writeFile(join(packageRoot, "package.json"), JSON.stringify({ pi: { skills: ["skills"], prompts: ["templates"] } }));
     await writeFile(join(packagePrompts, "package-review.md"), "Package review");
+    await writeFile(join(packagePrompts, "package-check.md"), "Package check");
+    await writeFile(join(packagePrompts, "hidden-review.md"), "Excluded by manifest");
+    await writeFile(join(packageRoot, "package.json"), JSON.stringify({
+        pi: { skills: ["skills"], prompts: ["templates", "!hidden-*.md", "-templates/nested/package-check.md"] },
+    }));
     await native.hello();
     await native.request("init", {});
     const options = { cwd: work, agentDir, noSkills: true };
@@ -378,6 +382,22 @@ try {
         path: join(packagePrompts, "package-review.md"), source: "./local-package",
         scope: "project", origin: "package", baseDir: packageRoot,
     });
+    const readNames = async (packageEntry) => {
+        await writeFile(join(work, ".pi", "settings.json"), JSON.stringify({ packages: [packageEntry] }));
+        const { prompts } = await native.request("resources.reload", options);
+        return prompts.prompts.map(({ name }) => name);
+    };
+    const source = "./local-package";
+    assert.deepEqual(await readNames({ source, prompts: ["templates/**/package-*.md"] }), ["review", "package-review"]);
+    assert.deepEqual(await readNames({ source, prompts: [] }), ["review"]);
+    assert.deepEqual(await readNames({ source, autoload: false }), ["review"]);
+    assert.deepEqual(await readNames({
+        source, autoload: false, prompts: ["!*.md", "+templates/nested/package-review.md"],
+    }), ["review", "package-review"]);
+    assert.deepEqual(await readNames({
+        source, prompts: ["!*.md", "+templates/nested/package-review.md", "-templates/nested/package-review.md"],
+    }), ["review"]);
+    await readNames(source);
     assert.deepEqual((await native.request("resources.reload", { ...options, noPromptTemplates: true })).prompts.prompts, []);
     assert.equal((await native.request("prompt.expand", { text: "/review change", prompts: trusted.prompts })).text,
         "Review change");

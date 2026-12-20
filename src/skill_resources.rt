@@ -105,8 +105,10 @@ pub fn resolve_packages(params: &Value) -> Result<Value, &'static str> {
         }
         skills.extend(loader.skills.iter().filter_map(|skill| field(skill, "filePath"))
             .map(|path| object([("path", text(path))])));
-        for path in manifest_paths(&root, &manifest, "prompts") {
-            collect_prompts(&path, &mut prompts, &mut Vec::new());
+        for prompt in package_prompts(&root, &manifest, package) {
+            if !prompts.iter().any(|existing: &Value| field(existing, "path") == field(&prompt, "path")) {
+                prompts.push(prompt);
+            }
         }
     }
     Ok(object([("skills", Value::Array(skills)), ("prompts", Value::Array(prompts))]))
@@ -135,6 +137,100 @@ fn collect_prompts(path: &PathBuf, prompts: &mut Vec<Value>, ancestors: &mut Vec
     ancestors.pop();
 }
 
+fn prompt_pattern(pattern: &str, relative: &str, absolute: &str, exact: bool) -> bool {
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    if pattern == relative || pattern == absolute { return true; }
+    if exact { return false; }
+    [relative, absolute, relative.rsplit('/').next().unwrap_or(relative)].iter().any(|path| {
+        let parts: Vec<&str> = path.split('/').collect();
+        let mut matches = vec![false; parts.len() + 1];
+        matches[0] = true;
+        for component in pattern.split('/') {
+            let mut next = vec![false; matches.len()];
+            for index in 0..matches.len() {
+                if component == "**" {
+                    next[index] = matches[index] || (index > 0 && next[index - 1] && !parts[index - 1].starts_with('.'));
+                } else if index > 0 && matches[index - 1] {
+                    next[index] = prompt_component(component, parts[index - 1]);
+                }
+            }
+            matches = next;
+        }
+        matches[parts.len()]
+    })
+}
+
+fn prompt_component(pattern: &str, part: &str) -> bool {
+    if part.starts_with('.') && !pattern.starts_with('.') { return false; }
+    let chars: Vec<char> = part.chars().collect();
+    let mut matches = vec![false; chars.len() + 1];
+    matches[0] = true;
+    for token in pattern.chars() {
+        let mut next = vec![false; matches.len()];
+        for index in 0..matches.len() {
+            next[index] = if token == '*' {
+                matches[index] || (index > 0 && next[index - 1])
+            } else {
+                index > 0 && matches[index - 1] && (token == '?' || token == chars[index - 1])
+            };
+        }
+        matches = next;
+    }
+    matches[chars.len()]
+}
+
+fn prompt_enabled(file: &str, root: &PathBuf, rules: &[Value], delta: bool) -> bool {
+    let path = PathBuf::from(file);
+    let relative = path.as_path().strip_prefix(root).ok().and_then(|path| path.to_str())
+        .map(String::from).unwrap_or_else(|| String::from(file));
+    let mut has_include = false;
+    let mut included = false;
+    let mut excluded = false;
+    let mut forced_in = false;
+    let mut forced_out = false;
+    let mut enabled = false;
+    for rule in rules.iter().filter_map(json::text) {
+        let (kind, pattern) = match rule.as_bytes().first() {
+            Some(b'!' | b'+' | b'-') => (rule.as_bytes()[0], &rule[1..]),
+            _ => (b' ', rule),
+        };
+        let matched = prompt_pattern(pattern, relative.as_str(), file, kind == b'+' || kind == b'-');
+        if delta && matched { enabled = kind != b'!' && kind != b'-'; }
+        match kind {
+            b'!' => excluded |= matched,
+            b'+' => forced_in |= matched,
+            b'-' => forced_out |= matched,
+            _ => { has_include = true; included |= matched; }
+        }
+    }
+    if delta { enabled } else { !forced_out && (forced_in || ((!has_include || included) && !excluded)) }
+}
+
+fn package_prompts(root: &PathBuf, manifest: &Value, package: &Value) -> Vec<Value> {
+    let manifest_prompts = json::get(manifest, "pi").and_then(|config| json::get(config, "prompts"));
+    let manifest_rules = array(json::get(manifest, "pi").unwrap_or(&Value::Null), "prompts");
+    let filter = json::get(package, "prompts");
+    let rules = array(package, "prompts");
+    let delta = matches!(json::get(package, "autoload"), Some(Value::Bool(false)));
+    if (filter.is_some() || delta) && rules.is_empty() { return Vec::new(); }
+    let paths = if (filter.is_some() || delta) && manifest_rules.is_empty()
+        || matches!(package, Value::Object(_)) && filter.is_none() && manifest_prompts.is_none() {
+        vec![root.join("prompts")]
+    } else {
+        manifest_paths(root, manifest, "prompts")
+    };
+    let mut prompts = Vec::new();
+    for path in paths {
+        collect_prompts(&path, &mut prompts, &mut Vec::new());
+    }
+    let overrides: Vec<Value> = manifest_rules.iter().filter(|rule| json::text(rule)
+        .is_some_and(|rule| matches!(rule.as_bytes().first(), Some(b'!' | b'+' | b'-')))).cloned().collect();
+    prompts.retain(|prompt| field(prompt, "path").is_some_and(|file| {
+        prompt_enabled(file, root, &overrides, false) && (filter.is_none() && !delta || prompt_enabled(file, root, rules, delta))
+    }));
+    prompts
+}
+
 pub fn discover_prompts(params: &Value, trusted: bool) -> Result<Value, &'static str> {
     let cwd = PathBuf::from(field(params, "cwd").ok_or("expected working directory")?);
     let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
@@ -160,15 +256,9 @@ pub fn discover_prompts(params: &Value, trusted: bool) -> Result<Value, &'static
             }
         }
         for (root, scope, source, package) in packages {
-            if matches!(json::get(&package, "autoload"), Some(Value::Bool(false))) || json::get(&package, "prompts").is_some() {
-                continue;
-            }
             let Ok(root) = fs::canonicalize(&root) else { continue; };
             let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
-            let mut candidates = Vec::new();
-            for path in manifest_paths(&root, &manifest, "prompts") {
-                collect_prompts(&path, &mut candidates, &mut Vec::new());
-            }
+            let candidates = package_prompts(&root, &manifest, &package);
             for candidate in &candidates {
                 let Some(path) = field(candidate, "path") else { continue; };
                 loader.load(&PathBuf::from(path), &root, scope, source.as_str(), "package", &[]);
