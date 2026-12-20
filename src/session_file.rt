@@ -417,6 +417,35 @@ impl Journal {
             (String::from("replacement"), Value::Null)], now())
     }
 
+    pub fn omit_last_truncated_attempt(&mut self, model: &Value) -> Result<bool, &'static str> {
+        let projected = self.projected_messages();
+        let Some(index) = projected.iter().rposition(|(_, message)| field(message, "role") == Some("assistant"))
+            else { return Ok(false); };
+        let (source, message) = &projected[index];
+        let cutoff = self.last_compaction_time();
+        if field(message, "stopReason") != Some("length") ||
+            field(message, "provider").is_none() || field(message, "provider") != field(model, "provider") ||
+            field(message, "model") != field(model, "id") ||
+            (cutoff > 0 && numeric_field(message, "timestamp") <= cutoff) ||
+            json::get(message, "usage").map_or(0, |usage| numeric_field(usage, "output")) >= numeric_field(model, "maxTokens") {
+            return Ok(false);
+        }
+        let calls: Vec<&str> = match json::get(message, "content") {
+            Some(Value::Array(content)) => content.iter().filter(|block| field(block, "type") == Some("toolCall"))
+                .filter_map(|block| field(block, "id")).collect(),
+            _ => Vec::new(),
+        };
+        let branch = self.branch_entries();
+        let mut targets = vec![json::get(branch[*source], "id").cloned().ok_or("missing assistant entry ID")?];
+        for (source, message) in &projected[index + 1..] {
+            if field(message, "role") == Some("toolResult") && field(message, "toolCallId").is_some_and(|id| calls.contains(&id)) {
+                targets.push(json::get(branch[*source], "id").cloned().ok_or("missing tool result entry ID")?);
+            }
+        }
+        for target in targets { self.omit_message(target)?; }
+        Ok(true)
+    }
+
     fn append_entry(&mut self, kind: &str, fields: Vec<(String, Value)>, millis: u64) -> Result<(), &'static str> {
         let id = self.next_id();
         self.write_entry(kind, fields, millis, id)

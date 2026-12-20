@@ -162,6 +162,7 @@ certify("6647-compaction-retries-transient-stream-drop.test.ts", "session.summar
 certify("7048-compaction-truncated-summary.test.ts", "session.summarize");
 certify("3982-message-end-cost-override.test.ts", "session.prompt");
 certify("tree-during-streaming.test.ts", ["session.prompt", "session.checkTreeNavigation"]);
+certify("11227-recovery-omits-tool-results.test.ts", ["session.appendMessage", "session.prompt"]);
 certify("1717-2113-agent-session-event-settlement.test.ts", "session.prompt", [
     "keeps persisted assistant/toolResult message order when extension message_end handlers yield",
 ]);
