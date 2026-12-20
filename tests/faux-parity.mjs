@@ -73,11 +73,16 @@ for (const options of [{}, {
             .assistantMessageEvent.delta, third.content[0].text);
 
         await native.request("faux.setResponses", [first, second]);
+        const counts = [];
+        native.onEvent = (event) => {
+            if (event.type === "queue_update") counts.push(event.pendingMessageCount);
+        };
         const active = native.request("session.prompt", ["one"]);
         const queued = native.request("session.prompt", ["two", { streamingBehavior: "followUp" }]);
         assert.deepEqual(await queued, { queued: true });
         assert.deepEqual((await active).messages.slice(-4).map(({ role }) => role),
             ["user", "assistant", "user", "assistant"]);
+        assert.deepEqual(counts, [1, 0]);
 
         await native.request("faux.setResponses", [fauxAssistantMessage("x".repeat(2048))]);
         let abort;

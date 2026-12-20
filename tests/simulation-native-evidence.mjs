@@ -67,6 +67,18 @@ certify("agent-session-retry-events.test.ts", "session.prompt", [
     "emits agent_end for error responses",
     "emits agent_end for aborted runs and persists the aborted assistant message",
 ]);
+certify("agent-session-queue.test.ts", "session.prompt", [
+    "delivers extension-origin steering messages before the next LLM call",
+    "delivers follow-up messages only after the current run finishes",
+    "delivers multiple steering messages in order in one-at-a-time mode",
+    "delivers multiple follow-up messages in order in one-at-a-time mode",
+    "delivers all steering messages in one batch in all mode",
+    "delivers all follow-up messages in one batch in all mode",
+    "queues custom messages with deliverAs steer while streaming",
+    "queues custom messages with deliverAs followUp while streaming",
+    "updates pendingMessageCount and removes queued text before message_start is emitted",
+    "removes an image-only steering message after delivery",
+]);
 certify("12124-websocket-connection-limit-retry.test.ts", "session.prompt");
 certify("3317-network-connection-lost-retry.test.ts", "session.prompt");
 certify("6019-explicit-provider-retry-message.test.ts", "session.prompt");

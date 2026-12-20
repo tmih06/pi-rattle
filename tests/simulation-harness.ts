@@ -425,6 +425,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     }
     const agent = {
         streamFunction: undefined as Harness["session"]["agent"]["streamFunction"] | undefined,
+        hasQueuedMessages: () => pendingMessageCount > 0,
         subscribe(listener: (event: Harness["events"][number]) => void) {
             listeners.add(listener);
             return () => { listeners.delete(listener); };
@@ -466,6 +467,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let retryAttempt = 0;
     let steering: readonly string[] = [];
     let followUp: readonly string[] = [];
+    let pendingMessageCount = 0;
     let onStarted: (() => void) | undefined;
     const faux = { state: { callCount: 0 } };
     native.onEvent = (event: Harness["events"][number] | { type: "bash_output_bytes"; streamToken: number; data: number[] }) => {
@@ -509,6 +511,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         if (event.type === "queue_update") {
             steering = event.steering;
             followUp = event.followUp;
+            pendingMessageCount = event.pendingMessageCount;
         }
         if (event.type === "message_end") messages = [...messages, event.message];
         events.push(event);
@@ -1656,7 +1659,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 prompt(input, { images, streamingBehavior: key, source: options?.source }, true);
             if (key === "getSteeringMessages") return () => steering;
             if (key === "getFollowUpMessages") return () => followUp;
-            if (key === "pendingMessageCount") return steering.length + followUp.length;
+            if (key === "pendingMessageCount") return pendingMessageCount;
             if (key === "setSteeringMode" || key === "setFollowUpMode") return (mode: string) => {
                 write = write.then(() => native.request(`session.${key}`, [mode]));
                 void write.catch(() => {});
