@@ -350,7 +350,16 @@ try {
     const agentDir = join(work, "agent");
     const globalPrompts = join(agentDir, "prompts");
     const projectPrompts = join(work, ".pi", "prompts");
-    await Promise.all([globalPrompts, projectPrompts].map((path) => mkdir(path, { recursive: true })));
+    const globalSkills = join(agentDir, "skills", "user-skill");
+    const projectSkills = join(work, ".pi", "skills", "project-skill");
+    const packageSkills = join(work, ".pi", "local-package", "skills", "package-skill");
+    await Promise.all([globalPrompts, projectPrompts, globalSkills, projectSkills, packageSkills]
+        .map((path) => mkdir(path, { recursive: true })));
+    for (const [path, name] of [[globalSkills, "user-skill"], [projectSkills, "project-skill"], [packageSkills, "package-skill"]]) {
+        await writeFile(join(path, "SKILL.md"), `---\nname: ${name}\ndescription: Fixture\n---\n`);
+    }
+    await writeFile(join(work, ".pi", "settings.json"), JSON.stringify({ packages: ["./local-package"] }));
+    await writeFile(join(work, "AGENTS.md"), "Project context");
     await writeFile(join(globalPrompts, "review.md"), "User review");
     await writeFile(join(projectPrompts, "review.md"), '---\ndescription: Project review\nargument-hint: "<target>"\n---\nReview $1');
     await native.hello();
@@ -366,6 +375,15 @@ try {
     await native.request("settings.setProjectTrusted", false);
     const untrusted = (await native.request("resources.reload", options)).prompts;
     assert.deepEqual(untrusted.prompts.map(({ content }) => content), ["User review"]);
+    const withSkills = { cwd: work, agentDir };
+    const untrustedResources = await native.request("resources.reload", withSkills);
+    assert.deepEqual(untrustedResources.skills.skills.map(({ name }) => name), ["user-skill"]);
+    assert.deepEqual(untrustedResources.agentsFiles.map(({ content }) => content), ["Project context"]);
+    assert.deepEqual(await native.request("resources.discoverSkills", withSkills), untrustedResources.skills);
+    await native.request("settings.setProjectTrusted", true);
+    const trustedResources = await native.request("resources.reload", withSkills);
+    assert.deepEqual(trustedResources.skills.skills.map(({ name }) => name).sort(), ["package-skill", "project-skill", "user-skill"]);
+    await native.request("settings.setProjectTrusted", false);
     await writeFile(join(agentDir, "settings.json"), JSON.stringify({ prompts: ["-prompts/review.md"] }));
     assert.deepEqual((await native.request("resources.reload", options)).prompts, { prompts: [], diagnostics: [] });
 } finally {
