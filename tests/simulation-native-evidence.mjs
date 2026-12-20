@@ -4,6 +4,11 @@ function certify(file, method, titles) {
     cases.set(file, { method, titles: titles && new Set(titles) });
 }
 
+certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prompt"], [
+    "declares directly exposed MCP tools to the model",
+    "removes MCP tools with --no-tools",
+]);
+
 // File-wide entries are restricted to suites whose assertions all exercise
 // the same native entry point; mixed suites require individual case titles.
 certify("3302-find-path-glob.test.ts", "tool.run");

@@ -170,7 +170,7 @@ fn connect(params: &Value, cwd: &PathBuf) -> Result<Client, &'static str> {
     let hello = client.send("initialize", object([("protocolVersion", text(VERSION)),
         ("capabilities", object([])), ("clientInfo", object([("name", text("pi-rattle")), ("version", text("1.10.0"))]))]), false)?;
     let version = field(&hello, "protocolVersion").ok_or("Missing MCP protocol version")?;
-    if !matches!(version, "2025-06-18" | "2025-03-26") { return Err("Unsupported MCP protocol version"); }
+    if !matches!(version, "2025-11-25" | "2025-06-18" | "2025-03-26") { return Err("Unsupported MCP protocol version"); }
     client.version = String::from(version);
     client.send("notifications/initialized", object([]), true)?;
     Ok(client)
@@ -211,6 +211,7 @@ pub struct DirectTool {
     pub description: String,
     pub schema: Value,
     pub active: bool,
+    annotations: Value,
     server: String,
     remote: String,
     connection: usize,
@@ -270,7 +271,12 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
             for (name, server) in entries { json::set_entry(&mut servers, name.clone(), server.clone()); }
         }
     }
-    let mut direct = DirectTools::default();
+    DirectTools::connect_servers(servers, cwd, allowed, excluded)
+}
+
+impl DirectTools {
+  pub fn connect_servers(servers: Vec<(String, Value)>, cwd: &PathBuf, allowed: Option<&str>, excluded: &str) -> Self {
+    let mut direct = Self::default();
     for (server, config) in servers {
         if matches!(json::get(&config, "enabled"), Some(Value::Bool(false))) {
             continue;
@@ -303,14 +309,21 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
             let description = field(&definition, "description").map(str::trim).filter(|value| !value.is_empty())
                 .or_else(|| field(&definition, "title"))
                 .map(String::from).unwrap_or_else(|| format!("MCP tool {} from server {}", remote, server));
-            direct.definitions.push(DirectTool { name, description, schema, active, server: server.clone(), remote: String::from(remote), connection });
+            let mut hints = Vec::new();
+            if let Some(Value::Object(annotations)) = json::get(&definition, "annotations") {
+                for (key, value) in annotations {
+                    if matches!(key.as_str(), "readOnlyHint" | "destructiveHint" | "idempotentHint" | "openWorldHint") &&
+                        matches!(value, Value::Bool(_)) { hints.push((key.clone(), value.clone())); }
+                }
+            }
+            let annotations = if hints.is_empty() { Value::Null } else { Value::Object(hints) };
+            direct.definitions.push(DirectTool { name, description, schema, active, annotations, server: server.clone(), remote: String::from(remote), connection });
         }
         if direct.definitions.len() != start { direct.connections.push(client); }
     }
     direct
-}
+  }
 
-impl DirectTools {
     pub fn call(&mut self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
         let tool = self.definitions.iter().find(|tool| tool.active && tool.name == name)?;
         let client = &mut self.connections[tool.connection];
@@ -320,6 +333,14 @@ impl DirectTools {
 }
 
 impl DirectTool {
+    pub fn metadata(&self) -> Value {
+        let mut fields = vec![(String::from("name"), text(self.name.as_str())),
+            (String::from("description"), text(self.description.as_str())),
+            (String::from("parameters"), self.schema.clone()), (String::from("exposure"), text("direct"))];
+        if !matches!(self.annotations, Value::Null) { fields.push((String::from("annotations"), self.annotations.clone())); }
+        Value::Object(fields)
+    }
+
     fn result(&self, result: Value) -> Value {
         let mut content: Vec<Value> = match json::get(&result, "content") {
             Some(Value::Array(blocks)) => blocks.iter().filter_map(|block| match field(block, "type") {

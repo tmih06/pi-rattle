@@ -36,6 +36,14 @@ cp "$root/tests/simulation-harness.ts" "$suite/harness.ts"
 cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,simulation-native-evidence.mjs,simulation-session-discovery.ts,simulation-cli.ts,simulation-settings.ts,simulation-bash.ts,simulation-session-fork.ts,simulation-inline-extensions.ts,simulation-resources.ts} "$suite"
 cp "$root/tests/simulation-json-event.ts" "$suite"
 cp "$root/tests/simulation-rpc-extension.ts" "$suite"
+cp "$root/tests/simulation-mcp-http.ts" "$suite"
+mcp_suite="$suite/agent-session-mcp.test.ts"
+sed -i \
+    -e '1i import { serveMcpFixture } from "./simulation-mcp-http.ts";' \
+    -e '/^[[:space:]]*it("removes MCP tools with --no-tools"/,/^[[:space:]]*});/s/await setup("direct", undefined, {/await setupNativeDirect({/' \
+    -e '/^[[:space:]]*it("declares directly exposed MCP tools to the model"/,/^[[:space:]]*});/s/await setup("direct")/await setupNativeDirect()/' \
+    "$mcp_suite"
+sed -i '/^[[:space:]]*function declaredToolNames/i\    async function setupNativeDirect(options: { allowedToolNames?: string[]; waitForTools?: boolean } = {}) {\n        const calls: string[] = [];\n        const pair = createFakeServer(calls);\n        const servers: typeof pair.server[] = [];\n        const url = await serveMcpFixture(pair, () => servers.push(pair.server));\n        const harness = await createHarness({ initialActiveToolNames: [], allowedToolNames: options.allowedToolNames,\n            nativeMcpServers: { docs: { url, exposure: "direct" } } });\n        harnesses.push(harness);\n        return { harness, servers };\n    }\n' "$mcp_suite"
 rpc_unknown="$suite/regressions/5868-rpc-unknown-command-id.test.ts"
 {
     printf '%s\n' 'import { describe, expect, test } from "vitest";' \

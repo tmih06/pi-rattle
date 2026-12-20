@@ -20,6 +20,7 @@ pub struct Session {
     steering_all: bool,
     follow_up_all: bool,
     native_tools: Vec<Value>,
+    mcp_tools: crate::mcp::DirectTools,
     tool_loadout: Option<Value>,
     compact_enabled: bool,
     compact_reserve: u64,
@@ -65,7 +66,7 @@ impl Session {
     pub fn new() -> Self {
         Self { messages: Vec::new(), retry: Retry { enabled: true, attempts: 3, delay: 2000, max_delay: 60000 }, tool_serial: 0,
             sequential_tools: Vec::new(), fixture_tools: Vec::new(), steering_all: false, follow_up_all: false,
-            native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
+            native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(), mcp_tools: crate::mcp::DirectTools::default(),
             tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, overflow_recovery_attempted: false,
             compact_overrides: Vec::new(), compaction_hooks: Value::Null, message_end_hook: Value::Null,
             before_start_hook: Value::Null, next_turn_custom: Vec::new(), routing_models: Vec::new(), prompt_preflights: 0 }
@@ -77,6 +78,16 @@ impl Session {
 
     pub fn set_tool_loadout(&mut self, params: &Value) -> Result<Value, &'static str> {
         set_tool_loadout(&mut self.tool_loadout, params)
+    }
+
+    pub fn configure_mcp_tools(&mut self, tools: crate::mcp::DirectTools) -> Result<Value, &'static str> {
+        let all = tools.definitions.iter().map(|tool| tool.metadata()).collect();
+        let active: Vec<_> = tools.definitions.iter().filter(|tool| tool.active).map(|tool| text(tool.name.as_str())).collect();
+        let declarations = tools.definitions.iter().filter(|tool| tool.active).map(|tool| tool.metadata()).collect();
+        self.set_tool_loadout(&object([("tools", Value::Array(declarations)),
+            ("persistToolDeclarations", Value::Bool(true))]))?;
+        self.mcp_tools = tools;
+        Ok(object([("all", Value::Array(all)), ("active", Value::Array(active))]))
     }
 
     pub fn set_message_end_hook(&mut self, callback: Value) {
@@ -447,6 +458,7 @@ impl Session {
         control.prompt_preflights = Some(&mut self.prompt_preflights);
         control.routing_models = &self.routing_models;
         control.transport = transport;
+        control.mcp_tools = Some(&mut self.mcp_tools);
         if let Some(transport) = control.transport.as_mut() {
             (control.steer, control.follow_up) = transport.take_pending();
         }
@@ -1579,8 +1591,10 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
     let local = if builtin {
         tools::run(name, args)
     } else {
-        control.transport.as_mut().map(|transport| transport.execute_tool(name, id, args)
-            .unwrap_or_else(|| Err(format!("Tool {} not found", name))))
+        control.mcp_tools.as_mut().and_then(|tools| tools.call(name, args)).or_else(|| {
+            control.transport.as_mut().map(|transport| transport.execute_tool(name, id, args)
+                .unwrap_or_else(|| Err(format!("Tool {} not found", name))))
+        })
     };
     if local.is_none() {
         let mut call = block.clone();
@@ -1795,6 +1809,7 @@ struct Control<'a> {
     deferred: &'a mut VecDeque<Value>,
     faux: &'a mut Provider,
     transport: Option<&'a mut dyn LiveTransport>,
+    mcp_tools: Option<&'a mut crate::mcp::DirectTools>,
     steering_all: &'a mut bool,
     follow_up_all: &'a mut bool,
     steer: VecDeque<Value>,
@@ -1825,7 +1840,7 @@ struct Control<'a> {
 impl<'a> Control<'a> {
  fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
         compaction_hooks: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
-    Self { deferred, faux, transport: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
+    Self { deferred, faux, transport: None, mcp_tools: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
         compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, summary_auth: None, stream_fixture: None, compacting: false, compaction_only: false, compaction_aborted: false,
         keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(),
         passive_custom: Vec::new(), tool_replies: Vec::new(), routing_models: &[], prompt_preflights: None }

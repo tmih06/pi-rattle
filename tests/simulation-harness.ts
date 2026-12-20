@@ -31,7 +31,7 @@ export {
 } from "./harness-fixtures.ts";
 export type { Harness, HarnessOptions } from "./harness-fixtures.ts";
 
-export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
+export async function createHarness(options: HarnessOptions & { nativeMcpServers?: Record<string, object> } = {}): Promise<Harness> {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     if (!state) throw new Error("Native simulation harness used outside a test");
     const tempDir = mkdtempSync(join(tmpdir(), "pi-rattle-suite-"));
@@ -83,6 +83,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             { mode: 0o600 });
     }
     let journal = await native.request("session.open", { path: sessionPath, ...(fixture && { leafId: fixture.getLeafId() }) });
+    const nativeMcpTools: { all: ReturnType<Harness["session"]["getAllTools"]>; active: string[] } | undefined =
+        options.nativeMcpServers && await native.request("session.configureMcpTools", {
+            servers: options.nativeMcpServers, allowed: options.allowedToolNames?.join(","),
+            excluded: options.excludedToolNames?.join(","),
+        });
     type SessionEntry = ReturnType<Harness["sessionManager"]["getEntries"]>[number];
     const pendingEntries = new Map<string, SessionEntry>();
     let pendingLeaf: { id: string | null } | undefined;
@@ -422,7 +427,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         };
     }
     const extensionErrorListeners = new Set<(error: ExtensionError) => void>();
-    const getAllTools = () => registeredTools().map((tool) => ({
+    const getAllTools = () => nativeMcpTools?.all ?? registeredTools().map((tool) => ({
         ...tool, exposure: getExposure(tool.name), namespace: extensionTools.get(tool.name)?.namespace,
         promptGuidelines: extensionTools.get(tool.name)?.promptGuidelines,
     }));
@@ -1749,7 +1754,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 await write;
                 return await native.request("session.getContextUsage") ?? undefined;
             };
-            if (key === "getActiveToolNames") return () => [...activeToolNames];
+            if (key === "getActiveToolNames") return () => [...(nativeMcpTools?.active ?? activeToolNames)];
             if (key === "getCallableToolNames") return () => getToolLoadout().callable.map(({ name }) => name);
             if (key === "getAllTools") return getAllTools;
             if (key === "getToolDefinition") return (name: string) => extensionTools.get(name) ?? builtins.get(name);
