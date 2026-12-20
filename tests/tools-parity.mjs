@@ -58,13 +58,14 @@ try {
     assert.equal(content(bash), "stdoutstderr\n\nCommand exited with code 7");
     assert.equal(bash.structuredContent.exit_code, 7);
     await assert.rejects(run("bash", { command: "sleep 2", timeout: 0.02 }), /tool execution failed/);
-    const ticker = `"${process.execPath}" -e "let i=0; setInterval(() => console.log('TICK' + ++i), 20)"`;
+    const ticker = `"${process.execPath}" -e "let i=0; const timer = setInterval(() => { console.log('TICK' + ++i); if (i === 15) clearInterval(timer); }, 20)"`;
     const afterExit = await run("bash", {
-        command: `(${ticker} | head -n 15) & sleep 0.2; printf 'HEAD\\n'; exit`,
+        command: `${ticker} & sleep 0.2; printf 'HEAD\\n'; exit`,
         timeout: 2,
     });
     assert.match(content(afterExit), /HEAD/);
     assert.match(content(afterExit), /TICK15/);
+    assert.ok(content(afterExit).indexOf("HEAD") < content(afterExit).indexOf("TICK15"));
     const quietAfterExit = await run("bash", { command: "(sleep 1; echo late) & echo DONE; exit", timeout: 0.5 });
     assert.equal(content(quietAfterExit), "DONE\n");
     await native.request("session.open", { path: join(directory, "session.jsonl") });
