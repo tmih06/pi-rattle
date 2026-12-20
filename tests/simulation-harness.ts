@@ -83,7 +83,10 @@ export async function createHarness(options: HarnessOptions & { nativeMcpServers
             { mode: 0o600 });
     }
     let journal = await native.request("session.open", { path: sessionPath, ...(fixture && { leafId: fixture.getLeafId() }) });
-    const nativeMcpTools: { all: ReturnType<Harness["session"]["getAllTools"]>; active: string[] } | undefined =
+    const nativeMcpTools: {
+        all: ReturnType<Harness["session"]["getAllTools"]>; active: string[]; callable: string[];
+        modelTools: Harness["session"]["agent"]["state"]["tools"];
+    } | undefined =
         options.nativeMcpServers && await native.request("session.configureMcpTools", {
             servers: options.nativeMcpServers, allowed: options.allowedToolNames?.join(","),
             excluded: options.excludedToolNames?.join(","),
@@ -588,7 +591,7 @@ export async function createHarness(options: HarnessOptions & { nativeMcpServers
             while (pendingPrompts.size) await Promise.allSettled([...pendingPrompts]);
         },
         state: {
-            get tools() { return declaredTools; },
+            get tools() { return nativeMcpTools?.modelTools ?? declaredTools; },
             get model() { return model; },
             set model(next: Model | undefined) {
                 model = next;
@@ -1755,7 +1758,7 @@ export async function createHarness(options: HarnessOptions & { nativeMcpServers
                 return await native.request("session.getContextUsage") ?? undefined;
             };
             if (key === "getActiveToolNames") return () => [...(nativeMcpTools?.active ?? activeToolNames)];
-            if (key === "getCallableToolNames") return () => getToolLoadout().callable.map(({ name }) => name);
+            if (key === "getCallableToolNames") return () => nativeMcpTools?.callable ?? getToolLoadout().callable.map(({ name }) => name);
             if (key === "getAllTools") return getAllTools;
             if (key === "getToolDefinition") return (name: string) => extensionTools.get(name) ?? builtins.get(name);
             if (key === "extensionRunner") return runner;

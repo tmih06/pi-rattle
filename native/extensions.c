@@ -797,7 +797,6 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
         if (property) JS_FreeCString(ctx, property);
         JS_FreeValue(ctx, name);
     }
-    JS_FreeValue(ctx, list);
     for (size_t i = 0; ready && i < sizeof(levels) / sizeof(levels[0]); i++) {
         ready = JS_SetPropertyStr(ctx, console, levels[i], JS_NewCFunctionMagic(ctx, script_output,
             levels[i], 1, JS_CFUNC_generic_magic, 1)) >= 0;
@@ -806,10 +805,16 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
         !JS_IsException(store.console) && !JS_IsException(store.images) && JS_SetPrototype(ctx, store.values, JS_NULL) >= 0) {
         JSValue fn = JS_Eval(ctx, source, size, "<codemode>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
         if (JS_IsFunction(ctx, fn)) {
+            JSValue all_tools = JS_NewArray(ctx);
+            for (uint32_t i = 0; i < count; i++) {
+                JSValue tool = JS_NewObject(ctx);
+                JS_SetPropertyStr(ctx, tool, "name", JS_GetPropertyUint32(ctx, list, i));
+                JS_SetPropertyUint32(ctx, all_tools, i, tool);
+            }
             JSValue args[] = {JS_NewCFunction(ctx, script_load, "load", 1), JS_NewCFunction(ctx, script_store, "store", 2),
                 JS_NewCFunctionMagic(ctx, script_output, "text", 1, JS_CFUNC_generic_magic, 0), JS_DupValue(ctx, console),
-                JS_NewCFunction(ctx, script_image, "image", 1), JS_DupValue(ctx, tools)};
-            result = JS_Call(ctx, fn, JS_UNDEFINED, 6, args);
+                JS_NewCFunction(ctx, script_image, "image", 1), JS_DupValue(ctx, tools), all_tools};
+            result = JS_Call(ctx, fn, JS_UNDEFINED, 7, args);
             for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) JS_FreeValue(ctx, args[i]);
         }
         JS_FreeValue(ctx, fn);
@@ -844,6 +849,7 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     JS_FreeValue(ctx, store.images);
     JS_FreeValue(ctx, console);
     JS_FreeValue(ctx, tools);
+    JS_FreeValue(ctx, list);
     JS_FreeContext(ctx);
     JS_FreeRuntime(execution.runtime);
     return status;

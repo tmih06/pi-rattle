@@ -7,6 +7,10 @@ function certify(file, method, titles) {
 certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prompt"], [
     "declares directly exposed MCP tools to the model",
     "removes MCP tools with --no-tools",
+    "rejects direct model calls to codemode-only MCP tools, saying to call them from a script",
+    "keeps codemode-only MCP tools callable across tree navigation",
+    "exposes codemode-only MCP tools through codemode and hides them from the model",
+    "applies per-tool exposure overrides",
 ]);
 
 // File-wide entries are restricted to suites whose assertions all exercise

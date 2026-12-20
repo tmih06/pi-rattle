@@ -394,6 +394,7 @@ pub struct DirectTool {
     pub description: String,
     pub schema: Value,
     pub active: bool,
+    pub exposure: String,
     annotations: Value,
     server: String,
     remote: String,
@@ -466,29 +467,31 @@ impl DirectTools {
         }
         let overrides = json::get(&config, "toolExposure");
         let default = field(&config, "exposure");
-        if default != Some("direct") && !matches!(overrides, Some(Value::Object(fields))
-            if fields.iter().any(|(_, value)| json::text(value) == Some("direct"))) { continue; }
+        if default == Some("hidden") && !matches!(overrides, Some(Value::Object(fields))
+            if fields.iter().any(|(_, value)| matches!(json::text(value), Some("direct" | "codemode")))) { continue; }
         let Ok(mut client) = connect(&config, cwd, agent.map(|agent| (agent, server.as_str()))) else { continue; };
         let Ok(definitions) = list_tools(&mut client) else { continue; };
         let connection = direct.connections.len();
         let start = direct.definitions.len();
         for definition in definitions {
             let Some(remote) = field(&definition, "name").filter(|name| !name.is_empty()) else { continue; };
-            if exposure(&config, remote) != Some("direct") { continue; }
+            let exposure = exposure(&config, remote).unwrap_or("codemode");
+            if !matches!(exposure, "direct" | "codemode") { continue; }
             let mut name = String::new();
             for ch in format!("mcp__{}__{}", server, remote).chars() {
                 name.push(if ch.is_ascii_alphanumeric() { ch } else { '_' });
             }
-            let active = allowed.is_none_or(|allowed| allowed.split(',').any(|item| tool_name_matches(&name, item.trim())));
+            let named = allowed.is_none_or(|allowed| allowed.split(',').any(|item| tool_name_matches(&name, item.trim())));
             let filters_mcp = allowed.is_some_and(|allowed| allowed.trim().is_empty() ||
                 allowed.split(',').any(|item| item.trim().starts_with("mcp__")));
             if name.len() > 64 || direct.definitions.iter().any(|tool| tool.name == name) ||
-                (!active && filters_mcp) || excluded.split(',').any(|item| tool_name_matches(&name, item.trim())) { continue; }
+                (!named && filters_mcp) || excluded.split(',').any(|item| tool_name_matches(&name, item.trim())) { continue; }
             let Some(Value::Object(mut schema)) = json::get(&definition, "inputSchema").cloned() else { continue; };
             if !schema.iter().any(|(key, _)| key == "type") { schema.push((String::from("type"), text("object"))); }
             if !schema.iter().any(|(key, _)| key == "properties") { schema.push((String::from("properties"), object([]))); }
             let schema = Value::Object(schema);
-            if !declarable(&schema) { continue; }
+            let exposure = if exposure == "direct" && !declarable(&schema) { "codemode" } else { exposure };
+            let active = exposure == "direct" && named;
             let description = field(&definition, "description").map(str::trim).filter(|value| !value.is_empty())
                 .or_else(|| field(&definition, "title"))
                 .map(String::from).unwrap_or_else(|| format!("MCP tool {} from server {}", remote, server));
@@ -500,7 +503,8 @@ impl DirectTools {
                 }
             }
             let annotations = if hints.is_empty() { Value::Null } else { Value::Object(hints) };
-            direct.definitions.push(DirectTool { name, description, schema, active, annotations, server: server.clone(), remote: String::from(remote), connection });
+            direct.definitions.push(DirectTool { name, description, schema, active, exposure: String::from(exposure),
+                annotations, server: server.clone(), remote: String::from(remote), connection });
         }
         if direct.definitions.len() != start { direct.connections.push(client); }
     }
@@ -508,10 +512,33 @@ impl DirectTools {
   }
 
     pub fn call(&mut self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
-        let tool = self.definitions.iter().find(|tool| tool.active && tool.name == name)?;
+        let tool = self.definitions.iter().find(|tool| tool.name == name)?;
+        if tool.exposure == "codemode" { return Some(Err(Self::codemode_only(name))); }
+        if !tool.active { return None; }
         let client = &mut self.connections[tool.connection];
         let result = client.send("tools/call", object([("name", text(tool.remote.as_str())), ("arguments", arguments.clone())]), false);
         Some(result.map(|result| tool.result(result)).map_err(String::from))
+    }
+
+    pub fn nested_names(&self) -> Vec<Value> {
+        self.definitions.iter().filter(|tool| tool.active || tool.exposure == "codemode")
+            .map(|tool| text(tool.name.as_str())).collect()
+    }
+
+    pub fn call_nested(&mut self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
+        let tool = self.definitions.iter().find(|tool| tool.name == name && (tool.active || tool.exposure == "codemode"))?;
+        let client = &mut self.connections[tool.connection];
+        Some(client.send("tools/call", object([("name", text(tool.remote.as_str())), ("arguments", arguments.clone())]), false)
+            .map_err(String::from))
+    }
+
+    pub fn direct_error(&self, name: &str) -> Option<String> {
+        self.definitions.iter().any(|tool| tool.name == name && tool.exposure == "codemode")
+            .then(|| Self::codemode_only(name))
+    }
+
+    fn codemode_only(name: &str) -> String {
+        format!("Tool {} is not available as a direct tool call: call it from a codemode script, as `await tools.{}(args)`", name, name)
     }
 }
 
@@ -519,7 +546,7 @@ impl DirectTool {
     pub fn metadata(&self) -> Value {
         let mut fields = vec![(String::from("name"), text(self.name.as_str())),
             (String::from("description"), text(self.description.as_str())),
-            (String::from("parameters"), self.schema.clone()), (String::from("exposure"), text("direct"))];
+            (String::from("parameters"), self.schema.clone()), (String::from("exposure"), text(self.exposure.as_str()))];
         if !matches!(self.annotations, Value::Null) { fields.push((String::from("annotations"), self.annotations.clone())); }
         Value::Object(fields)
     }
