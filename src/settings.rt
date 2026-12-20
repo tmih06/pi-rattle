@@ -1,21 +1,19 @@
 #![dialect(Rust)]
 
 use crate::json::{self, Value};
+use crate::storage::{self, Object};
+use crate::trust;
 use std::env;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::string::String;
 use std::vec::Vec;
-
-type Object = Vec<(String, Value)>;
 
 pub struct Loaded {
     pub values: Object,
     pub warnings: Vec<String>,
 }
 
-pub fn load(agent_override: Option<&str>, project_trusted: bool) -> Loaded {
+pub fn agent_directory(agent_override: Option<&str>) -> PathBuf {
     let home = env::home_dir();
     let configured = env::var("PI_CODING_AGENT_DIR").ok();
     let hint = agent_override.or_else(|| {
@@ -25,63 +23,125 @@ pub fn load(agent_override: Option<&str>, project_trusted: bool) -> Loaded {
         Some(path) => {
             if let Some(home) = home.as_ref() {
                 if path == "~" {
-                    home.join("settings.json")
+                    home.clone()
                 } else if let Some(relative) = path.strip_prefix("~/") {
-                    home.join(relative).join("settings.json")
+                    home.join(relative)
                 } else {
-                    PathBuf::from(path).join("settings.json")
+                    PathBuf::from(path)
                 }
             } else {
-                PathBuf::from(path).join("settings.json")
+                PathBuf::from(path)
             }
         }
         None => match home {
-            Some(home) => home.join(".pi/agent/settings.json"),
-            None => PathBuf::from(".pi/agent/settings.json"),
+            Some(home) => home.join(".pi/agent"),
+            None => PathBuf::from(".pi/agent"),
         },
     };
+    if agent.is_absolute() {
+        agent
+    } else {
+        match env::current_dir() {
+            Ok(cwd) => cwd.join(&agent),
+            Err(_) => agent,
+        }
+    }
+}
+
+pub fn load(agent: &PathBuf, cwd: &PathBuf, override_trust: Option<bool>) -> Loaded {
     let mut loaded = Loaded { values: Vec::new(), warnings: Vec::new() };
-    loaded.values = read(&agent, &mut loaded.warnings);
-    if project_trusted {
-        let project = PathBuf::from(".pi/settings.json");
+    loaded.values = read(agent, &mut loaded.warnings);
+    let trusted = match override_trust {
+        Some(trusted) => trusted,
+        None => match trust::decision(agent, cwd) {
+            Ok(Some(trusted)) => trusted,
+            Ok(None) => !trust::has_project_resources(cwd, env::home_dir())
+                || loaded.values.iter().any(|entry| entry.0.as_str() == "defaultProjectTrust"
+                    && matches!(&entry.1, Value::Text(value) if value.as_str() == "always")),
+            Err(message) => {
+                warning(&mut loaded.warnings, "Invalid trust store ", &agent.join("trust.json"), message);
+                false
+            }
+        },
+    };
+    if trusted {
+        let project = cwd.join(".pi");
         let overrides = read(&project, &mut loaded.warnings);
         merge(&mut loaded.values, overrides, true);
     }
     loaded
 }
 
-fn read(path: &PathBuf, warnings: &mut Vec<String>) -> Object {
-    let content = match fs::read_to_string(path) {
-        Ok(value) => value,
-        Err(error) => {
-            if !matches!(error.kind(), ErrorKind::NotFound) {
-                warning(warnings, path, "could not read file");
-            }
-            return Vec::new();
+pub enum Scope {
+    Global,
+    TrustedProject,
+    UntrustedProject,
+}
+
+pub enum Update {
+    Field(String, Value),
+    Nested(String, String, Value),
+    Remove(String),
+}
+
+pub fn update(agent: &PathBuf, cwd: &PathBuf, scope: Scope, updates: Vec<Update>) -> Result<(), &'static str> {
+    let project;
+    let dir = match scope {
+        Scope::Global => agent,
+        Scope::TrustedProject => {
+            project = cwd.join(".pi");
+            &project
         }
+        Scope::UntrustedProject => return Err("Project is not trusted; refusing to write project settings"),
     };
-    if content.is_empty() {
-        return Vec::new();
+    if updates.is_empty() {
+        return Ok(());
     }
-    let text = content.as_str();
-    match json::parse(text.strip_prefix('\u{feff}').unwrap_or(text)) {
-        Ok(Value::Object(mut object)) => {
-            migrate(&mut object);
-            object
+    storage::locked(dir, "settings.json", true, |path| {
+        let mut object = migrated(path)?;
+        for update in updates {
+            match update {
+                Update::Field(key, value) => json::set_entry(&mut object, key, value),
+                Update::Nested(key, child, value) => {
+                    let existing = object.iter_mut().find(|entry| entry.0 == key);
+                    if let Some(entry) = existing {
+                        if let Value::Object(fields) = &mut entry.1 {
+                            json::set_entry(fields, child, value);
+                            continue;
+                        }
+                    }
+                    let mut fields = Vec::new();
+                    fields.push((child, value));
+                    json::set_entry(&mut object, key, Value::Object(fields));
+                }
+                Update::Remove(key) => {
+                    take(&mut object, key.as_str());
+                }
+            }
         }
-        Ok(_) => {
-            warning(warnings, path, "expected a JSON object");
-            Vec::new()
-        }
-        Err(error) => {
-            warning(warnings, path, error.message);
+        let text = json::stringify_pretty(&Value::Object(object));
+        storage::replace(path, text.as_str())
+    })
+}
+
+fn migrated(path: &PathBuf) -> Result<Object, &'static str> {
+    let mut object = storage::read(path, true)?;
+    migrate(&mut object);
+    Ok(object)
+}
+
+fn read(dir: &PathBuf, warnings: &mut Vec<String>) -> Object {
+    match storage::locked(dir, "settings.json", false, migrated) {
+        Ok(object) => object,
+        Err(message) => {
+            warning(warnings, "Invalid settings file ", &dir.join("settings.json"), message);
             Vec::new()
         }
     }
 }
 
-fn warning(warnings: &mut Vec<String>, path: &PathBuf, message: &str) {
-    let mut warning = String::from("Invalid settings file ");
+fn warning(warnings: &mut Vec<String>, prefix: &str, path: &PathBuf, message: &str) {
+    let mut warning = String::from(prefix);
     warning.push_str(path.to_str().unwrap_or("<non-UTF-8 path>"));
     warning.push_str(": ");
     warning.push_str(message);
@@ -207,4 +267,30 @@ fn merges_migrated_layers() {
     assert!(effective.contains(r#""provider":{"maxRetryDelayMs":5,"maxAttempts":2}"#));
     assert!(effective.contains(r#""steeringMode":"one-at-a-time""#));
     assert!(!effective.contains("queueMode"));
+}
+
+#[test]
+fn scoped_updates_preserve_other_fields_and_reject_invalid_files() {
+    use std::fs;
+    let root = env::temp_dir().join(std::format!("pi-settings-{}", std::process::id()).as_str());
+    let agent = root.join("agent");
+    let project = root.join("workspace");
+    fs::create_dir(&root).ok().unwrap();
+    assert!(update(&agent, &project, Scope::UntrustedProject, Vec::new()).is_err());
+    assert!(!fs::exists(&project).unwrap_or(false));
+    assert!(update(&agent, &project, Scope::Global,
+        vec![Update::Field(String::from("model"), Value::Text(String::from("global")))]).is_ok());
+    let global = agent.join("settings.json");
+    assert!(fs::write(&global, br#"{"model":"external","retry":{"enabled":true}}"#.as_slice()).is_ok());
+    assert!(update(&agent, &project, Scope::Global,
+        vec![Update::Nested(String::from("retry"), String::from("count"), Value::Number(String::from("2")))]).is_ok());
+    assert!(update(&agent, &project, Scope::TrustedProject,
+        vec![Update::Field(String::from("model"), Value::Text(String::from("local")))]).is_ok());
+    let loaded = load(&agent, &project, Some(true));
+    assert!(json::stringify(&Value::Object(loaded.values)).as_str()
+        == r#"{"model":"local","retry":{"enabled":true,"count":2}}"#);
+    assert!(fs::write(&global, b"invalid".as_slice()).is_ok());
+    assert!(update(&agent, &project, Scope::Global, vec![Update::Remove(String::from("model"))]).is_err());
+    assert!(fs::read_to_string(&global).ok().unwrap().as_str() == "invalid");
+    assert!(fs::remove_dir_all(&root).is_ok());
 }

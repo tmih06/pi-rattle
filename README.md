@@ -5,7 +5,7 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 | Area | Current state |
 | --- | --- |
 | CLI | Argument parsing, help, version, and selected input diagnostics; no agent execution. |
-| Data and settings | JSON/JSONL codec, global and explicitly trusted project settings reads, merge, and selected legacy migrations. No settings writes or persisted project trust. |
+| Data and settings | JSON/JSONL codec, scoped settings reads and writes with Pi-compatible lock directories, selected legacy migrations, and persisted project trust with ancestor lookup. CLI approval flags remain session-only; interactive trust prompts are not implemented. |
 | Parity | 19 native CLI differential cases against pinned Pi. The [simulation adapter](docs/parity-adapter.md) is design only. |
 | Agent, providers, RPC, TUI, MCP, codemode | Not implemented. |
 

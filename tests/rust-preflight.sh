@@ -6,7 +6,7 @@ mkdir -p build
 work=$(mktemp -d build/preflight.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 for module in src/*.rt; do
-    sed '/^#!\[dialect(Rust)\]$/d' "$module" >"$work/$(basename "$module" .rt).rs"
+    sed -e '/^#!\[dialect(Rust)\]$/d' -e 's/ + Drop>/>/' "$module" >"$work/$(basename "$module" .rt).rs"
 done
 sed -i -e 's/^fn main() -> u8 {/fn run() -> u8 {/' \
     -e 's/env::try_args()/std::result::Result::<_, ()>::Ok(env::args().collect::<Vec<String>>().into_iter())/' \

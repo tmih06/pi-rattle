@@ -1,0 +1,66 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::string::String;
+use std::thread;
+use std::time::Duration;
+use std::vec::Vec;
+
+pub type Object = Vec<(String, Value)>;
+
+pub fn read(path: &PathBuf, allow_empty: bool) -> Result<Object, &'static str> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound) => return Ok(Vec::new()),
+        Err(_) => return Err("could not read file"),
+    };
+    if allow_empty && content.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = content.as_str();
+    match json::parse(text.strip_prefix('\u{feff}').unwrap_or(text)) {
+        Ok(Value::Object(object)) => Ok(object),
+        Ok(_) => Err("expected a JSON object"),
+        Err(error) => Err(error.message),
+    }
+}
+
+pub fn locked<T, F: FnOnce(&PathBuf) -> Result<T, &'static str> + Drop>(
+    dir: &PathBuf, name: &str, write: bool, action: F,
+) -> Result<T, &'static str> {
+    let path = dir.join(name);
+    if !write && !fs::exists(&path).unwrap_or(true) {
+        return action(&path);
+    }
+    if write && fs::create_dir_all(dir).is_err() {
+        return Err("could not create config directory");
+    }
+    let mut lock_name = String::from(name);
+    lock_name.push_str(".lock");
+    let lock = dir.join(lock_name.as_str());
+    for attempt in 0..10 {
+        match fs::create_dir(&lock) {
+            Ok(()) => {
+                let result = action(&path);
+                let released = fs::remove_dir(&lock);
+                return if result.is_ok() && released.is_err() {
+                    Err("could not release config lock")
+                } else {
+                    result
+                };
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) && attempt < 9 => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return Err("could not acquire config lock"),
+        }
+    }
+    Err("could not acquire config lock")
+}
+
+pub fn replace(path: &PathBuf, text: &str) -> Result<(), &'static str> {
+    fs::write(path, text.as_bytes()).map_err(|_| "could not write file")
+}
