@@ -249,6 +249,46 @@ try {
         assert.deepEqual(normalize(actualRpc), normalize(expectedRpc), `${provider} RPC`);
         assert.deepEqual(JSON.parse(await readFile(settingsFile, "utf8")), expectedSettings, `${provider} RPC settings`);
     }
+    const sessionPath = join(work, "resume.jsonl");
+    const sessionHeader = { type: "session", version: 3, id: "saved-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: work };
+    const sessionSeed = [
+        sessionHeader,
+        { type: "model_change", id: "model", parentId: null, timestamp: sessionHeader.timestamp, provider: "mock-openai", modelId: "demo" },
+        { type: "message", id: "previous", parentId: "model", timestamp: sessionHeader.timestamp,
+            message: { role: "user", content: [{ type: "text", text: "previous prompt" }], timestamp: 1 } },
+    ].map(JSON.stringify).join("\n") + "\n";
+    const savedArgs = ["--session", sessionPath, "--no-tools", "--thinking", "off", "--mode", "json", "hello"];
+    const replay = async (file, args) => {
+        await writeFile(sessionPath, sessionSeed);
+        requests.length = 0;
+        const result = await execute(file, [...args, ...savedArgs], options);
+        const entries = (await readFile(sessionPath, "utf8")).trimEnd().split("\n").map(JSON.parse);
+        assert.deepEqual(entries[0], sessionHeader);
+        assert.equal(entries.at(-1).parentId, entries.at(-2).id);
+        assert.deepEqual(entries.at(-2).message.content, [{ type: "text", text: "hello" }]);
+        assert.equal(entries.at(-1).message.role, "assistant");
+        return { output: normalize(result), requestMessages: requests[0].body.messages };
+    };
+    const expectedSaved = await replay(process.execPath, [upstream]);
+    const actualSaved = await replay(candidate, []);
+    assert.deepEqual(actualSaved, expectedSaved, "Resume explicit JSONL session");
+    assert.deepEqual(actualSaved.requestMessages.slice(-2), [
+        { role: "user", content: [{ type: "text", text: "previous prompt" }] },
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+    ]);
+    const savedRpcArgs = ["--session", sessionPath, "--no-tools", "--thinking", "off", "--mode", "rpc"];
+    const replayRpc = async (file, args) => {
+        await rm(join(agent, "settings.json"), { force: true });
+        await writeFile(sessionPath, sessionSeed);
+        const result = await rpcExchange(file, [...args, ...savedRpcArgs], options);
+        const entries = (await readFile(sessionPath, "utf8")).trimEnd().split("\n").map(JSON.parse);
+        assert.equal(entries.find((entry) => entry.type === "session_info").name, "fixture name");
+        assert.equal(entries.at(-1).message.role, "assistant");
+        return normalize(result);
+    };
+    const expectedSavedRpc = await replayRpc(process.execPath, [upstream]);
+    const actualSavedRpc = await replayRpc(candidate, []);
+    assert.deepEqual(actualSavedRpc, expectedSavedRpc, "Resume explicit JSONL session in RPC");
     requests.length = 0;
     const parent = join(work, "parent");
     const project = join(parent, "project");
@@ -282,7 +322,7 @@ try {
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
-    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, and sequential RPC; OpenAI-compatible, Anthropic, and Google native read tool round trips; Responses SSE fixture passed");
+    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, and sequential RPC; native read tool round trips; explicit JSONL session resume in print and RPC; Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

@@ -274,7 +274,31 @@ fn openai_message(message: &Value) -> Option<Value> {
         Value::Text(system_text(message))
     } else { Value::Text(message_text(message)) };
     match role {
-        "user" => Some(object([("role", text(role)), ("content", content)])),
+        "user" => {
+            let content = match json::get(message, "content")? {
+                Value::Text(_) => content,
+                Value::Array(blocks) => {
+                    let parts: Vec<Value> = blocks.iter().filter_map(|block| match field(block, "type").ok()? {
+                        "text" => {
+                            let value = field(block, "text").ok()?;
+                            if value.is_empty() { return None; }
+                            Some(object([("type", text("text")), ("text", text(value))]))
+                        }
+                        "image" => {
+                            let mime = field(block, "mimeType").ok()?;
+                            let data = field(block, "data").ok()?;
+                            let url = Value::Text(format!("data:{};base64,{}", mime, data));
+                            Some(object([("type", text("image_url")), ("image_url", object([("url", url)]))]))
+                        }
+                        _ => None,
+                    }).collect();
+                    if parts.is_empty() { return None; }
+                    Value::Array(parts)
+                }
+                _ => return None,
+            };
+            Some(object([("role", text(role)), ("content", content)]))
+        }
         "system" if json::text(&content).is_some_and(|content| !content.is_empty()) =>
             Some(object([("role", text(role)), ("content", content)])),
         "toolResult" => Some(object([("role", text("tool")), ("content", content),
