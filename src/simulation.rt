@@ -308,12 +308,24 @@ fn main() -> u8 {
                 journal.append_custom_message(id, &params)?;
                 Ok(journal.state())
             })().map_err(|message| ("SESSION", message)),
-            "session.appendInfo" => (|| {
+            "session.appendInfo" | "session.setSessionName" => (|| {
                 let journal = journal.as_mut().ok_or("no open session file")?;
                 let id = field(&params, "entryId").ok_or("expected session entry ID")?;
                 let name = field(&params, "name").ok_or("expected session name")?;
                 journal.append_info(id, name)?;
-                Ok(journal.state())
+                let state = journal.state();
+                if method == "session.setSessionName" {
+                    let name = journal.leaf_entry().and_then(|entry| field(entry, "name")).filter(|name| !name.is_empty());
+                    let event = Value::Object(vec![
+                        (String::from("type"), simulation_text("session_info_changed")),
+                        (String::from("name"), name.map(simulation_text).unwrap_or(Value::Null)),
+                        (String::from("session"), state.clone()),
+                    ]);
+                    let frame = Value::Object(vec![(String::from("kind"), simulation_text("event")),
+                        (String::from("event"), event)]);
+                    io::write_all(1, json::stringify_record(&frame).as_bytes()).map_err(|_| "could not publish session name")?;
+                }
+                Ok(state)
             })().map_err(|message| ("SESSION", message)),
             "session.appendLabel" => (|| {
                 let journal = journal.as_mut().ok_or("no open session file")?;

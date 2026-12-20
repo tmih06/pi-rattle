@@ -424,12 +424,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const events: Harness["events"] = [];
     const listeners = new Set<(event: Harness["events"][number]) => void>();
     let messages: Harness["session"]["messages"] = journal.messages;
-    function setSessionName(rawName: string) {
-        const name = rawName.replace(/[\r\n]+/g, " ").trim();
-        appendEntry("session.appendInfo", (base) => ({ ...base, type: "session_info", name }), { name });
-        const event = { type: "session_info_changed", name: name || undefined } as const;
-        events.push(event);
-        for (const listener of listeners) listener(event);
+    function setSessionName(name: string) {
+        const result = write.then(async () => {
+            journal = await native.request("session.setSessionName", { entryId: randomUUID(), name });
+        });
+        write = result;
+        void result.catch(() => {});
+        return result;
     }
     const agent = {
         streamFunction: undefined as Harness["session"]["agent"]["streamFunction"] | undefined,
@@ -478,7 +479,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let pendingMessageCount = 0;
     let onStarted: (() => void) | undefined;
     const faux = { state: { callCount: 0 } };
-    native.onEvent = (event: Harness["events"][number] | { type: "bash_output_bytes"; streamToken: number; data: number[] }) => {
+    let onSessionName: (event: { type: "session_info_changed"; name: string | undefined }) => void = () => {};
+    native.onEvent = (event: Harness["events"][number] | { type: "bash_output_bytes"; streamToken: number; data: number[] } |
+        { type: "session_info_changed"; name: string | null; session: typeof journal }) => {
         if (event.type === "bash_output_bytes") {
             bashStreams.get(event.streamToken)?.(event.data);
             return;
@@ -487,6 +490,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             journal = event.session;
             messages = journal.messages;
             event = { type: event.type, entry: event.entry };
+        }
+        if (event.type === "session_info_changed" && "session" in event) {
+            journal = event.session;
+            event = { type: event.type, name: event.name ?? undefined };
+            events.push(event);
+            for (const listener of listeners) listener(event);
+            onSessionName(event);
+            return;
         }
         if (event.type === "agent_start") {
             isStreaming = true;
@@ -554,6 +565,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const settledHandlers = new Set<Handler<AgentSettledEvent, void>>();
         const sessionStarts = new Set<Handler<SessionStartEvent, void>>();
         const sessionShutdowns = new Set<Handler<SessionShutdownEvent, void>>();
+        const nameHandlers = new Set<Handler<{ type: "session_info_changed"; name: string | undefined }, void>>();
+        onSessionName = (event) => { void emit(nameHandlers, event); };
         const modelSelectHooks = new Set<number>();
         const syncModelSelectHooks = () => {
             const callbacks = [...modelSelectHooks];
@@ -756,6 +769,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 if (event === "message_end") {
                     messageHandlers.add(handler as MessageHandler);
                     return () => { messageHandlers.delete(handler as MessageHandler); };
+                }
+                if (event === "session_info_changed") {
+                    const registered = handler as Handler<{ type: "session_info_changed"; name: string | undefined }, void>;
+                    nameHandlers.add(registered);
+                    return () => { nameHandlers.delete(registered); };
                 }
                 if (event === "before_agent_start") {
                     startHandlers.add(handler as StartHandler);

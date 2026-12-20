@@ -98,6 +98,8 @@ certify("agent-session-bash-persistence.test.ts", "session.executeBash", [
     "executes bash commands and records the result",
 ]);
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
+certify("3686-session-name-event.test.ts", "session.setSessionName");
+certify("5996-session-name-newlines.test.ts", "session.setSessionName");
 
 export function nativeEvidence(file, title) {
     if ((file === "agent-session-queue.test.ts" && title === "runs direct steering and follow-up messages through input handlers") ||

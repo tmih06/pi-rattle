@@ -69,6 +69,8 @@ sed -i 's|from "../../../src/core/resource-loader.ts"|from "../simulation-inline
     "$suite/regressions/6260-inline-extension-naming.test.ts"
 sed -i 's|from "../../../src/core/resource-loader.ts"|from "../simulation-resources.ts"|' \
     "$suite/regressions/2781-skill-collision-precedence.test.ts"
+sed -i -E 's/^(\s*)((harness\.session|api\?)\.setSessionName\()/\1await \2/' \
+    "$suite/regressions/"{3686-session-name-event,5996-session-name-newlines}.test.ts
 sed -i -E 's/^(\s*)((harness\.)?session\.setThinkingLevel\()/\1await \2/; s/expect\(harness\.session\.(cycleThinkingLevel|getAvailableThinkingLevels)\(/expect(await harness.session.\1(/' \
     "$suite/"{agent-session-model-extension,virtual-models,regressions/11451-thinking-level-after-tree-navigation}.test.ts
 sed -i '/globals: true,/a\            setupFiles: [fileURLToPath(new URL("./test/suite/simulation-setup.ts", import.meta.url))],' \
