@@ -8,6 +8,10 @@ function certify(file, method, titles) {
 // the same native entry point; mixed suites require individual case titles.
 certify("3302-find-path-glob.test.ts", "tool.run");
 certify("8964-extension-provider-streaming.test.ts", ["models.registerProvider", "models.streamFixture"]);
+certify("8537-custom-message-tool-result-ordering.test.ts", ["session.prompt", "session.addCustom"], [
+    "appends the message after the turn's tool results instead of between call and result",
+    "keeps session entries and message events in the same order as agent state",
+]);
 certify("2781-skill-collision-precedence.test.ts", "resources.reload");
 certify("7187-malformed-package-manifest.test.ts", "resources.resolvePackages");
 certify("8328-zero-usage-auto-compaction.test.ts", "session.checkCompaction");

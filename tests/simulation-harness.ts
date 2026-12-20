@@ -1625,8 +1625,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             return;
         }
         if (options?.triggerTurn === false) {
-            if (!collectingCustom) throw new Error("Unsupported native simulation: custom message delivery");
-            collectingCustom.push(draft);
+            if (collectingCustom) collectingCustom.push(draft);
+            else await native.request("session.addCustom", { draft });
             return;
         }
         await prompt("", { streamingBehavior: options?.deliverAs }, false, draft);

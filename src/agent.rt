@@ -548,6 +548,7 @@ impl Session {
                 }
             }
             control.emit(object([("type", text("turn_end")), ("message", assistant.clone()), ("toolResults", Value::Array(tool_results))]))?;
+            Self::flush_passive_custom(&mut self.messages, &mut additions, &mut previous, journal.as_deref_mut(), &mut control)?;
             turn = turn.saturating_add(1);
             if !failed && !control.aborted {
                 let queued = control.take_queued(continue_tools)?;
@@ -690,6 +691,7 @@ impl Session {
             route_reason = "retry";
             control.start_run()?;
         }
+        Self::flush_passive_custom(&mut self.messages, &mut additions, &mut previous, journal.as_deref_mut(), &mut control)?;
         for message in additions {
             self.messages.push(message);
         }
@@ -721,6 +723,25 @@ impl Session {
             ("calls", Value::Number(control.faux.calls().to_string())),
             ("session", journal_snapshot),
         ]))
+    }
+
+    fn flush_passive_custom(messages: &mut Vec<Value>, additions: &mut Vec<Value>, previous: &mut usize,
+                            journal: Option<&mut Journal>, control: &mut Control<'_>) -> Result<(), &'static str> {
+        if control.passive_custom.is_empty() { return Ok(()); }
+        let Some(journal) = journal else { return Ok(()); };
+        messages.append(additions);
+        journal.append(&messages[*previous..])?;
+        for draft in std::mem::take(&mut control.passive_custom) {
+            journal.append_boundary(std::slice::from_ref(&draft))?;
+            let state = journal.state();
+            *messages = journal.messages();
+            let message = messages.last().ok_or("missing persisted custom message")?;
+            for kind in ["message_start", "message_end"] {
+                control.emit(object([("type", text(kind)), ("message", message.clone()), ("session", state.clone())]))?;
+            }
+        }
+        *previous = messages.len();
+        Ok(())
     }
 }
 
@@ -1495,6 +1516,7 @@ struct Control<'a> {
     starting: bool,
     starting_messages: Vec<Value>,
     pending_bash: Vec<Value>,
+    passive_custom: Vec<Value>,
     tool_replies: Vec<Value>,
 }
 
@@ -1503,7 +1525,8 @@ impl<'a> Control<'a> {
         compaction_hooks: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
     Self { deferred, faux, transport: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
         compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, compacting: false, compaction_only: false, compaction_aborted: false,
-        keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(), tool_replies: Vec::new() }
+        keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(),
+        passive_custom: Vec::new(), tool_replies: Vec::new() }
  }
 
  fn loadout_hook(&self, kind: &str) -> Option<Value> {
@@ -1671,6 +1694,17 @@ impl<'a> Control<'a> {
                 let result = json::get(&reply, "params").and_then(|params| json::get(params, "draft"))
                     .and_then(custom_message).ok_or("expected custom message draft").map(|message| {
                         self.starting_messages.push(message);
+                        Value::Null
+                    });
+                respond(id, result)?;
+            }
+            Some("session.addCustom") if !self.compaction_only && !matches!(
+                json::get(&reply, "params").and_then(|params| json::get(params, "nextTurn")), Some(Value::Bool(true))
+            ) => {
+                let result = json::get(&reply, "params").and_then(|params| json::get(params, "draft"))
+                    .filter(|draft| json::get(draft, "customType").and_then(json::text).is_some())
+                    .ok_or("expected custom message draft").map(|draft| {
+                        self.passive_custom.push(draft.clone());
                         Value::Null
                     });
                 respond(id, result)?;
