@@ -1848,6 +1848,27 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     });
     const supported = {
         session, tempDir, faux, models, getModel,
+        authStorage: {
+            async read(...[provider, options]: Parameters<Harness["authStorage"]["read"]>) {
+                options?.signal?.throwIfAborted();
+                return (await native.request("credentials.read", { provider })) ?? undefined;
+            },
+            async list(...[options]: Parameters<Harness["authStorage"]["list"]>) {
+                options?.signal?.throwIfAborted();
+                return native.request("credentials.list");
+            },
+            async modify(...[provider, update, options]: Parameters<Harness["authStorage"]["modify"]>) {
+                options?.signal?.throwIfAborted();
+                const callback = ++nextCallback;
+                native.callbacks.set(callback, async (current) => (await update(current ?? undefined)) ?? null);
+                try { return (await native.request("credentials.modify", { provider, callback })) ?? undefined; }
+                finally { native.callbacks.delete(callback); }
+            },
+            async delete(...[provider, options]: Parameters<Harness["authStorage"]["delete"]>) {
+                options?.signal?.throwIfAborted();
+                await native.request("credentials.delete", { provider });
+            },
+        },
         settingsManager: new Proxy({
             getSteeringMode: () => queueModes.steeringMode,
             getFollowUpMode: () => queueModes.followUpMode,

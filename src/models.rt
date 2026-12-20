@@ -86,6 +86,53 @@ impl Registry {
         self.extension(provider).filter(|config| matches!(json::get(config, "authCallback"), Some(Value::Number(_))))
     }
 
+    pub fn credential(&self, provider: &str) -> Result<Value, &'static str> {
+        let Some(path) = self.auth_path.as_ref() else { return Ok(Value::Null); };
+        let stored = Value::Object(storage::read(path, true)?);
+        let mut credential = json::get(&stored, provider).cloned().unwrap_or(Value::Null);
+        if field(&credential, "type") == Some("api_key") {
+            let resolved = field(&credential, "key")
+                .and_then(|key| crate::credentials::resolve_key_with_env(key, json::get(&credential, "env")));
+            if let Value::Object(fields) = &mut credential {
+                if let Some(value) = resolved {
+                    json::set_entry(fields, String::from("key"), Value::Text(value));
+                } else { fields.retain(|(name, _)| name.as_str() != "key"); }
+            }
+        }
+        Ok(credential)
+    }
+
+    pub fn credential_list(&self) -> Result<Value, &'static str> {
+        let Some(path) = self.auth_path.as_ref() else { return Ok(Value::Array(Vec::new())); };
+        Ok(Value::Array(storage::read(path, true)?.into_iter().filter_map(|(name, credential)| {
+            Some(object([("providerId", Value::Text(name)), ("type", text(field(&credential, "type")?))]))
+        }).collect()))
+    }
+
+    pub fn edit_credential<F: FnOnce(Value) -> Result<Value, &'static str> + Drop>(
+        &self, provider: &str, delete: bool, edit: F,
+    ) -> Result<Value, &'static str> {
+        let path = self.auth_path.as_ref().ok_or("no credential storage")?;
+        let parent = PathBuf::from(path.as_path().parent().ok_or("missing credential directory")?);
+        let name = path.as_path().file_name().and_then(|name| name.to_str()).ok_or("invalid credential filename")?;
+        storage::locked_with_attempts(&parent, name, true, 1501, |path| {
+            let mut stored = storage::read(path, true)?;
+            if delete {
+                stored.retain(|(key, _)| key.as_str() != provider);
+                storage::replace_private(path, &Value::Object(stored))?;
+                return Ok(Value::Null);
+            }
+            let current = stored.iter().find(|(key, _)| key.as_str() == provider)
+                .map(|(_, value)| value.clone()).unwrap_or(Value::Null);
+            let next = edit(current.clone())?;
+            if matches!(next, Value::Null) { return Ok(current); }
+            if !matches!(field(&next, "type"), Some("api_key" | "oauth")) { return Err("invalid fixture credential"); }
+            json::set_entry(&mut stored, String::from(provider), next.clone());
+            storage::replace_private(path, &Value::Object(stored))?;
+            Ok(next)
+        })
+    }
+
     pub fn oauth_auth<F: FnMut(&Value, &str, Vec<Value>) -> Result<Value, &'static str> + Drop>(
         &self, provider: &str, request: &Value, mut call: F,
     ) -> Result<Option<Value>, &'static str> {

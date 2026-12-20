@@ -512,6 +512,24 @@ try {
     });
     assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), { oauth: fresh, other });
     assert.equal((await stat(authPath)).mode & 0o777, 0o600);
+    oauthSessions[0].callbacks.set(9205, (current) => {
+        assert.equal(current, null);
+        return { type: "api_key", key: "$FIXTURE_KEY", env: { FIXTURE_KEY: "fixture-key" } };
+    });
+    const stored = await oauthSessions[0].request("credentials.modify", { provider: "new", callback: 9205 });
+    assert.equal(stored.key, "$FIXTURE_KEY");
+    oauthSessions[1].callbacks.set(9205, (current) => {
+        assert.deepEqual(current, stored);
+        return null;
+    });
+    assert.deepEqual(await oauthSessions[1].request("credentials.modify", { provider: "new", callback: 9205 }), stored);
+    assert.deepEqual(await oauthSessions[1].request("credentials.read", { provider: "new" }), { ...stored, key: "fixture-key" });
+    assert.deepEqual(await oauthSessions[1].request("credentials.list"), [
+        { providerId: "oauth", type: "oauth" }, { providerId: "other", type: "api_key" },
+        { providerId: "new", type: "api_key" },
+    ]);
+    await oauthSessions[1].request("credentials.delete", { provider: "new" });
+    assert.equal(await oauthSessions[0].request("credentials.read", { provider: "new" }), null);
     oauthSessions[0].callbacks.set(9202, () => credentials);
     await assert.rejects(oauthSessions[0].request("models.getAuth", { provider: "oauth", minOAuthValidityMs: 1_800_000 }),
         /token that expires too soon/);
