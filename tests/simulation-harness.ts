@@ -22,7 +22,7 @@ import { splitIncompleteAnsiSuffix, stripAnsi } from "../../src/utils/ansi.ts";
 import { sanitizeBinaryOutput } from "../../src/utils/shell.ts";
 import { createVirtualModel, getVirtualModelState, type ModelRouteRequest } from "../../src/core/virtual-models.ts";
 import { createToolNameMatcher, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
-import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
+import { buildSystemPrompt, buildSystemPromptSections, diffSystemPromptSections, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
 import { wrapToolDefinition } from "../../src/core/tools/tool-definition-wrapper.ts";
 import type { Harness, HarnessOptions } from "./harness-fixtures.ts";
@@ -960,7 +960,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     collectingCustom = undefined;
                 }
                 runSystemPrompt = event.systemPrompt;
-                return { systemPrompt: runSystemPrompt, messages: [...messages, ...pendingCustom.map(({ type: _type, ...message }) => message)] };
+                const sections = diffSystemPromptSections(getCurrentSystemMessage(agent.state.messages)?.sections ?? {},
+                    buildSystemPromptSections(systemPromptOptions));
+                return { systemPrompt: systemPromptOptions.forceSystemPrompt, sections,
+                    messages: [...messages, ...pendingCustom.map(({ type: _type, ...message }) => message)] };
             });
             await native.request("extension.setBeforeStartHook", id);
         } else if (reloading) {
