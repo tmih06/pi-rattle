@@ -32,6 +32,8 @@ pub struct Session {
 }
 
 pub trait LiveTransport {
+    fn take_pending(&mut self) -> (VecDeque<Value>, VecDeque<Value>);
+    fn restore_pending(&mut self, steer: VecDeque<Value>, follow_up: VecDeque<Value>);
     fn complete(&mut self, messages: &[Value], steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<Value, &'static str>;
     fn event(&mut self, event: Value) -> Result<(), &'static str>;
 }
@@ -371,6 +373,9 @@ impl Session {
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
         control.transport = transport;
+        if let Some(transport) = control.transport.as_mut() {
+            (control.steer, control.follow_up) = transport.take_pending();
+        }
         let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, model, self.compact_reserve, self.compact_keep);
         let virtual_request = json::get(model, "api").and_then(json::text) == Some("pi-virtual");
         if self.compact_enabled && !virtual_request {
@@ -438,6 +443,9 @@ impl Session {
             && args.get(1).and_then(|opts| json::get(opts, "customMessage")).is_some() { "continuation" } else { "user" };
         let mut last_model = model.clone();
         control.start_run()?;
+        if control.transport.is_some() && !control.steer.is_empty() {
+            current.extend(control.take_queued(true)?);
+        }
         loop {
             control.emit(object([("type", text("turn_start"))]))?;
             if !control.aborted {
@@ -763,7 +771,10 @@ impl Session {
             journal.state()
         } else { Value::Null };
         let settled = object([("type", text("agent_settled")), ("aborted", Value::Bool(control.aborted))]);
-        if let Some(transport) = control.transport.as_mut() { transport.event(settled)?; }
+        if let Some(transport) = control.transport.as_mut() {
+            transport.restore_pending(std::mem::take(&mut control.steer), std::mem::take(&mut control.follow_up));
+            transport.event(settled)?;
+        }
         else { write_frame(object([("kind", text("event")), ("event", settled)]))?; }
         Ok(object([
             ("messages", Value::Array(self.messages.clone())),

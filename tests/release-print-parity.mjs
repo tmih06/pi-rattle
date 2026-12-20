@@ -328,6 +328,43 @@ try {
         return normalize({ stdout: records.filter(({ type }) => type === "response").map(JSON.stringify).join("\n"), stderr: "" });
     };
     assert.deepEqual(await queueExchange(candidate, []), await queueExchange(process.execPath, [upstream]));
+    const idleQueueExchange = async (file, prefix) => {
+        requests.length = 0;
+        const commands = [
+            { id: "discard", type: "follow_up", message: "discarded while idle" },
+            { id: "clear", type: "clear_queue" },
+            { id: "steer", type: "steer", message: "queued steering" },
+            { id: "follow", type: "follow_up", message: "queued follow-up" },
+            { id: "state", type: "get_state" },
+            { id: "prompt", type: "prompt", message: "start queued turn" },
+        ];
+        const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-session",
+            "--no-tools", "--thinking", "off", "--mode", "rpc"], options);
+        let stderr = "";
+        const responses = [];
+        child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+        const send = (command) => child.stdin.write(JSON.stringify(command) + "\n");
+        createInterface({ input: child.stdout }).on("line", (line) => {
+            const record = JSON.parse(line);
+            if (record.type === "agent_settled") child.stdin.end();
+            if (record.type !== "response") return;
+            responses.push(record);
+            if (responses.length < commands.length) send(commands[responses.length]);
+        });
+        send(commands[0]);
+        const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+        try {
+            assert.equal(await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); }), 0);
+        } finally { clearTimeout(timer); }
+        assert.equal(stderr, "");
+        assert.deepEqual(responses.find(({ id }) => id === "clear").data, { steering: [], followUp: ["discarded while idle"] });
+        assert.equal(responses.find(({ id }) => id === "state").data.pendingMessageCount, 2);
+        const messages = requests.map(({ body }) => body.messages.filter(({ role }) => role === "user")
+            .map(({ content }) => content[0].text));
+        assert.deepEqual(messages, [["start queued turn", "queued steering"], ["start queued turn", "queued steering", "queued follow-up"]]);
+        return normalize({ stdout: responses.map(JSON.stringify).join("\n"), stderr });
+    };
+    assert.deepEqual(await idleQueueExchange(candidate, []), await idleQueueExchange(process.execPath, [upstream]));
     const sessionPath = join(work, "resume.jsonl");
     const sessionHeader = { type: "session", version: 3, id: "saved-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: work };
     const sessionSeed = [

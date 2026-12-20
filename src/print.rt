@@ -261,6 +261,8 @@ struct RpcInput {
     deferred: VecDeque<Result<String, &'static str>>,
     state: Option<Value>,
     aborts: Vec<Option<Value>>,
+    steer: VecDeque<Value>,
+    follow_up: VecDeque<Value>,
 }
 
 impl RpcInput {
@@ -277,7 +279,8 @@ impl RpcInput {
                 }
             }
         });
-        Self { lines, deferred: VecDeque::new(), state: None, aborts: Vec::new() }
+        Self { lines, deferred: VecDeque::new(), state: None, aborts: Vec::new(),
+            steer: VecDeque::new(), follow_up: VecDeque::new() }
     }
 
     fn next(&mut self) -> Result<Option<String>, &'static str> {
@@ -302,12 +305,9 @@ impl RpcInput {
                     let request = request.as_ref().unwrap();
                     let id = json::get(request, "id");
                     if command == "clear_queue" {
-                        let Value::Object(mut fields) = crate::agent::queue_event(steer, follow_up) else { unreachable!(); };
-                        fields.remove(0);
-                        steer.clear();
-                        follow_up.clear();
+                        let cleared = clear_queues(steer, follow_up);
                         self.queue_changed(steer, follow_up)?;
-                        rpc_response(id, command, Ok(Some(Value::Object(fields))))?;
+                        rpc_response(id, command, Ok(Some(cleared)))?;
                         continue;
                     }
                     let Some(prompt) = field(request, "message") else {
@@ -353,7 +353,29 @@ impl RpcInput {
     }
 }
 
+fn clear_queues(steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Value {
+    let Value::Object(mut fields) = crate::agent::queue_event(steer, follow_up) else { unreachable!(); };
+    fields.remove(0);
+    steer.clear();
+    follow_up.clear();
+    Value::Object(fields)
+}
+
 impl LiveTransport for PrintTransport {
+    fn take_pending(&mut self) -> (VecDeque<Value>, VecDeque<Value>) {
+        match self.rpc.as_mut() {
+            Some(rpc) => (std::mem::take(&mut rpc.steer), std::mem::take(&mut rpc.follow_up)),
+            None => (VecDeque::new(), VecDeque::new()),
+        }
+    }
+
+    fn restore_pending(&mut self, steer: VecDeque<Value>, follow_up: VecDeque<Value>) {
+        if let Some(rpc) = self.rpc.as_mut() {
+            rpc.steer = steer;
+            rpc.follow_up = follow_up;
+        }
+    }
+
     fn complete(&mut self, messages: &[Value], steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<Value, &'static str> {
         let mut failure = None;
         let result = provider::chat_turn(&self.params, messages, &self.tools, &mut || {
@@ -480,6 +502,10 @@ fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &m
         };
         let id = json::get(&request, "id");
         let command = field(&request, "type").unwrap_or("undefined");
+        let pending = {
+            let rpc = transport.rpc.as_ref().unwrap();
+            rpc.steer.len() + rpc.follow_up.len()
+        };
         match command {
             "prompt" => {
                 let Some(prompt) = field(&request, "message") else {
@@ -492,7 +518,7 @@ fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &m
                 }
                 rpc_response(id, command, Ok(Some(object([("disposition", text("started"))]))))?;
                 transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, model, session_id, path,
-                    journal.name(), true));
+                    journal.name(), true, pending));
                 session.live_prompt(&Value::Array(vec![text(prompt), object([
                     ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]), model, transport,
                     Some(journal))?;
@@ -502,7 +528,28 @@ fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &m
             }
             "get_messages" => rpc_response(id, command, Ok(Some(object([("messages", Value::Array(session.messages().to_vec()))]))))?,
             "get_state" => rpc_response(id, command, Ok(Some(rpc_state(session, model, session_id,
-                path, journal.name(), false))))?,
+                path, journal.name(), false, pending))))?,
+            "steer" | "follow_up" => {
+                let Some(prompt) = field(&request, "message") else {
+                    rpc_response(id, command, Err("Expected a prompt message"))?;
+                    continue;
+                };
+                if matches!(json::get(&request, "images"), Some(Value::Array(images)) if !images.is_empty()) {
+                    rpc_response(id, command, Err("RPC images are not supported"))?;
+                    continue;
+                }
+                let rpc = transport.rpc.as_mut().unwrap();
+                let queue = if command == "steer" { &mut rpc.steer } else { &mut rpc.follow_up };
+                queue.push_back(crate::agent::user_message(prompt, Some(&object([("textBlock", Value::Bool(true))]))));
+                write_json(&crate::agent::queue_event(&rpc.steer, &rpc.follow_up))?;
+                rpc_response(id, command, Ok(Some(object([("disposition", text("queued"))]))))?;
+            }
+            "clear_queue" => {
+                let rpc = transport.rpc.as_mut().unwrap();
+                let cleared = clear_queues(&mut rpc.steer, &mut rpc.follow_up);
+                write_json(&crate::agent::queue_event(&rpc.steer, &rpc.follow_up))?;
+                rpc_response(id, command, Ok(Some(cleared)))?;
+            }
             "get_entries" => {
                 let since = json::get(&request, "since");
                 let result = match since {
@@ -569,7 +616,7 @@ fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &m
 }
 
 fn rpc_state(session: &Session, model: &Value, session_id: &str, path: Option<&str>,
-             name: Option<&str>, streaming: bool) -> Value {
+             name: Option<&str>, streaming: bool, pending: usize) -> Value {
     let queue = session.queue_modes();
     let compaction = session.compaction_snapshot();
     let mut state = vec![
@@ -584,7 +631,7 @@ fn rpc_state(session: &Session, model: &Value, session_id: &str, path: Option<&s
     state.extend([
         ("autoCompactionEnabled", json::get(&compaction, "enabled").cloned().unwrap_or(Value::Bool(true))),
         ("messageCount", Value::Number(session.messages().len().to_string())),
-        ("pendingMessageCount", Value::Number(String::from("0"))),
+        ("pendingMessageCount", Value::Number(pending.to_string())),
     ]);
     Value::Object(state.into_iter().map(|(name, value)| (String::from(name), value)).collect())
 }
