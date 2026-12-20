@@ -80,7 +80,7 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
     }
     if rpc {
         if !agent_api { return Err("RPC is not supported for this provider API"); }
-        let (mut session, _, sections, mut transport) = open_agent(args, agent_dir, params, &settings, true, trusted)?;
+        let (mut session, _, mut transport) = open_agent(args, agent_dir, params, &settings, true, trusted)?;
         let id = rpc_id.ok_or("Could not create RPC session ID")?;
         let (path, mut journal) = match saved {
             Some((path, mut journal)) => {
@@ -96,7 +96,7 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
             }
         };
         session.restore(journal.messages());
-        return run_rpc(args, &mut session, rpc_model, sections, &mut transport, id.trim(), agent_dir,
+        return run_rpc(args, &mut session, rpc_model, &mut transport, id.trim(), agent_dir,
             path, &mut journal, settings, trusted);
     }
     let answer = if agent_api {
@@ -349,6 +349,10 @@ struct PrintTransport {
     params: Value,
     tools: Vec<Value>,
     mcp_tools: crate::mcp::DirectTools,
+    extensions: Extensions,
+    extension_names: Vec<String>,
+    all_tools: Vec<Value>,
+    active_tools: Vec<Value>,
     json_output: bool,
     rpc: Option<RpcInput>,
 }
@@ -513,7 +517,10 @@ fn clear_queues(steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) ->
 }
 
 impl LiveTransport for PrintTransport {
-    fn execute_tool(&mut self, name: &str, args: &Value) -> Option<Result<Value, String>> {
+    fn execute_tool(&mut self, name: &str, id: &str, args: &Value) -> Option<Result<Value, String>> {
+        if self.extension_names.iter().any(|key| key.as_str() == name) {
+            return Some(self.extensions.call_tool(name, id, args));
+        }
         self.mcp_tools.call(name, args)
     }
 
@@ -590,13 +597,35 @@ fn write_json(value: &Value) -> Result<(), &'static str> {
 }
 
 fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, json_output: bool, trusted: bool)
-    -> Result<(Session, Value, Value, PrintTransport), &'static str> {
-    let enabled = !args.has("--no-tools") && !args.has("--no-builtin-tools");
-    let names = if enabled { args.value("--tools").unwrap_or("read,bash,edit,write") } else { "" };
+    -> Result<(Session, Value, PrintTransport), &'static str> {
     let excluded = args.value("--exclude-tools").unwrap_or("");
+    let mcp_tools = if args.has("--no-mcp") || args.has("--no-tools") { crate::mcp::DirectTools::default() } else {
+        let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+        crate::mcp::direct_tools(agent_dir, &cwd, trusted, args.value("--tools"), excluded)
+    };
+    let api = field(&params, "api").ok_or("No API configured")?;
+    let model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text(api)),
+        ("provider", text(field(&params, "provider").ok_or("No provider configured")?))]);
+    let mut session = Session::new();
+    session.configure(&object([("settings", settings.clone())]));
+    let transport = PrintTransport { params, tools: Vec::new(), mcp_tools, extensions: Extensions::default(),
+        extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None };
+    Ok((session, model, transport))
+}
+
+fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, transport: &mut PrintTransport)
+    -> Result<Value, &'static str> {
+    let allowed = args.value("--tools");
+    let excluded = args.value("--exclude-tools").unwrap_or("");
+    let enabled = |name: &str| !args.has("--no-tools") &&
+        !excluded.split(',').map(str::trim).any(|excluded| excluded == name) &&
+        allowed.is_none_or(|allowed| allowed.split(',').map(str::trim).any(|allowed| allowed == name));
+    let extensions = transport.extensions.tools()?;
     let mut definitions = Vec::new();
     let mut active = Vec::new();
-    let api = field(&params, "api").ok_or("No API configured")?;
+    let mut builtin = Vec::new();
+    let mut extension_names = Vec::new();
+    let api = field(&transport.params, "api").ok_or("No API configured")?;
     let definition = |name: &str, description: &str, schema: Value| {
         if api == "anthropic-messages" {
             return object([("name", text(name)), ("description", text(description)), ("input_schema", schema)]);
@@ -607,32 +636,40 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
         let function = object([("name", text(name)), ("description", text(description)), ("parameters", schema)]);
         object([("type", text("function")), ("function", function)])
     };
+    let names = allowed.unwrap_or(if args.has("--no-builtin-tools") { "" } else { "read,bash,edit,write" });
     for name in names.split(',').map(str::trim) {
-        if excluded.split(',').map(str::trim).any(|tool| tool == name) ||
+        if !enabled(name) || extensions.iter().any(|(key, _)| key.as_str() == name) ||
             active.iter().any(|tool| json::text(tool) == Some(name)) { continue; }
         if let Some((description, schema)) = tools::definition(name) {
             active.push(text(name));
+            builtin.push(text(name));
             definitions.push(definition(name, description, schema));
         }
     }
-    let mcp_tools = if args.has("--no-mcp") || args.has("--no-tools") { crate::mcp::DirectTools::default() } else {
-        let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
-        crate::mcp::direct_tools(agent_dir, &cwd, trusted, args.value("--tools"), excluded)
-    };
-    definitions.extend(mcp_tools.definitions.iter().map(|tool| definition(tool.name.as_str(), tool.description.as_str(), tool.schema.clone())));
-    let mut session = Session::new();
-    let sections = system_sections(args, agent_dir, &params, &active)?;
-    session.configure(&object([("initialActiveToolNames", Value::Array(active)), ("settings", settings.clone())]));
-    let model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text(api)),
-        ("provider", text(field(&params, "provider").ok_or("No provider configured")?))]);
-    Ok((session, model, sections, PrintTransport { params, tools: definitions, mcp_tools, json_output, rpc: None }))
+    for (name, tool) in &extensions {
+        if !enabled(name.as_str()) { continue; }
+        let Some(schema) = json::get(tool, "parameters") else { continue; };
+        active.push(text(name.as_str()));
+        extension_names.push(name.clone());
+        definitions.push(definition(name.as_str(), field(tool, "description").unwrap_or(""), schema.clone()));
+    }
+    definitions.extend(transport.mcp_tools.definitions.iter().map(|tool| definition(tool.name.as_str(), tool.description.as_str(), tool.schema.clone())));
+    let mut all_tools: Vec<Value> = ["read", "bash", "powershell", "edit", "write", "ls", "grep", "find"].into_iter()
+        .filter(|name| enabled(name) && !extensions.iter().any(|(key, _)| key.as_str() == *name)).map(text).collect();
+    all_tools.extend(extension_names.iter().map(|name| text(name.as_str())));
+    transport.all_tools = all_tools;
+    transport.active_tools = active;
+    transport.extension_names = extension_names;
+    transport.tools = definitions;
+    session.configure(&object([("initialActiveToolNames", Value::Array(builtin))]));
+    system_sections(args, agent_dir, &transport.params, &transport.active_tools, &extensions)
 }
 
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompt: &str, json_output: bool,
              journal: Option<&mut Journal>, trusted: bool) -> Result<Value, &'static str> {
-    let (mut session, model, sections, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted)?;
+    let (mut session, model, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted)?;
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
-    let extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
+    transport.extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
     let mut memory;
     let journal = match journal {
         Some(journal) => journal,
@@ -643,12 +680,13 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         }
     };
     if json_output { write_json(journal.header())?; }
-    extension_session_event(&extensions, journal, "session_start", "startup", None, json_output)?;
+    extension_session_event(&transport.extensions, journal, "session_start", "startup", None, json_output)?;
+    let sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
     session.restore(journal.messages());
     let thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
     let state = session.live_prompt(&Value::Array(vec![text(prompt), object([
         ("textBlock", Value::Bool(true)), ("systemSections", sections)])]), &model, thinking.as_str(), &mut transport, Some(journal));
-    let shutdown = extension_session_event(&extensions, journal, "session_shutdown", "quit", None, json_output);
+    let shutdown = extension_session_event(&transport.extensions, journal, "session_shutdown", "quit", None, json_output);
     let state = state?;
     shutdown?;
     if let Some(Value::Array(messages)) = json::get(&state, "messages") {
@@ -723,18 +761,19 @@ fn commands(&self) -> Value {
 }
 }
 
-fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut sections: Value, transport: &mut PrintTransport,
+fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: &mut PrintTransport,
            initial_id: &str, agent_dir: &PathBuf, mut path: Option<String>, journal: &mut Journal,
            mut settings: Value, mut trusted: bool) -> Result<u8, &'static str> {
     let mut cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     let mut active_id = String::from(initial_id);
     let extension_base = cwd.clone();
-    let mut extensions = Extensions::load(args, agent_dir, &cwd, &extension_base, trusted)?;
+    transport.extensions = Extensions::load(args, agent_dir, &cwd, &extension_base, trusted)?;
     transport.rpc = Some(RpcInput::new(PromptResources::discover(args, agent_dir, &cwd, trusted)?));
-    extension_session_event(&extensions, journal, "session_start", "startup", None, true)?;
+    extension_session_event(&transport.extensions, journal, "session_start", "startup", None, true)?;
+    let mut sections = refresh_tools(args, agent_dir, session, transport)?;
     loop {
         let Some(line) = transport.rpc.as_mut().unwrap().next()? else {
-            extension_session_event(&extensions, journal, "session_shutdown", "quit", None, true)?;
+            extension_session_event(&transport.extensions, journal, "session_shutdown", "quit", None, true)?;
             return Ok(0);
         };
         if line.trim().is_empty() { continue; }
@@ -749,6 +788,11 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
             rpc.steer.len() + rpc.follow_up.len()
         };
         match command {
+            "get_tools" => rpc_response(id, command, Ok(Some(object([
+                ("all", Value::Array(transport.all_tools.clone())),
+                ("active", Value::Array(transport.active_tools.clone())),
+                ("systemPrompt", text(&prompt_text(&sections))),
+            ]))))?,
             "get_commands" => rpc_response(id, command, Ok(Some(transport.rpc.as_ref().unwrap().resources.commands())))?,
             "prompt" => {
                 let Some(prompt) = field(&request, "message") else {
@@ -830,14 +874,11 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     let thinking = models::thinking_level(Some(&next_model), None, model_thinking(&settings, &next_model)
                         .or_else(|| field(&settings, "defaultThinkingLevel")).unwrap_or(previous.as_str()));
                     set_param(&mut params, "thinkingLevel", text(thinking));
-                    let (_, _, next_sections, next_transport) = open_agent(args, agent_dir, params, &settings, true, trusted)?;
                     journal.append_model(field(&next_model, "provider").ok_or("No provider selected")?,
                         field(&next_model, "id").ok_or("No model selected")?)?;
                     if thinking != previous.as_str() { journal.append_thinking_level(thinking)?; }
-                    transport.params = next_transport.params;
-                    transport.tools = next_transport.tools;
-                    transport.mcp_tools = next_transport.mcp_tools;
-                    sections = next_sections;
+                    transport.params = params;
+                    sections = refresh_tools(args, agent_dir, session, transport)?;
                     model = next_model;
                     if command == "set_model" { return Ok(Some(model.clone())); }
                     Ok(Some(object([("model", model.clone()), ("thinkingLevel", text(thinking)), ("isScoped", Value::Bool(false))])))
@@ -851,7 +892,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                 let replacement = (|| {
                     let source_path = absolute_path(field(&request, "sessionPath").ok_or("Expected a session path")?, &cwd)?;
                     let source_name = source_path.as_path().to_str().ok_or("Invalid session path")?;
-                    if command == "switch_session" && extension_before_switch(&extensions, journal, "resume", Some(source_name))? {
+                    if command == "switch_session" && extension_before_switch(&transport.extensions, journal, "resume", Some(source_name))? {
                         return Ok(Some(object([("cancelled", Value::Bool(true))])));
                     }
                     let (mut next, imported) = if command == "import_session" {
@@ -885,7 +926,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     } else { None };
                     set_param(&mut params, "thinkingLevel", text(thinking));
                     env::set_current_dir(&target).map_err(|_| "Could not change session working directory")?;
-                    let prepared: Result<(Session, Value, Value, PrintTransport), &'static str> = (|| {
+                    let prepared: Result<(Session, Value, PrintTransport), &'static str> = (|| {
                         let opened = open_agent(args, agent_dir, params, &next_settings, true, loaded.trusted)?;
                         if let (Some(raw), Some(directory)) = (imported.as_deref(), import_directory.as_ref()) {
                             next.import_into(directory, raw)?;
@@ -897,7 +938,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                         if next.thinking_level() != Some(thinking) { next.append_thinking_level(thinking)?; }
                         Ok(opened)
                     })();
-                    let (mut next_session, _, next_sections, mut next_transport) = match prepared {
+                    let (mut next_session, _, mut next_transport) = match prepared {
                         Ok(opened) => opened,
                         Err(error) => {
                             env::set_current_dir(&cwd).map_err(|_| "Could not restore working directory")?;
@@ -913,20 +954,20 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                         input.follow_up.clear();
                     }
                     for warning in &loaded.warnings { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
-                    extension_session_event(&extensions, journal, "session_shutdown", "resume", Some(target_path.as_str()), true)?;
-                    if let Some(next_extensions) = next_extensions { extensions = next_extensions; }
+                    extension_session_event(&transport.extensions, journal, "session_shutdown", "resume", Some(target_path.as_str()), true)?;
+                    next_transport.extensions = next_extensions.unwrap_or_else(|| std::mem::take(&mut transport.extensions));
                     let previous = path.take();
                     *session = next_session;
                     *transport = next_transport;
                     *journal = next;
                     model = next_model;
-                    sections = next_sections;
                     settings = next_settings;
                     trusted = loaded.trusted;
                     cwd = target;
                     active_id = next_id;
                     path = Some(target_path);
-                    extension_session_event(&extensions, journal, "session_start", "resume", previous.as_deref(), true)?;
+                    extension_session_event(&transport.extensions, journal, "session_start", "resume", previous.as_deref(), true)?;
+                    sections = refresh_tools(args, agent_dir, session, transport)?;
                     Ok(Some(object([("cancelled", Value::Bool(false))])))
                 })();
                 match replacement {
@@ -941,11 +982,11 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     } else { None };
                     let at = command == "clone" || field(&request, "position") == Some("at");
                     let cancelled = if command == "new_session" {
-                        extension_before_switch(&extensions, journal, "new", None)?
+                        extension_before_switch(&transport.extensions, journal, "new", None)?
                     } else {
                         let entry = target.or_else(|| journal.leaf_entry().and_then(|entry| field(entry, "id")))
                             .ok_or("Cannot clone session: no current entry selected")?;
-                        extension_event(&extensions, journal, object([("type", text("session_before_fork")),
+                        extension_event(&transport.extensions, journal, object([("type", text("session_before_fork")),
                             ("entryId", text(entry)), ("position", text(if at { "at" } else { "before" }))]), true, true)?
                     };
                     if cancelled { return Ok(Some(object([("cancelled", Value::Bool(true))]))); }
@@ -977,7 +1018,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                         Some(String::from(next.path().as_path().to_str().ok_or("Invalid session path")?))
                     } else { None };
                     let reason = if command == "new_session" { "new" } else { "fork" };
-                    extension_session_event(&extensions, journal, "session_shutdown", reason, next_path.as_deref(), true)?;
+                    extension_session_event(&transport.extensions, journal, "session_shutdown", reason, next_path.as_deref(), true)?;
                     let previous = path.take();
                     *journal = next;
                     active_id = String::from(new_id);
@@ -986,7 +1027,8 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     let rpc = transport.rpc.as_mut().unwrap();
                     rpc.steer.clear();
                     rpc.follow_up.clear();
-                    extension_session_event(&extensions, journal, "session_start", reason, previous.as_deref(), true)?;
+                    extension_session_event(&transport.extensions, journal, "session_start", reason, previous.as_deref(), true)?;
+                    sections = refresh_tools(args, agent_dir, session, transport)?;
                     Ok(Some(match selected {
                         Some(selected) => object([("text", Value::Text(selected)), ("cancelled", Value::Bool(false))]),
                         None => object([("cancelled", Value::Bool(false))]),
@@ -1188,15 +1230,22 @@ fn rpc_state(session: &Session, model: &Value, session_id: &str, path: Option<&s
     Value::Object(state.into_iter().map(|(name, value)| (String::from(name), value)).collect())
 }
 
-fn system_sections(args: &Args<'_>, agent_dir: &PathBuf, params: &Value, active: &[Value]) -> Result<Value, &'static str> {
+fn system_sections(args: &Args<'_>, agent_dir: &PathBuf, params: &Value, active: &[Value], extensions: &[(String, Value)]) -> Result<Value, &'static str> {
     let project = env::current_dir().map_err(|_| "Could not read working directory")?;
     let cwd = project.as_path().to_str().ok_or("Invalid working directory")?;
     let provider = field(params, "provider").ok_or("No provider configured")?;
     let id = field(params, "model").ok_or("No model configured")?;
     let name = field(params, "modelName").unwrap_or(id);
     let context = if args.has("--no-context-files") { None } else { context_files::section(agent_dir, &project) };
-    Ok(crate::system_prompt::build(cwd, provider, id, name, active, args.value("--system-prompt"),
+    Ok(crate::system_prompt::build(cwd, provider, id, name, active, extensions, args.value("--system-prompt"),
         args.value("--append-system-prompt"), context))
+}
+
+fn prompt_text(sections: &Value) -> String {
+    match sections {
+        Value::Object(fields) => fields.iter().filter_map(|(_, value)| json::text(value)).collect::<Vec<_>>().join("\n\n"),
+        _ => String::new(),
+    }
 }
 
 fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {

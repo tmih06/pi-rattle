@@ -13,6 +13,7 @@ typedef struct {
     JSContext *ctx;
     JSValue handlers;
     JSValue actions;
+    JSValue tools;
     uint32_t handlers_len;
     uint32_t actions_len;
     uint64_t deadline;
@@ -67,6 +68,21 @@ static JSValue append(JSContext *ctx, JSValueConst self, int argc, JSValueConst 
     }
     if (JS_SetPropertyUint32(ctx, ext->actions, ext->actions_len++, draft) < 0) return JS_EXCEPTION;
     return JS_UNDEFINED;
+}
+
+static JSValue register_tool(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    (void)self;
+    if (argc < 1 || !JS_IsObject(argv[0])) return JS_ThrowTypeError(ctx, "expected tool definition");
+    Extension *ext = JS_GetContextOpaque(ctx);
+    JSValue name = JS_GetPropertyStr(ctx, argv[0], "name");
+    JSValue execute = JS_GetPropertyStr(ctx, argv[0], "execute");
+    JSAtom key = JS_IsString(name) && JS_IsFunction(ctx, execute) ? JS_ValueToAtom(ctx, name) : JS_ATOM_NULL;
+    JS_FreeValue(ctx, name);
+    JS_FreeValue(ctx, execute);
+    if (key == JS_ATOM_NULL) return JS_ThrowTypeError(ctx, "expected tool name and execute callback");
+    int status = JS_DefinePropertyValue(ctx, ext->tools, key, JS_DupValue(ctx, argv[0]), JS_PROP_C_W_E);
+    JS_FreeAtom(ctx, key);
+    return status < 0 ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
 static JSPromiseStateEnum drain(Extension *ext, JSValue result) {
@@ -133,6 +149,7 @@ void pi_extension_free(Extension *ext) {
     if (!ext) return;
     JS_FreeValue(ext->ctx, ext->handlers);
     JS_FreeValue(ext->ctx, ext->actions);
+    JS_FreeValue(ext->ctx, ext->tools);
     JS_FreeContext(ext->ctx);
     JS_FreeRuntime(ext->runtime);
     free(ext);
@@ -154,6 +171,7 @@ Extension *pi_extension_load(const char *source, size_t len, thinking_fn thinkin
     JS_SetContextOpaque(ctx, ext);
     ext->actions = JS_UNDEFINED;
     ext->handlers = JS_NewArray(ctx);
+    ext->tools = JS_NewObjectProto(ctx, JS_NULL);
     ext->deadline = now_ms() + 1000;
     JSValue module = JS_Eval(ctx, source, len, "<extension>", JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
     if (JS_IsException(module)) goto fail;
@@ -164,9 +182,10 @@ Extension *pi_extension_load(const char *source, size_t len, thinking_fn thinkin
     JSValue factory = JS_GetPropertyStr(ctx, ns, "default");
     JS_FreeValue(ctx, ns);
     JSValue api = JS_NewObject(ctx);
-    int ready = JS_IsFunction(ctx, factory) && !JS_IsException(ext->handlers) &&
+    int ready = JS_IsFunction(ctx, factory) && !JS_IsException(ext->handlers) && !JS_IsException(ext->tools) &&
         JS_SetPropertyStr(ctx, api, "on", JS_NewCFunction(ctx, on, "on", 2)) >= 0 &&
-        JS_SetPropertyStr(ctx, api, "appendEntry", JS_NewCFunction(ctx, append, "appendEntry", 2)) >= 0;
+        JS_SetPropertyStr(ctx, api, "appendEntry", JS_NewCFunction(ctx, append, "appendEntry", 2)) >= 0 &&
+        JS_SetPropertyStr(ctx, api, "registerTool", JS_NewCFunction(ctx, register_tool, "registerTool", 1)) >= 0;
     int loaded = ready && settle(ext, JS_Call(ctx, factory, JS_UNDEFINED, 1, &api));
     JS_FreeValue(ctx, api);
     JS_FreeValue(ctx, factory);
@@ -230,6 +249,47 @@ int pi_extension_event(Extension *ext, const char *payload, size_t len, receive_
     ext->actions = JS_UNDEFINED;
     if (!ok) JS_FreeValue(ctx, JS_GetException(ctx));
     return ok ? cancelled : -1;
+}
+
+static int receive_json(JSContext *ctx, JSValue value, receive_fn receive, void *output) {
+    JSValue encoded = JS_JSONStringify(ctx, value, JS_UNDEFINED, JS_UNDEFINED);
+    size_t size = 0;
+    const char *record = JS_ToCStringLen(ctx, &size, encoded);
+    int ok = JS_IsString(encoded) && record && size <= 1024 * 1024;
+    if (ok) receive(output, record, size);
+    if (record) JS_FreeCString(ctx, record);
+    JS_FreeValue(ctx, encoded);
+    return ok ? 0 : -1;
+}
+
+int pi_extension_tools(Extension *ext, receive_fn receive, void *output) {
+    ext->deadline = now_ms() + 1000;
+    return receive_json(ext->ctx, ext->tools, receive, output);
+}
+
+int pi_extension_tool(Extension *ext, const char *name, const char *id, const char *payload,
+                      size_t len, receive_fn receive, void *output) {
+    JSContext *ctx = ext->ctx;
+    ext->deadline = now_ms() + 1000;
+    JSValue tool = JS_GetPropertyStr(ctx, ext->tools, name);
+    if (JS_IsUndefined(tool)) return 1;
+    JSValue fn = JS_GetPropertyStr(ctx, tool, "execute");
+    JSValue args[] = { JS_NewString(ctx, id), JS_ParseJSON(ctx, payload, len, "<tool arguments>") };
+    JSValue result = JS_Call(ctx, fn, tool, 2, args);
+    JSPromiseStateEnum state = drain(ext, result);
+    int status = -1;
+    if (state == JS_PROMISE_FULFILLED || state == JS_PROMISE_NOT_A_PROMISE) {
+        JSValue value = state == JS_PROMISE_FULFILLED ? JS_PromiseResult(ctx, result) : JS_DupValue(ctx, result);
+        status = receive_json(ctx, value, receive, output);
+        JS_FreeValue(ctx, value);
+    }
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, args[0]);
+    JS_FreeValue(ctx, args[1]);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, tool);
+    if (status < 0) JS_FreeValue(ctx, JS_GetException(ctx));
+    return status;
 }
 
 typedef struct {

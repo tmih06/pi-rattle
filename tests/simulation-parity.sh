@@ -40,6 +40,26 @@ cp "$root/tests/simulation-rpc-extension.ts" "$suite"
 cp "$root/tests/simulation-extension-realpath.ts" "$suite/regressions/8092-extension-realpath-jiti.test.ts"
 cp "$root/tests/simulation-extension-models.ts" "$suite/regressions/11156-pi-ai-models-virtual-module.test.ts"
 cp "$root/tests/simulation-extension-lazy.ts" "$suite/regressions/9540-extension-loader-lazy.test.ts"
+cp "$root/tests/simulation-extension-tools.ts" "$suite"
+builtin_tools="$suite/regressions/3592-no-builtin-tools-keeps-extension-tools.test.ts"
+{
+    printf '%s\n' 'import { describe, expect, it } from "vitest";' 'import { toolSession } from "../simulation-extension-tools.ts";'
+    sed -n '/^describe(/p; /^\s*it("keeps extension tools active/,/^\s*it("propagates noTools through service-based session creation"/p' "$builtin_tools" |
+        sed -e 's/createSession({ noTools: "builtin" })/toolSession(["--no-builtin-tools"])/' \
+            -e 's/createSession({ noTools: "all" })/toolSession(["--no-tools"])/' -e '/session.dispose();/d'
+    printf '%s\n' '        const session = await toolSession(["--no-builtin-tools"], false);'
+    sed -n '/noTools: "builtin",/,/^});/{ /noTools: "builtin",/d; /^\s*});$/d; /session.dispose();/d; /expect(/p; }' "$builtin_tools"
+    printf '%s\n' '    });' '});'
+} >"$builtin_tools.native"
+mv "$builtin_tools.native" "$builtin_tools"
+allowlist="$suite/regressions/2835-tools-allowlist-filters-extension-tools.test.ts"
+{
+    printf '%s\n' 'import { describe, expect, it } from "vitest";' 'import { toolSession } from "../simulation-extension-tools.ts";'
+    sed -n '/^describe(/p; /^\s*it("allows only explicitly listed/,$p' "$allowlist" |
+        sed -e 's/createSession(\["read", "dynamic_tool"\])/toolSession(["--tools", "read,dynamic_tool"])/' \
+            -e 's/createSession(\[\])/toolSession(["--tools", ""])/' -e '/session.dispose();/d'
+} >"$allowlist.native"
+mv "$allowlist.native" "$allowlist"
 cp "$root/tests/simulation-branch-oauth.ts" "$suite/regressions/11520-sdk-summary-oauth-auth.test.ts"
 codemode="$suite/agent-session-codemode.test.ts"
 sed -i '/^\s*it("applies the timeout_ms option/,/^\s*it("resolves bash calls/{ /^\s*it("resolves bash calls/!d; }' "$codemode"

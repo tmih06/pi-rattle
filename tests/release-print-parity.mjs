@@ -106,6 +106,16 @@ const server = createServer(async (request, response) => {
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     if (path === "/v1/chat/completions") {
         const { messages, tools } = body;
+        if (messages.at(-1).content?.[0]?.text === "extension tool fixture" &&
+            tools?.some(({ function: definition }) => definition.name === "fixture_tool")) {
+            for (const chunk of [
+                openai({ role: "assistant", tool_calls: [{ index: 0, id: "extension-call", type: "function",
+                    function: { name: "fixture_tool", arguments: '{"input":"sample"}' } }] }),
+                openai({}, "tool_calls"),
+            ]) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            response.end("data: [DONE]\n\n");
+            return;
+        }
         const mcpName = /^MCP fixture (http|stdio)$/.exec(messages.at(-1).content?.[0]?.text ?? messages.at(-1).content);
         if (mcpName && tools?.some(({ function: definition }) => definition.name === `mcp__${mcpName[1]}__echo`)) {
             const chunks = [
@@ -1148,6 +1158,26 @@ try {
     assert.equal(mcpRequests.length, beforeDisabled);
     assert.ok(!requests.at(-1).body.tools?.length);
     console.log("Native direct MCP: authenticated HTTP session and configured stdio process reused for tool calls; --no-mcp disables connections");
+    const extensionTool = join(work, "extension-tool.ts");
+    await writeFile(extensionTool, `
+        export default (pi: { on: Function; registerTool: Function }) => pi.on("session_start", () =>
+            pi.registerTool({
+                name: "fixture_tool", label: "Fixture", description: "Run a fixture",
+                promptSnippet: "Run the native extension tool fixture",
+                parameters: { type: "object", properties: { input: { type: "string" } }, required: ["input"] },
+                execute: async (id: string, { input }: { input: string }) =>
+                    ({ content: [{ type: "text", text: id + ":" + input }], details: {} }),
+            }));
+    `);
+    const start = requests.length;
+    const extensionResult = await execute(candidate, ["--model", "mock-openai/demo", "--no-builtin-tools",
+        "--no-session", "--no-mcp", "--no-extensions", "--extension", extensionTool, "-p", "extension tool fixture"], options);
+    assert.equal(extensionResult.stdout, "héllo\n");
+    const [extensionRequest, extensionReply] = requests.slice(start);
+    assert.deepEqual(extensionRequest.body.tools.map(({ function: tool }) => tool.name), ["fixture_tool"]);
+    assert.match(extensionRequest.body.messages[0].content, /Run the native extension tool fixture/);
+    assert.equal(extensionReply.body.messages.at(-1).content, "extension-call:sample");
+    console.log("Native extension tool: startup registration, provider declaration, and async callback result passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

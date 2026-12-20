@@ -16,6 +16,9 @@ unsafe extern "C" {
     fn pi_extension_load(source: *const u8, length: usize, thinking: Thinking) -> usize;
     fn pi_extension_free(handle: usize);
     fn pi_extension_event(handle: usize, event: *const u8, length: usize, receive: Receive, output: &mut Vec<u8>) -> i32;
+    fn pi_extension_tools(handle: usize, receive: Receive, output: &mut Vec<u8>) -> i32;
+    fn pi_extension_tool(handle: usize, name: *const u8, id: *const u8, args: *const u8,
+        length: usize, receive: Receive, output: &mut Vec<u8>) -> i32;
 }
 
 struct Extension(usize);
@@ -36,6 +39,7 @@ extern "C" fn clamp_thinking(model: *const u8, size: usize, level: *const u8, le
         .map_or(-1, |index| index as i32)
 }
 
+#[derive(Default)]
 pub struct Extensions(Vec<Extension>);
 
 fn extension_file(path: &PathBuf) -> bool {
@@ -71,6 +75,44 @@ fn discover(directory: &PathBuf, paths: &mut Vec<PathBuf>) {
 }
 
 impl Extensions {
+    pub fn tools(&self) -> Result<Vec<(String, Value)>, &'static str> {
+        let mut tools = Vec::new();
+        for extension in &self.0 {
+            let mut output = Vec::new();
+            if unsafe { pi_extension_tools(extension.0, receive, &mut output) } != 0 {
+                return Err("Could not read extension tool definitions");
+            }
+            let result = std::str::from_utf8(&output).map_err(|_| "Invalid extension output")?;
+            let Value::Object(entries) = json::parse_record(result).map_err(|_| "Invalid extension JSON")?
+                else { return Err("Expected extension tools"); };
+            for (name, definition) in entries { json::set_entry(&mut tools, name, definition); }
+        }
+        Ok(tools)
+    }
+
+    pub fn call_tool(&self, name: &str, id: &str, args: &Value) -> Result<Value, String> {
+        if name.as_bytes().contains(&0) || id.as_bytes().contains(&0) { return Err(String::from("Invalid tool call")); }
+        let name = format!("{}\0", name);
+        let id = format!("{}\0", id);
+        let mut encoded = json::stringify_record(args);
+        let length = encoded.len();
+        encoded.push('\0');
+        for extension in self.0.iter().rev() {
+            let mut output = Vec::new();
+            let status = unsafe { pi_extension_tool(extension.0, name.as_bytes().as_ptr(), id.as_bytes().as_ptr(),
+                encoded.as_bytes().as_ptr(), length, receive, &mut output) };
+            if status == 1 { continue; }
+            if status != 0 { return Err(String::from("Extension tool execution failed")); }
+            let result = std::str::from_utf8(&output).map_err(|_| String::from("Invalid extension output"))?;
+            let result = json::parse_record(result).map_err(|_| String::from("Invalid extension JSON"))?;
+            if !matches!(json::get(&result, "content"), Some(Value::Array(_))) {
+                return Err(String::from("Expected extension tool content"));
+            }
+            return Ok(result);
+        }
+        Err(String::from("Extension tool not found"))
+    }
+
     pub fn load(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, explicit_base: &PathBuf,
         trusted: bool) -> Result<Self, &'static str> {
         let mut extensions = Vec::new();

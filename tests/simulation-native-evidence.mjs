@@ -19,6 +19,11 @@ certify("2753-reload-stale-resource-settings.test.ts", ["resources.reload", "ses
 certify("8092-extension-realpath-jiti.test.ts", "rpc.get_entries");
 certify("11156-pi-ai-models-virtual-module.test.ts", "rpc.get_entries");
 certify("9540-extension-loader-lazy.test.ts", "rpc.get_entries");
+certify("3592-no-builtin-tools-keeps-extension-tools.test.ts", "rpc.get_tools", [
+    "keeps extension tools active when built-in defaults are disabled",
+    "still disables all tools when noTools is all",
+]);
+certify("2835-tools-allowlist-filters-extension-tools.test.ts", "rpc.get_tools");
 certify("agent-session-runtime.test.ts", ["rpc.fork", "rpc.get_entries"], [
     "reports why an unflushed session cannot be forked",
     "duplicates the current active branch when forking at the current position",
