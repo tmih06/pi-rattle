@@ -364,17 +364,7 @@ fn main() -> u8 {
                 }
             }
             "find.customResult" => {
-                let root = json::get(&params, "root").and_then(json::text).unwrap_or("");
-                let matches = json::get(&params, "matches").unwrap_or(&Value::Null);
-                let limit = match json::get(&params, "limit") {
-                    Some(Value::Number(value)) => value.as_str().parse::<usize>().unwrap_or(1000).max(1),
-                    _ => 1000,
-                };
-                if root.starts_with('/') {
-                    tools::custom_find_result(root, matches, limit).map_err(|message| ("TOOL", message))
-                } else {
-                    Err(("TOOL", "expected absolute find root"))
-                }
+                custom_find(&params).map_err(|message| ("TOOL", message))
             }
             _ => Err(("UNSUPPORTED", method)),
         };
@@ -402,30 +392,56 @@ fn journal_model(journal: &session_file::Journal, registry: &models::Registry) -
 
 fn simulation_text(value: &str) -> Value { Value::Text(String::from(value)) }
 
+fn custom_find(params: &Value) -> Result<Value, &'static str> {
+    let arguments = json::get(params, "arguments").ok_or("expected find arguments")?;
+    let requested = field(arguments, "path").filter(|path| !path.is_empty()).unwrap_or(".");
+    let cwd = std::env::current_dir().map_err(|_| "could not read working directory")?;
+    let path = cwd.join(requested);
+    let root = tools::normalize_absolute_find_root(path.to_str().ok_or("invalid find root")?);
+    let pattern = field(arguments, "pattern").ok_or("expected find pattern")?;
+    let limit = match json::get(arguments, "limit") {
+        Some(Value::Number(value)) => value.as_str().parse::<f64>().ok()
+            .map(|value| value as usize).unwrap_or(1000).max(1),
+        _ => 1000,
+    };
+    if !matches!(fixture_callback(params, "exists", vec![simulation_text(root.as_str())])?, Value::Bool(true)) {
+        return Err("find path not found");
+    }
+    let options = Value::Object(vec![
+        (String::from("ignore"), Value::Array(vec![simulation_text("**/node_modules/**"), simulation_text("**/.git/**")])),
+        (String::from("limit"), Value::Number(limit.saturating_add(1).to_string())),
+    ]);
+    let matches = fixture_callback(params, "glob", vec![simulation_text(pattern), simulation_text(root.as_str()), options])?;
+    tools::custom_find_result(root.as_str(), &matches, limit)
+}
+
+fn fixture_callback(params: &Value, key: &str, args: Vec<Value>) -> Result<Value, &'static str> {
+    let Some(callback @ Value::Number(expected)) = json::get(params, key) else { return Err("expected fixture callback"); };
+    let request = Value::Object(vec![
+        (String::from("kind"), simulation_text("callback")),
+        (String::from("callback"), callback.clone()),
+        (String::from("args"), Value::Array(args)),
+    ]);
+    io::write_all(1, json::stringify_record(&request).as_bytes()).map_err(|_| "could not request fixture callback")?;
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).map_err(|_| "could not read fixture callback result")? == 0 {
+        return Err("missing fixture callback result");
+    }
+    let reply = json::parse_record(line.as_str()).map_err(|_| "invalid fixture callback result")?;
+    if !matches!(json::get(&reply, "callback"), Some(Value::Number(actual)) if actual == expected) {
+        return Err("unexpected fixture callback result");
+    }
+    json::get(&reply, "result").cloned().ok_or("fixture callback failed")
+}
+
 fn load_inline_extensions(params: &Value) -> Result<Value, &'static str> {
     let Value::Array(factories) = params else { return Err("expected inline extension factories"); };
     let mut extensions = Vec::new();
     let mut errors = Vec::new();
-    let mut line = String::new();
     for (index, factory) in factories.iter().enumerate() {
         let name = field(factory, "name").map(String::from).unwrap_or_else(|| (index + 1).to_string());
         let path = Value::Text(format!("<inline:{}>", name));
-        let callback = json::get(factory, "callback").ok_or("expected factory callback")?;
-        let request = Value::Object(vec![
-            (String::from("kind"), simulation_text("callback")),
-            (String::from("callback"), callback.clone()),
-            (String::from("args"), Value::Array(Vec::new())),
-        ]);
-        io::write_all(1, json::stringify_record(&request).as_bytes()).map_err(|_| "could not request extension factory")?;
-        line.clear();
-        if io::stdin().read_line(&mut line).map_err(|_| "could not read extension factory result")? == 0 {
-            return Err("missing extension factory result");
-        }
-        let reply = json::parse_record(line.as_str()).map_err(|_| "invalid extension factory result")?;
-        if !matches!((json::get(&reply, "callback"), callback), (Some(Value::Number(actual)), Value::Number(expected)) if actual == expected) {
-            return Err("unexpected extension factory result");
-        }
-        if json::get(&reply, "result").is_some() {
+        if fixture_callback(factory, "callback", Vec::new()).is_ok() {
             extensions.push(Value::Object(vec![
                 (String::from("path"), path),
                 (String::from("hidden"), Value::Bool(is_true(factory, "hidden"))),

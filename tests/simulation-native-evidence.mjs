@@ -65,6 +65,9 @@ certify("8989-fork-compaction-label-boundary.test.ts", "session.fork");
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 
 export function nativeEvidence(file, title) {
+    if (file === "6104-find-root-relativization.test.ts" && title === "relativizes custom glob results against a root search path") {
+        return "find.customResult";
+    }
     const rule = cases.get(file);
     return rule && (!rule.titles || rule.titles.has(title)) ? rule.method : undefined;
 }
