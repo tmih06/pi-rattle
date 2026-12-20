@@ -9,16 +9,16 @@ use std::vec::Vec;
 
 const VERSION: &str = "2025-06-18";
 
-struct Client<'a> {
-    transport: Transport<'a>,
+struct Client {
+    transport: Transport,
     version: String,
     session: Option<String>,
     next: u64,
 }
 
-enum Transport<'a> { Http(&'a str), Stdio(Duplex) }
+enum Transport { Http(String), Stdio(Duplex) }
 
-impl Client<'_> {
+impl Client {
     fn send(&mut self, method: &str, params: Value, notification: bool) -> Result<Value, &'static str> {
         let mut headers = format!("Content-Type: application/json\nAccept: application/json, text/event-stream\nMCP-Protocol-Version: {}", self.version);
         if let Some(session) = &self.session {
@@ -34,7 +34,7 @@ impl Client<'_> {
         }
         let record = json::stringify_record(&Value::Object(fields));
         let message = match &mut self.transport {
-            Transport::Http(url) => Self::http(url, &mut self.session, headers.as_str(), record.as_str(), method, id.as_str(), notification)?,
+            Transport::Http(url) => Self::http(url.as_str(), &mut self.session, headers.as_str(), record.as_str(), method, id.as_str(), notification)?,
             Transport::Stdio(child) => {
                 child.write(record.as_bytes())?;
                 if notification { return Ok(Value::Null); }
@@ -87,9 +87,9 @@ fn matches_id(message: &Value, id: &str) -> bool {
     matches!(json::get(message, "id"), Some(Value::Number(value)) if value.as_str() == id)
 }
 
-pub fn tools(params: &Value) -> Result<Value, &'static str> {
+fn connect(params: &Value) -> Result<Client, &'static str> {
     let transport = match (field(params, "url"), field(params, "command")) {
-        (Some(url), None) => Transport::Http(url),
+        (Some(url), None) => Transport::Http(String::from(url)),
         (None, Some(command)) => {
             let mut argv = vec![command];
             if let Some(args) = json::get(params, "args") {
@@ -107,10 +107,19 @@ pub fn tools(params: &Value) -> Result<Value, &'static str> {
     if !matches!(version, "2025-06-18" | "2025-03-26") { return Err("Unsupported MCP protocol version"); }
     client.version = String::from(version);
     client.send("notifications/initialized", object([]), true)?;
+    Ok(client)
+}
+
+pub fn tools(params: &Value) -> Result<Value, &'static str> {
+    let mut client = connect(params)?;
     if let Some(name) = field(params, "name") {
         let arguments = json::get(params, "arguments").cloned().unwrap_or_else(|| object([]));
         return client.send("tools/call", object([("name", text(name)), ("arguments", arguments)]), false);
     }
+    list_tools(&mut client).map(Value::Array)
+}
+
+fn list_tools(client: &mut Client) -> Result<Vec<Value>, &'static str> {
     let mut tools = Vec::new();
     let mut query = object([]);
     for _ in 0..100 {
@@ -118,7 +127,7 @@ pub fn tools(params: &Value) -> Result<Value, &'static str> {
         let Some(Value::Array(list)) = json::get(&page, "tools") else { return Err("Invalid MCP tool list"); };
         tools.extend(list.iter().cloned());
         let Some(cursor) = field(&page, "nextCursor").filter(|cursor| !cursor.is_empty()) else {
-            return Ok(Value::Array(tools));
+            return Ok(tools);
         };
         query = object([("cursor", text(cursor))]);
     }
@@ -137,7 +146,13 @@ pub struct DirectTool {
     pub schema: Value,
     server: String,
     remote: String,
-    config: Value,
+    connection: usize,
+}
+
+#[derive(Default)]
+pub struct DirectTools {
+    pub definitions: Vec<DirectTool>,
+    connections: Vec<Client>,
 }
 
 fn declarable(value: &Value) -> bool {
@@ -155,7 +170,7 @@ fn declarable(value: &Value) -> bool {
     }
 }
 
-pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Option<&str>, excluded: &str) -> Vec<DirectTool> {
+pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Option<&str>, excluded: &str) -> DirectTools {
     let mut servers = Vec::new();
     for path in [Some(agent.join("mcp.json")), if trusted { Some(cwd.join(".pi").join("mcp.json")) } else { None }].into_iter().flatten() {
         let Ok(config) = storage::read(&path, false) else { continue; };
@@ -163,7 +178,7 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
             for (name, server) in entries { json::set_entry(&mut servers, name.clone(), server.clone()); }
         }
     }
-    let mut direct: Vec<DirectTool> = Vec::new();
+    let mut direct = DirectTools::default();
     for (server, config) in servers {
         if matches!(json::get(&config, "enabled"), Some(Value::Bool(false))) ||
             ["auth", "headers", "env", "cwd", "bearerTokenEnvVar"].iter().any(|key| json::get(&config, key).is_some()) {
@@ -173,7 +188,10 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
         let default = field(&config, "exposure");
         if default != Some("direct") && !matches!(overrides, Some(Value::Object(fields))
             if fields.iter().any(|(_, value)| json::text(value) == Some("direct"))) { continue; }
-        let Ok(Value::Array(definitions)) = tools(&config) else { continue; };
+        let Ok(mut client) = connect(&config) else { continue; };
+        let Ok(definitions) = list_tools(&mut client) else { continue; };
+        let connection = direct.connections.len();
+        let start = direct.definitions.len();
         for definition in definitions {
             let Some(remote) = field(&definition, "name").filter(|name| !name.is_empty()) else { continue; };
             if overrides.and_then(|overrides| field(overrides, remote)).or(default) != Some("direct") { continue; }
@@ -181,7 +199,7 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
             for ch in format!("mcp__{}__{}", server, remote).chars() {
                 name.push(if ch.is_ascii_alphanumeric() { ch } else { '_' });
             }
-            if name.len() > 64 || direct.iter().any(|tool| tool.name == name) ||
+            if name.len() > 64 || direct.definitions.iter().any(|tool| tool.name == name) ||
                 allowed.is_some_and(|allowed| !allowed.split(',').any(|item| item.trim() == name.as_str())) ||
                 excluded.split(',').any(|item| item.trim() == name.as_str()) { continue; }
             let Some(Value::Object(mut schema)) = json::get(&definition, "inputSchema").cloned() else { continue; };
@@ -192,18 +210,24 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
             let description = field(&definition, "description").map(str::trim).filter(|value| !value.is_empty())
                 .or_else(|| field(&definition, "title"))
                 .map(String::from).unwrap_or_else(|| format!("MCP tool {} from server {}", remote, server));
-            direct.push(DirectTool { name, description, schema, server: server.clone(), remote: String::from(remote), config: config.clone() });
+            direct.definitions.push(DirectTool { name, description, schema, server: server.clone(), remote: String::from(remote), connection });
         }
+        if direct.definitions.len() != start { direct.connections.push(client); }
     }
     direct
 }
 
+impl DirectTools {
+    pub fn call(&mut self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
+        let tool = self.definitions.iter().find(|tool| tool.name == name)?;
+        let client = &mut self.connections[tool.connection];
+        let result = client.send("tools/call", object([("name", text(tool.remote.as_str())), ("arguments", arguments.clone())]), false);
+        Some(result.map(|result| tool.result(result)).map_err(String::from))
+    }
+}
+
 impl DirectTool {
-    pub fn call(&self, arguments: &Value) -> Result<Value, String> {
-        let Value::Object(mut config) = self.config.clone() else { return Err(String::from("Invalid MCP configuration")); };
-        json::set_entry(&mut config, String::from("name"), text(self.remote.as_str()));
-        json::set_entry(&mut config, String::from("arguments"), arguments.clone());
-        let result = tools(&Value::Object(config)).map_err(String::from)?;
+    fn result(&self, result: Value) -> Value {
         let mut content: Vec<Value> = match json::get(&result, "content") {
             Some(Value::Array(blocks)) => blocks.iter().filter_map(|block| match field(block, "type") {
                 Some("text") => field(block, "text").map(|value| object([("type", text("text")), ("text", text(value))])),
@@ -217,8 +241,8 @@ impl DirectTool {
         if error && !content.iter().any(|block| field(block, "text").is_some_and(|text| !text.is_empty())) {
             content.push(object([("type", text("text")), ("text", text(format!("MCP tool {}/{} returned an error", self.server, self.remote).as_str()))]));
         }
-        Ok(object([("content", Value::Array(content)), ("isError", Value::Bool(error)),
-            ("details", object([("server", text(self.server.as_str())), ("tool", text(self.remote.as_str()))]))]))
+        object([("content", Value::Array(content)), ("isError", Value::Bool(error)),
+            ("details", object([("server", text(self.server.as_str())), ("tool", text(self.remote.as_str()))]))])
     }
 }
 

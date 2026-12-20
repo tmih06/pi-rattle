@@ -1098,9 +1098,15 @@ try {
     console.log("Native print extensions: JSON startup entries and clean text output passed");
     const stdioFixture = join(work, "mcp-stdio-fixture.mjs");
     await writeFile(stdioFixture, `import { createInterface } from "node:readline";
+        let listed = false;
         for await (const line of createInterface({ input: process.stdin })) {
             const request = JSON.parse(line);
             if (request.id === undefined) continue;
+            if (request.method === "tools/list") listed = true;
+            if (request.method === "tools/call" && !listed) {
+                console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, error: { code: -32000, message: "Expected discovery first" } }));
+                continue;
+            }
             const result = request.method === "initialize"
                 ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
                 : request.method === "tools/list"
@@ -1115,18 +1121,25 @@ try {
     const mcpArgs = ["--model", "mock-openai/demo", "--no-builtin-tools", "--no-session", "--no-extensions", "-p"];
     for (const transport of ["http", "stdio"]) {
         const start = requests.length;
+        const startMcp = mcpRequests.length;
         const result = await execute(candidate, [...mcpArgs, `MCP fixture ${transport}`], options);
         assert.equal(result.stdout, "héllo\n");
         const [first, second] = requests.slice(start);
         assert.deepEqual(first.body.tools.map(({ function: tool }) => tool.name), ["mcp__http__echo", "mcp__stdio__echo"]);
         assert.deepEqual(second.body.messages.at(-1).content, `${transport}:sample`);
+        assert.deepEqual(mcpRequests.slice(startMcp), [
+            { method: "initialize", session: undefined },
+            { method: "notifications/initialized", session: "fixture-session" },
+            { method: "tools/list", session: "fixture-session" },
+            ...(transport === "http" ? [{ method: "tools/call", session: "fixture-session" }] : []),
+        ]);
     }
     assert.ok(mcpRequests.some(({ method, session }) => method === "tools/call" && session === "fixture-session"));
     const beforeDisabled = mcpRequests.length;
     await execute(candidate, ["--no-mcp", ...mcpArgs, "MCP fixture http"], options);
     assert.equal(mcpRequests.length, beforeDisabled);
     assert.ok(!requests.at(-1).body.tools?.length);
-    console.log("Native direct MCP: HTTP session and stdio tool round trips; --no-mcp disables connections");
+    console.log("Native direct MCP: HTTP session and stdio process reused for tool calls; --no-mcp disables connections");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });
