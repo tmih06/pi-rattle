@@ -27,9 +27,11 @@ export class DefaultResourceLoader {
     private snapshot: {
         skills: { skills: Array<{ name: string; description: string; filePath: string }>; diagnostics: Diagnostics };
         prompts: { prompts: Array<{ name: string; description: string; filePath: string; content: string }>; diagnostics: Diagnostics };
+        agentsFiles: Array<{ path: string; content: string }>;
     } | undefined;
 
-    constructor(private readonly options: { cwd: string; agentDir: string; noSkills?: boolean; noPromptTemplates?: boolean; promptPaths?: string[];
+    constructor(private readonly options: { cwd: string; agentDir: string; noSkills?: boolean; noPromptTemplates?: boolean; noContextFiles?: boolean;
+        promptPaths?: string[]; skillPaths?: string[];
         settingsManager?: { reloadResources(options: object): Promise<NonNullable<DefaultResourceLoader["snapshot"]>> } }) {}
 
     async reload() {
@@ -46,6 +48,11 @@ export class DefaultResourceLoader {
     getPrompts() {
         if (!this.snapshot) throw new Error("Call reload() before getPrompts()");
         return this.snapshot.prompts;
+    }
+
+    getAgentsFiles() {
+        if (!this.snapshot) throw new Error("Call reload() before getAgentsFiles()");
+        return { agentsFiles: this.snapshot.agentsFiles };
     }
 }
 

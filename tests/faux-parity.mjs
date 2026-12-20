@@ -392,6 +392,11 @@ try {
     await native.hello();
     await native.request("init", {});
     const options = { cwd: work, agentDir, noSkills: true };
+    const explicitOnly = await native.request("resources.reload", {
+        ...options, skillPaths: [globalSkills], noContextFiles: true,
+    });
+    assert.deepEqual(explicitOnly.skills.skills.map(({ name }) => name), ["user-skill"]);
+    assert.deepEqual(explicitOnly.agentsFiles, []);
     const trusted = (await native.request("resources.reload", options)).prompts;
     assert.equal(trusted.prompts.length, 2);
     assert.equal(trusted.prompts[0].description, "Project review");
