@@ -1540,43 +1540,56 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
               }
             }
         }
-        let ran = blocked.is_none() && !control.aborted && (loadout.is_none() || tool.is_some());
-        let local = if let Some(result) = blocked {
-            Some(Ok(result))
-        } else if !control.aborted && builtin {
-            tools::run(name, &args)
-        } else if loadout.is_some() && tool.is_none() {
+        let missing = loadout.is_some() && tool.is_none();
+        let blocked = if blocked.is_none() && !control.aborted && missing {
             let callback = loadout.as_ref().and_then(|loadout| json::get(loadout, "missingTool")).cloned();
             let error = if let Some(callback @ Value::Number(_)) = callback {
                 control.extension_hook(callback, text(name))?
             } else { Value::Null };
-            Some(Err(json::text(&error).map(String::from).unwrap_or_else(|| format!("Tool {} not found", name))))
-        } else if !control.aborted {
-            control.transport.as_mut().map(|transport| transport.execute_tool(name, id, &args)
-                .unwrap_or_else(|| Err(format!("Tool {} not found", name))))
-        } else { None };
-        if !control.aborted && local.is_none() {
-            let mut call = block.clone();
-            if let Value::Object(fields) = &mut call {
-                json::set_entry(fields, String::from("arguments"), args.clone());
-            }
-            write_frame(object([("kind", text("tool")), ("callback", callback.clone()), ("toolCall", call)]))?;
-        }
-        pending.push_back((name, id, args, callback, local, ran));
+            let error = json::text(&error).map(String::from).unwrap_or_else(|| format!("Tool {} not found", name));
+            Some(tool_error(error.as_str(), false))
+        } else { blocked };
         if sequential {
-            let (name, id, args, callback, local, ran) = pending.pop_front().unwrap();
+            let (local, ran) = start_tool(block, name, id, &args, &callback, builtin, blocked, control)?;
             let (message, stops) = finish_tool(name, id, args, &callback, local, ran, control)?;
             messages.push(message);
             terminate = terminate && stops;
+        } else {
+            pending.push_back((block, name, id, args, callback, builtin, blocked));
         }
     }
-    for (name, id, args, callback, local, ran) in pending {
+    let mut started = Vec::new();
+    for (block, name, id, args, callback, builtin, blocked) in pending {
+        let (local, ran) = start_tool(block, name, id, &args, &callback, builtin, blocked, control)?;
+        started.push((name, id, args, callback, local, ran));
+    }
+    for (name, id, args, callback, local, ran) in started {
         let (message, stops) = finish_tool(name, id, args, &callback, local, ran, control)?;
         messages.push(message);
         terminate = terminate && stops;
     }
     let terminate = !messages.is_empty() && terminate;
     Ok((messages, terminate))
+}
+
+fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Value, builtin: bool,
+              blocked: Option<Value>, control: &mut Control<'_>) -> Result<(Option<Result<Value, String>>, bool), &'static str> {
+    if let Some(result) = blocked { return Ok((Some(Ok(result)), false)); }
+    if control.aborted { return Ok((None, false)); }
+    let local = if builtin {
+        tools::run(name, args)
+    } else {
+        control.transport.as_mut().map(|transport| transport.execute_tool(name, id, args)
+            .unwrap_or_else(|| Err(format!("Tool {} not found", name))))
+    };
+    if local.is_none() {
+        let mut call = block.clone();
+        if let Value::Object(fields) = &mut call {
+            json::set_entry(fields, String::from("arguments"), args.clone());
+        }
+        write_frame(object([("kind", text("tool")), ("callback", callback.clone()), ("toolCall", call)]))?;
+    }
+    Ok((local, true))
 }
 
 fn tool_error(error: &str, terminate: bool) -> Value {

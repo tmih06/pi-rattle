@@ -24,6 +24,7 @@ certify("3592-no-builtin-tools-keeps-extension-tools.test.ts", "rpc.get_tools", 
     "still disables all tools when noTools is all",
 ]);
 certify("2835-tools-allowlist-filters-extension-tools.test.ts", "rpc.get_tools");
+certify("8935-parallel-preflight-abort.test.ts", ["session.prompt", "session.abort"]);
 certify("agent-session-runtime.test.ts", ["rpc.fork", "rpc.get_entries"], [
     "reports why an unflushed session cannot be forked",
     "duplicates the current active branch when forking at the current position",
