@@ -428,8 +428,31 @@ fn main() -> u8 {
                 Ok(journal.state())
             })().map_err(|message| ("SESSION", message)),
             "session.summarizeBranch" => match selected_model.as_ref() {
-                Some(model) if configured_auth => session.summarize_branch(&params, model, &mut faux, &mut deferred)
-                    .map_err(|message| ("SESSION", message)),
+                Some(model) => {
+                    let custom = matches!(json::get(&params, "callback"), Some(Value::Number(_)));
+                    let provider = field(model, "provider").unwrap_or("");
+                    let resolved = resolve_model_auth(registry.as_ref().unwrap(), provider, &Value::Null);
+                    match resolved {
+                        Err(message) if !custom => Err(("AUTH", message)),
+                        result => {
+                            let resolution = result.unwrap_or(Value::Null);
+                            let mut auth = json::get(&resolution, "auth").cloned();
+                            if let (Some(Value::Object(fields)), Some(env)) = (&mut auth, json::get(&resolution, "env")) {
+                                json::set_entry(fields, String::from("env"), env.clone());
+                            }
+                            if auth.is_none() && !custom && !configured_auth {
+                                Err(("AUTH", "No API key found"))
+                            } else {
+                                let mut request_model = model.clone();
+                                if let Some(url) = auth.as_ref().and_then(|auth| field(auth, "baseUrl")) {
+                                    set_field(&mut request_model, "baseUrl", simulation_text(url));
+                                }
+                                session.summarize_branch(&params, &request_model, &mut faux, &mut deferred, auth.as_ref())
+                                    .map_err(|message| ("SESSION", message))
+                            }
+                        }
+                    }
+                }
                 _ => Err(("AUTH", "No API key found")),
             },
             "session.replaceMessages" => match params {

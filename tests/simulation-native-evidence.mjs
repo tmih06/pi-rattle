@@ -13,6 +13,9 @@ certify("8537-custom-message-tool-result-ordering.test.ts", ["session.prompt", "
     "keeps session entries and message events in the same order as agent state",
 ]);
 certify("2781-skill-collision-precedence.test.ts", "resources.reload");
+certify("6324-branch-summary-ambient-auth.test.ts", ["session.summarizeBranch", "session.branch"], [
+    "summarizes tree branches when request auth has no API key",
+]);
 certify("7187-malformed-package-manifest.test.ts", "resources.resolvePackages");
 certify("8328-zero-usage-auto-compaction.test.ts", "session.checkCompaction");
 certify("agent-session-compaction-model-overrides.test.ts", "session.prompt", [

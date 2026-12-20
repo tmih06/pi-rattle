@@ -1620,8 +1620,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 const stream = agent.streamFunction;
                 const callback = stream ? ++nextCallback : undefined;
                 if (callback !== undefined && stream) {
-                    native.callbacks.set(callback, async (context, _options, _state, routedModel) =>
-                        (await stream(routedModel, context, { signal: controller.signal })).result());
+                    native.callbacks.set(callback, async (context, requestOptions, _state, routedModel) =>
+                        (await stream(routedModel, context, { ...requestOptions, signal: controller.signal })).result());
                 }
                 try {
                     const history = buildSessionProjection(entriesToSummarize.map((entry, index) =>
