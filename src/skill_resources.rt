@@ -231,7 +231,7 @@ fn package_prompts(root: &PathBuf, manifest: &Value, package: &Value) -> Vec<Val
     prompts
 }
 
-pub fn discover_prompts(params: &Value, trusted: bool) -> Result<Value, &'static str> {
+pub fn discover_prompts(params: &Value, trusted: bool, global: &Value, project_settings: &Value) -> Result<Value, &'static str> {
     let cwd = PathBuf::from(field(params, "cwd").ok_or("expected working directory")?);
     let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
     let mut loader = PromptLoader { prompts: Vec::new(), diagnostics: Vec::new(), loaded: Vec::new() };
@@ -241,15 +241,14 @@ pub fn discover_prompts(params: &Value, trusted: bool) -> Result<Value, &'static
     if !matches!(json::get(params, "noPromptTemplates"), Some(Value::Bool(true))) {
         let project = cwd.join(".pi");
         let mut packages = Vec::new();
-        for (base, scope) in [(&project, "project"), (&agent, "user")] {
+        for (base, scope, config) in [(&project, "project", project_settings), (&agent, "user", global)] {
             if scope == "project" && !trusted { continue; }
-            let config = Value::Object(storage::read(&base.join("settings.json"), false).unwrap_or_default());
-            let paths = array(&config, "prompts");
+            let paths = array(config, "prompts");
             for path in paths.iter().filter_map(json::text).filter(|path| !matches!(path.as_bytes().first(), Some(b'!' | b'+' | b'-'))) {
                 loader.scan(&resolve(base, path), base, scope, "local", paths);
             }
             loader.scan(&base.join("prompts"), base, scope, "auto", paths);
-            for package in array(&config, "packages") {
+            for package in array(config, "packages") {
                 let Some(source) = json::text(package).or_else(|| field(package, "source")) else { continue; };
                 let Some(root) = package_root(base, source) else { continue; };
                 packages.push((root, scope, String::from(source), package.clone()));
@@ -344,16 +343,12 @@ impl PromptLoader {
     }
 }
 
-pub fn discover(params: &Value, trusted: bool) -> Result<Value, &'static str> {
+pub fn discover(params: &Value, trusted: bool, user_settings: &Value, project_settings: &Value) -> Result<Value, &'static str> {
     let cwd = PathBuf::from(field(params, "cwd").ok_or("expected working directory")?);
     let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
     let project = cwd.join(".pi");
-    let user_settings = Value::Object(storage::read(&agent.join("settings.json"), false).unwrap_or_default());
-    let project_settings = if trusted {
-        Value::Object(storage::read(&project.join("settings.json"), false).unwrap_or_default())
-    } else { Value::Null };
     let mut loader = Loader { skills: Vec::new(), diagnostics: Vec::new(), loaded: Vec::new() };
-    for (base, settings, scope) in [(&project, &project_settings, "project"), (&agent, &user_settings, "user")] {
+    for (base, settings, scope) in [(&project, project_settings, "project"), (&agent, user_settings, "user")] {
         if scope == "project" && !trusted { continue; }
         for entry in array(settings, "skills") {
             if let Some(path) = json::text(entry).filter(|path| !path.starts_with('!') && !path.starts_with('+') && !path.starts_with('-')) {
@@ -363,7 +358,8 @@ pub fn discover(params: &Value, trusted: bool) -> Result<Value, &'static str> {
         loader.scan(&base.join("skills"), true, scope, &mut Vec::new());
     }
     let mut visited = Vec::new();
-    for (base, settings, scope) in [(&project, &project_settings, "project"), (&agent, &user_settings, "user")] {
+    for (base, settings, scope) in [(&project, project_settings, "project"), (&agent, user_settings, "user")] {
+        if scope == "project" && !trusted { continue; }
         for package in array(settings, "packages") {
             let Some(source) = json::text(package).or_else(|| field(package, "source")) else { continue; };
             let Some(root) = package_root(base, source) else { continue; };

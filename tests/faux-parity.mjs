@@ -410,14 +410,27 @@ try {
     assert.deepEqual(untrustedResources.agentsFiles.map(({ content }) => content), ["Project context"]);
     assert.deepEqual(await native.request("resources.discoverSkills", withSkills), untrustedResources.skills);
     await native.request("settings.setProjectTrusted", true);
+    await writeFile(join(work, ".pi", "settings.json"), JSON.stringify({
+        packages: [source], prompts: ["-prompts/review.md"],
+    }));
     const trustedResources = await native.request("resources.reload", withSkills);
     assert.deepEqual(trustedResources.skills.skills.map(({ name }) => name).sort(), ["package-skill", "project-skill", "user-skill"]);
+    assert.deepEqual(trustedResources.prompts.prompts.map(({ content }) => content), ["User review", "Package review"]);
     await native.request("settings.setProjectTrusted", false);
     const revisedSettings = { prompts: ["-prompts/review.md"] };
     await writeFile(join(agentDir, "settings.json"), JSON.stringify(revisedSettings));
     const reloaded = await native.request("resources.reload", options);
     assert.deepEqual(reloaded.prompts, { prompts: [], diagnostics: [] });
     assert.deepEqual(reloaded.settings.globalSettings, revisedSettings);
+    await native.request("settings.memory.init", { skills: ["other-skills"], prompts: [] });
+    const memorySkills = join(agentDir, "other-skills");
+    await mkdir(memorySkills);
+    await writeFile(join(memorySkills, "SKILL.md"), "---\nname: memory-skill\ndescription: Memory fixture\n---\n");
+    const inMemoryResources = await native.request("resources.reload", withSkills);
+    assert.deepEqual(inMemoryResources.settings.globalSettings, { skills: ["other-skills"], prompts: [] });
+    assert.deepEqual(inMemoryResources.prompts.prompts.map(({ content }) => content), ["User review"]);
+    assert.deepEqual(inMemoryResources.skills.skills.map(({ name }) => name).sort(), ["memory-skill", "user-skill"]);
+    assert.deepEqual(await native.request("resources.discoverSkills", withSkills), inMemoryResources.skills);
 } finally {
     await native.close();
     await rm(work, { recursive: true, force: true });

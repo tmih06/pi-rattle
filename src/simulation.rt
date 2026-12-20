@@ -37,7 +37,7 @@ fn main() -> u8 {
     let mut model_select_hooks = Vec::new();
     let mut model_settings = Value::Object(Vec::new());
     let mut project_trusted = true;
-    let mut memory_settings = None;
+    let mut memory_settings: Option<settings::Memory> = None;
     let mut thinking_level = "off";
     let mut configured_auth = true;
     let mut greeted = false;
@@ -112,20 +112,29 @@ fn main() -> u8 {
             }).ok_or(("PARAMS", "expected text")),
             "resources.parseFrontmatter" => json::text(&params).ok_or("expected text")
                 .and_then(skill_resources::parse_frontmatter).map_err(|message| ("PARAMS", message)),
-            "resources.discoverSkills" => skill_resources::discover(&params, project_trusted).map_err(|message| ("PARAMS", message)),
-            "resources.reload" => (|| {
+            "resources.discoverSkills" | "resources.reload" => (|| {
                 let agent = PathBuf::from(field(&params, "agentDir").ok_or(("PARAMS", "expected agent directory"))?);
                 let cwd = PathBuf::from(field(&params, "cwd").ok_or(("PARAMS", "expected working directory"))?);
-                let settings = memory_settings.as_mut().map(settings::Memory::reload).unwrap_or_else(|| {
-                    Value::Object(vec![
-                        (String::from("globalSettings"), Value::Object(settings::load(&agent, &cwd, Some(false)).values)),
-                    ])
-                });
-                let prompts = skill_resources::discover_prompts(&params, project_trusted).map_err(|message| ("PARAMS", message))?;
+                let (settings, project) = match memory_settings.as_mut() {
+                    Some(memory) => (memory.reload(), Value::Object(Vec::new())),
+                    None => {
+                        let (global, project) = settings::resource_settings(&agent, &cwd, project_trusted);
+                        (Value::Object(vec![(String::from("globalSettings"), global)]), project)
+                    }
+                };
+                let global = json::get(&settings, "globalSettings").unwrap_or(&Value::Null);
+                if method == "resources.discoverSkills" {
+                    return skill_resources::discover(&params, project_trusted, global, &project)
+                        .map_err(|message| ("PARAMS", message));
+                }
+                let prompts = skill_resources::discover_prompts(&params, project_trusted, global, &project)
+                    .map_err(|message| ("PARAMS", message))?;
                 let skills = if is_true(&params, "noSkills") {
                     Value::Object(vec![(String::from("skills"), Value::Array(Vec::new())),
                         (String::from("diagnostics"), Value::Array(Vec::new()))])
-                } else { skill_resources::discover(&params, project_trusted).map_err(|message| ("PARAMS", message))? };
+                } else {
+                    skill_resources::discover(&params, project_trusted, global, &project).map_err(|message| ("PARAMS", message))?
+                };
                 let context = if is_true(&params, "noContextFiles") { Value::Array(Vec::new()) } else {
                     context_files::snapshot(&agent, &cwd)
                 };
