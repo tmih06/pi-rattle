@@ -12,7 +12,7 @@ type Record = { id?: string; type: string; success?: boolean; error?: string; en
         model?: { id?: string }; thinkingLevel?: string; all?: string[]; active?: string[]; systemPrompt?: string } };
 type Entry = { id: string; type: string; customType?: string; data?: unknown; message?: { role: string } };
 type Command = { type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string; code?: string;
-    position?: "at"; command?: string; cwdOverride?: string };
+    position?: "at"; command?: string; cwdOverride?: string; sessionless?: boolean; branch?: unknown[] };
 
 export async function startRpc(options: { extension?: boolean | ((root: string) => Promise<string>); settings?: object;
     esbuild?: (root: string) => Promise<string>;

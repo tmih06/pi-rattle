@@ -168,6 +168,8 @@ certify("lax-message-content.test.ts", "session.prompt", [
 
 export function nativeEvidence(file, title) {
     if (file === "agent-session-codemode.test.ts") {
+        if (title === "runs without a session, starting from an empty store") return ["rpc.codemode", "rpc.get_entries"];
+        if (title === "folds store entries from the root, ignoring malformed data") return "rpc.codemode_read_store";
         if (title === "loads the values written on the current branch") return ["rpc.codemode", "rpc.fork"];
         if (title === "truncates output to the token budget and spills the full text" ||
             title === "formats output at the item limit in linear time" ||

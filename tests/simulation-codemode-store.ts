@@ -6,6 +6,19 @@ import { startRpc } from "./simulation-rpc-extension.ts";
 const increment = 'const next = (load("count") ?? 0) + 1;\nstore("count", next);\nreturn next;';
 const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
+export async function runSessionless(code: string) {
+    const rpc = await startRpc({ extension: false });
+    const result = (await rpc.send({ type: "codemode", code, sessionless: true })).data;
+    if (!result?.content) throw new Error("Expected native codemode output");
+    expect((await rpc.entries()).filter((entry) => entry.customType === "codemode-store")).toEqual([]);
+    return result;
+}
+
+export async function readCodemodeStore(branch: unknown[]) {
+    const rpc = await startRpc({ extension: false });
+    return (await rpc.send({ type: "codemode_read_store", branch })).data;
+}
+
 async function setup() {
     const rpc = await startRpc({ extension: false });
     return {

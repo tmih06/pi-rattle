@@ -26,7 +26,7 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(key, value)| (String::from(key), value)).collect())
 }
 
-fn store_state(branch: Value) -> Value {
+pub fn store_state(branch: Value) -> Value {
     let mut state = Vec::new();
     if let Value::Array(entries) = branch {
         for entry in entries {
@@ -36,7 +36,7 @@ fn store_state(branch: Value) -> Value {
                 (json::get(data, "set"), json::get(data, "delete")) else { continue; };
             if deleted.iter().any(|key| json::text(key).is_none()) { continue; }
             state.retain(|(key, _): &(String, Value)| !deleted.iter().any(|item| json::text(item) == Some(key.as_str())));
-            for (key, value) in set { json::set_entry(&mut state, key.clone(), text(&json::stringify(value))); }
+            for (key, value) in set { json::set_entry(&mut state, key.clone(), value.clone()); }
         }
     }
     Value::Object(state)
@@ -223,14 +223,20 @@ fn add_content(content: &mut Vec<Value>, output: &str) {
     content.push(object([("type", text("text")), ("text", text(output))]));
 }
 
-pub fn run(code: &str, journal: &mut Journal) -> Result<(Value, Vec<Value>), &'static str> {
+pub fn run(code: &str, journal: Option<&mut Journal>) -> Result<(Value, Vec<Value>), &'static str> {
+    let started = std::time::Instant::now();
+    let sessionless = journal.is_none();
     if code.len() > 1024 * 1024 { return Err("Codemode script exceeds 1 MiB"); }
     let (code, timeout, tokens) = match source_options(code) {
         Ok(options) => options,
         Err(error) => return Ok((object([("isError", Value::Bool(true)), ("error", Value::Text(error))]), Vec::new())),
     };
     let mut source = format!("(async function(load, store, text, console, image) {{\n{}\n}})", code);
-    let mut state = json::stringify(&store_state(journal.branch_values()));
+    let mut state = match journal.as_ref().map(|journal| store_state(journal.branch_values())) {
+        Some(Value::Object(state)) => json::stringify(&Value::Object(state.into_iter()
+            .map(|(key, value)| (key, text(&json::stringify(&value)))).collect())),
+        _ => String::from("{}"),
+    };
     let (size, state_size) = (source.len(), state.len());
     source.push('\0');
     state.push('\0');
@@ -264,7 +270,7 @@ pub fn run(code: &str, journal: &mut Journal) -> Result<(Value, Vec<Value>), &'s
                 if !deleted.iter().any(|item| json::text(item) == Some(key)) { deleted.push(text(key)); }
             }
         }
-        if !set.is_empty() || !deleted.is_empty() {
+        if let Some(journal) = journal.filter(|_| !set.is_empty() || !deleted.is_empty()) {
             entries = journal.append_boundary(&[object([("type", text("custom")), ("customType", text("codemode-store")),
                 ("data", object([("set", Value::Object(set)), ("delete", Value::Array(deleted))]))])])?;
         }
@@ -289,7 +295,12 @@ pub fn run(code: &str, journal: &mut Journal) -> Result<(Value, Vec<Value>), &'s
         }
     }
     if !output.is_empty() { reply.push((String::from("output"), Value::Text(output))); }
-    if !labels.is_empty() { reply.push((String::from("content"), Value::Array(content))); }
+    if sessionless {
+        let deciseconds = (started.elapsed().as_millis() + 50) / 100;
+        content.insert(0, object([("type", text("text")), ("text",
+            text(&format!("Script completed\nWall time {}.{} seconds\nOutput:\n", deciseconds / 10, deciseconds % 10)))]));
+    }
+    if sessionless || !labels.is_empty() { reply.push((String::from("content"), Value::Array(content))); }
     if let Some(path) = path { reply.push((String::from("fullOutputPath"), Value::Text(path))); }
     Ok((Value::Object(reply), entries))
 }
