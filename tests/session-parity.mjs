@@ -103,6 +103,27 @@ try {
         models: [{ id: "small", contextWindow: 1000 }],
         settings: { compaction: { enabled: true, reserveTokens: 200, keepRecentTokens: 1 } },
     });
+    const overflowPath = join(directory, "overflow.jsonl");
+    await useSession(async (native) => {
+        await addTurn(native, "older question", "older answer");
+        const events = [];
+        native.onEvent = (event) => events.push(event);
+        await native.request("faux.setResponses", [
+            fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+            fauxAssistantMessage("overflow summary"), fauxAssistantMessage("retried answer"),
+        ]);
+        const result = await native.request("session.prompt", ["retry this"]);
+        assert.equal(result.messages.at(-1).content[0].text, "retried answer");
+        assert.equal(result.messages.filter(({ role, content }) => role === "user" && content === "retry this").length, 1);
+        const edit = result.session.entries.find(({ type }) => type === "context_edit");
+        const failed = result.session.entries.find(({ id }) => id === edit.targetId);
+        assert.equal(failed.message.errorMessage, "prompt is too long");
+        assert.equal(edit.replacement, null);
+        assert.equal(events.find(({ type }) => type === "compaction_end").willRetry, true);
+    }, { path: overflowPath, settings: { compaction: { keepRecentTokens: 1 } } });
+    const recovered = SessionManager.open(overflowPath).buildSessionProjection().messages;
+    assert.equal(recovered.some(({ errorMessage }) => errorMessage === "prompt is too long"), false);
+    assert.equal(recovered.at(-1).content[0].text, "retried answer");
 } finally {
     rmSync(directory, { recursive: true, force: true });
 }

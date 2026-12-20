@@ -102,6 +102,12 @@ impl Journal {
             .and_then(|entry| Some((field(entry, "provider")?, field(entry, "modelId")?)))
     }
 
+    pub fn omit_leaf_message(&mut self) -> Result<(), &'static str> {
+        let leaf = self.leaf_id();
+        self.append_entry("context_edit", vec![(String::from("targetId"), leaf),
+            (String::from("replacement"), Value::Null)], now())
+    }
+
     fn append_entry(&mut self, kind: &str, mut fields: Vec<(String, Value)>, millis: u64) -> Result<(), &'static str> {
         let id = loop {
             self.serial += 1;
@@ -132,6 +138,7 @@ impl Journal {
 
     pub fn messages(&self) -> Vec<Value> {
         let branch = self.branch_entries();
+        let omitted = omissions(&branch);
         let mut messages = Vec::new();
         let compacted = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"));
         let first_kept = compacted.and_then(|index| field(branch[index], "firstKeptEntryId"))
@@ -146,7 +153,7 @@ impl Journal {
                 ("timestamp", json::get(entry, "createdAtMs").cloned().unwrap_or(number(0)))]));
         }
         for (index, entry) in branch.iter().enumerate().skip(first_kept) {
-            if let Some(message) = json::get(entry, "message") {
+            if let Some(message) = visible_message(entry, &omitted) {
                 if compacted.is_some_and(|compact| index < compact) && field(message, "role") == Some("system") { continue; }
                 messages.push(message.clone());
             }
@@ -182,6 +189,7 @@ impl Journal {
 
     pub fn prepare_compaction(&self, keep_tokens: u64) -> Option<(String, Vec<Value>)> {
         let branch = self.branch_entries();
+        let omitted = omissions(&branch);
         if field(branch.last()?, "type") == Some("compaction") { return None; }
         let start = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"))
             .map(|index| {
@@ -191,7 +199,7 @@ impl Journal {
         let mut count = 0u64;
         let mut cut = None;
         for (index, entry) in branch.iter().enumerate().skip(start).rev() {
-            let Some(message) = json::get(entry, "message") else { continue; };
+            let Some(message) = visible_message(entry, &omitted) else { continue; };
             count = count.saturating_add(estimate(message));
             if field(message, "role") == Some("user") {
                 cut = Some(index);
@@ -199,7 +207,7 @@ impl Journal {
             }
         }
         let cut = cut?;
-        let messages: Vec<Value> = branch[start..cut].iter().filter_map(|entry| json::get(entry, "message"))
+        let messages: Vec<Value> = branch[start..cut].iter().filter_map(|entry| visible_message(entry, &omitted))
             .filter(|message| field(message, "role") != Some("system")).cloned().collect();
         if messages.is_empty() { return None; }
         Some((String::from(field(branch[cut], "id")?), messages))
@@ -220,6 +228,23 @@ impl Journal {
         branch.reverse();
         branch
     }
+}
+
+fn omissions<'a>(branch: &[&'a Value]) -> HashMap<&'a str, bool> {
+    let mut omitted = HashMap::new();
+    for entry in branch {
+        if field(entry, "type") == Some("context_edit") {
+            if let Some(target) = field(entry, "targetId") {
+                omitted.insert(target, matches!(json::get(entry, "replacement"), Some(Value::Null)));
+            }
+        }
+    }
+    omitted
+}
+
+fn visible_message<'a>(entry: &'a Value, omitted: &HashMap<&str, bool>) -> Option<&'a Value> {
+    if field(entry, "id").and_then(|id| omitted.get(id)).copied() == Some(true) { return None; }
+    json::get(entry, "message")
 }
 
 pub fn estimate(message: &Value) -> u64 {
