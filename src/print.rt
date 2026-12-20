@@ -42,8 +42,8 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
         .or_else(|| defaults.map(|(api, _, _)| api)).ok_or("No API configured for model")?;
     let url = model.and_then(|model| field(model, "baseUrl")).or_else(|| spec.and_then(|spec| field(spec, "baseUrl")))
         .or_else(|| defaults.map(|(_, url, _)| url)).ok_or("No base URL configured for model")?;
-    let stored = json::get(&credentials, name)
-        .filter(|credential| field(credential, "type") == Some("api_key"))
+    let credential = json::get(&credentials, name).filter(|credential| field(credential, "type") == Some("api_key"));
+    let stored = credential
         .and_then(|credential| resolve_key_with_env(field(credential, "key")?, json::get(credential, "env")));
     let key = args.value("--api-key").map(String::from).or(stored)
         .or_else(|| defaults.and_then(|(_, _, variable)| env::var(variable).ok()).filter(|value| !value.is_empty()))
@@ -60,6 +60,25 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
         }
     }
     fields.push((String::from("provider"), text(name)));
+    let header_env = if args.value("--api-key").is_none() {
+        credential.and_then(|credential| json::get(credential, "env"))
+    } else { None };
+    let mut headers = Vec::new();
+    for (index, definition) in [spec, model].into_iter().enumerate() {
+        if let Some(Value::Object(configured)) = definition.and_then(|definition| json::get(definition, "headers")) {
+            for (name, value) in configured {
+                let value = json::text(value).and_then(|value| resolve_key_with_env(value, header_env))
+                    .ok_or("Could not resolve configured header")?;
+                headers.retain(|(existing, _): &(String, Value)| !existing.eq_ignore_ascii_case(name));
+                headers.push((name.clone(), Value::Text(value)));
+            }
+        }
+        if index == 0 && matches!(spec.and_then(|spec| json::get(spec, "authHeader")), Some(Value::Bool(true))) {
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+            headers.push((String::from("Authorization"), Value::Text(format!("Bearer {}", key))));
+        }
+    }
+    if !headers.is_empty() { fields.push((String::from("headers"), Value::Object(headers))); }
     fields.push((String::from("modelName"), text(model.and_then(|model| field(model, "name")).unwrap_or(id))));
     let rpc_model = object([
         ("id", text(id)), ("name", text(model.and_then(|model| field(model, "name")).unwrap_or(id))),

@@ -67,6 +67,7 @@ pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Re
         _ => return Err("unsupported provider API"),
     }
     headers.push_str(key);
+    let headers = request_headers(headers, params)?;
     let mut output = String::new();
     let mut stream_error = None;
     let mut done = false;
@@ -101,6 +102,30 @@ fn check_status(status: i32) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn request_headers(defaults: String, params: &Value) -> Result<String, &'static str> {
+    let Some(Value::Object(configured)) = json::get(params, "headers") else { return Ok(defaults); };
+    let mut headers = String::new();
+    for line in defaults.lines() {
+        let Some((name, _)) = line.split_once(':') else { return Err("invalid HTTP header"); };
+        if !configured.iter().any(|(other, _)| name.eq_ignore_ascii_case(other)) {
+            headers.push_str(line);
+            headers.push('\n');
+        }
+    }
+    for (name, value) in configured {
+        let value = json::text(value).ok_or("invalid HTTP header value")?;
+        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&byte)) ||
+            value.bytes().any(|byte| (byte < 32 && byte != b'\t') || byte == 127) {
+            return Err("invalid HTTP header");
+        }
+        headers.push_str(name);
+        headers.push_str(": ");
+        headers.push_str(value);
+        headers.push('\n');
+    }
+    Ok(headers)
+}
+
 pub fn chat_turn(params: &Value, transcript: &[Value], tools: &[Value]) -> Result<Value, &'static str> {
     let started = Instant::now();
     let model = field(params, "model")?;
@@ -114,6 +139,7 @@ pub fn chat_turn(params: &Value, transcript: &[Value], tools: &[Value]) -> Resul
     headers.push_str(if anthropic { "anthropic-version: 2023-06-01\nx-api-key: " }
         else if google { "x-goog-api-key: " } else { "Authorization: Bearer " });
     headers.push_str(key);
+    let headers = request_headers(headers, params)?;
     let mut messages = Vec::new();
     let mut system = Vec::new();
     for message in transcript {

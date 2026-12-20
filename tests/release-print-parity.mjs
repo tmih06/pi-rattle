@@ -125,10 +125,13 @@ try {
     const origin = `http://127.0.0.1:${server.address().port}`;
     const baseUrl = `${origin}/v1`;
     await writeFile(join(agent, "models.json"), JSON.stringify({ providers: {
-        "mock-openai": { baseUrl, api: "openai-completions", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
+        "mock-openai": { baseUrl, api: "openai-completions", apiKey: "$FIXTURE_KEY", authHeader: true,
+            headers: { "X-Shared": "provider", "X-Provider": "$FIXTURE_KEY", "X-Literal": "FIXTURE_KEY" },
+            models: [{ id: "demo", headers: { "x-shared": "model" } }] },
         "mock-anthropic": { baseUrl: origin, api: "anthropic-messages", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
         "mock-google": { baseUrl: `${origin}/v1beta`, api: "google-generative-ai", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
-        "opencode-go": { baseUrl, api: "openai-responses", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
+        "opencode-go": { baseUrl, api: "openai-responses", apiKey: "$FIXTURE_KEY",
+            headers: { "X-Provider": "$FIXTURE_KEY" }, models: [{ id: "demo" }] },
     } }));
     const options = { cwd: work, timeout: 20000, env: {
         HOME: work, PATH: process.env.PATH, NO_COLOR: "1", PI_OFFLINE: "1", FIXTURE_KEY: "fixture",
@@ -147,6 +150,11 @@ try {
         for (const request of requests.splice(0)) {
             assert.equal(request.path, path);
             assert.equal(request.headers[header], auth);
+            if (provider === "mock-openai") {
+                assert.equal(request.headers["x-shared"], "model");
+                assert.equal(request.headers["x-provider"], "fixture");
+                assert.equal(request.headers["x-literal"], "FIXTURE_KEY");
+            }
             assert.equal(request.body.model, "demo");
             assert.equal(request.body.stream, true);
             assert.deepEqual(request.body.messages.map(({ role, content }) => ({
@@ -162,8 +170,10 @@ try {
         const args = ["--model", "mock-openai/demo", "--no-session", "--no-tools", "--thinking", "off", "-p", "hello"];
         if (key) args.push("--api-key", key);
         assert.deepEqual(await execute(candidate, args, options), await execute(process.execPath, [upstream, ...args], options));
-        assert.deepEqual(requests.splice(0).map(({ headers }) => headers.authorization),
-            Array(2).fill(`Bearer ${key ?? "stored-fixture"}`));
+        for (const { headers } of requests.splice(0)) {
+            assert.equal(headers.authorization, `Bearer ${key ?? "stored-fixture"}`);
+            assert.equal(headers["x-provider"], key ? "fixture" : "stored-fixture");
+        }
     }
     await rm(authPath);
     await writeFile(join(work, "fixture.txt"), "release tool fixture");
@@ -263,6 +273,7 @@ try {
     assert.equal(requests.length, 1);
     assert.equal(requests[0].path, "/v1/responses");
     assert.equal(requests[0].headers.authorization, "Bearer fixture");
+    assert.equal(requests[0].headers["x-provider"], "fixture");
     assert.match(requests[0].headers["x-opencode-session"], /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/);
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
