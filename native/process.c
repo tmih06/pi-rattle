@@ -15,6 +15,8 @@
 extern char **environ;
 typedef void (*pi_process_chunk)(void *, const char *, size_t);
 
+enum { EXIT_STDIO_GRACE_MS = 100 };
+
 static int64_t monotonic_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
@@ -61,23 +63,32 @@ int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
     int64_t deadline = timeout_ms > 0 ? start + timeout_ms : 0;
     int status = 0;
     int finished = 0;
+    int64_t idle_deadline = 0;
     struct pollfd output = {fds[0], POLLIN, 0};
     while (!finished || output.fd >= 0) {
         if (!finished) {
             pid_t waited = waitpid(pid, &status, WNOHANG);
             if (waited == pid) {
                 finished = 1;
+                int64_t exited = monotonic_ms();
+                idle_deadline = exited + EXIT_STDIO_GRACE_MS;
                 if (WIFEXITED(status)) {
                     *exit_code = WEXITSTATUS(status);
-                    *exit_ms = monotonic_ms() - start;
+                    *exit_ms = exited - start;
                 }
             }
             if (waited < 0 && errno != EINTR) { error = errno; break; }
         }
         if (finished && output.fd < 0) break;
         int wait = !finished ? 25 : -1;
+        int64_t now = monotonic_ms();
+        if (finished && (!deadline || idle_deadline < deadline)) {
+            int64_t remaining = idle_deadline - now;
+            if (remaining <= 0) break;
+            wait = (int)remaining;
+        }
         if (deadline) {
-            int64_t remaining = deadline - monotonic_ms();
+            int64_t remaining = deadline - now;
             if (remaining <= 0) { error = ETIMEDOUT; break; }
             if (wait < 0 || remaining < wait) wait = remaining > INT_MAX ? INT_MAX : (int)remaining;
         }
@@ -90,7 +101,10 @@ int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
         if (ready > 0) {
             char bytes[8192];
             ssize_t size = read(output.fd, bytes, sizeof(bytes));
-            if (size > 0) chunk(context, bytes, (size_t)size);
+            if (size > 0) {
+                if (finished) idle_deadline = monotonic_ms() + EXIT_STDIO_GRACE_MS;
+                chunk(context, bytes, (size_t)size);
+            }
             else if (size == 0) { close(output.fd); output.fd = -1; }
             else if (errno != EINTR) { error = errno; break; }
         }
