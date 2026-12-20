@@ -244,6 +244,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let missingToolCallback: number | undefined;
     let beforeToolCallback: number | undefined;
     let afterToolCallback: number | undefined;
+    let toolHookIds = { beforeTool: [] as number[], afterTool: [] as number[] };
     let turnStartCallback: number | undefined;
     let turnEndCallback: number | undefined;
     let beforeSettleCallback: number | undefined;
@@ -328,7 +329,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         systemPrompt = buildSystemPrompt({ ...basePromptOptions, selectedTools: declarations.map(({ name }) => name) });
         const params = { tools: declarations, persistToolDeclarations: true,
             modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
-            systemPrompt, missingTool: missingToolCallback, beforeTool: beforeToolCallback, afterTool: afterToolCallback,
+            systemPrompt, missingTool: missingToolCallback, ...toolHookIds,
             turnStart: turnStartCallback, turnEnd: turnEndCallback, beforeSettle: beforeSettleCallback,
             agentStart: agentStartCallback, agentEnd: agentEndCallback, context: contextCallbacks, routeModel: routeModelCallback };
         write = write.then(() => native.request("session.setToolLoadout", params));
@@ -1068,6 +1069,35 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return null;
             });
         }
+        const beforeTool = async (handler: ToolCallHandler, event: ToolCallEvent) => {
+            try {
+                const result = await handler(event, hookContext);
+                return { ...result, input: event.input };
+            } catch (error) {
+                return { error: error instanceof Error ? error.message : `Extension failed, blocking execution: ${String(error)}` };
+            }
+        };
+        const afterTool = async (handler: ToolResultHandler, { result, ...metadata }:
+            Pick<ToolResultEvent, "type" | "input" | "toolCallId" | "toolName" | "isError"> & { result: ToolResultEventResult }) => {
+            try {
+                return await handler({ ...result, ...metadata, content: result.content ?? [] } as ToolResultEvent, hookContext) ?? null;
+            } catch (error) {
+                reportExtensionError("tool_result", error);
+                return null;
+            }
+        };
+        toolHookIds = {
+            beforeTool: [...toolCalls].map((handler) => {
+                const id = ++nextCallback;
+                native.callbacks.set(id, (event: ToolCallEvent) => beforeTool(handler, event));
+                return id;
+            }),
+            afterTool: [...toolResults].map((handler) => {
+                const id = ++nextCallback;
+                native.callbacks.set(id, (event: Parameters<typeof afterTool>[1]) => afterTool(handler, event));
+                return id;
+            }),
+        };
         beforeToolCallback = toolCalls.size > 0 ? ++nextCallback : undefined;
         if (beforeToolCallback !== undefined) {
             native.callbacks.set(beforeToolCallback, async (event: ToolCallEvent) => {

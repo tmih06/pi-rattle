@@ -1101,10 +1101,11 @@ fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], nati
             else { native.iter().any(|tool| json::text(tool) == Some(name)) };
         let mut blocked = None;
         if !control.aborted && (builtin || tool.is_some()) {
-            if let Some(callback @ Value::Number(_)) = loadout.as_ref().and_then(|value| json::get(value, "beforeTool")).cloned() {
+            if let Some(Value::Array(callbacks)) = loadout.as_ref().and_then(|value| json::get(value, "beforeTool")) {
+              for callback in callbacks {
                 let event = object([("type", text("tool_call")), ("toolName", text(name)),
                     ("toolCallId", text(id)), ("input", args.clone())]);
-                let reply = control.extension_hook(callback, event)?;
+                let reply = control.extension_hook(callback.clone(), event)?;
                 if let Some(input) = json::get(&reply, "input") { args = input.clone(); }
                 if control.aborted {
                     blocked = Some(tool_error("Operation aborted", false));
@@ -1116,6 +1117,8 @@ fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], nati
                     let terminate = matches!(json::get(&reply, "terminate"), Some(Value::Bool(true)));
                     blocked = Some(tool_error(reason, terminate));
                 }
+                if blocked.is_some() { break; }
+              }
             }
         }
         let ran = blocked.is_none() && !control.aborted && (loadout.is_none() || tool.is_some());
@@ -1178,12 +1181,14 @@ fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Optio
             }
         };
         if ran && !control.aborted {
-            if let Some(hook @ Value::Number(_)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "afterTool")).cloned() {
+            if let Some(Value::Array(hooks)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "afterTool")).cloned() {
+              for hook in hooks {
                 let event = object([("type", text("tool_result")), ("toolName", text(name)),
-                    ("toolCallId", text(id)), ("input", args), ("isError", Value::Bool(is_error)), ("result", result.clone())]);
+                    ("toolCallId", text(id)), ("input", args.clone()), ("isError", Value::Bool(is_error)), ("result", result.clone())]);
                 if let Value::Object(changes) = control.extension_hook(hook, event)? {
                     if let Value::Object(fields) = &mut result {
-                        if changes.iter().any(|(key, _)| key == "content") {
+                        if changes.iter().any(|(key, _)| key == "content")
+                            && !changes.iter().any(|(key, _)| key == "structuredContent") {
                             if let Some(index) = fields.iter().position(|(key, _)| key == "structuredContent") {
                                 fields.swap_remove(index);
                             }
@@ -1191,12 +1196,14 @@ fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Optio
                         for (key, value) in changes {
                             if key == "isError" {
                                 is_error = matches!(value, Value::Bool(true));
-                            } else {
+                            } else if matches!(key.as_str(), "content" | "details" | "structuredContent" | "usage") {
                                 json::set_entry(fields, key, value);
                             }
                         }
                     }
                 }
+                if control.aborted { break; }
+              }
             }
         }
         let terminate = matches!(json::get(&result, "terminate"), Some(Value::Bool(true)));

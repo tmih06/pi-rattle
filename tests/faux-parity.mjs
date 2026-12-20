@@ -197,6 +197,36 @@ for (const options of [{}, {
         assert.deepEqual(starts, [0, 1]);
         assert.deepEqual(projected.messages.slice(-3, -1).map(({ content, isError }) => [content[0].text, isError]),
             [["echo executed", false], ["Use echo instead", true]]);
+        await native.request("session.setToolLoadout", {
+            tools: [{ name: "echo" }], beforeTool: [28, 29], afterTool: [30, 31],
+        });
+        native.callbacks.set(28, ({ input }) => ({ input: { ...input, updated: true } }));
+        native.callbacks.set(29, ({ input }) => {
+            assert.equal(input.updated, true);
+            return null;
+        });
+        native.onTool = ({ arguments: args }) => {
+            assert.equal(args.updated, true);
+            return { content: [{ type: "text", text: "original" }], structuredContent: { stale: true } };
+        };
+        native.callbacks.set(30, () => ({
+            content: [{ type: "text", text: "changed" }], isError: true,
+        }));
+        native.callbacks.set(31, ({ result, isError }) => {
+            assert.equal(result.structuredContent, undefined);
+            assert.equal(result.content[0].text, "changed");
+            assert.equal(isError, true);
+            return { isError: false, structuredContent: { updated: true } };
+        });
+        await native.request("faux.setResponses", [
+            fauxAssistantMessage(calls.slice(0, 1), { stopReason: "toolUse" }), third,
+        ]);
+        const hooked = await native.request("session.prompt", ["ordered hooks"]);
+        const result = hooked.messages.findLast(({ role }) => role === "toolResult");
+        assert.equal(result.isError, false);
+        assert.equal(result.content[0].text, "changed");
+        assert.deepEqual(toolEvents.findLast(({ type }) => type === "tool_execution_end").result.structuredContent,
+            { updated: true });
     } finally {
         await native.close();
     }
