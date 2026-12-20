@@ -130,6 +130,15 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let model: Model | undefined = (journal.model && findModel(journal.model.provider, journal.model.modelId)) || models[0];
     let thinkingLevel: ThinkingLevel = journal.thinkingLevel;
     let modelSettings = { ...options.settings };
+    const queueModes: { steeringMode: "all" | "one-at-a-time"; followUpMode: "all" | "one-at-a-time" } =
+        await native.request("settings.getQueueModes");
+    function setQueueMode(method: "setSteeringMode" | "setFollowUpMode", mode: string) {
+        write = write.then(async () => {
+            const key = method === "setSteeringMode" ? "steeringMode" : "followUpMode";
+            queueModes[key] = await native.request(`session.${method}`, [mode]);
+        });
+        void write.catch(() => {});
+    }
     let modelThinkingLevels: Record<string, ThinkingLevel> = await native.request("settings.getAllModelThinkingLevels");
     function mutateModelThinkingLevels(method: string, provider: string, id: string, level?: ThinkingLevel) {
         write = write.then(async () => {
@@ -1697,8 +1706,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "getFollowUpMessages") return () => followUp;
             if (key === "pendingMessageCount") return pendingMessageCount;
             if (key === "setSteeringMode" || key === "setFollowUpMode") return (mode: string) => {
-                write = write.then(() => native.request(`session.${key}`, [mode]));
-                void write.catch(() => {});
+                setQueueMode(key, mode);
             };
             if (key === "abortRetry") return () => { void native.request("session.abortRetry").catch(() => {}); };
             if (key === "abortCompaction") return () => {
@@ -1729,6 +1737,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const supported = {
         session, tempDir, faux, models, getModel,
         settingsManager: new Proxy({
+            getSteeringMode: () => queueModes.steeringMode,
+            getFollowUpMode: () => queueModes.followUpMode,
             getDefaultModel: () => modelSettings.defaultModel,
             getDefaultProvider: () => modelSettings.defaultProvider,
             getDefaultThinkingLevel: () => modelSettings.defaultThinkingLevel,

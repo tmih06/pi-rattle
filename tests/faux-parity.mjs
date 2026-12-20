@@ -22,6 +22,13 @@ for (const options of [{}, {
     try {
         await native.hello();
         await native.request("init", options);
+        assert.deepEqual(await native.request("settings.getQueueModes"), {
+            steeringMode: "one-at-a-time", followUpMode: "one-at-a-time",
+        });
+        assert.equal(await native.request("session.setSteeringMode", ["all"]), "all");
+        assert.deepEqual(await native.request("settings.getQueueModes"), {
+            steeringMode: "all", followUpMode: "one-at-a-time",
+        });
         const models = JSON.parse(JSON.stringify(upstream.models));
         assert.deepEqual(await native.request("models.list"), models);
         for (const model of models) {
@@ -48,6 +55,10 @@ for (const options of [{}, {
         native.callbacks.set(1, async (...args) => {
             callbackArgs = args;
             pending = await native.request("faux.pending");
+            assert.equal(await native.request("session.setSteeringMode", ["one-at-a-time"]), "one-at-a-time");
+            assert.deepEqual(await native.request("settings.getQueueModes"), {
+                steeringMode: "one-at-a-time", followUpMode: "one-at-a-time",
+            });
             return third;
         });
         await native.request("faux.setResponses", [{ callback: 1 }]);
