@@ -119,6 +119,10 @@ export function nativeEvidence(file, title) {
         "queues a custom message sent while before_agent_start runs into the starting run",
         "includes a custom message sent without triggerTurn while the run starts in its first request",
     ].includes(title)) return ["session.addCustom", "session.prompt"];
+    if (file === "agent-session-prompt.test.ts" &&
+        title === "aborts a run when abort is requested while before_agent_start runs") return ["session.abort", "session.prompt"];
+    if (file === "agent-session-prompt.test.ts" &&
+        title === "dispatches extension commands without consuming a provider response") return ["session.resolveCommand", "faux.pending"];
     if (file === "agent-session-prompt.test.ts" && [
         "does not report streamingBehavior to input handlers while idle",
         "reports streamingBehavior to input handlers while streaming",

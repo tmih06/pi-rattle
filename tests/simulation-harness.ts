@@ -1272,6 +1272,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 if (command?.error) throw new Error(command.error);
                 if (command) {
                     await native.callbacks.get(command.callback)?.(command.args);
+                    pending = await native.request("faux.pending");
                     options?.preflightResult?.("handled");
                     return;
                 }

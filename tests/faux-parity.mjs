@@ -94,6 +94,20 @@ for (const options of [{}, {
         assert.equal(aborted.messages.at(-1).stopReason, "aborted");
         assert.equal(aborted.messages.at(-1).content[0].text.length, 256);
 
+        native.onEvent = () => {};
+        native.callbacks.set(35, async () => {
+            await native.request("session.abort");
+            await native.request("session.addCustom", { draft: { customType: "startup", content: "after abort" } });
+            return null;
+        });
+        await native.request("extension.setBeforeStartHook", 35);
+        await native.request("faux.setResponses", [first]);
+        const abortedStart = await native.request("session.prompt", ["abort during startup"]);
+        assert.equal(abortedStart.pending, 1);
+        assert.equal(abortedStart.messages.at(-2).content, "after abort");
+        assert.equal(abortedStart.messages.at(-1).stopReason, "aborted");
+        await native.request("extension.setBeforeStartHook", null);
+
         const transientError = fauxAssistantMessage("", { stopReason: "error", errorMessage: "fetch failed" });
         await native.request("session.applySettings", { retry: { enabled: false, maxRetries: 1, baseDelayMs: 0 } });
         await native.request("session.applySettings", { retry: { baseDelayMs: 0 } });
