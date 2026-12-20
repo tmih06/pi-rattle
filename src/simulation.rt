@@ -180,15 +180,28 @@ fn main() -> u8 {
                 } else { Err(("SESSION", "unknown model")) }
             }
             "session.getModelState" => Ok(model_state(selected_model.as_ref(), thinking_level, &model_settings)),
-            "session.setModelThinkingLevel" => {
-                let key = format!("{}/{}", field(&params, "provider").unwrap_or(""), field(&params, "id").unwrap_or(""));
-                let mut levels = match json::get(&model_settings, "modelThinkingLevels") {
-                    Some(Value::Object(entries)) => entries.clone(),
-                    _ => Vec::new(),
-                };
-                json::set_entry(&mut levels, key, json::get(&params, "level").cloned().unwrap_or(Value::Null));
-                set_field(&mut model_settings, "modelThinkingLevels", Value::Object(levels));
-                Ok(Value::Null)
+            "settings.getAllModelThinkingLevels" => Ok(Value::Object(model_thinking_levels(&model_settings))),
+            "session.setModelThinkingLevel" | "settings.removeModelThinkingLevel" => {
+                match (field(&params, "provider"), field(&params, "id"), field(&params, "level")) {
+                    (Some(provider), Some(id), level) if level.is_some() || method == "settings.removeModelThinkingLevel" => {
+                        let key = format!("{}/{}", provider, id);
+                        let mut levels = model_thinking_levels(&model_settings);
+                        if method == "settings.removeModelThinkingLevel" {
+                            levels.retain(|(name, _)| name != &key);
+                        } else if let Some(level) = level {
+                            json::set_entry(&mut levels, key, simulation_text(level));
+                        }
+                        if levels.is_empty() {
+                            if let Value::Object(fields) = &mut model_settings {
+                                fields.retain(|(name, _)| name != "modelThinkingLevels");
+                            }
+                        } else {
+                            set_field(&mut model_settings, "modelThinkingLevels", Value::Object(levels.clone()));
+                        }
+                        Ok(Value::Object(levels))
+                    }
+                    _ => Err(("PARAMS", "expected provider, model ID and thinking level")),
+                }
             }
             "session.getAvailableThinkingLevels" => Ok(Value::Array(
                 models::available_thinking_levels(selected_model.as_ref(), json::get(&params, "thinkingLevelMap"))
@@ -580,6 +593,13 @@ fn model_state(model: Option<&Value>, thinking_level: &str, settings: &Value) ->
     Value::Object(vec![(String::from("model"), model.cloned().unwrap_or(Value::Null)),
         (String::from("thinkingLevel"), simulation_text(thinking_level)),
         (String::from("settings"), settings.clone())])
+}
+
+fn model_thinking_levels(settings: &Value) -> Vec<(String, Value)> {
+    match json::get(settings, "modelThinkingLevels") {
+        Some(Value::Object(entries)) => entries.clone(),
+        _ => Vec::new(),
+    }
 }
 
 fn model_change_reply(session: Value, model: &Value, previous: Option<Value>, thinking_level: &str,

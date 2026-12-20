@@ -130,6 +130,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let model: Model | undefined = (journal.model && findModel(journal.model.provider, journal.model.modelId)) || models[0];
     let thinkingLevel: ThinkingLevel = journal.thinkingLevel;
     let modelSettings = { ...options.settings };
+    let modelThinkingLevels: Record<string, ThinkingLevel> = await native.request("settings.getAllModelThinkingLevels");
+    function mutateModelThinkingLevels(method: string, provider: string, id: string, level?: ThinkingLevel) {
+        write = write.then(async () => {
+            modelThinkingLevels = await native.request(method, { provider, id, level });
+        });
+        void write.catch(() => {});
+        return write;
+    }
     async function applyModelChange(snapshot: {
         session: typeof journal;
         model: Model;
@@ -1701,10 +1709,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getDefaultModel: () => modelSettings.defaultModel,
             getDefaultProvider: () => modelSettings.defaultProvider,
             getDefaultThinkingLevel: () => modelSettings.defaultThinkingLevel,
-            setModelThinkingLevel: (provider: string, id: string, level: ThinkingLevel) => {
-                write = write.then(() => native.request("session.setModelThinkingLevel", { provider, id, level }));
-                void write.catch(() => {});
-            },
+            getAllModelThinkingLevels: () => ({ ...modelThinkingLevels }),
+            getModelThinkingLevel: (provider: string, id: string) => modelThinkingLevels[`${provider}/${id}`],
+            setModelThinkingLevel: (provider: string, id: string, level: ThinkingLevel) =>
+                mutateModelThinkingLevels("session.setModelThinkingLevel", provider, id, level),
+            removeModelThinkingLevel: (provider: string, id: string) =>
+                mutateModelThinkingLevels("settings.removeModelThinkingLevel", provider, id),
             applyOverrides: (overrides: Parameters<Harness["settingsManager"]["applyOverrides"]>[0]) => {
                 for (const [key, value] of Object.entries(overrides)) {
                     const fields = key === "compaction" ? ["enabled", "reserveTokens", "keepRecentTokens"] :

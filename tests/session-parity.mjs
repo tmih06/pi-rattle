@@ -81,11 +81,16 @@ try {
     await useSession((_native, opened) => assert.deepEqual(opened, metadata), { path: metadataPath });
     await useSession(async (native) => {
         const getState = () => native.request("session.getModelState");
+        const getThinkingLevels = () => native.request("settings.getAllModelThinkingLevels");
+        assert.deepEqual(await getThinkingLevels(), {});
         await native.request("session.setModelThinkingLevel", { provider: "faux", id: "second", level: "low" });
+        assert.deepEqual(await getThinkingLevels(), { "faux/second": "low" });
         await native.request("session.setScopedModels", [{ model: { provider: "faux", id: "second" } }]);
         const cycled = await native.request("session.cycleModel", { persist: true });
         assert.equal(cycled.model.id, "second");
         assert.equal(cycled.thinkingLevel, "low");
+        assert.deepEqual(await native.request("settings.removeModelThinkingLevel", { provider: "faux", id: "second" }), {});
+        assert.equal((await getState()).settings.modelThinkingLevels, undefined);
         assert.equal(cycled.isScoped, true);
         assert.equal(await native.request("session.cycleModel"), null);
         assert.equal((await getState()).settings.defaultModel, "second");
