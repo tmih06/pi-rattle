@@ -167,7 +167,14 @@ for (const options of [{}, {
         assert.equal(started.messages.at(-2).role, "custom");
         await native.request("extension.setBeforeStartHook", null);
         await native.request("session.setToolLoadout", {
-            tools: [{ name: "echo" }], modelTools: [], missingTool: 25,
+            tools: [{ name: "echo" }], modelTools: [], missingTool: 25, turnStart: 27,
+        });
+        const starts = [];
+        native.callbacks.set(27, ({ type, turnIndex, timestamp }) => {
+            assert.equal(type, "turn_start");
+            assert.ok(Number.isSafeInteger(timestamp));
+            starts.push(turnIndex);
+            return null;
         });
         native.callbacks.set(25, (name) => {
             assert.equal(name, "unavailable");
@@ -175,12 +182,14 @@ for (const options of [{}, {
         });
         native.onTool = () => ({ content: [{ type: "text", text: "echo executed" }] });
         native.callbacks.set(26, ({ messages }) => {
+            assert.deepEqual(starts, [0]);
             assert.deepEqual(messages[0].toolsAdded, []);
             return fauxAssistantMessage([...calls.slice(0, 1),
                 { type: "toolCall", id: "unknown", name: "unavailable", arguments: {} }], { stopReason: "toolUse" });
         });
         await native.request("faux.setResponses", [{ callback: 26 }, third]);
         const projected = await native.request("session.prompt", ["project tools"]);
+        assert.deepEqual(starts, [0, 1]);
         assert.deepEqual(projected.messages.slice(-3, -1).map(({ content, isError }) => [content[0].text, isError]),
             [["echo executed", false], ["Use echo instead", true]]);
     } finally {

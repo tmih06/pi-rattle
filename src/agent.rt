@@ -186,9 +186,17 @@ impl Session {
         let mut previous = self.messages.len();
         let mut recovered = false;
         let mut run_start = self.messages.len();
+        let mut turn = 0u64;
         control.emit(object([("type", text("agent_start"))]))?;
         loop {
             control.emit(object([("type", text("turn_start"))]))?;
+            if !control.aborted {
+                if let Some(callback @ Value::Number(_)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "turnStart")).cloned() {
+                    let millis = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis()).unwrap_or(0);
+                    control.extension_hook(callback, object([("type", text("turn_start")), ("turnIndex", number(turn)),
+                        ("timestamp", Value::Number(millis.to_string()))]))?;
+                }
+            }
             for message in &mut current {
                 control.emit_message("message_start", message)?;
                 control.close_message(message)?;
@@ -213,6 +221,7 @@ impl Session {
             let continue_tools = !tool_results.is_empty() && !terminate;
             for result in &tool_results { additions.push(result.clone()); }
             control.emit(object([("type", text("turn_end")), ("message", assistant.clone()), ("toolResults", Value::Array(tool_results))]))?;
+            turn = turn.saturating_add(1);
             if !failed && !control.aborted {
                 let queued = control.take_queued(continue_tools)?;
                 if continue_tools || !queued.is_empty() {
@@ -240,6 +249,7 @@ impl Session {
                             recovered = true;
                             current = Vec::new();
                             run_start = previous;
+                            turn = 0;
                             control.emit(object([("type", text("agent_start"))]))?;
                             continue;
                         }
@@ -266,6 +276,7 @@ impl Session {
             additions.pop();
             self.messages.append(&mut additions);
             run_start = self.messages.len();
+            turn = 0;
             current = Vec::new();
             control.emit(object([("type", text("agent_start"))]))?;
         }

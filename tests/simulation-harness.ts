@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
-import type { PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult } from "../../src/core/extensions/types.ts";
+import type { PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
 import { wrapToolDefinition } from "../../src/core/tools/tool-definition-wrapper.ts";
@@ -140,6 +140,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let missingToolCallback: number | undefined;
     let beforeToolCallback: number | undefined;
     let afterToolCallback: number | undefined;
+    let turnStartCallback: number | undefined;
     let declaredTools: ToolLoadout["declared"] = [];
     let hiddenDeclarations = new Set<string>();
     const getExposure = (name: string) => extensionTools.get(name)?.exposure ?? "direct";
@@ -206,7 +207,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         });
         systemPrompt = buildSystemPrompt({ ...promptOptions(), selectedTools: declarations.map(({ name }) => name) });
         const params = { tools: declarations, modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
-            systemPrompt, missingTool: missingToolCallback, beforeTool: beforeToolCallback, afterTool: afterToolCallback };
+            systemPrompt, missingTool: missingToolCallback, beforeTool: beforeToolCallback, afterTool: afterToolCallback, turnStart: turnStartCallback };
         write = write.then(() => native.request("session.setToolLoadout", params));
         void write.catch(() => {});
     }
@@ -325,6 +326,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const startHandlers = new Set<StartHandler>();
         const toolCalls = new Set<ToolCallHandler>();
         const toolResults = new Set<ToolResultHandler>();
+        const turnStarts = new Set<Handler<TurnStartEvent, void>>();
         const sessionStarts = new Set<Handler<SessionStartEvent, void>>();
         const sessionShutdowns = new Set<Handler<SessionShutdownEvent, void>>();
         const hookContext = new Proxy({
@@ -374,7 +376,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 void entry.ready.then(finish, finish);
             },
             getPendingNamespaces: () => [...pendingNamespaces.values()],
-            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void>) {
+            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void>) {
                 if (event === "session_start") {
                     const registered = handler as Handler<SessionStartEvent, void>;
                     sessionStarts.add(registered);
@@ -404,6 +406,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 if (event === "tool_result") {
                     toolResults.add(handler as ToolResultHandler);
                     return () => { toolResults.delete(handler as ToolResultHandler); };
+                }
+                if (event === "turn_start") {
+                    const registered = handler as Handler<TurnStartEvent, void>;
+                    turnStarts.add(registered);
+                    return () => { turnStarts.delete(registered); };
                 }
                 throw new Error(`Unsupported native simulation: extension hook ${event}`);
             },
@@ -438,7 +445,20 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return null;
             });
         }
-        const hadToolHooks = beforeToolCallback !== undefined || afterToolCallback !== undefined;
+        const hadLoadoutHooks = beforeToolCallback !== undefined || afterToolCallback !== undefined || turnStartCallback !== undefined;
+        turnStartCallback = turnStarts.size > 0 ? ++nextCallback : undefined;
+        if (turnStartCallback !== undefined) {
+            native.callbacks.set(turnStartCallback, async (event: TurnStartEvent) => {
+                for (const handler of [...turnStarts]) {
+                    try {
+                        await handler(event, hookContext);
+                    } catch (error) {
+                        reportExtensionError(event.type, error);
+                    }
+                }
+                return null;
+            });
+        }
         beforeToolCallback = toolCalls.size > 0 ? ++nextCallback : undefined;
         if (beforeToolCallback !== undefined) {
             native.callbacks.set(beforeToolCallback, async (event: ToolCallEvent) => {
@@ -479,7 +499,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return changes;
             });
         }
-        if (extensionTools.size > 0 || beforeToolCallback !== undefined || afterToolCallback !== undefined || hadToolHooks) {
+        if (extensionTools.size > 0 || beforeToolCallback !== undefined || afterToolCallback !== undefined ||
+            turnStartCallback !== undefined || hadLoadoutHooks) {
             bridgedTools = true;
             applyToolLoadout();
         }
