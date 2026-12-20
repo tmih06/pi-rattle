@@ -1,0 +1,164 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::models::field;
+use crate::storage;
+use std::{env, fs, slice, str};
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+type Fields = Vec<(String, Value)>;
+type Receive = extern "C" fn(&mut Fields, *const u8, usize, *const u8, usize, u8) -> u8;
+
+unsafe extern "C" {
+    fn pi_yaml_fields(input: *const u8, length: usize, receive: Receive, state: &mut Fields) -> u8;
+}
+
+extern "C" fn receive(fields: &mut Fields, key: *const u8, key_len: usize,
+    value: *const u8, value_len: usize, plain: u8) -> u8 {
+    let Ok(key) = str::from_utf8(unsafe { slice::from_raw_parts(key, key_len) }) else { return 0; };
+    let Ok(value) = str::from_utf8(unsafe { slice::from_raw_parts(value, value_len) }) else { return 0; };
+    if fields.iter().any(|(name, _)| name == key) { return 0; }
+    let scalar = if plain == 0 { text(value) } else {
+        match value {
+            "" | "~" | "null" | "Null" | "NULL" => Value::Null,
+            "true" | "True" | "TRUE" => Value::Bool(true),
+            "false" | "False" | "FALSE" => Value::Bool(false),
+            _ => match json::parse(value) {
+                Ok(number @ Value::Number(_)) => number,
+                _ => text(value),
+            },
+        }
+    };
+    fields.push((String::from(key), scalar));
+    1
+}
+
+fn text(value: &str) -> Value { Value::Text(String::from(value)) }
+
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(name, value)| (String::from(name), value)).collect())
+}
+
+fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    if let Some(Value::Array(items)) = json::get(value, key) { items.as_slice() } else { &[] }
+}
+
+fn resolve(base: &PathBuf, spelling: &str) -> PathBuf {
+    if let Some(relative) = spelling.strip_prefix("~/") {
+        if let Some(home) = env::home_dir() { return home.join(relative); }
+    }
+    let path = PathBuf::from(spelling);
+    if path.as_path().is_absolute() { path } else { base.join(path) }
+}
+
+pub fn discover(params: &Value) -> Result<Value, &'static str> {
+    let cwd = PathBuf::from(field(params, "cwd").ok_or("expected working directory")?);
+    let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
+    let project = cwd.join(".pi");
+    let user_settings = Value::Object(storage::read(&agent.join("settings.json"), false).unwrap_or_default());
+    let project_settings = Value::Object(storage::read(&project.join("settings.json"), false).unwrap_or_default());
+    let mut loader = Loader { skills: Vec::new(), diagnostics: Vec::new(), loaded: Vec::new() };
+    for (base, settings, scope) in [(&project, &project_settings, "project"), (&agent, &user_settings, "user")] {
+        for entry in array(settings, "skills") {
+            if let Some(path) = json::text(entry).filter(|path| !path.starts_with('!') && !path.starts_with('+') && !path.starts_with('-')) {
+                loader.scan(&resolve(base, path), true, scope, &mut Vec::new());
+            }
+        }
+        loader.scan(&base.join("skills"), true, scope, &mut Vec::new());
+    }
+    let mut visited = Vec::new();
+    for (base, settings, scope) in [(&project, &project_settings, "project"), (&agent, &user_settings, "user")] {
+        for package in array(settings, "packages") {
+            let Some(source) = json::text(package).or_else(|| field(package, "source")) else { continue; };
+            if !source.starts_with('/') && !source.starts_with('.') && !source.starts_with("~/") { continue; }
+            let root = resolve(base, source);
+            let Ok(real) = fs::canonicalize(&root) else { continue; };
+            if visited.iter().any(|other: &PathBuf| other.as_path() == real.as_path()) { continue; }
+            visited.push(real);
+            let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+            let config = json::get(&manifest, "pi").unwrap_or(&Value::Null);
+            if json::get(config, "skills").is_none() {
+                loader.scan(&root.join("skills"), true, scope, &mut Vec::new());
+            } else {
+                for entry in array(config, "skills") {
+                    if let Some(path) = json::text(entry) {
+                        loader.scan(&resolve(&root, path), true, scope, &mut Vec::new());
+                    }
+                }
+            }
+        }
+    }
+    Ok(object([("skills", Value::Array(loader.skills)), ("diagnostics", Value::Array(loader.diagnostics))]))
+}
+
+struct Loader {
+    skills: Vec<Value>,
+    diagnostics: Vec<Value>,
+    loaded: Vec<PathBuf>,
+}
+
+impl Loader {
+    fn scan(&mut self, path: &PathBuf, allow_markdown: bool, scope: &str, ancestors: &mut Vec<PathBuf>) {
+        let Ok(stat) = fs::metadata(path) else { return; };
+        if stat.is_file() {
+            if allow_markdown && path.as_path().to_str().is_some_and(|name| name.ends_with(".md")) {
+                self.load(path, scope);
+            }
+            return;
+        }
+        if !stat.is_dir() { return; }
+        let Ok(real) = fs::canonicalize(path) else { return; };
+        if ancestors.iter().any(|entry| entry.as_path() == real.as_path()) { return; }
+        let skill = path.join("SKILL.md");
+        if fs::metadata(&skill).is_ok_and(|metadata| metadata.is_file()) {
+            self.load(&skill, scope);
+            return;
+        }
+        let Ok(entries) = fs::read_dir(path) else { return; };
+        let mut children = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else { continue; };
+            if name.starts_with('.') || name == "node_modules" { continue; }
+            children.push(name);
+        }
+        children.sort();
+        ancestors.push(real);
+        for name in children {
+            let child = path.join(name.as_str());
+            if fs::metadata(&child).is_ok_and(|metadata| metadata.is_dir()) {
+                self.scan(&child, false, scope, ancestors);
+            } else if allow_markdown && name.ends_with(".md") {
+                self.load(&child, scope);
+            }
+        }
+        ancestors.pop();
+    }
+
+    fn load(&mut self, path: &PathBuf, scope: &str) {
+        let Some(file) = path.as_path().to_str() else { return; };
+        let Some(base) = path.as_path().parent() else { return; };
+        let Some(base_dir) = base.to_str() else { return; };
+        let Ok(content) = fs::read_to_string(path) else { return; };
+        let Some(header) = crate::prompt_resources::frontmatter_header(content.as_str()) else { return; };
+        let mut fields = Vec::new();
+        if unsafe { pi_yaml_fields(header.as_ptr(), header.len(), receive, &mut fields) } == 0 { return; }
+        let fields = Value::Object(fields);
+        let Some(description) = field(&fields, "description").filter(|value| !value.trim().is_empty()) else { return; };
+        let fallback = base_dir.rsplit('/').next().unwrap_or("");
+        let name = field(&fields, "name").filter(|value| !value.is_empty()).unwrap_or(fallback);
+        let Ok(real) = fs::canonicalize(path) else { return; };
+        if self.loaded.iter().any(|other| other.as_path() == real.as_path()) { return; }
+        if let Some(winner) = self.skills.iter().find(|skill| field(skill, "name") == Some(name)) {
+            self.diagnostics.push(object([("type", text("collision")), ("message", Value::Text(format!("name \"{}\" collision", name))),
+                ("path", text(file)), ("collision", object([("resourceType", text("skill")), ("name", text(name)),
+                    ("winnerPath", text(field(winner, "filePath").unwrap_or(""))), ("loserPath", text(file))]))]));
+            return;
+        }
+        self.loaded.push(real);
+        self.skills.push(object([("name", text(name)), ("description", text(description)), ("filePath", text(file)),
+            ("baseDir", text(base_dir)), ("sourceInfo", object([("source", text("local")), ("scope", text(scope)), ("baseDir", text(base_dir))])),
+            ("disableModelInvocation", Value::Bool(matches!(json::get(&fields, "disable-model-invocation"), Some(Value::Bool(true)))))]));
+    }
+}

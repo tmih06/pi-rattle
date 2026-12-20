@@ -32,7 +32,7 @@ done
 suite="$copy/packages/coding-agent/test/suite"
 mv "$suite/harness.ts" "$suite/harness-fixtures.ts"
 cp "$root/tests/simulation-harness.ts" "$suite/harness.ts"
-cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,simulation-native-evidence.mjs,simulation-session-discovery.ts,simulation-cli.ts,simulation-settings.ts,simulation-bash.ts,simulation-session-fork.ts,simulation-inline-extensions.ts} "$suite"
+cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,simulation-native-evidence.mjs,simulation-session-discovery.ts,simulation-cli.ts,simulation-settings.ts,simulation-bash.ts,simulation-session-fork.ts,simulation-inline-extensions.ts,simulation-resources.ts} "$suite"
 sed -i 's|from "../../../src/core/tools/find.ts"|from "../simulation-find.ts"|' \
     "$suite/regressions/"{3302-find-path-glob,3303-find-nested-gitignore,6104-find-root-relativization,12066-find-ancestor-glob}.test.ts
 sed -i -e 's/it(\(.*\), () => {/it(\1, async () => {/' -e 's/expect(relativizeFindResultPath(/expect(await relativizeFindResultPath(/' \
@@ -60,6 +60,8 @@ sed -i -e 's|import { type CompactionEntry, SessionManager } from "../../../src/
     "$suite/regressions/8989-fork-compaction-label-boundary.test.ts"
 sed -i 's|from "../../../src/core/resource-loader.ts"|from "../simulation-inline-extensions.ts"|' \
     "$suite/regressions/6260-inline-extension-naming.test.ts"
+sed -i 's|from "../../../src/core/resource-loader.ts"|from "../simulation-resources.ts"|' \
+    "$suite/regressions/2781-skill-collision-precedence.test.ts"
 sed -i -E 's/^(\s*)((harness\.)?session\.setThinkingLevel\()/\1await \2/; s/expect\(harness\.session\.(cycleThinkingLevel|getAvailableThinkingLevels)\(/expect(await harness.session.\1(/' \
     "$suite/"{agent-session-model-extension,virtual-models,regressions/11451-thinking-level-after-tree-navigation}.test.ts
 sed -i '/globals: true,/a\            setupFiles: [fileURLToPath(new URL("./test/suite/simulation-setup.ts", import.meta.url))],' \
