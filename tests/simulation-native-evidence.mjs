@@ -7,6 +7,11 @@ function certify(file, method, titles) {
 // File-wide entries are restricted to suites whose assertions all exercise
 // the same native entry point; mixed suites require individual case titles.
 certify("3302-find-path-glob.test.ts", "tool.run");
+certify("agent-session-compaction.test.ts", "session.summarize", [
+    "throws when compacting without a model",
+    "manually compacts with a custom streamFn when registry auth is absent",
+    "persists usage from pi-generated manual compaction",
+]);
 certify("5217-compaction-reason.test.ts", "session.autoCompact", [
     "reports threshold reason for auto-compaction",
     "reports overflow reason and willRetry for overflow recovery",
@@ -77,6 +82,10 @@ certify("8989-fork-compaction-label-boundary.test.ts", "session.fork");
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-compaction.test.ts" && [
+        "notifies extensions when auto-compaction fails",
+        "auto-compacts with a custom streamFn when registry auth is absent",
+    ].includes(title)) return "session.autoCompact";
     if (file === "5217-compaction-reason.test.ts" && title === "reports manual reason for compact()") {
         return "session.summarize";
     }

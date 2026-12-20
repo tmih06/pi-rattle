@@ -10,7 +10,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
 import { executeBashWithOperations, type BashResult } from "../../src/core/bash-executor.ts";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
-import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
+import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent, SessionCompactFailedEvent, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
 import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventResult, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
 import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult, SessionTreeEvent } from "../../src/core/extensions/types.ts";
 import type { AgentBeforeSettleEvent, AgentEndEvent, AgentStartEvent, CustomMessageEntryDraft, SessionBoundaryDraft, TurnEndEvent, TurnEndEventResult } from "../../src/core/extensions/types.ts";
@@ -516,6 +516,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         type ToolResultHandler = Handler<ToolResultEvent, ToolResultEventResult>;
         const handlers = new Set<CompactHandler>();
         const compactedHandlers = new Set<Handler<SessionCompactEvent, void>>();
+        const compactFailedHandlers = new Set<Handler<SessionCompactFailedEvent, void>>();
         const messageHandlers = new Set<MessageHandler>();
         const startHandlers = new Set<StartHandler>();
         const toolCalls = new Set<ToolCallHandler>();
@@ -696,7 +697,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 void entry.ready.then(finish, finish);
             },
             getPendingNamespaces: () => [...pendingNamespaces.values()],
-            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void> | Handler<InputEvent, InputEventResult> | Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult> | Handler<SessionTreeEvent, void> | Handler<AgentSettledEvent, void> | Handler<ModelSelectEvent, void> | Handler<SessionCompactEvent, void>) {
+            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void> | Handler<InputEvent, InputEventResult> | Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult> | Handler<SessionTreeEvent, void> | Handler<AgentSettledEvent, void> | Handler<ModelSelectEvent, void> | Handler<SessionCompactEvent, void> | Handler<SessionCompactFailedEvent, void>) {
                 if (event === "model_select") {
                     const id = ++nextCallback;
                     const callback = handler as Handler<ModelSelectEvent, void>;
@@ -729,6 +730,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     const registered = handler as Handler<SessionCompactEvent, void>;
                     compactedHandlers.add(registered);
                     return () => { compactedHandlers.delete(registered); };
+                }
+                if (event === "session_compact_failed") {
+                    const registered = handler as Handler<SessionCompactFailedEvent, void>;
+                    compactFailedHandlers.add(registered);
+                    return () => { compactFailedHandlers.delete(registered); };
                 }
                 if (event === "message_end") {
                     messageHandlers.add(handler as MessageHandler);
@@ -1127,6 +1133,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             });
             compactionHooks.session_compact = id;
         }
+        if (compactFailedHandlers.size > 0) {
+            const id = ++nextCallback;
+            native.callbacks.set(id, async (event: SessionCompactFailedEvent) => {
+                await emit(compactFailedHandlers, event);
+                return null;
+            });
+            compactionHooks.session_compact_failed = id;
+        }
         if (Object.keys(compactionHooks).length || reloading) {
             await native.request("extension.setCompactionHooks", compactionHooks);
         }
@@ -1294,14 +1308,15 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         standaloneCompaction = controller;
         const stream = agent.streamFunction;
         const callback = stream ? ++nextCallback : undefined;
-        let errorMessage: string | undefined;
         if (callback !== undefined && stream) {
             native.callbacks.set(callback, async (context, _options, _state, selected) => {
-                const response = await (await stream(selected, context, {
-                    signal: controller.signal, cacheRetention: "none",
-                })).result();
-                errorMessage = response.errorMessage;
-                return response;
+                try {
+                    return await (await stream(selected, context, {
+                        signal: controller.signal, cacheRetention: "none",
+                    })).result();
+                } catch (error) {
+                    return { callbackError: error instanceof Error ? error.message : String(error) };
+                }
             });
         }
         let run: Promise<any> | undefined;
@@ -1323,9 +1338,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (automatic && error instanceof Error && error.message.startsWith("Native AUTH:")) return false;
             if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
                 throw new Error(`No API key found for ${model?.provider ?? models[0].provider}.`);
-            }
-            if (errorMessage && error instanceof Error && error.message === "Native SESSION: Compaction failed: summarization failed") {
-                throw new Error(`Compaction failed: ${errorMessage}`);
             }
             throw error;
         } finally {
