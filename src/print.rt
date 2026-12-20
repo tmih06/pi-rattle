@@ -59,11 +59,15 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
     }
     fields.push((String::from("provider"), text(name)));
     fields.push((String::from("modelName"), text(model.and_then(|model| field(model, "name")).unwrap_or(id))));
+    if let Some(tokens @ Value::Number(_)) = model.and_then(|model| json::get(model, "maxTokens")) {
+        fields.push((String::from("maxTokens"), tokens.clone()));
+    }
     let params = Value::Object(fields);
     let json_output = args.value("--mode") == Some("json");
-    if json_output && api != "openai-completions" { return Err("JSON print is only supported with OpenAI Chat Completions"); }
-    let answer = if api == "openai-completions" {
-        run_openai(args, params, &settings, *prompt, json_output)?
+    let agent_api = matches!(api, "openai-completions" | "anthropic-messages");
+    if json_output && !agent_api { return Err("JSON print is not supported for this provider API"); }
+    let answer = if agent_api {
+        run_agent(args, params, &settings, *prompt, json_output)?
     } else {
         provider::text_completion(&params, &mut |_| true)?
     };
@@ -72,15 +76,15 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
     Ok(0)
 }
 
-struct OpenAiTransport {
+struct PrintTransport {
     params: Value,
     tools: Vec<Value>,
     json_output: bool,
 }
 
-impl LiveTransport for OpenAiTransport {
+impl LiveTransport for PrintTransport {
     fn complete(&mut self, messages: &[Value]) -> Result<Value, &'static str> {
-        provider::openai_turn(&self.params, messages, &self.tools)
+        provider::chat_turn(&self.params, messages, &self.tools)
     }
 
     fn event(&mut self, event: Value) -> Result<(), &'static str> {
@@ -93,17 +97,22 @@ fn write_json(value: &Value) -> Result<(), &'static str> {
     if crate::write(1, json::stringify_record(value).as_str()) { Ok(()) } else { Err("Could not write JSON output") }
 }
 
-fn run_openai(args: &Args<'_>, params: Value, settings: &Value, prompt: &str, json_output: bool) -> Result<Value, &'static str> {
+fn run_agent(args: &Args<'_>, params: Value, settings: &Value, prompt: &str, json_output: bool) -> Result<Value, &'static str> {
     let enabled = !args.has("--no-tools") && !args.has("--no-builtin-tools");
     let names = if enabled { args.value("--tools").unwrap_or("read,bash,edit,write") } else { "" };
     let excluded = args.value("--exclude-tools").unwrap_or("");
     let mut definitions = Vec::new();
     let mut active = Vec::new();
+    let api = field(&params, "api").ok_or("No API configured")?;
     for name in names.split(',').map(str::trim) {
         if excluded.split(',').map(str::trim).any(|tool| tool == name) ||
             active.iter().any(|tool| json::text(tool) == Some(name)) { continue; }
         if let Some((description, schema)) = tools::definition(name) {
             active.push(text(name));
+            if api == "anthropic-messages" {
+                definitions.push(object([("name", text(name)), ("description", text(description)), ("input_schema", schema)]));
+                continue;
+            }
             let function = object([("name", text(name)), ("description", text(description)), ("parameters", schema)]);
             definitions.push(object([("type", text("function")), ("function", function)]));
         }
@@ -111,7 +120,7 @@ fn run_openai(args: &Args<'_>, params: Value, settings: &Value, prompt: &str, js
     let mut session = Session::new();
     let sections = system_sections(args, &params, &active)?;
     session.configure(&object([("initialActiveToolNames", Value::Array(active)), ("settings", settings.clone())]));
-    let model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text("openai-completions")),
+    let model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text(api)),
         ("provider", text(field(&params, "provider").ok_or("No provider configured")?))]);
     if json_output {
         let uuid = match args.value("--session-id") {
@@ -120,7 +129,7 @@ fn run_openai(args: &Args<'_>, params: Value, settings: &Value, prompt: &str, js
         };
         write_json(&session_file::ephemeral_header(uuid.trim())?)?;
     }
-    let mut transport = OpenAiTransport { params, tools: definitions, json_output };
+    let mut transport = PrintTransport { params, tools: definitions, json_output };
     let state = session.live_prompt(&Value::Array(vec![text(prompt), object([
         ("textBlock", Value::Bool(true)), ("systemSections", sections)])]), &model, &mut transport)?;
     if let Some(Value::Array(messages)) = json::get(&state, "messages") {

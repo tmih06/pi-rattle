@@ -1351,19 +1351,32 @@ fn stream_assistant(mut assistant: Value, control: &mut Control<'_>) -> Result<V
         control.emit_message("message_start", &assistant)?;
         return Ok(assistant);
     }
-    let deltas = if control.transport.is_some() {
+    let (deltas, stream_usage) = if control.transport.is_some() {
         if let Value::Object(fields) = &mut assistant {
-            fields.iter().position(|(key, _)| key == "_textDeltas").map(|index| fields.remove(index).1)
-        } else { None }
-    } else { None };
+            let deltas = fields.iter().position(|(key, _)| key == "_textDeltas").map(|index| fields.remove(index).1);
+            let usage = fields.iter().position(|(key, _)| key == "_streamUsage").map(|index| fields.remove(index).1);
+            (deltas, usage)
+        } else { (None, None) }
+    } else { (None, None) };
     let Some(Value::Array(blocks)) = json::get(&assistant, "content") else { return Err("expected assistant content"); };
     let Value::Object(mut fields) = assistant.clone() else { return Err("expected an assistant response"); };
     if control.transport.is_some() {
-        fields.retain(|(key, _)| !matches!(key.as_str(), "responseId" | "responseModel" | "rawStopReason" | "thinkingLevel" | "durationMs"));
+        let anthropic = json::get(&assistant, "api").and_then(json::text) == Some("anthropic-messages");
+        fields.retain(|(key, _)| match key.as_str() {
+            "rawStopReason" | "thinkingLevel" | "durationMs" => false,
+            "responseId" | "responseModel" => anthropic,
+            _ => true,
+        });
+        if let Some(usage) = stream_usage.as_ref() {
+            json::set_entry(&mut fields, String::from("usage"), usage.clone());
+        }
     }
     json::set_entry(&mut fields, String::from("stopReason"), text("pending"));
     json::set_entry(&mut fields, String::from("content"), Value::Array(Vec::new()));
     control.emit_message("message_start", &Value::Object(fields.clone()))?;
+    if stream_usage.is_some() {
+        if let Some(usage) = json::get(&assistant, "usage") { json::set_entry(&mut fields, String::from("usage"), usage.clone()); }
+    }
     let mut content = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         let (start, delta, end, key) = match json::get(block, "type").and_then(json::text) {

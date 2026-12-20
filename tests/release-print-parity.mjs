@@ -58,7 +58,16 @@ const server = createServer(async (request, response) => {
             openai({ content: "llo" }), openai({}, "stop")]) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
         response.end("data: [DONE]\n\n");
     } else if (path === "/v1/messages") {
-        for (const event of anthropic) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        const prompt = requests.at(-1).body.messages.at(-1).content;
+        const events = prompt?.[0]?.text === "read fixture" ? [
+            anthropic[0],
+            { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call_fixture", name: "read", input: {} } },
+            { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":"fixture.txt"}' } },
+            anthropic[4],
+            { ...anthropic[5], delta: { stop_reason: "tool_use", stop_sequence: null } },
+            anthropic[6],
+        ] : anthropic;
+        for (const event of events) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
         response.end();
     } else if (path === "/v1/responses") {
         response.end('data: {"type":"response.output_text.delta","delta":"héllo"}\n\n'
@@ -119,15 +128,32 @@ try {
         assert.deepEqual(JSON.parse(call.function.arguments), { path: "fixture.txt" });
     }
     requests.length = 0;
-    const jsonArgs = ["--model", "mock-openai/demo", "--no-session", "--no-tools", "--thinking", "off", "--mode", "json", "hello"];
-    const expectedJson = await execute(process.execPath, [upstream, ...jsonArgs], options);
-    const actualJson = await execute(candidate, jsonArgs, options);
+    const anthToolArgs = toolArgs.map((arg) => arg === "mock-openai/demo" ? "mock-anthropic/demo" : arg);
+    const expectedAnthropicTool = await execute(process.execPath, [upstream, ...anthToolArgs], options);
+    assert.deepEqual(await execute(candidate, anthToolArgs, options), expectedAnthropicTool);
+    assert.equal(expectedAnthropicTool.stdout, "héllo\n");
+    assert.equal(requests.length, 4);
+    for (const request of [requests[0], requests[2]]) {
+        assert.deepEqual(request.body.tools.map(({ name }) => name), ["read"]);
+    }
+    for (const request of [requests[1], requests[3]]) {
+        const [block] = request.body.messages.at(-1).content;
+        assert.equal(block.type, "tool_result");
+        assert.equal(block.tool_use_id, "call_fixture");
+        assert.equal(block.content, "release tool fixture");
+    }
+    requests.length = 0;
     const normalize = ({ stdout, stderr }) => ({
         stdout: stdout.trimEnd().split("\n").map((line) => JSON.parse(line, (key, value) =>
             ["id", "responseId", "timestamp", "durationMs"].includes(key) ? "<normalized>" : value)),
         stderr,
     });
-    assert.deepEqual(normalize(actualJson), normalize(expectedJson));
+    for (const provider of ["mock-openai", "mock-anthropic"]) {
+        const jsonArgs = ["--model", `${provider}/demo`, "--no-session", "--no-tools", "--thinking", "off", "--mode", "json", "hello"];
+        const expectedJson = await execute(process.execPath, [upstream, ...jsonArgs], options);
+        const actualJson = await execute(candidate, jsonArgs, options);
+        assert.deepEqual(normalize(actualJson), normalize(expectedJson), provider);
+    }
     requests.length = 0;
     const result = await execute(candidate, ["--model", "opencode-go/demo", "--no-session", "--no-tools", "-p", "hello"], options);
     assert.equal(result.stdout, "héllo\n");
@@ -139,7 +165,7 @@ try {
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
-    console.log("Release print parity: OpenAI-compatible and Anthropic text, OpenAI-compatible JSONL events, native read tool round trip, and Responses SSE fixture passed");
+    console.log("Release print parity: OpenAI-compatible and Anthropic text, JSONL events, and native read tool round trips; Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

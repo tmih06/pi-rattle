@@ -107,32 +107,58 @@ fn check_status(status: i32) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn openai_turn(params: &Value, transcript: &[Value], tools: &[Value]) -> Result<Value, &'static str> {
+pub fn chat_turn(params: &Value, transcript: &[Value], tools: &[Value]) -> Result<Value, &'static str> {
     let started = Instant::now();
     let model = field(params, "model")?;
     let base_url = field(params, "baseUrl")?.trim_end_matches('/');
     let key = field(params, "apiKey")?;
     if key.contains('\r') || key.contains('\n') || key.contains('\0') { return Err("invalid API key"); }
-    let mut headers = String::from("Content-Type: application/json\nAccept: text/event-stream\nAuthorization: Bearer ");
+    let anthropic = field(params, "api")? == "anthropic-messages";
+    let mut headers = String::from("Content-Type: application/json\nAccept: text/event-stream\n");
+    headers.push_str(if anthropic { "anthropic-version: 2023-06-01\nx-api-key: " } else { "Authorization: Bearer " });
     headers.push_str(key);
     let mut messages = Vec::new();
-    if let Some(prompt) = json::get(params, "systemPrompt").and_then(json::text).filter(|prompt| !prompt.is_empty()) {
-        messages.push(object([("role", text("system")), ("content", text(prompt))]));
-    }
+    let mut system = Vec::new();
     for message in transcript {
-        if let Some(message) = openai_message(message) { messages.push(message); }
+        if anthropic {
+            if field(message, "role").ok() == Some("system") {
+                system.push(system_text(message));
+            } else if let Some(message) = anthropic_message(message) {
+                if let Some(Value::Object(prev)) = messages.last_mut() {
+                    if let Some((_, Value::Array(blocks))) = prev.iter_mut().find(|(key, _)| key == "content") {
+                        let previous_role = transcript_role(blocks.first());
+                        if previous_role == Some("tool_result") && transcript_role(
+                            json::get(&message, "content").and_then(|content| match content { Value::Array(blocks) => blocks.first(), _ => None })
+                        ) == Some("tool_result") {
+                            if let Some(Value::Array(next)) = json::get(&message, "content") {
+                                blocks.extend(next.iter().cloned());
+                                continue;
+                            }
+                        }
+                    }
+                }
+                messages.push(message);
+            }
+        } else if let Some(message) = openai_message(message) { messages.push(message); }
     }
     let mut body = vec![entry("model", text(model)), entry("stream", Value::Bool(true)),
         entry("messages", Value::Array(messages))];
     if !tools.is_empty() { body.push(entry("tools", Value::Array(tools.to_vec()))); }
+    if anthropic {
+        body.push(entry("max_tokens", json::get(params, "maxTokens").cloned().unwrap_or_else(|| integer(16384))));
+        if !system.is_empty() { body.push(entry("system", Value::Text(system.join("\n\n")))); }
+    }
     let mut response = ChatResponse { content: String::new(), text_deltas: Vec::new(), tools: Vec::new(),
-        reason: None, raw_reason: None, id: None, response_model: None };
+        reason: None, raw_reason: None, id: None, response_model: None, anthropic_usage: None, anth_text_index: None };
     let mut stream_error = None;
-    let url = format!("{}/chat/completions", base_url);
+    let url = if anthropic {
+        format!("{}{}/messages", base_url, if base_url.ends_with("/v1") { "" } else { "/v1" })
+    } else { format!("{}/chat/completions", base_url) };
     let status = http::post_sse_with(url.as_str(), headers.as_str(), json::stringify(&Value::Object(body)).as_str(),
         &mut |status, event| {
             if !(200..300).contains(&status) || event.data.is_empty() || event.data.as_str() == "[DONE]" { return true; }
-            match response.update(event.data.as_str()) {
+            let update = if anthropic { response.update_anthropic(event.data.as_str()) } else { response.update(event.data.as_str()) };
+            match update {
                 Ok(()) => true,
                 Err(error) => { stream_error = Some(error); false }
             }
@@ -157,10 +183,7 @@ fn message_text(message: &Value) -> String {
 fn openai_message(message: &Value) -> Option<Value> {
     let role = field(message, "role").ok()?;
     let content = if role == "system" {
-        if let Some(Value::Object(sections)) = json::get(message, "sections") {
-            let pieces: Vec<&str> = sections.iter().filter_map(|(_, value)| json::text(value)).collect();
-            Value::Text(pieces.join("\n\n"))
-        } else { Value::Text(message_text(message)) }
+        Value::Text(system_text(message))
     } else { Value::Text(message_text(message)) };
     match role {
         "user" => Some(object([("role", text(role)), ("content", content)])),
@@ -185,6 +208,39 @@ fn openai_message(message: &Value) -> Option<Value> {
     }
 }
 
+fn system_text(message: &Value) -> String {
+    if let Some(Value::Object(sections)) = json::get(message, "sections") {
+        let pieces: Vec<&str> = sections.iter().filter_map(|(_, value)| json::text(value)).collect();
+        pieces.join("\n\n")
+    } else { message_text(message) }
+}
+
+fn transcript_role(block: Option<&Value>) -> Option<&str> {
+    field(block?, "type").ok()
+}
+
+fn anthropic_message(message: &Value) -> Option<Value> {
+    let role = field(message, "role").ok()?;
+    let content = match role {
+        "user" => vec![object([("type", text("text")), ("text", Value::Text(message_text(message)))])],
+        "toolResult" => vec![object([("type", text("tool_result")), ("tool_use_id", json::get(message, "toolCallId")?.clone()),
+            ("content", Value::Text(message_text(message))),
+            ("is_error", json::get(message, "isError").cloned().unwrap_or(Value::Bool(false)))])],
+        "assistant" if !matches!(field(message, "stopReason").ok(), Some("error" | "aborted")) => {
+            let Value::Array(blocks) = json::get(message, "content")? else { return None; };
+            blocks.iter().filter_map(|block| match field(block, "type").ok()? {
+                "text" => Some(block.clone()),
+                "toolCall" => Some(object([("type", text("tool_use")), ("id", json::get(block, "id")?.clone()),
+                    ("name", json::get(block, "name")?.clone()), ("input", json::get(block, "arguments")?.clone())])),
+                _ => None,
+            }).collect()
+        }
+        _ => return None,
+    };
+    if content.is_empty() { return None; }
+    Some(object([("role", text(if role == "toolResult" { "user" } else { role })), ("content", Value::Array(content))]))
+}
+
 struct ChatResponse {
     content: String,
     text_deltas: Vec<Value>,
@@ -193,6 +249,8 @@ struct ChatResponse {
     raw_reason: Option<String>,
     id: Option<String>,
     response_model: Option<String>,
+    anthropic_usage: Option<([u64; 5], [u64; 5])>,
+    anth_text_index: Option<usize>,
 }
 
 struct ChatCall {
@@ -200,9 +258,63 @@ struct ChatCall {
     id: String,
     name: String,
     arguments: String,
+    initial_arguments: Option<Value>,
 }
 
 impl ChatResponse {
+    fn update_anthropic(&mut self, data: &str) -> Result<(), &'static str> {
+        let payload = json::parse(data).map_err(|_| "invalid provider SSE payload")?;
+        let kind = field(&payload, "type")?;
+        match kind {
+            "message_start" => {
+                let message = json::get(&payload, "message").ok_or("missing Anthropic message")?;
+                self.id = field(message, "id").ok().map(String::from);
+                self.response_model = field(message, "model").ok().map(String::from);
+                let usage = anthropic_usage(json::get(message, "usage"), [0; 5]);
+                self.anthropic_usage = Some((usage, usage));
+            }
+            "content_block_start" | "content_block_delta" => {
+                let index = numeric(json::get(&payload, "index")).ok_or("missing Anthropic content index")? as usize;
+                let block = json::get(&payload, if kind == "content_block_start" { "content_block" } else { "delta" })
+                    .ok_or("missing Anthropic content")?;
+                match field(block, "type")? {
+                    "text" => {
+                        if self.anth_text_index.is_some() || !self.tools.is_empty() { return Err("unsupported Anthropic block order"); }
+                        self.anth_text_index = Some(index);
+                        let data = field(block, "text").unwrap_or("");
+                        if !data.is_empty() { self.content.push_str(data); self.text_deltas.push(text(data)); }
+                    }
+                    "text_delta" if self.anth_text_index == Some(index) => {
+                        let data = field(block, "text")?;
+                        self.content.push_str(data);
+                        self.text_deltas.push(text(data));
+                    }
+                    "tool_use" => self.tools.push(ChatCall { index, id: String::from(field(block, "id")?),
+                        name: String::from(field(block, "name")?), arguments: String::new(),
+                        initial_arguments: json::get(block, "input").cloned() }),
+                    "input_json_delta" => {
+                        let call = self.tools.iter_mut().find(|call| call.index == index).ok_or("unknown Anthropic tool index")?;
+                        call.arguments.push_str(field(block, "partial_json")?);
+                    }
+                    _ => return Err("unsupported Anthropic content block"),
+                }
+            }
+            "message_delta" => {
+                if let Some(reason) = json::get(&payload, "delta").and_then(|delta| field(delta, "stop_reason").ok()) {
+                    self.raw_reason = Some(String::from(reason));
+                    self.reason = Some(match reason {
+                        "end_turn" | "stop_sequence" => "stop", "max_tokens" => "length", "tool_use" => "toolUse",
+                        _ => return Err("unsupported Anthropic stop reason"),
+                    });
+                }
+                if let Some((_, usage)) = &mut self.anthropic_usage { *usage = anthropic_usage(json::get(&payload, "usage"), *usage); }
+            }
+            "error" => return Err("provider stream returned an error"),
+            _ => (),
+        }
+        Ok(())
+    }
+
     fn update(&mut self, data: &str) -> Result<(), &'static str> {
         let payload = json::parse(data).map_err(|_| "invalid provider SSE payload")?;
         if json::get(&payload, "error").is_some() { return Err("provider stream returned an error"); }
@@ -227,7 +339,7 @@ impl ChatResponse {
                 let index = index.as_str().parse::<usize>().map_err(|_| "invalid tool call index")?;
                 let position = self.tools.iter().position(|call| call.index == index).unwrap_or(self.tools.len());
                 if position == self.tools.len() {
-                    self.tools.push(ChatCall { index, id: String::new(), name: String::new(), arguments: String::new() });
+                    self.tools.push(ChatCall { index, id: String::new(), name: String::new(), arguments: String::new(), initial_arguments: None });
                 }
                 let state = &mut self.tools[position];
                 if let Ok(id) = field(call, "id") { state.id.push_str(id); }
@@ -247,14 +359,18 @@ impl ChatResponse {
         self.tools.sort_by_key(|call| call.index);
         for call in self.tools {
             if call.id.is_empty() || call.name.is_empty() { return Err("incomplete provider tool call"); }
-            let arguments = if call.arguments.is_empty() { Value::Object(Vec::new()) }
+            let arguments = if call.arguments.is_empty() { call.initial_arguments.unwrap_or(Value::Object(Vec::new())) }
                 else { json::parse(call.arguments.as_str()).map_err(|_| "invalid provider tool arguments")? };
             blocks.push(object([("type", text("toolCall")), ("id", Value::Text(call.id)), ("name", Value::Text(call.name)),
                 ("arguments", arguments)]));
         }
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis()).unwrap_or(0);
+        let (initial, usage) = match self.anthropic_usage {
+            Some((initial, usage)) => (usage_value(initial, true), usage_value(usage, true)),
+            None => (usage_value([0; 5], false), usage_value([0; 5], false)),
+        };
         let mut fields = vec![entry("role", text("assistant")), entry("content", Value::Array(blocks)),
-            entry("usage", empty_usage()), entry("stopReason", text(reason)), entry("timestamp", Value::Number(timestamp.to_string()))];
+            entry("usage", usage), entry("stopReason", text(reason)), entry("timestamp", Value::Number(timestamp.to_string()))];
         if let Some(id) = self.id { fields.push(entry("responseId", Value::Text(id))); }
         if let Some(name) = self.response_model.filter(|name| !name.is_empty() && name != model) {
             fields.push(entry("responseModel", Value::Text(name)));
@@ -263,16 +379,38 @@ impl ChatResponse {
         fields.push(entry("durationMs", Value::Number(duration.to_string())));
         fields.push(entry("thinkingLevel", text("off")));
         fields.push(entry("_textDeltas", Value::Array(self.text_deltas)));
+        fields.push(entry("_streamUsage", initial));
         Ok(Value::Object(fields))
     }
 }
 
-fn empty_usage() -> Value {
-    let zero = Value::Number(String::from("0"));
-    let cost = object([("input", zero.clone()), ("output", zero.clone()), ("cacheRead", zero.clone()),
-        ("cacheWrite", zero.clone()), ("total", zero.clone())]);
-    object([("input", zero.clone()), ("output", zero.clone()), ("cacheRead", zero.clone()),
-        ("cacheWrite", zero.clone()), ("totalTokens", zero), ("cost", cost)])
+fn integer(value: u64) -> Value { Value::Number(value.to_string()) }
+
+fn numeric(value: Option<&Value>) -> Option<u64> {
+    match value? { Value::Number(value) => value.as_str().parse().ok(), _ => None }
+}
+
+fn anthropic_usage(usage: Option<&Value>, mut values: [u64; 5]) -> [u64; 5] {
+    let Some(usage) = usage else { return values; };
+    for (index, key) in ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().enumerate() {
+        if let Some(value) = numeric(json::get(usage, key)) { values[index] = value; }
+    }
+    if let Some(value) = numeric(json::get(usage, "cache_creation").and_then(|data| json::get(data, "ephemeral_1h_input_tokens"))) {
+        values[4] = value;
+    }
+    values
+}
+
+fn usage_value([input, output, read, write, write_1h]: [u64; 5], anthropic: bool) -> Value {
+    let zero = integer(0);
+    let mut cost = vec![entry("input", zero.clone()), entry("output", zero.clone()), entry("cacheRead", zero.clone()),
+        entry("cacheWrite", zero.clone()), entry("total", zero.clone())];
+    if anthropic { cost.push(entry("totalFromProvider", Value::Bool(false))); }
+    let mut fields = vec![entry("input", integer(input)), entry("output", integer(output)), entry("cacheRead", integer(read)),
+        entry("cacheWrite", integer(write)), entry("totalTokens", integer(input.saturating_add(output).saturating_add(read).saturating_add(write))),
+        entry("cost", Value::Object(cost))];
+    if anthropic { fields.push(entry("cacheWrite1h", integer(write_1h))); }
+    Value::Object(fields)
 }
 
 fn decode_text(api: &str, event: &Event, output: &mut String, emit: &mut dyn FnMut(&str) -> bool) -> Result<(), &'static str> {
