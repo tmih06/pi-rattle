@@ -40,6 +40,20 @@ const server = createServer(async (request, response) => {
     requests.push({ path, headers: request.headers, body: JSON.parse(Buffer.concat(chunks)) });
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     if (path === "/v1/chat/completions") {
+        const { messages } = requests.at(-1).body;
+        if (messages.at(-1).content === "read fixture" ||
+            messages.at(-1).content?.[0]?.text === "read fixture") {
+            const chunks = [
+                openai({ role: "assistant", tool_calls: [{
+                    index: 0, id: "call_fixture", type: "function", function: { name: "read", arguments: '{"path":' },
+                }] }),
+                openai({ tool_calls: [{ index: 0, function: { arguments: '"fixture.txt"}' } }] }),
+                openai({}, "tool_calls"),
+            ];
+            for (const chunk of chunks) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            response.end("data: [DONE]\n\n");
+            return;
+        }
         for (const chunk of [openai({ role: "assistant", content: "hé" }),
             openai({ content: "llo" }), openai({}, "stop")]) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
         response.end("data: [DONE]\n\n");
@@ -86,6 +100,25 @@ try {
             })).filter(({ role }) => role === "user"), [{ role: "user", content: "hello" }]);
         }
     }
+    await writeFile(join(work, "fixture.txt"), "release tool fixture");
+    const toolArgs = ["--model", "mock-openai/demo", "--no-session", "--tools", "read", "--thinking", "off", "-p", "read fixture"];
+    const expectedTool = await execute(process.execPath, [upstream, ...toolArgs], options);
+    assert.deepEqual(await execute(candidate, toolArgs, options), expectedTool);
+    assert.equal(expectedTool.stdout, "héllo\n");
+    assert.equal(requests.length, 4);
+    for (const request of [requests[0], requests[2]]) {
+        assert.deepEqual(request.body.tools.map(({ function: tool }) => tool.name), ["read"]);
+    }
+    for (const request of [requests[1], requests[3]]) {
+        const toolResult = request.body.messages.at(-1);
+        assert.equal(toolResult.role, "tool");
+        assert.equal(toolResult.tool_call_id, "call_fixture");
+        assert.equal(toolResult.content, "release tool fixture");
+        const [call] = request.body.messages.at(-2).tool_calls;
+        assert.equal(call.function.name, "read");
+        assert.deepEqual(JSON.parse(call.function.arguments), { path: "fixture.txt" });
+    }
+    requests.length = 0;
     const result = await execute(candidate, ["--model", "opencode-go/demo", "--no-session", "--no-tools", "-p", "hello"], options);
     assert.equal(result.stdout, "héllo\n");
     assert.equal(result.stderr, "");
@@ -96,7 +129,7 @@ try {
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
-    console.log("Release print parity: OpenAI-compatible and Anthropic stdout/stderr matched pinned Pi; Responses SSE fixture passed");
+    console.log("Release print parity: OpenAI-compatible and Anthropic stdout/stderr matched pinned Pi; native read tool round trip and Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

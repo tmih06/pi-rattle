@@ -4,6 +4,8 @@ use crate::http;
 use crate::json::{self, Value};
 use crate::sse::Event;
 use std::string::String;
+use std::string::ToString;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
 pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Result<Value, &'static str> {
@@ -88,6 +90,11 @@ pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Re
         });
     if let Some(error) = stream_error { return Err(error); }
     let status = status.map_err(|_| "transfer failed")?;
+    check_status(status)?;
+    Ok(Value::Text(output))
+}
+
+fn check_status(status: i32) -> Result<(), &'static str> {
     match status {
         200..=299 => (),
         400 => return Err("provider rejected request (HTTP 400)"),
@@ -97,7 +104,139 @@ pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Re
         429 => return Err("provider rejected request (HTTP 429)"),
         _ => return Err("provider rejected request"),
     }
-    Ok(Value::Text(output))
+    Ok(())
+}
+
+pub fn openai_turn(params: &Value, transcript: &[Value], tools: &[Value]) -> Result<Value, &'static str> {
+    let model = field(params, "model")?;
+    let base_url = field(params, "baseUrl")?.trim_end_matches('/');
+    let key = field(params, "apiKey")?;
+    if key.contains('\r') || key.contains('\n') || key.contains('\0') { return Err("invalid API key"); }
+    let mut headers = String::from("Content-Type: application/json\nAccept: text/event-stream\nAuthorization: Bearer ");
+    headers.push_str(key);
+    let mut messages = Vec::new();
+    if let Some(prompt) = json::get(params, "systemPrompt").and_then(json::text).filter(|prompt| !prompt.is_empty()) {
+        messages.push(object([("role", text("system")), ("content", text(prompt))]));
+    }
+    for message in transcript {
+        if let Some(message) = openai_message(message) { messages.push(message); }
+    }
+    let mut body = vec![entry("model", text(model)), entry("stream", Value::Bool(true)),
+        entry("messages", Value::Array(messages))];
+    if !tools.is_empty() { body.push(entry("tools", Value::Array(tools.to_vec()))); }
+    let mut response = ChatResponse { content: String::new(), tools: Vec::new(), reason: None };
+    let mut stream_error = None;
+    let url = format!("{}/chat/completions", base_url);
+    let status = http::post_sse_with(url.as_str(), headers.as_str(), json::stringify(&Value::Object(body)).as_str(),
+        &mut |status, event| {
+            if !(200..300).contains(&status) || event.data.is_empty() || event.data.as_str() == "[DONE]" { return true; }
+            match response.update(event.data.as_str()) {
+                Ok(()) => true,
+                Err(error) => { stream_error = Some(error); false }
+            }
+        });
+    if let Some(error) = stream_error { return Err(error); }
+    check_status(status.map_err(|_| "transfer failed")?)?;
+    response.finish()
+}
+
+fn message_text(message: &Value) -> String {
+    match json::get(message, "content") {
+        Some(Value::Text(content)) => content.clone(),
+        Some(Value::Array(blocks)) => {
+            let fragments: Vec<&str> = blocks.iter().filter(|block| field(block, "type").ok() == Some("text"))
+                .filter_map(|block| field(block, "text").ok()).collect();
+            fragments.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+fn openai_message(message: &Value) -> Option<Value> {
+    let role = field(message, "role").ok()?;
+    let content = Value::Text(message_text(message));
+    match role {
+        "user" => Some(object([("role", text(role)), ("content", content)])),
+        "system" if json::text(&content).is_some_and(|content| !content.is_empty()) =>
+            Some(object([("role", text(role)), ("content", content)])),
+        "toolResult" => Some(object([("role", text("tool")), ("content", content),
+            ("tool_call_id", json::get(message, "toolCallId")?.clone())])),
+        "assistant" => {
+            if matches!(field(message, "stopReason").ok(), Some("error" | "aborted")) { return None; }
+            let mut fields = vec![entry("role", text(role)), entry("content", content)];
+            if let Some(Value::Array(blocks)) = json::get(message, "content") {
+                let calls: Vec<Value> = blocks.iter().filter(|block| field(block, "type").ok() == Some("toolCall")).filter_map(|block| {
+                    Some(object([("id", json::get(block, "id")?.clone()), ("type", text("function")),
+                        ("function", object([("name", json::get(block, "name")?.clone()),
+                            ("arguments", Value::Text(json::stringify(json::get(block, "arguments")?)))]))]))
+                }).collect();
+                if !calls.is_empty() { fields.push(entry("tool_calls", Value::Array(calls))); }
+            }
+            Some(Value::Object(fields))
+        }
+        _ => None,
+    }
+}
+
+struct ChatResponse {
+    content: String,
+    tools: Vec<ChatCall>,
+    reason: Option<&'static str>,
+}
+
+struct ChatCall {
+    index: usize,
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl ChatResponse {
+    fn update(&mut self, data: &str) -> Result<(), &'static str> {
+        let payload = json::parse(data).map_err(|_| "invalid provider SSE payload")?;
+        if json::get(&payload, "error").is_some() { return Err("provider stream returned an error"); }
+        let Some(choice) = first(&payload, "choices") else { return Ok(()); };
+        if let Ok(reason) = field(choice, "finish_reason") {
+            self.reason = Some(match reason { "length" => "length", "tool_calls" => "toolUse", "stop" => "stop",
+                _ => return Err("unsupported provider stop reason") });
+        }
+        let Some(delta) = json::get(choice, "delta") else { return Ok(()); };
+        if let Ok(content) = field(delta, "content") { self.content.push_str(content); }
+        if let Some(Value::Array(calls)) = json::get(delta, "tool_calls") {
+            for call in calls {
+                let Some(Value::Number(index)) = json::get(call, "index") else { return Err("tool call index missing"); };
+                let index = index.as_str().parse::<usize>().map_err(|_| "invalid tool call index")?;
+                let position = self.tools.iter().position(|call| call.index == index).unwrap_or(self.tools.len());
+                if position == self.tools.len() {
+                    self.tools.push(ChatCall { index, id: String::new(), name: String::new(), arguments: String::new() });
+                }
+                let state = &mut self.tools[position];
+                if let Ok(id) = field(call, "id") { state.id.push_str(id); }
+                if let Some(function) = json::get(call, "function") {
+                    if let Ok(name) = field(function, "name") { state.name.push_str(name); }
+                    if let Ok(arguments) = field(function, "arguments") { state.arguments.push_str(arguments); }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Value, &'static str> {
+        let reason = self.reason.ok_or("provider stream ended without a stop reason")?;
+        let mut blocks = Vec::new();
+        if !self.content.is_empty() { blocks.push(object([("type", text("text")), ("text", Value::Text(self.content))])); }
+        self.tools.sort_by_key(|call| call.index);
+        for call in self.tools {
+            if call.id.is_empty() || call.name.is_empty() { return Err("incomplete provider tool call"); }
+            let arguments = if call.arguments.is_empty() { Value::Object(Vec::new()) }
+                else { json::parse(call.arguments.as_str()).map_err(|_| "invalid provider tool arguments")? };
+            blocks.push(object([("type", text("toolCall")), ("id", Value::Text(call.id)), ("name", Value::Text(call.name)),
+                ("arguments", arguments)]));
+        }
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis()).unwrap_or(0);
+        Ok(object([("role", text("assistant")), ("content", Value::Array(blocks)), ("stopReason", text(reason)),
+            ("timestamp", Value::Number(timestamp.to_string()))]))
+    }
 }
 
 fn decode_text(api: &str, event: &Event, output: &mut String, emit: &mut dyn FnMut(&str) -> bool) -> Result<(), &'static str> {

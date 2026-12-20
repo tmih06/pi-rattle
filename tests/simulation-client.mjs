@@ -71,6 +71,8 @@ export class NativeSimulation {
                 }
                 this.#pending.delete(response.id);
                 cancelDeadline(request.timer);
+                if (request.method === "session.abort" || request.method === "session.abortRetry" ||
+                    request.method === "session.abortCompaction") this.#retryAck?.();
                 this.replies.add(request.method);
                 if (response.error) {
                     const { code, message } = response.error;

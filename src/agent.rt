@@ -29,6 +29,11 @@ pub struct Session {
     next_turn_custom: Vec<Value>,
 }
 
+pub trait LiveTransport {
+    fn complete(&mut self, messages: &[Value]) -> Result<Value, &'static str>;
+    fn event(&mut self, event: Value) -> Result<(), &'static str>;
+}
+
 struct Retry {
     enabled: bool,
     attempts: u64,
@@ -278,7 +283,17 @@ impl Session {
         Ok(Value::Object(fields))
     }
 
-    pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, thinking: &str, deferred: &mut VecDeque<Value>, mut journal: Option<&mut Journal>) -> Result<Value, &'static str> {
+    pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, thinking: &str, deferred: &mut VecDeque<Value>, journal: Option<&mut Journal>) -> Result<Value, &'static str> {
+        self.run_prompt(args, faux, model, thinking, deferred, journal, None)
+    }
+
+    pub fn live_prompt(&mut self, args: &Value, model: &Value, transport: &mut dyn LiveTransport) -> Result<Value, &'static str> {
+        self.run_prompt(args, &mut Provider::new(), model, "off", &mut VecDeque::new(), None, Some(transport))
+    }
+
+    fn run_prompt<'a>(&'a mut self, args: &Value, faux: &'a mut Provider, model: &Value, thinking: &str,
+                      deferred: &'a mut VecDeque<Value>, mut journal: Option<&mut Journal>,
+                      transport: Option<&'a mut dyn LiveTransport>) -> Result<Value, &'static str> {
         self.overflow_recovery_attempted = false;
         let Value::Array(args) = args else { return Err("expected prompt arguments"); };
         if args.len() > 2 {
@@ -300,6 +315,7 @@ impl Session {
         let mut next_turn_position = current.len();
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
+        control.transport = transport;
         if let callback @ Value::Number(_) = self.before_start_hook.clone() {
             let event = if let Some(message) = custom {
                 object([("type", text("before_agent_start")), ("messageType", text("custom")), ("message", message)])
@@ -645,8 +661,9 @@ impl Session {
             }
             journal.state()
         } else { Value::Null };
-        write_frame(object([("kind", text("event")), ("event", object([("type", text("agent_settled")),
-            ("aborted", Value::Bool(control.aborted))]))]))?;
+        let settled = object([("type", text("agent_settled")), ("aborted", Value::Bool(control.aborted))]);
+        if let Some(transport) = control.transport.as_mut() { transport.event(settled)?; }
+        else { write_frame(object([("kind", text("event")), ("event", settled)]))?; }
         Ok(object([
             ("messages", Value::Array(self.messages.clone())),
             ("lastAssistantText", Self::last_assistant_text(&self.messages)),
@@ -915,11 +932,6 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
         if control.aborted { return Ok(aborted(Value::Null)); }
         Some(messages)
     } else { None };
-    let mut assistant = match control.faux.next() {
-        Ok(value) => value,
-        Err(error) => object([("role", text("assistant")), ("content", Value::Array(Vec::new())),
-            ("stopReason", text("error")), ("errorMessage", text(error))]),
-    };
     let (history, input) = match transformed.as_ref() {
         Some(messages) => (messages.as_slice(), &[][..]),
         None => (prior, current),
@@ -952,6 +964,16 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
         Some(context_text(message, content))
     }).collect();
     if transformed.is_none() { prepare_request_system(&mut messages, control); }
+    let live = control.transport.is_some();
+    let result = match control.transport.as_mut() {
+        Some(transport) => transport.complete(&messages),
+        None => control.faux.next(),
+    };
+    let mut assistant = match result {
+        Ok(message) => message,
+        Err(error) => object([("role", text("assistant")), ("content", Value::Array(Vec::new())),
+            ("stopReason", text("error")), ("errorMessage", text(error))]),
+    };
     let input_tokens = crate::faux::estimate_input(&messages);
     if let Some(Value::Number(callback)) = json::get(&assistant, "callback") {
         assistant = run_callback(callback, model, messages, control.faux.calls(), control)?;
@@ -960,7 +982,7 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
     if !blocks.iter().all(|block| matches!(json::get(block, "type").and_then(json::text), Some("text" | "thinking" | "toolCall"))) {
         return Err("unsupported assistant content block");
     }
-    let usage = if !control.aborted && usage_tokens(&assistant) == 0 {
+    let usage = if !live && !control.aborted && usage_tokens(&assistant) == 0 {
         Some(crate::faux::estimate_usage(input_tokens, &assistant))
     } else { None };
     let Value::Object(fields) = &mut assistant else { return Err("expected an assistant response"); };
@@ -1170,7 +1192,7 @@ fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], nati
                 control.extension_hook(callback, text(name))?
             } else { Value::Null };
             Some(Err(json::text(&error).map(String::from).unwrap_or_else(|| format!("Tool {} not found", name))))
-        } else { None };
+        } else if control.transport.is_some() { Some(Err(format!("Tool {} not found", name))) } else { None };
         if !control.aborted && local.is_none() {
             let mut call = block.clone();
             if let Value::Object(fields) = &mut call {
@@ -1360,6 +1382,7 @@ fn run_callback(callback: &String, model: &Value, messages: Vec<Value>, calls: u
 struct Control<'a> {
     deferred: &'a mut VecDeque<Value>,
     faux: &'a mut Provider,
+    transport: Option<&'a mut dyn LiveTransport>,
     steering_all: &'a mut bool,
     follow_up_all: &'a mut bool,
     steer: VecDeque<Value>,
@@ -1385,7 +1408,7 @@ struct Control<'a> {
 impl<'a> Control<'a> {
  fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
         compaction_hooks: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
-    Self { deferred, faux, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
+    Self { deferred, faux, transport: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
         compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, compacting: false, compaction_only: false, compaction_aborted: false,
         keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(), tool_replies: Vec::new() }
  }
@@ -1493,6 +1516,11 @@ impl<'a> Control<'a> {
  }
 
  fn emit_delay(&mut self, event: Value, delay: u64) -> Result<(), &'static str> {
+    if let Some(transport) = self.transport.as_mut() {
+        transport.event(event)?;
+        if delay > 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
+        return Ok(());
+    }
     write_frame(object([("kind", text("event")), ("event", event), ("ack", Value::Bool(true)), ("delay", number(delay))]))?;
     self.wait(None).map(|_| ())
  }

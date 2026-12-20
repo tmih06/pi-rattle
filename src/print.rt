@@ -1,9 +1,10 @@
 #![dialect(Rust)]
 
+use crate::agent::{LiveTransport, Session};
 use crate::cli::Args;
 use crate::credentials::resolve_key;
 use crate::json::{self, Value};
-use crate::{provider, storage};
+use crate::{provider, storage, tools};
 use std::{env, fs};
 use std::path::PathBuf;
 use std::string::String;
@@ -56,11 +57,63 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
         };
         fields.push((String::from("opencodeSession"), Value::Text(id)));
     }
-    let answer = provider::text_completion(&Value::Object(fields), &mut |_| true)?;
+    let params = Value::Object(fields);
+    let answer = if api == "openai-completions" {
+        run_openai(args, params, &settings, *prompt)?
+    } else {
+        provider::text_completion(&params, &mut |_| true)?
+    };
     let answer = json::text(&answer).ok_or("Provider did not return text")?;
     if !answer.is_empty() && (!crate::write(1, answer) || !crate::write(1, "\n")) { return Ok(1); }
     Ok(0)
 }
+
+struct OpenAiTransport {
+    params: Value,
+    tools: Vec<Value>,
+}
+
+impl LiveTransport for OpenAiTransport {
+    fn complete(&mut self, messages: &[Value]) -> Result<Value, &'static str> {
+        provider::openai_turn(&self.params, messages, &self.tools)
+    }
+
+    fn event(&mut self, _event: Value) -> Result<(), &'static str> { Ok(()) }
+}
+
+fn run_openai(args: &Args<'_>, params: Value, settings: &Value, prompt: &str) -> Result<Value, &'static str> {
+    let enabled = !args.has("--no-tools") && !args.has("--no-builtin-tools");
+    let names = if enabled { args.value("--tools").unwrap_or("read,bash,edit,write") } else { "" };
+    let excluded = args.value("--exclude-tools").unwrap_or("");
+    let mut definitions = Vec::new();
+    let mut active = Vec::new();
+    for name in names.split(',').map(str::trim) {
+        if excluded.split(',').map(str::trim).any(|tool| tool == name) ||
+            active.iter().any(|tool| json::text(tool) == Some(name)) { continue; }
+        if let Some((description, schema)) = tools::definition(name) {
+            active.push(text(name));
+            let function = object([("name", text(name)), ("description", text(description)), ("parameters", schema)]);
+            definitions.push(object([("type", text("function")), ("function", function)]));
+        }
+    }
+    let mut session = Session::new();
+    session.configure(&object([("initialActiveToolNames", Value::Array(active)), ("settings", settings.clone())]));
+    let model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text("openai-completions"))]);
+    let mut transport = OpenAiTransport { params, tools: definitions };
+    let state = session.live_prompt(&Value::Array(vec![text(prompt)]), &model, &mut transport)?;
+    if let Some(Value::Array(messages)) = json::get(&state, "messages") {
+        if let Some(last) = messages.last().filter(|message| field(message, "role") == Some("assistant")) {
+            if field(last, "stopReason") == Some("error") { return Err("Provider request failed"); }
+        }
+    }
+    Ok(json::get(&state, "lastAssistantText").cloned().filter(|value| json::text(value).is_some()).unwrap_or_else(|| text("")))
+}
+
+fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    Value::Object(entries.into_iter().map(|(key, value)| (String::from(key), value)).collect())
+}
+
+fn text(value: &str) -> Value { Value::Text(String::from(value)) }
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     json::get(value, key).and_then(json::text)
