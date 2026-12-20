@@ -10,7 +10,7 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 | Providers | Faux model registry, literal and callback-based response FIFO, SSE decoding, and libcurl HTTP/TLS transport. The simulation binary streams text deltas from OpenAI-compatible, Anthropic, and Google SSE endpoints. No release CLI integration. |
 | Agent | Live faux text, thinking, and tool-call deltas, steer/follow-up queueing, abortable faux streams and retries, and tool dispatch with results and subsequent agent turns. |
 | Built-in tools | Initial native text read/write/edit, directory listing, ripgrep search, fd find, and bash execution in the simulation binary. Output/UI parity, image reads and interactive subprocess cancellation are incomplete. |
-| Sessions | Version 3 JSONL journals, resume, branch selection and manual summary projection in the simulation binary. Automatic compaction, overflow recovery and release CLI integration are not implemented. |
+| Sessions | Version 3 JSONL journals, resume, branch and model selection, manual summary projection, and initial usage-threshold compaction in the simulation binary. Overflow recovery, full compaction parity, and release CLI integration are not implemented. |
 | RPC, TUI, MCP, codemode | Not implemented. |
 
 ## Build

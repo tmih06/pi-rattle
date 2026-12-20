@@ -11,12 +11,12 @@ const { SessionManager } = await import(pathToFileURL(resolve(pi, "packages/codi
 const directory = mkdtempSync(join(tmpdir(), "pi-rattle-session-"));
 const binary = realpathSync(process.env.PI_SIMULATION_BINARY ?? "build/pi-simulation");
 const path = join(directory, "session.jsonl");
-async function useSession(check) {
+async function useSession(check, options = {}) {
     const native = new NativeSimulation(binary, directory);
     try {
         await native.hello();
-        await native.request("init", { models: [{ id: "first" }, { id: "second" }] });
-        return await check(native, await native.request("session.open", { path }));
+        await native.request("init", { models: [{ id: "first" }, { id: "second" }], ...options });
+        return await check(native, await native.request("session.open", { path: options.path ?? path }));
     } finally {
         await native.close();
     }
@@ -79,6 +79,29 @@ try {
         });
         assert.equal(result.session.messages.at(-1).content[0].text, "continued");
         assert.equal(result.session.messages.at(-1).model, "second");
+    });
+    await useSession(async (native) => {
+        await addTurn(native, "older question", "older answer");
+        const events = [];
+        native.onEvent = (event) => events.push(event);
+        native.callbacks.set(2, ({ messages }) => {
+            assert.match(messages.at(-1).content, /\[User\]: older question/);
+            assert.doesNotMatch(messages.at(-1).content, /latest question/);
+            return fauxAssistantMessage("automatic summary");
+        });
+        const latest = fauxAssistantMessage("latest answer");
+        latest.usage.totalTokens = 900;
+        await native.request("faux.setResponses", [latest, { callback: 2 }]);
+        const result = await native.request("session.prompt", ["latest question"]);
+        assert.deepEqual(events.filter(({ type }) => type.startsWith("compaction_")).map(({ type, reason }) =>
+            [type, reason]), [["compaction_start", "threshold"], ["compaction_end", "threshold"]]);
+        assert.equal(result.session.entries.at(-1).summary, "automatic summary");
+        assert.equal(result.session.entries.at(-1).tokensBefore, 900);
+        assert.equal(result.messages.at(-2).content, "latest question");
+    }, {
+        path: join(directory, "threshold.jsonl"),
+        models: [{ id: "small", contextWindow: 1000 }],
+        settings: { compaction: { enabled: true, reserveTokens: 200, keepRecentTokens: 1 } },
     });
 } finally {
     rmSync(directory, { recursive: true, force: true });

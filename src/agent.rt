@@ -2,6 +2,7 @@
 
 use crate::faux::Provider;
 use crate::json::{self, Value};
+use crate::session_file::{self, Journal};
 use crate::tools;
 use std::collections::VecDeque;
 use std::io;
@@ -19,13 +20,17 @@ pub struct Session {
     steering_all: bool,
     follow_up_all: bool,
     native_tools: Vec<Value>,
+    compact_enabled: bool,
+    compact_reserve: u64,
+    compact_keep: u64,
 }
 
 impl Session {
     pub fn new() -> Self {
         Self { messages: Vec::new(), retries: 3, retry_delay: 2000, max_delay: 60000, tool_serial: 0,
             sequential_tools: Vec::new(), steering_all: false, follow_up_all: false,
-            native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect() }
+            native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
+            compact_enabled: true, compact_reserve: 16384, compact_keep: 20000 }
     }
 
     pub fn configure(&mut self, params: &Value) {
@@ -48,6 +53,11 @@ impl Session {
         if let Some(settings) = json::get(params, "settings") {
             self.steering_all = json::get(settings, "steeringMode").and_then(json::text) == Some("all");
             self.follow_up_all = json::get(settings, "followUpMode").and_then(json::text) == Some("all");
+            if let Some(compaction) = json::get(settings, "compaction") {
+                self.compact_enabled = !matches!(json::get(compaction, "enabled"), Some(Value::Bool(false)));
+                self.compact_reserve = setting(compaction, "reserveTokens", self.compact_reserve);
+                self.compact_keep = setting(compaction, "keepRecentTokens", self.compact_keep);
+            }
         }
         if let Some(retry) = json::get(params, "settings").and_then(|settings| json::get(settings, "retry")) {
             self.retries = if matches!(json::get(retry, "enabled"), Some(Value::Bool(false))) {
@@ -65,15 +75,11 @@ impl Session {
         set_queue_mode(mode, args)
     }
 
-    pub fn messages(&self) -> &[Value] {
-        &self.messages
-    }
-
     pub fn restore(&mut self, messages: Vec<Value>) {
         self.messages = messages;
     }
 
-    pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+    pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, deferred: &mut VecDeque<Value>, journal: Option<&mut Journal>) -> Result<Value, &'static str> {
         let Value::Array(args) = args else { return Err("expected prompt arguments"); };
         if args.len() > 2 {
             return Err("prompt options are not supported");
@@ -90,6 +96,7 @@ impl Session {
         let mut attempt = 0u64;
         let mut delay = self.retry_delay.min(self.max_delay);
         let mut additions = Vec::new();
+        let previous = self.messages.len();
         let mut run_start = self.messages.len();
         control.emit(object([("type", text("agent_start"))]))?;
         loop {
@@ -154,13 +161,103 @@ impl Session {
         for message in additions {
             self.messages.push(message);
         }
+        let journal_snapshot = if let Some(journal) = journal {
+            journal.append(&self.messages[previous..])?;
+            if self.compact_enabled && !control.aborted {
+                if let Some(tokens) = threshold_tokens(&self.messages, model, self.compact_reserve) {
+                    if let Some((keep_from, history)) = journal.prepare_compaction(self.compact_keep) {
+                        if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, &mut control)? {
+                            self.messages = journal.messages();
+                        }
+                    }
+                }
+            }
+            journal.state()
+        } else { Value::Null };
         write_frame(object([("kind", text("event")), ("event", object([("type", text("agent_settled")),
             ("aborted", Value::Bool(control.aborted))]))]))?;
         Ok(object([
             ("messages", Value::Array(self.messages.clone())),
             ("pending", Value::Number(control.faux.pending().to_string())),
             ("calls", Value::Number(control.faux.calls().to_string())),
+            ("session", journal_snapshot),
         ]))
+    }
+}
+
+fn threshold_tokens(messages: &[Value], model: &Value, reserve: u64) -> Option<u64> {
+    let assistant = messages.iter().rev().find(|message| json::get(message, "role").and_then(json::text) == Some("assistant"))?;
+    if json::get(assistant, "stopReason").and_then(json::text) != Some("stop") { return None; }
+    let usage = json::get(assistant, "usage").unwrap_or(&Value::Null);
+    let total = setting(usage, "totalTokens", 0);
+    let tokens = if total > 0 { total } else {
+        ["input", "output", "cacheRead", "cacheWrite"].into_iter()
+            .fold(0u64, |sum, key| sum.saturating_add(setting(usage, key, 0)))
+    };
+    let tokens = if tokens > 0 { tokens } else { messages.iter().map(session_file::estimate).sum() };
+    let window = setting(model, "contextWindow", 0);
+    if window > 0 && tokens > window.saturating_sub(reserve) { Some(tokens) } else { None }
+}
+
+fn generate_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
+                       control: &mut Control<'_>) -> Result<bool, &'static str> {
+    control.emit(object([("type", text("compaction_start")), ("reason", text("threshold"))]))?;
+    let mut conversation = String::from("<conversation>\n");
+    for message in history {
+        let speaker = match json::get(message, "role").and_then(json::text) {
+            Some("user") => "[User]: ",
+            Some("assistant") => "[Assistant]: ",
+            Some("toolResult") => "[Tool result]: ",
+            _ => continue,
+        };
+        let content = message_text(message);
+        if !content.is_empty() {
+            conversation.push_str(speaker);
+            conversation.push_str(content.as_str());
+            conversation.push_str("\n\n");
+        }
+    }
+    conversation.push_str("</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.");
+    let prompt = user_message(conversation.as_str(), None);
+    let response = if control.aborted { Ok(aborted(Value::Object(Vec::new()))) } else {
+        next_response(model, &[], &[prompt], control)
+    };
+    let mut fields = vec![(String::from("type"), text("compaction_end")), (String::from("reason"), text("threshold")),
+        (String::from("aborted"), Value::Bool(control.aborted)), (String::from("willRetry"), Value::Bool(false))];
+    let completed = match response {
+        Ok(response) if !control.aborted
+            && json::get(&response, "stopReason").and_then(json::text) == Some("stop") => {
+            let summary = message_text(&response);
+            if summary.is_empty() {
+                fields.push((String::from("errorMessage"), text("Compaction failed: summary is empty")));
+                false
+            } else {
+                let result = journal.append_generated_compaction(summary.as_str(), keep_from, tokens)?;
+                fields.push((String::from("result"), result));
+                true
+            }
+        }
+        _ if control.aborted => false,
+        _ => {
+            fields.push((String::from("errorMessage"), text("Compaction failed: summarization failed")));
+            false
+        }
+    };
+    control.emit(Value::Object(fields))?;
+    Ok(completed)
+}
+
+fn message_text(message: &Value) -> String {
+    match json::get(message, "content") {
+        Some(Value::Text(text)) => text.clone(),
+        Some(Value::Array(blocks)) => {
+            let mut content = String::new();
+            for block in blocks {
+                if let Some(text) = json::get(block, "text").and_then(json::text) { content.push_str(text); }
+            }
+            content
+        }
+        _ => String::new(),
     }
 }
 

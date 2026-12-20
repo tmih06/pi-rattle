@@ -158,8 +158,19 @@ impl Journal {
         let branch = self.branch_entries();
         let first_kept = if keep > 0 {
             branch.iter().rev().filter(|entry| field(entry, "type") == Some("message")).take(keep).last()
-                .and_then(|entry| field(entry, "id")).map(text)
+            .and_then(|entry| field(entry, "id")).map(text)
         } else { None };
+        self.append_compaction(summary, first_kept, tokens_before)
+    }
+
+    pub fn append_generated_compaction(&mut self, summary: &str, keep_from: &str, tokens_before: u64) -> Result<Value, &'static str> {
+        self.append_compaction(summary, Some(text(keep_from)), tokens_before)?;
+        Ok(object([("summary", text(summary)), ("firstKeptEntryId", text(keep_from)),
+            ("tokensBefore", number(tokens_before)),
+            ("estimatedTokensAfter", number(self.messages().iter().map(estimate).sum()))]))
+    }
+
+    fn append_compaction(&mut self, summary: &str, first_kept: Option<Value>, tokens_before: u64) -> Result<(), &'static str> {
         let system = self.messages().into_iter().rev().find(|message| field(message, "role") == Some("system"));
         let millis = now();
         let mut fields = vec![(String::from("summary"), text(summary)), (String::from("tokensBefore"), number(tokens_before)),
@@ -167,6 +178,31 @@ impl Journal {
         if let Some(first_kept) = first_kept { fields.push((String::from("firstKeptEntryId"), first_kept)); }
         if let Some(system) = system { fields.push((String::from("systemMessage"), system)); }
         self.append_entry("compaction", fields, millis)
+    }
+
+    pub fn prepare_compaction(&self, keep_tokens: u64) -> Option<(String, Vec<Value>)> {
+        let branch = self.branch_entries();
+        if field(branch.last()?, "type") == Some("compaction") { return None; }
+        let start = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"))
+            .map(|index| {
+                let kept = field(branch[index], "firstKeptEntryId");
+                branch.iter().position(|entry| field(entry, "id") == kept).unwrap_or(index)
+            }).unwrap_or(0);
+        let mut count = 0u64;
+        let mut cut = None;
+        for (index, entry) in branch.iter().enumerate().skip(start).rev() {
+            let Some(message) = json::get(entry, "message") else { continue; };
+            count = count.saturating_add(estimate(message));
+            if field(message, "role") == Some("user") {
+                cut = Some(index);
+                if count >= keep_tokens { break; }
+            }
+        }
+        let cut = cut?;
+        let messages: Vec<Value> = branch[start..cut].iter().filter_map(|entry| json::get(entry, "message"))
+            .filter(|message| field(message, "role") != Some("system")).cloned().collect();
+        if messages.is_empty() { return None; }
+        Some((String::from(field(branch[cut], "id")?), messages))
     }
 
     fn leaf_id(&self) -> Value {
@@ -184,6 +220,22 @@ impl Journal {
         branch.reverse();
         branch
     }
+}
+
+pub fn estimate(message: &Value) -> u64 {
+    let Some(content) = json::get(message, "content").or_else(|| json::get(message, "summary")) else { return 0; };
+    let characters = match content {
+        Value::Text(text) => text.as_str().chars().count(),
+        Value::Array(blocks) => blocks.iter().map(|block| {
+            match field(block, "type") {
+                Some("image") => 4800,
+                Some("toolCall") => json::stringify(block).len(),
+                _ => field(block, "text").or_else(|| field(block, "thinking")).map(|text| text.chars().count()).unwrap_or(0),
+            }
+        }).sum(),
+        _ => 0,
+    };
+    (characters as u64).saturating_add(3) / 4
 }
 
 fn now() -> u64 {
