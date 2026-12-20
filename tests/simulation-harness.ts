@@ -51,6 +51,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         throw new Error("Unsupported native simulation: custom harness fixtures");
     }
     let journal = await native.request("session.open", { path: join(tempDir, "session.jsonl") });
+    const models: Harness["models"] = await native.request("models.list");
+    const getModel = (id?: string) => id === undefined ? models[0] : models.find((model) => model.id === id);
+    let model = models[0];
     const tools = new Map(options.tools?.map((tool) => [tool.name, tool]));
     native.onTool = (call: AgentToolCall, signal: AbortSignal, onUpdate: AgentToolUpdateCallback) => {
         const tool = tools.get(call.name);
@@ -145,6 +148,20 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "then") return undefined;
             if (key === "prompt") return prompt;
             if (key === "messages") return messages;
+            if (key === "model") return model;
+            if (key === "setModel") return async (requested: typeof model, options?: { persist?: boolean }) => {
+                if (options?.persist) throw new Error("Unsupported native simulation: persisted model defaults");
+                await write;
+                try {
+                    journal = await native.request("session.setModel", { provider: requested.provider, id: requested.id });
+                    model = requested;
+                } catch (error) {
+                    if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
+                        throw new Error(`No API key for ${requested.provider}/${requested.id}`);
+                    }
+                    throw error;
+                }
+            };
             if (key === "isIdle") return isIdle;
             if (key === "isRetrying") return isRetrying;
             if (key === "retryAttempt") return retryAttempt;
@@ -170,7 +187,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         },
     });
     const supported = {
-        session, tempDir, faux,
+        session, tempDir, faux, models, getModel,
         sessionManager: new Proxy({
             getSessionId: () => journal.header.id,
             getSessionFile: () => undefined,

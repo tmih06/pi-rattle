@@ -20,6 +20,8 @@ use std::vec::Vec;
 
 fn main() -> u8 {
     let mut registry = None;
+    let mut selected_model = None;
+    let mut configured_auth = true;
     let mut greeted = false;
     let mut sse_decoder = sse::Decoder::new();
     let mut faux = faux::Provider::new();
@@ -66,7 +68,12 @@ fn main() -> u8 {
             "hello" => Err(("PROTOCOL", "expected protocol version 1")),
             _ if !greeted => Err(("PROTOCOL", "hello must be the first request")),
             "init" if registry.is_none() && matches!(&params, Value::Object(_)) => models::Registry::faux(&params)
-                .map(|models| { registry = Some(models); session.configure(&params); Value::Null })
+                .map(|models| {
+                    configured_auth = !matches!(json::get(&params, "withConfiguredAuth"), Some(Value::Bool(false)));
+                    registry = Some(models);
+                    session.configure(&params);
+                    Value::Null
+                })
                 .map_err(|message| ("PARAMS", message)),
             "close" => Ok(Value::Null),
             _ if registry.is_none() => Err(("PROTOCOL", "session is not initialized")),
@@ -84,10 +91,30 @@ fn main() -> u8 {
             "session.abort" | "session.abortRetry" => Ok(Value::Null),
             "session.setSteeringMode" | "session.setFollowUpMode" => session.queue_mode(method, &params)
                 .map_err(|message| ("PARAMS", message)),
+            "session.setModel" => {
+                let registry = registry.as_ref().unwrap();
+                let provider = json::get(&params, "provider").and_then(json::text).unwrap_or("");
+                let id = json::get(&params, "id").and_then(json::text).unwrap_or("");
+                if registry.get(provider, id).is_none() {
+                    Err(("SESSION", "unknown model"))
+                } else if !configured_auth {
+                    Err(("AUTH", "No API key for selected model"))
+                } else {
+                    let persisted = match journal.as_mut() {
+                        Some(journal) => journal.append_model(provider, id).map(|_| journal.state()),
+                        None => Ok(Value::Null),
+                    };
+                    persisted.map(|state| {
+                        selected_model = registry.get(provider, id).cloned();
+                        state
+                    }).map_err(|message| ("SESSION", message))
+                }
+            }
             "session.open" => json::get(&params, "path").and_then(json::text).ok_or("expected session file path")
                 .and_then(session_file::Journal::open)
                 .map(|opened| {
                     session.restore(opened.messages());
+                    selected_model = journal_model(&opened, registry.as_ref().unwrap());
                     let state = opened.state();
                     journal = Some(opened);
                     state
@@ -96,11 +123,18 @@ fn main() -> u8 {
                 .ok_or(("SESSION", "no open session file")),
             "session.branch" | "session.compact" => {
                 edit_session(method, &params, journal.as_mut(), &mut session)
+                    .map(|state| {
+                        if method == "session.branch" {
+                            selected_model = journal_model(journal.as_ref().unwrap(), registry.as_ref().unwrap());
+                        }
+                        state
+                    })
                     .map_err(|message| ("SESSION", message))
             }
             "session.prompt" => {
                 let previous = session.messages().len();
-                session.prompt(&params, &mut faux, registry.as_ref().unwrap().first(), &mut deferred)
+                let model = selected_model.as_ref().unwrap_or_else(|| registry.as_ref().unwrap().first());
+                session.prompt(&params, &mut faux, model, &mut deferred)
                     .and_then(|mut result| {
                         if let (Some(journal), Value::Object(fields)) = (journal.as_mut(), &mut result) {
                             if !fields.iter().any(|(key, _)| key.as_str() == "queued") {
@@ -149,6 +183,10 @@ fn main() -> u8 {
         }
         if method == "close" && greeted { return 0; }
     }
+}
+
+fn journal_model(journal: &session_file::Journal, registry: &models::Registry) -> Option<Value> {
+    journal.model().and_then(|(provider, id)| registry.get(provider, id)).cloned()
 }
 
 fn edit_session(method: &str, params: &Value, journal: Option<&mut session_file::Journal>, session: &mut agent::Session) -> Result<Value, &'static str> {

@@ -15,7 +15,7 @@ async function useSession(check) {
     const native = new NativeSimulation(binary, directory);
     try {
         await native.hello();
-        await native.request("init", {});
+        await native.request("init", { models: [{ id: "first" }, { id: "second" }] });
         return await check(native, await native.request("session.open", { path }));
     } finally {
         await native.close();
@@ -41,11 +41,15 @@ try {
         assert.deepEqual(opened, original.second);
         const branched = await native.request("session.branch", { entryId: original.first.leafId });
         assert.deepEqual(branched.messages, original.first.messages);
+        const changed = await native.request("session.setModel", { provider: "faux", id: "second" });
+        assert.equal(changed.entries.at(-1).type, "model_change");
+        assert.equal(changed.entries.at(-1).parentId, original.first.leafId);
         const second = await addTurn(native, "alternate question", "alternate answer");
-        assert.equal(second.entries[5].parentId, original.first.leafId);
+        assert.equal(second.entries[6].parentId, changed.leafId);
+        assert.equal(second.messages.at(-1).model, "second");
         const compacted = await native.request("session.compact", { summary: "first turn summarized", keep: 2, tokensBefore: 100 });
         assert.equal(compacted.entries.at(-1).type, "compaction");
-        assert.equal(compacted.entries.at(-1).firstKeptEntryId, second.entries[5].id);
+        assert.equal(compacted.entries.at(-1).firstKeptEntryId, second.entries[6].id);
         assert.deepEqual(compacted.messages.map(({ role }) => role), ["system", "compactionSummary", "user", "assistant"]);
         assert.equal(compacted.messages[1].summary, "first turn summarized");
         return compacted;
@@ -74,6 +78,7 @@ try {
             timestamp: upstream[1].timestamp,
         });
         assert.equal(result.session.messages.at(-1).content[0].text, "continued");
+        assert.equal(result.session.messages.at(-1).model, "second");
     });
 } finally {
     rmSync(directory, { recursive: true, force: true });
