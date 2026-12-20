@@ -12,6 +12,86 @@ use std::string::{String, ToString};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
+pub fn discover(root: &str) -> Value {
+    let mut sessions = Vec::new();
+    let Ok(projects) = fs::read_dir(root) else { return Value::Array(sessions); };
+    for project in projects {
+        let Ok(project) = project else { continue; };
+        let directory = project.path();
+        if !fs::metadata(&directory).is_ok_and(|stat| stat.is_dir()) { continue; }
+        let Ok(files) = fs::read_dir(&directory) else { continue; };
+        for file in files {
+            let Ok(file) = file else { continue; };
+            let path = file.path();
+            let Some(spelling) = path.as_path().to_str() else { continue; };
+            if !spelling.ends_with(".jsonl") { continue; }
+            if let Some(info) = session_info(&path, spelling) { sessions.push(info); }
+        }
+    }
+    sessions.sort_by(|left, right| field(right, "modified").cmp(&field(left, "modified"))
+        .then_with(|| field(right, "path").cmp(&field(left, "path"))));
+    Value::Array(sessions)
+}
+
+fn session_info(path: &PathBuf, spelling: &str) -> Option<Value> {
+    let stat = fs::metadata(path).ok()?;
+    if !stat.is_file() || stat.len() > 64 * 1024 * 1024 { return None; }
+    let input = fs::read_to_string(path).ok()?;
+    let mut records = input.as_str().lines().filter_map(|line| json::parse(line).ok());
+    let header = records.next()?;
+    if field(&header, "type") != Some("session") { return None; }
+    let id = field(&header, "id")?;
+    let mut name = None;
+    let mut activity = 0u64;
+    let mut count = 0u64;
+    let mut first = String::new();
+    let mut all = Vec::new();
+    for entry in records {
+        let kind = field(&entry, "type");
+        if kind == Some("session_info") {
+            name = field(&entry, "name").map(|name| String::from(name.trim())).filter(|name| !name.is_empty());
+        }
+        if kind != Some("message") { continue; }
+        count += 1;
+        let Some(message) = json::get(&entry, "message") else { continue; };
+        let role = field(message, "role");
+        if !matches!(role, Some("user" | "assistant")) { continue; }
+        if let Some(Value::Number(millis)) = json::get(message, "timestamp") {
+            if let Ok(millis) = millis.as_str().parse::<u64>() { activity = activity.max(millis); }
+        }
+        let content = match json::get(message, "content") {
+            Some(Value::Text(content)) => content.clone(),
+            Some(Value::Array(blocks)) => {
+                let mut content = String::new();
+                for block in blocks {
+                    if field(block, "type") != Some("text") { continue; }
+                    if let Some(part) = field(block, "text") {
+                        if !content.is_empty() { content.push(' '); }
+                        content.push_str(part);
+                    }
+                }
+                content
+            }
+            _ => continue,
+        };
+        if content.is_empty() { continue; }
+        if first.is_empty() && role == Some("user") { first = content.clone(); }
+        all.push(content);
+    }
+    let created = field(&header, "timestamp").map(text).unwrap_or(Value::Null);
+    let modified = if activity > 0 { timestamp(activity).ok() } else { None }
+        .unwrap_or_else(|| created.clone());
+    let mut info = vec![(String::from("path"), text(spelling)), (String::from("id"), text(id)),
+        (String::from("cwd"), text(field(&header, "cwd").unwrap_or(""))),
+        (String::from("created"), created), (String::from("modified"), modified),
+        (String::from("messageCount"), number(count)),
+        (String::from("firstMessage"), if first.is_empty() { text("(no messages)") } else { Value::Text(first) }),
+        (String::from("allMessagesText"), Value::Text(all.join(" ")))];
+    if let Some(name) = name { info.push((String::from("name"), Value::Text(name))); }
+    if let Some(parent) = field(&header, "parentSession") { info.push((String::from("parentSessionPath"), text(parent))); }
+    Some(Value::Object(info))
+}
+
 unsafe extern "C" {
     fn pi_session_timestamp(millis: u64, buffer: *mut u8, capacity: usize) -> usize;
 }

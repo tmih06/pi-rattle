@@ -32,11 +32,13 @@ done
 suite="$copy/packages/coding-agent/test/suite"
 mv "$suite/harness.ts" "$suite/harness-fixtures.ts"
 cp "$root/tests/simulation-harness.ts" "$suite/harness.ts"
-cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,simulation-native-evidence.mjs} "$suite"
+cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,simulation-native-evidence.mjs,simulation-session-discovery.ts} "$suite"
 sed -i 's|from "../../../src/core/tools/find.ts"|from "../simulation-find.ts"|' \
     "$suite/regressions/"{3302-find-path-glob,3303-find-nested-gitignore,6104-find-root-relativization,12066-find-ancestor-glob}.test.ts
 sed -i -e 's/it(\(.*\), () => {/it(\1, async () => {/' -e 's/expect(relativizeFindResultPath(/expect(await relativizeFindResultPath(/' \
     "$suite/regressions/6104-find-root-relativization.test.ts"
+sed -i 's|from "../../../src/core/session-manager.ts"|from "../simulation-session-discovery.ts"|' \
+    "$suite/regressions/7497-session-discovery-symlink.test.ts"
 sed -i '/globals: true,/a\            setupFiles: [fileURLToPath(new URL("./test/suite/simulation-setup.ts", import.meta.url))],' \
     "$copy/packages/coding-agent/vitest.config.ts"
 cd "$copy"

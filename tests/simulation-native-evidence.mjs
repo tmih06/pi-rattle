@@ -53,6 +53,7 @@ certify("3317-network-connection-lost-retry.test.ts", "session.prompt");
 certify("6019-explicit-provider-retry-message.test.ts", "session.prompt");
 certify("6904-dns-transport-retry.test.ts", "session.prompt");
 certify("7925-toolcall-start-metadata.test.ts", "session.prompt");
+certify("7497-session-discovery-symlink.test.ts", "session.discover");
 
 export function nativeEvidence(file, title) {
     const rule = cases.get(file);

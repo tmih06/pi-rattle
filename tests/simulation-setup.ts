@@ -6,7 +6,7 @@ import { NativeSimulation } from "./simulation-client.mjs";
 import { nativeEvidence } from "./simulation-native-evidence.mjs";
 
 const key = Symbol.for("pi-rattle.simulation.case");
-const replacements = new Set(["./harness.ts", "./simulation-find.ts"].map((path) =>
+const replacements = new Set(["./harness.ts", "./simulation-find.ts", "./simulation-session-discovery.ts"].map((path) =>
     fileURLToPath(new URL(path, import.meta.url))));
 
 beforeEach(async ({ task }) => {
