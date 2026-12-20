@@ -26,6 +26,7 @@ pub struct Session {
     compaction_hooks: Value,
     message_end_hook: Value,
     before_start_hook: Value,
+    next_turn_custom: Vec<Value>,
 }
 
 struct Retry {
@@ -41,7 +42,7 @@ impl Session {
             sequential_tools: Vec::new(), steering_all: false, follow_up_all: false,
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
             tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, overflow_recovery_attempted: false,
-            compaction_hooks: Value::Null, message_end_hook: Value::Null, before_start_hook: Value::Null }
+            compaction_hooks: Value::Null, message_end_hook: Value::Null, before_start_hook: Value::Null, next_turn_custom: Vec::new() }
     }
 
     pub fn set_tool_loadout(&mut self, params: &Value) -> Result<Value, &'static str> {
@@ -151,6 +152,19 @@ impl Session {
         self.messages.push(message);
     }
 
+    pub fn add_custom(&mut self, params: &Value, journal: Option<&mut Journal>) -> Result<Value, &'static str> {
+        let draft = json::get(params, "draft").ok_or("expected custom message draft")?;
+        let message = custom_message(draft).ok_or("expected custom message")?;
+        if matches!(json::get(params, "nextTurn"), Some(Value::Bool(true))) {
+            self.next_turn_custom.push(message);
+            return Ok(Value::Null);
+        }
+        let journal = journal.ok_or("no open session file")?;
+        journal.append_boundary(std::slice::from_ref(draft))?;
+        self.record_message(message.clone());
+        Ok(object([("session", journal.state()), ("message", message)]))
+    }
+
     pub fn snapshot(&self) -> Value {
         Value::Array(self.messages.clone())
     }
@@ -207,7 +221,7 @@ impl Session {
         let timestamp = Value::Number(now.to_string());
         let mut current = Vec::new();
         let custom = args.get(1).and_then(|opts| json::get(opts, "customMessage")).and_then(custom_message);
-        if self.messages.is_empty() {
+        if !self.messages.iter().any(|message| json::get(message, "role").and_then(json::text) == Some("system")) {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
         if let Some(message) = custom.as_ref() {
@@ -215,6 +229,7 @@ impl Session {
         } else {
             current.push(user_message(prompt, args.get(1)));
         }
+        let next_turn_position = current.len();
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
         if let callback @ Value::Number(_) = self.before_start_hook.clone() {
@@ -241,6 +256,9 @@ impl Session {
                 }
             }
         }
+        let mut initial = current.split_off(next_turn_position);
+        current.append(&mut self.next_turn_custom);
+        current.append(&mut initial);
         let mut attempt = 0u64;
         let mut delay = self.retry.delay.min(self.retry.max_delay);
         let mut additions = Vec::new();

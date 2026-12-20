@@ -509,7 +509,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 } else if (options?.triggerTurn && !isStreaming) {
                     void prompt("", undefined, false, draft).catch((error) => reportExtensionError("sendMessage", error));
                 } else {
-                    throw new Error("Unsupported native simulation: extension custom message delivery");
+                    void sendCustomMessage(message, options).catch((error) => reportExtensionError("sendMessage", error));
                 }
             },
             registerVirtualModel(definition: Parameters<ExtensionAPI["registerVirtualModel"]>[0]) {
@@ -1198,6 +1198,38 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (navigation === controller) navigation = undefined;
         }
     }
+    async function sendCustomMessage(
+        message: Parameters<Harness["session"]["sendCustomMessage"]>[0],
+        options?: Parameters<Harness["session"]["sendCustomMessage"]>[1],
+    ) {
+        const draft: CustomMessageEntryDraft = { ...message, type: "custom_message", content: message.content ?? [] };
+        if (options?.deliverAs === "nextTurn" || (!options?.triggerTurn && !isStreaming && !startingCustom)) {
+            write = write.then(async () => {
+                const snapshot = await native.request("session.addCustom", { draft, nextTurn: options?.deliverAs === "nextTurn" });
+                if (snapshot) {
+                    journal = snapshot.session;
+                    messages = journal.messages;
+                    for (const type of ["message_start", "message_end"] as const) {
+                        const event = { type, message: snapshot.message };
+                        events.push(event);
+                        for (const listener of listeners) listener(event);
+                    }
+                }
+            });
+            await write;
+            return;
+        }
+        if (startingCustom) {
+            startingCustom.push(draft);
+            return;
+        }
+        if (options?.triggerTurn === false) {
+            if (!collectingCustom) throw new Error("Unsupported native simulation: custom message delivery");
+            collectingCustom.push(draft);
+            return;
+        }
+        await prompt("", { streamingBehavior: options?.deliverAs }, false, draft);
+    }
     const session = new Proxy({
         get model() { return model; },
         executeBash,
@@ -1231,25 +1263,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "then") return undefined;
             if (key in target) return Reflect.get(target, key, receiver);
             if (key === "prompt") return prompt;
-            if (key === "sendCustomMessage") return async (
-                message: Parameters<Harness["session"]["sendCustomMessage"]>[0],
-                options?: Parameters<Harness["session"]["sendCustomMessage"]>[1],
-            ) => {
-                const draft: CustomMessageEntryDraft = { ...message, type: "custom_message" };
-                if (options?.deliverAs === "nextTurn" || (!options?.triggerTurn && !isStreaming)) {
-                    throw new Error("Unsupported native simulation: custom message delivery");
-                }
-                if (startingCustom) {
-                    startingCustom.push(draft);
-                    return;
-                }
-                if (options?.triggerTurn === false) {
-                    if (!collectingCustom) throw new Error("Unsupported native simulation: custom message delivery");
-                    collectingCustom.push(draft);
-                    return;
-                }
-                await prompt("", { streamingBehavior: options?.deliverAs }, false, draft);
-            };
+            if (key === "sendCustomMessage") return sendCustomMessage;
             if (key === "navigateTree") return navigateTree;
             if (key === "sendUserMessage") return async (
                 content: Parameters<Harness["session"]["sendUserMessage"]>[0],
