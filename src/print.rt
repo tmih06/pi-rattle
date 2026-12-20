@@ -830,6 +830,9 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                 let replacement = (|| {
                     let source_path = absolute_path(field(&request, "sessionPath").ok_or("Expected a session path")?, &cwd)?;
                     let source_name = source_path.as_path().to_str().ok_or("Invalid session path")?;
+                    if command == "switch_session" && extension_before_switch(&extensions, journal, "resume", Some(source_name))? {
+                        return Ok(Some(object([("cancelled", Value::Bool(true))])));
+                    }
                     let (mut next, imported) = if command == "import_session" {
                         let (next, raw) = Journal::read_existing_source(source_path.clone())?;
                         (next, Some(raw))
@@ -911,6 +914,19 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
             }
             "new_session" | "fork" | "clone" => {
                 let replacement = (|| {
+                    let target = if command == "fork" {
+                        Some(field(&request, "entryId").ok_or("Invalid entry ID for forking")?)
+                    } else { None };
+                    let at = command == "clone" || field(&request, "position") == Some("at");
+                    let cancelled = if command == "new_session" {
+                        extension_before_switch(&extensions, journal, "new", None)?
+                    } else {
+                        let entry = target.or_else(|| journal.leaf_entry().and_then(|entry| field(entry, "id")))
+                            .ok_or("Cannot clone session: no current entry selected")?;
+                        extension_event(&extensions, journal, object([("type", text("session_before_fork")),
+                            ("entryId", text(entry)), ("position", text(if at { "at" } else { "before" }))]), true)?
+                    };
+                    if cancelled { return Ok(Some(object([("cancelled", Value::Bool(true))]))); }
                     let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
                     let new_id = uuid.trim();
                     let directory = if path.is_some() {
@@ -925,10 +941,6 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                         }
                         (next, None)
                     } else {
-                        let target = if command == "fork" {
-                            Some(field(&request, "entryId").ok_or("Invalid entry ID for forking")?)
-                        } else { None };
-                        let at = command == "fork" && field(&request, "position") == Some("at");
                         journal.fork_for_rpc(target, at, directory.as_ref(), new_id)?
                     };
                     if next.model().is_none() {
@@ -1108,17 +1120,29 @@ fn extension_session_event(extensions: &Extensions, journal: &mut Journal, kind:
         let key = if kind == "session_start" { "previousSessionFile" } else { "targetSessionFile" };
         set_param(&mut event, key, text(path));
     }
-    let actions = match extensions.event(&event) {
+    extension_event(extensions, journal, event, false).map(|_| ())
+}
+
+fn extension_before_switch(extensions: &Extensions, journal: &mut Journal, reason: &str, target: Option<&str>)
+    -> Result<bool, &'static str> {
+    let mut event = object([("type", text("session_before_switch")), ("reason", text(reason))]);
+    if let Some(path) = target { set_param(&mut event, "targetSessionFile", text(path)); }
+    extension_event(extensions, journal, event, true)
+}
+
+fn extension_event(extensions: &Extensions, journal: &mut Journal, event: Value, cancellable: bool)
+    -> Result<bool, &'static str> {
+    let (actions, cancelled) = match extensions.event(&event, cancellable) {
         Ok(actions) => actions,
         Err(message) => {
             crate::write(2, format!("Extension error: {}\n", message).as_str());
-            return Ok(());
+            return Ok(false);
         }
     };
     for entry in journal.append_boundary(&actions)? {
         write_json(&object([("type", text("entry_appended")), ("entry", entry)]))?;
     }
-    Ok(())
+    Ok(cancelled)
 }
 
 fn rpc_state(session: &Session, model: &Value, session_id: &str, path: Option<&str>,

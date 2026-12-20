@@ -34,7 +34,8 @@ static JSValue on(JSContext *ctx, JSValueConst self, int argc, JSValueConst *arg
         return JS_ThrowTypeError(ctx, "expected event name and handler");
     const char *name = JS_ToCString(ctx, argv[0]);
     if (!name) return JS_EXCEPTION;
-    int supported = !strcmp(name, "session_start") || !strcmp(name, "session_shutdown");
+    int supported = !strcmp(name, "session_start") || !strcmp(name, "session_shutdown") ||
+        !strcmp(name, "session_before_switch") || !strcmp(name, "session_before_fork");
     JS_FreeCString(ctx, name);
     if (!supported) return JS_ThrowTypeError(ctx, "unsupported extension event");
     JSValue handler = JS_NewArray(ctx);
@@ -130,17 +131,34 @@ int pi_extension_event(Extension *ext, const char *payload, size_t len, receive_
     ext->deadline = now_ms() + 1000;
     JSValue event = JS_ParseJSON(ctx, payload, len, "<event>");
     JSValue type = JS_GetPropertyStr(ctx, event, "type");
+    const char *kind = JS_ToCString(ctx, type);
+    int cancellable = kind && (!strcmp(kind, "session_before_switch") || !strcmp(kind, "session_before_fork"));
+    if (kind) JS_FreeCString(ctx, kind);
     JSValue args[] = { event, JS_NewObject(ctx) };
     ext->actions = JS_NewArray(ctx);
     ext->actions_len = 0;
     int ok = !JS_IsException(event) && !JS_IsException(ext->actions);
+    int cancelled = 0;
     const uint32_t count = ext->handlers_len;
-    for (uint32_t i = 0; ok && i < count; i++) {
+    for (uint32_t i = 0; ok && !cancelled && i < count; i++) {
         JSValue handler = JS_GetPropertyUint32(ctx, ext->handlers, i);
         JSValue name = JS_GetPropertyUint32(ctx, handler, 0);
         if (JS_IsStrictEqual(ctx, name, type)) {
             JSValue callback = JS_GetPropertyUint32(ctx, handler, 1);
-            ok = settle(ext, JS_Call(ctx, callback, JS_UNDEFINED, 2, args));
+            JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 2, args);
+            JSPromiseStateEnum state = drain(ext, result);
+            ok = state == JS_PROMISE_NOT_A_PROMISE || state == JS_PROMISE_FULFILLED;
+            if (ok && cancellable) {
+                JSValue value = state == JS_PROMISE_FULFILLED ? JS_PromiseResult(ctx, result) : JS_DupValue(ctx, result);
+                if (JS_IsObject(value)) {
+                    JSValue cancel = JS_GetPropertyStr(ctx, value, "cancel");
+                    ok = !JS_IsException(cancel);
+                    cancelled = JS_IsStrictEqual(ctx, cancel, JS_TRUE);
+                    JS_FreeValue(ctx, cancel);
+                }
+                JS_FreeValue(ctx, value);
+            }
+            JS_FreeValue(ctx, result);
             JS_FreeValue(ctx, callback);
         }
         JS_FreeValue(ctx, handler);
@@ -161,7 +179,7 @@ int pi_extension_event(Extension *ext, const char *payload, size_t len, receive_
     JS_FreeValue(ctx, ext->actions);
     ext->actions = JS_UNDEFINED;
     if (!ok) JS_FreeValue(ctx, JS_GetException(ctx));
-    return ok ? 0 : -1;
+    return ok ? cancelled : -1;
 }
 
 typedef struct {

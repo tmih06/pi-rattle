@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { expect } from "vitest";
 
 type Record = { id?: string; type: string; success?: boolean; error?: string; entry?: Entry;
-    data?: { entries?: Entry[]; sessionFile?: string; path?: string; value?: unknown; isError?: boolean; error?: string;
+    data?: { entries?: Entry[]; sessionFile?: string; sessionId?: string; path?: string; value?: unknown; isError?: boolean; error?: string;
         messages?: unknown[]; output?: string; model?: { id?: string }; thinkingLevel?: string } };
 type Entry = { id: string; type: string; customType?: string; data?: unknown; message?: { role: string } };
 type Command = { type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string; code?: string;

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { expect, it } from "vitest";
 import { startRpc } from "./simulation-rpc-extension.ts";
 
@@ -21,6 +21,82 @@ async function writeTarget(root: string, model = "demo", sessionDir?: string) {
 }
 
 export function forkCases() {
+    async function lifecycle(cancel = "") {
+        const rpc = await startRpc({
+            async extension(root) {
+                const path = join(root, "lifecycle.js");
+                await writeFile(path, `export default pi => {
+                    let cancelled = false;
+                    for (const type of ["session_before_switch", "session_before_fork", "session_shutdown", "session_start"])
+                        pi.on(type, async event => {
+                            pi.appendEntry("lifecycle", event);
+                            if (type === "session_before_fork" && ${JSON.stringify(cancel)} === "fork"
+                                && (event.entryId === "missing-entry" || cancelled)) return { cancel: true };
+                            if (type === "session_before_fork") cancelled = true;
+                            if (type === "session_before_switch" && ${JSON.stringify(cancel)} === "switch") return { cancel: true };
+                        });
+                };`);
+                return path;
+            },
+        });
+        const events = () => rpc.records.filter(({ type, entry }) =>
+            type === "entry_appended" && entry?.customType === "lifecycle").map(({ entry }) => entry?.data);
+        return { ...rpc, events, path: async () => (await rpc.send({ type: "get_state" })).data?.sessionFile };
+    }
+
+    it("emits session_before_switch and session_start for new and resume flows", async () => {
+        const rpc = await lifecycle();
+        expect(rpc.events()).toEqual([{ type: "session_start", reason: "startup" }]);
+        await rpc.promptOnce();
+        const first = await rpc.path();
+        expect((await rpc.send({ type: "new_session" })).data).toEqual({ cancelled: false });
+        const second = await rpc.path();
+        expect((await rpc.send({ type: "get_messages" })).data?.messages).toEqual([]);
+        expect((await rpc.send({ type: "switch_session", sessionPath: first })).data).toEqual({ cancelled: false });
+        expect(rpc.events().slice(1)).toEqual([
+            { type: "session_before_switch", reason: "new" },
+            { type: "session_shutdown", reason: "new", targetSessionFile: second },
+            { type: "session_start", reason: "new", previousSessionFile: first },
+            { type: "session_before_switch", reason: "resume", targetSessionFile: first },
+            { type: "session_shutdown", reason: "resume", targetSessionFile: first },
+            { type: "session_start", reason: "resume", previousSessionFile: second },
+        ]);
+    });
+
+    it("honors session_before_switch cancellation for new and resume", async () => {
+        const rpc = await lifecycle("switch");
+        await rpc.promptOnce();
+        const first = await rpc.path();
+        const { path } = await writeTarget(rpc.root);
+        expect((await rpc.send({ type: "new_session" })).data).toEqual({ cancelled: true });
+        expect(await rpc.path()).toBe(first);
+        expect((await rpc.send({ type: "switch_session", sessionPath: path })).data).toEqual({ cancelled: true });
+        expect(await rpc.path()).toBe(first);
+        expect(rpc.events().slice(1)).toEqual([
+            { type: "session_before_switch", reason: "new" },
+            { type: "session_before_switch", reason: "resume", targetSessionFile: path },
+        ]);
+    });
+
+    it("emits session_before_fork and session_start and honors cancellation", async () => {
+        const rpc = await lifecycle("fork");
+        await rpc.promptOnce("hello");
+        const entryId = (await rpc.entries()).find(({ message }) => message?.role === "user")?.id;
+        const previousSessionFile = await rpc.path();
+        expect((await rpc.send({ type: "fork", entryId })).data).toEqual({ text: "hello", cancelled: false });
+        const state = (await rpc.send({ type: "get_state" })).data;
+        expect(basename(state?.sessionFile!, ".jsonl")).toMatch(new RegExp(`_${state?.sessionId}$`));
+        expect((await rpc.send({ type: "fork", entryId })).data).toEqual({ cancelled: true });
+        expect((await rpc.send({ type: "fork", entryId: "missing-entry", position: "at" })).data).toEqual({ cancelled: true });
+        expect(rpc.events().slice(1)).toEqual([
+            { type: "session_before_fork", entryId, position: "before" },
+            { type: "session_shutdown", reason: "fork", targetSessionFile: state?.sessionFile },
+            { type: "session_start", reason: "fork", previousSessionFile },
+            { type: "session_before_fork", entryId, position: "before" },
+            { type: "session_before_fork", entryId: "missing-entry", position: "at" },
+        ]);
+    });
+
     it("leaves no copy behind when an import fails on a missing session cwd", async () => {
         const rpc = await startRpc({ extension: false, session: "custom" });
         const directory = join(rpc.root, "custom-sessions");

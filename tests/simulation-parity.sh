@@ -43,7 +43,7 @@ sed -i '/^\s*it("persists store() writes as custom entries for later calls"/,/^\
 sed -i '1i import "./simulation-codemode-store.ts";' "$codemode"
 cp "$root/tests/simulation-codemode-store.ts" "$suite"
 runtime="$suite/agent-session-runtime.test.ts"
-sed -i '/^\s*it("keeps a custom session directory/,/^\s*it("emits session_before_switch/{ /^\s*it("emits session_before_switch/!d; }; /^\s*it("reports why an unflushed session cannot be forked"/,/^});/{ /^});/!d; }' "$runtime"
+sed -i '/^\s*it("keeps a custom session directory/,/^});/{ /^});/!d; }' "$runtime"
 sed -i '1i import { forkCases } from "./simulation-runtime-fork.ts";' "$runtime"
 sed -i '/^});/i\	forkCases();' "$runtime"
 cp "$root/tests/simulation-runtime-fork.ts" "$suite"
