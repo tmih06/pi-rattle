@@ -132,6 +132,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let modelSettings = { ...options.settings };
     const queueModes: { steeringMode: "all" | "one-at-a-time"; followUpMode: "all" | "one-at-a-time" } =
         await native.request("settings.getQueueModes");
+    let transport: ReturnType<Harness["settingsManager"]["getTransport"]> = await native.request("settings.getTransport");
+    let projectTrusted: boolean = await native.request("settings.getProjectTrusted");
     function setQueueMode(method: "setSteeringMode" | "setFollowUpMode", mode: string) {
         write = write.then(async () => {
             const key = method === "setSteeringMode" ? "steeringMode" : "followUpMode";
@@ -395,7 +397,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         if (extension) {
             const prepared = !validated && extension.prepareArguments ? { ...call, arguments: extension.prepareArguments(call.arguments) } : call;
             const context = new Proxy({
-                cwd: tempDir, model, thinkingLevel, signal, hasUI: false,
+                cwd: tempDir, model, thinkingLevel, signal,
+                get hasUI() { return extensionBindings?.uiContext !== undefined; },
+                get ui() { return extensionBindings?.uiContext ?? noUi; },
+                isProjectTrusted: () => projectTrusted,
                 getSystemPrompt: () => runSystemPrompt ?? systemPrompt,
                 get tools() { return getToolLoadout().callable; },
                 get sessionManager() { return supported.sessionManager; },
@@ -603,6 +608,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             get mode() { return extensionBindings?.mode ?? "print"; },
             get modelRegistry() { return fixtureModelRegistry; },
             get sessionManager() { return supported.sessionManager; },
+            isProjectTrusted: () => projectTrusted,
             isIdle: () => !isStreaming && !isCompacting && !navigation,
             getSystemPrompt: () => runSystemPrompt ?? systemPrompt,
             get signal() { return promptSignal?.signal; },
@@ -1552,6 +1558,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         await prompt("", { streamingBehavior: options?.deliverAs }, false, draft);
     }
     const session = new Proxy({
+        async setModel(requested: Model, options?: { persist?: boolean }) {
+            await write;
+            const snapshot = await native.request("session.setModel", {
+                provider: requested.provider, id: requested.id, persist: options?.persist,
+                thinkingLevelMap: requested.thinkingLevelMap,
+            });
+            await applyModelChange(snapshot);
+        },
         get model() { return model; },
         get sessionManager() { return supported.sessionManager; },
         setSessionName,
@@ -1686,14 +1700,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return { model, thinkingLevel, isScoped: snapshot.isScoped };
             };
             if (key === "compact") return (instructions?: string) => compactSession(instructions);
-            if (key === "setModel") return async (requested: Model, options?: { persist?: boolean }) => {
-                await write;
-                const snapshot = await native.request("session.setModel", {
-                    provider: requested.provider, id: requested.id, persist: options?.persist,
-                    thinkingLevelMap: requested.thinkingLevelMap,
-                });
-                await applyModelChange(snapshot);
-            };
             if (key === "isStreaming") return isStreaming;
             if (key === "isCompacting") return isCompacting || navigation !== undefined;
             if (key === "isIdle") return !isStreaming && !isCompacting && !navigation;
@@ -1739,6 +1745,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         settingsManager: new Proxy({
             getSteeringMode: () => queueModes.steeringMode,
             getFollowUpMode: () => queueModes.followUpMode,
+            getTransport: () => transport,
+            setTransport(value: typeof transport) {
+                write = write.then(async () => { transport = await native.request("settings.setTransport", value); });
+                void write.catch(() => {});
+            },
+            isProjectTrusted: () => projectTrusted,
+            setProjectTrusted(value: boolean) {
+                write = write.then(async () => { projectTrusted = await native.request("settings.setProjectTrusted", value); });
+                void write.catch(() => {});
+            },
             getDefaultModel: () => modelSettings.defaultModel,
             getDefaultProvider: () => modelSettings.defaultProvider,
             getDefaultThinkingLevel: () => modelSettings.defaultThinkingLevel,

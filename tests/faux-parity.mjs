@@ -22,6 +22,14 @@ for (const options of [{}, {
     try {
         await native.hello();
         await native.request("init", options);
+        assert.equal(await native.request("settings.getTransport"), "auto");
+        assert.equal(await native.request("settings.setTransport", "sse"), "sse");
+        await assert.rejects(native.request("settings.setTransport", "invalid"), /invalid transport/);
+        assert.equal(await native.request("settings.getTransport"), "sse");
+        assert.equal(await native.request("settings.getProjectTrusted"), true);
+        assert.equal(await native.request("settings.setProjectTrusted", false), false);
+        assert.equal(await native.request("settings.getProjectTrusted"), false);
+        assert.equal(await native.request("settings.setProjectTrusted", true), true);
         assert.deepEqual(await native.request("settings.getQueueModes"), {
             steeringMode: "one-at-a-time", followUpMode: "one-at-a-time",
         });
