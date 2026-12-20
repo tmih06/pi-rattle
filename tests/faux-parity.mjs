@@ -564,4 +564,37 @@ try {
     await Promise.all(oauthSessions.map((native) => native.close()));
     await rm(oauthWork, { recursive: true, force: true });
 }
-console.log("Faux fixtures: model registry, OAuth refresh and rotation, FIFO, callbacks, live deltas, queueing, abort, parallel tools, and local prompt discovery passed");
+const catalogWork = await mkdtemp(join(tmpdir(), "pi-rattle-catalog-"));
+const catalogNative = new NativeSimulation(binary, catalogWork);
+try {
+    const modelsPath = join(catalogWork, "models.json");
+    const writeCatalog = (id, provider = "fixture-catalog") => writeFile(modelsPath, JSON.stringify({ providers: {
+        [provider]: { api: "openai-completions", baseUrl: "https://fixture.invalid/v1", apiKey: "offline-test", models: [{ id }] },
+    } }));
+    await writeCatalog("old");
+    await catalogNative.hello();
+    await catalogNative.request("init", { modelsPath });
+    const get = (id, provider = "fixture-catalog") => catalogNative.request("models.get", { provider, id });
+    assert.equal((await get("old")).id, "old");
+    await catalogNative.request("models.registerProvider", { provider: "fixture-catalog", config: { name: "Override" } });
+    await writeCatalog("new");
+    assert.equal(await get("new"), null);
+    let snapshot = await catalogNative.request("models.reload");
+    assert.equal(await get("old"), null);
+    assert.equal((await get("new")).id, "new");
+    assert.equal(snapshot.providers.find(({ id }) => id === "fixture-catalog").name, "Override");
+    assert.equal(snapshot.available.some(({ id }) => id === "new"), true);
+    await writeFile(modelsPath, "{");
+    await assert.rejects(catalogNative.request("models.reload"), /expected/);
+    assert.deepEqual(await catalogNative.request("models.snapshot"), snapshot);
+    snapshot = await catalogNative.request("models.unregisterProvider", "fixture-catalog");
+    assert.equal(snapshot.available.some(({ id }) => id === "new"), true);
+    await writeCatalog("replacement", "other-catalog");
+    snapshot = await catalogNative.request("models.reload");
+    assert.equal(await get("new"), null);
+    assert.equal(snapshot.available.some(({ id }) => id === "replacement"), true);
+} finally {
+    await catalogNative.close();
+    await rm(catalogWork, { recursive: true, force: true });
+}
+console.log("Faux fixtures: model registry and models.json hot reload, OAuth refresh and rotation, FIFO, callbacks, live deltas, queueing, abort, parallel tools, and local prompt discovery passed");

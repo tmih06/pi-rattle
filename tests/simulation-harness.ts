@@ -58,7 +58,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     }
     state.cleanups.push(cleanup);
     await native.hello();
+    const modelsPath = options.modelsJson === undefined ? undefined : join(tempDir, "models.json");
+    if (modelsPath) writeFileSync(modelsPath, JSON.stringify(options.modelsJson));
     await native.request("init", {
+        modelsPath,
         authPath: join(tempDir, "auth.json"),
         provider: options.provider,
         models: options.models,
@@ -73,8 +76,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     });
     const resources = options.resourceLoader;
     const fixtureExtensions = resources?.getExtensions();
-    if (fixtureExtensions?.extensions.length || fixtureExtensions?.errors.length || options.modelsJson) {
-        const kinds = ["resourceLoader", "sessionManager", "modelsJson"] as const;
+    if (fixtureExtensions?.extensions.length || fixtureExtensions?.errors.length) {
+        const kinds = ["resourceLoader", "sessionManager"] as const;
         throw new Error(`Unsupported native simulation: custom harness fixtures (${kinds.filter((kind) => options[kind] !== undefined).join(", ")})`);
     }
     const sessionPath = join(tempDir, "session.jsonl");
@@ -231,7 +234,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             })) ?? undefined;
         },
         async refresh(options?: { signal?: AbortSignal }) {
-            if (!options?.signal?.aborted) catalog = await native.request("models.snapshot");
+            await write;
+            if (!options?.signal?.aborted) catalog = await native.request("models.reload");
             return { aborted: options?.signal?.aborted ?? false, errors: new Map() };
         },
     };

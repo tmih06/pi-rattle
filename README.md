@@ -18,6 +18,8 @@ Native prompt templates and skill commands can be invoked in print and RPC modes
 
 Release RPC supports manual compaction with a native provider request and JSONL persistence. The differential covers simple text history, custom summary instructions, and the already-compacted error; split-turn and repeated-summary parity are incomplete.
 
+The simulation model registry reloads local `models.json` catalogs on refresh and preserves extension overrides. This does not implement provider-driven refresh, concurrent availability refresh, or the interactive model selector.
+
 ## Build
 
 Use Bash, a C compiler and archiver, and a Rattle checkout at revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`. The default checkout location is `../rattle`, relative to this repository:

@@ -11,6 +11,9 @@ pub struct Registry {
     models: Vec<Model>,
     base: Vec<Model>,
     extensions: Vec<(String, Value)>,
+    effective_extensions: Vec<(String, Value)>,
+    configured: Vec<(String, Value)>,
+    models_path: Option<PathBuf>,
     faux_provider: String,
     faux_auth: bool,
     auth_path: Option<PathBuf>,
@@ -30,6 +33,9 @@ impl Registry {
             models: Vec::new(),
             base: Vec::new(),
             extensions: Vec::new(),
+            effective_extensions: Vec::new(),
+            configured: Vec::new(),
+            models_path: field(config, "modelsPath").map(PathBuf::from),
             faux_provider: String::from(provider),
             faux_auth: !matches!(json::get(config, "withConfiguredAuth"), Some(Value::Bool(false))),
             auth_path: field(config, "authPath").map(PathBuf::from),
@@ -48,6 +54,7 @@ impl Registry {
             _ => return Err("models must be an array"),
         }
         registry.base = registry.models.clone();
+        registry.reload_models()?;
         Ok(registry)
     }
 
@@ -291,7 +298,7 @@ impl Registry {
         let credentials = self.auth_path.as_ref().and_then(|path| storage::read(path, true).ok())
             .map(Value::Object).unwrap_or(Value::Null);
         let mut providers = Vec::new();
-        for name in std::iter::once(&self.faux_provider).chain(self.extensions.iter().map(|entry| &entry.0)) {
+        for name in std::iter::once(&self.faux_provider).chain(self.configured.iter().chain(self.extensions.iter()).map(|entry| &entry.0)) {
             if providers.iter().any(|provider| field(provider, "id") == Some(name.as_str())) { continue; }
             let config = self.extension(name.as_str());
             let models = Value::Array(self.models.iter().filter(|model| model.provider.as_str() == name.as_str())
@@ -323,7 +330,7 @@ impl Registry {
             return Err("unsupported provider config field");
         }
         self.compose(name, &Value::Object(config.clone()))?;
-        let mut effective = match self.extension(name) {
+        let mut effective = match self.extensions.iter().find(|entry| entry.0.as_str() == name).map(|entry| &entry.1) {
             Some(Value::Object(fields)) => fields.clone(),
             _ => Vec::new(),
         };
@@ -331,23 +338,70 @@ impl Registry {
             json::set_entry(&mut effective, field.clone(), value.clone());
         }
         let effective = Value::Object(effective);
-        let models = self.compose(name, &effective)?;
+        let config = Self::merge_config(self.configured.iter().find(|entry| entry.0.as_str() == name).map(|entry| &entry.1), &effective);
+        let models = self.compose(name, &config)?;
         self.replace_models(name, models);
         json::set_entry(&mut self.extensions, String::from(name), effective);
+        json::set_entry(&mut self.effective_extensions, String::from(name), config);
         Ok(self.snapshot())
     }
 
     pub fn unregister_provider(&mut self, name: &str) -> Value {
         if let Some(index) = self.extensions.iter().position(|entry| entry.0.as_str() == name) {
             self.extensions.remove(index);
-            let models = self.base.iter().filter(|model| model.provider.as_str() == name).cloned().collect();
+            self.effective_extensions.retain(|entry| entry.0.as_str() != name);
+            let models = self.compose(name, self.extension(name).unwrap_or(&Value::Null)).unwrap_or_default();
             self.replace_models(name, models);
         }
         self.snapshot()
     }
 
     fn extension(&self, provider: &str) -> Option<&Value> {
-        self.extensions.iter().find(|entry| entry.0.as_str() == provider).map(|entry| &entry.1)
+        self.effective_extensions.iter().find(|entry| entry.0.as_str() == provider).map(|entry| &entry.1)
+            .or_else(|| self.configured.iter().find(|entry| entry.0.as_str() == provider).map(|entry| &entry.1))
+    }
+
+    fn merge_config(base: Option<&Value>, extension: &Value) -> Value {
+        let mut fields = match base {
+            Some(Value::Object(fields)) => fields.clone(),
+            _ => Vec::new(),
+        };
+        if let Value::Object(overrides) = extension {
+            for (key, value) in overrides { json::set_entry(&mut fields, key.clone(), value.clone()); }
+        }
+        Value::Object(fields)
+    }
+
+    pub fn reload_models(&mut self) -> Result<(), &'static str> {
+        let Some(path) = self.models_path.as_ref() else { return Ok(()); };
+        let config = Value::Object(storage::read(path, true)?);
+        let providers = match json::get(&config, "providers") {
+            Some(Value::Object(entries)) => entries.clone(),
+            None => Vec::new(),
+            _ => return Err("expected model providers object"),
+        };
+        let mut composed = Vec::new();
+        let mut effective_extensions = Vec::new();
+        for (name, configured) in &providers {
+            if !matches!(configured, Value::Object(_)) { return Err("expected configured provider object"); }
+            let override_config = self.extensions.iter().find(|entry| &entry.0 == name).map(|entry| &entry.1);
+            let config = override_config.map(|extension| Self::merge_config(Some(configured), extension));
+            composed.push((name.clone(), self.compose(name.as_str(), config.as_ref().unwrap_or(configured))?));
+            if let Some(config) = config { effective_extensions.push((name.clone(), config)); }
+        }
+        for (name, config) in &self.extensions {
+            if !providers.iter().any(|entry| &entry.0 == name) {
+                composed.push((name.clone(), self.compose(name.as_str(), config)?));
+                effective_extensions.push((name.clone(), config.clone()));
+            }
+        }
+        self.models.retain(|model| field(&model.fields, "api") == Some("pi-virtual"));
+        let virtual_models = std::mem::replace(&mut self.models, self.base.clone());
+        for (name, models) in composed { self.replace_models(name.as_str(), models); }
+        self.models.extend(virtual_models);
+        self.configured = providers;
+        self.effective_extensions = effective_extensions;
+        Ok(())
     }
 
     fn replace_models(&mut self, provider: &str, models: Vec<Model>) {
