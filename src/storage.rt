@@ -3,6 +3,8 @@
 use crate::json::{self, Value};
 use std::fs;
 use std::io::ErrorKind;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::string::String;
 use std::thread;
@@ -31,6 +33,12 @@ pub fn read(path: &PathBuf, allow_empty: bool) -> Result<Object, &'static str> {
 pub fn locked<T, F: FnOnce(&PathBuf) -> Result<T, &'static str> + Drop>(
     dir: &PathBuf, name: &str, write: bool, action: F,
 ) -> Result<T, &'static str> {
+    locked_with_attempts(dir, name, write, 10, action)
+}
+
+pub fn locked_with_attempts<T, F: FnOnce(&PathBuf) -> Result<T, &'static str> + Drop>(
+    dir: &PathBuf, name: &str, write: bool, attempts: u32, action: F,
+) -> Result<T, &'static str> {
     let path = dir.join(name);
     if !write && !fs::exists(&path).unwrap_or(true) {
         return action(&path);
@@ -41,7 +49,7 @@ pub fn locked<T, F: FnOnce(&PathBuf) -> Result<T, &'static str> + Drop>(
     let mut lock_name = String::from(name);
     lock_name.push_str(".lock");
     let lock = dir.join(lock_name.as_str());
-    for attempt in 0..10 {
+    for attempt in 0..attempts {
         match fs::create_dir(&lock) {
             Ok(()) => {
                 let result = action(&path);
@@ -52,13 +60,28 @@ pub fn locked<T, F: FnOnce(&PathBuf) -> Result<T, &'static str> + Drop>(
                     result
                 };
             }
-            Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) && attempt < 9 => {
+            Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) && attempt + 1 < attempts => {
                 thread::sleep(Duration::from_millis(20));
             }
             Err(_) => return Err("could not acquire config lock"),
         }
     }
     Err("could not acquire config lock")
+}
+
+pub fn replace_private(path: &PathBuf, value: &Value) -> Result<(), &'static str> {
+    let parent = path.as_path().parent().ok_or("missing credential directory")?;
+    let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "could not create credential filename")?;
+    let temp = parent.join(format!(".auth-{}.tmp", id.trim()));
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true).mode(0o600);
+    let mut file = options.open(&temp).map_err(|_| "could not create credential file")?;
+    let result = file.write_all(json::stringify_record(value).as_bytes()).and_then(|_| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err("could not replace credential file");
+    }
+    Ok(())
 }
 
 pub fn replace(path: &PathBuf, text: &str) -> Result<(), &'static str> {

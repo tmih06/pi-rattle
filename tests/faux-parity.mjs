@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -372,4 +372,38 @@ try {
     await native.close();
     await rm(work, { recursive: true, force: true });
 }
-console.log("Faux fixtures: model registry, FIFO, callbacks, live deltas, queueing, abort, parallel tools, and local prompt discovery passed");
+const oauthWork = await mkdtemp(join(tmpdir(), "pi-rattle-oauth-"));
+const authPath = join(oauthWork, "auth.json");
+const oauthSessions = [new NativeSimulation(binary, oauthWork), new NativeSimulation(binary, oauthWork)];
+try {
+    const credentials = { type: "oauth", access: "fixture-expired", refresh: "fixture-original", expires: 0 };
+    const fresh = { ...credentials, access: "fixture-fresh", refresh: "fixture-rotated", expires: Date.now() + 900_000 };
+    const other = { type: "api_key", key: "fixture-unrelated" };
+    await writeFile(authPath, JSON.stringify({ oauth: credentials, other }));
+    let refreshes = 0;
+    for (const native of oauthSessions) {
+        await native.hello();
+        await native.request("init", { authPath });
+        native.callbacks.set(9201, (credential) => ({ headers: { Authorization: `Bearer ${credential.access}` } }));
+        native.callbacks.set(9202, (credential) => {
+            assert.deepEqual(credential, credentials);
+            refreshes++;
+            return fresh;
+        });
+        await native.request("models.registerProvider", { provider: "oauth", config: { oauthAuth: 9201, oauthRefresh: 9202 } });
+    }
+    const expected = { auth: { headers: { Authorization: "Bearer fixture-fresh" } }, source: "OAuth" };
+    assert.deepEqual(await Promise.all(oauthSessions.map((native) => native.request("models.getAuth", { provider: "oauth" }))),
+        [expected, expected]);
+    assert.equal(refreshes, 1);
+    assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), { oauth: fresh, other });
+    assert.equal((await stat(authPath)).mode & 0o777, 0o600);
+    oauthSessions[0].callbacks.set(9202, () => credentials);
+    await assert.rejects(oauthSessions[0].request("models.getAuth", { provider: "oauth", minOAuthValidityMs: 1_800_000 }),
+        /token that expires too soon/);
+    assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), { oauth: credentials, other });
+} finally {
+    await Promise.all(oauthSessions.map((native) => native.close()));
+    await rm(oauthWork, { recursive: true, force: true });
+}
+console.log("Faux fixtures: model registry, OAuth refresh and rotation, FIFO, callbacks, live deltas, queueing, abort, parallel tools, and local prompt discovery passed");

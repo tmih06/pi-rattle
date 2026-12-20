@@ -1,7 +1,10 @@
 #![dialect(Rust)]
 
 use crate::json::{self, Value};
+use crate::storage;
+use std::path::PathBuf;
 use std::string::String;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
 pub struct Registry {
@@ -10,6 +13,7 @@ pub struct Registry {
     extensions: Vec<(String, Value)>,
     faux_provider: String,
     faux_auth: bool,
+    auth_path: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -28,6 +32,7 @@ impl Registry {
             extensions: Vec::new(),
             faux_provider: String::from(provider),
             faux_auth: !matches!(json::get(config, "withConfiguredAuth"), Some(Value::Bool(false))),
+            auth_path: field(config, "authPath").map(PathBuf::from),
         };
         match json::get(config, "models") {
             None | Some(Value::Null) => registry.add_default(provider)?,
@@ -79,6 +84,47 @@ impl Registry {
 
     pub fn auth_callback(&self, provider: &str) -> Option<&Value> {
         self.extension(provider).filter(|config| matches!(json::get(config, "authCallback"), Some(Value::Number(_))))
+    }
+
+    pub fn oauth_auth<F: FnMut(&Value, &str, Vec<Value>) -> Result<Value, &'static str> + Drop>(
+        &self, provider: &str, request: &Value, mut call: F,
+    ) -> Result<Option<Value>, &'static str> {
+        let (Some(path), Some(config)) = (self.auth_path.as_ref(), self.extension(provider)) else { return Ok(None); };
+        if field(request, "apiKey").is_some() &&
+            (self.auth_callback(provider).is_some() || field(config, "apiKey").is_some()) { return Ok(None); }
+        if !matches!(json::get(config, "oauthAuth"), Some(Value::Number(_))) { return Ok(None); }
+        let stored = Value::Object(storage::read(path, true)?);
+        let Some(credential) = json::get(&stored, provider).filter(|value| field(value, "type") == Some("oauth")) else { return Ok(None); };
+        let explicit_window = match json::get(request, "minOAuthValidityMs") {
+            Some(Value::Number(value)) => value.as_str().parse::<u128>().ok(),
+            _ => None,
+        };
+        let window = explicit_window.unwrap_or(0).max(300_000);
+        let credential = if oauth_expiring(credential, window) {
+            let parent = PathBuf::from(path.as_path().parent().ok_or("missing credential directory")?);
+            let name = path.as_path().file_name().and_then(|name| name.to_str()).ok_or("invalid credential filename")?;
+            let updated = storage::locked_with_attempts(&parent, name, true, 1501, |path| {
+                let mut stored = storage::read(path, true)?;
+                let Some(current) = stored.iter().find(|(key, _)| key.as_str() == provider).map(|(_, value)| value)
+                    .filter(|value| field(value, "type") == Some("oauth")) else { return Ok(None); };
+                if !oauth_expiring(current, window) { return Ok(Some(current.clone())); }
+                let updated = call(config, "oauthRefresh", vec![current.clone()])?;
+                if field(&updated, "type") != Some("oauth") || field(&updated, "access").is_none() ||
+                    field(&updated, "refresh").is_none() || oauth_expiry(&updated).is_none() {
+                    return Err("invalid refreshed OAuth credential");
+                }
+                json::set_entry(&mut stored, String::from(provider), updated.clone());
+                storage::replace_private(path, &Value::Object(stored))?;
+                Ok(Some(updated))
+            })?;
+            let Some(updated) = updated else { return Ok(Some(Value::Null)); };
+            if explicit_window.is_some() && oauth_expiring(&updated, window) {
+                return Err("OAuth refresh returned a token that expires too soon");
+            }
+            updated
+        } else { credential.clone() };
+        let auth = call(config, "oauthAuth", vec![credential])?;
+        Ok(Some(object([("auth", auth), ("source", text("OAuth"))])))
     }
 
     pub fn stream_fixture<F: FnOnce(&str, &Value) -> Result<Value, &'static str> + Drop>(
@@ -193,7 +239,7 @@ impl Registry {
     pub fn register_provider(&mut self, params: &Value) -> Result<Value, &'static str> {
         let name = field(params, "provider").filter(|name| !name.trim().is_empty()).ok_or("expected provider ID")?;
         let Some(Value::Object(config)) = json::get(params, "config") else { return Err("expected provider config"); };
-        if config.iter().any(|(name, _)| !matches!(name.as_str(), "name" | "api" | "baseUrl" | "apiKey" | "models" | "headers" | "authHeader" | "streamCallback" | "authCallback")) {
+        if config.iter().any(|(name, _)| !matches!(name.as_str(), "name" | "api" | "baseUrl" | "apiKey" | "models" | "headers" | "authHeader" | "streamCallback" | "authCallback" | "oauthAuth" | "oauthRefresh")) {
             return Err("unsupported provider config field");
         }
         self.compose(name, &Value::Object(config.clone()))?;
@@ -374,4 +420,16 @@ fn is_chat(model: &Value) -> bool {
 
 fn number(value: &str) -> Value {
     Value::Number(String::from(value))
+}
+
+fn oauth_expiry(credential: &Value) -> Option<u128> {
+    match json::get(credential, "expires") {
+        Some(Value::Number(value)) => value.as_str().parse::<u128>().ok(),
+        _ => None,
+    }
+}
+
+fn oauth_expiring(credential: &Value, window: u128) -> bool {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis()).unwrap_or(0);
+    now.saturating_add(window) >= oauth_expiry(credential).unwrap_or(0)
 }

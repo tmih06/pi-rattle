@@ -59,6 +59,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     state.cleanups.push(cleanup);
     await native.hello();
     await native.request("init", {
+        authPath: join(tempDir, "auth.json"),
         provider: options.provider,
         models: options.models,
         settings: options.settings,
@@ -156,7 +157,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             void write.catch(() => {});
         },
         registerNativeProvider(provider: Parameters<Harness["session"]["modelRuntime"]["registerNativeProvider"]>[0]) {
-            if (provider.auth?.oauth || provider.refreshModels || provider.getDefaultModelId) {
+            if (provider.refreshModels || provider.getDefaultModelId) {
                 throw new Error("Unsupported native simulation: native provider lifecycle");
             }
             const resolve = provider.auth?.apiKey?.resolve;
@@ -171,6 +172,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                             path.startsWith("~/") ? join(homedir(), path.slice(2)) : path),
                     },
                 })) ?? null);
+            const oauth = provider.auth?.oauth;
+            const oauthAuth = oauth && ++nextCallback;
+            const oauthRefresh = oauth && ++nextCallback;
+            if (oauth && oauthAuth && oauthRefresh) {
+                native.callbacks.set(oauthAuth, (credential) => oauth.toAuth(credential));
+                native.callbacks.set(oauthRefresh, (credential) => oauth.refresh(credential, new AbortController().signal));
+            }
             const streamCallback = ++nextCallback;
             native.callbacks.set(streamCallback, async (...args: Parameters<typeof provider.streamSimple>) => {
                 const stream = provider.streamSimple(...args);
@@ -181,6 +189,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             write = write.then(async () => {
                 catalog = await native.request("models.registerProvider", { provider: provider.id, config: {
                     name: provider.name, models: provider.getAllModels?.() ?? provider.getModels(), authCallback, streamCallback,
+                    oauthAuth, oauthRefresh,
                 } });
             });
             void write.catch(() => {});
@@ -200,7 +209,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             write = write.then(async () => { catalog = await native.request("models.unregisterProvider", provider); });
             void write.catch(() => {});
         },
-        async getAuth(target: string | Model, options?: { signal?: AbortSignal; apiKey?: string; env?: Record<string, string> }) {
+        async getAuth(target: string | Model, options?: { signal?: AbortSignal; apiKey?: string; env?: Record<string, string>; minOAuthValidityMs?: number }) {
             options?.signal?.throwIfAborted();
             await write;
             options?.signal?.throwIfAborted();
@@ -208,7 +217,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             return (await native.request("models.getAuth", {
                 provider: typeof target === "string" ? target : target.provider,
                 model: model && { id: model.id, type: "type" in model ? model.type : undefined },
-                apiKey: options?.apiKey, env: options?.env,
+                apiKey: options?.apiKey, env: options?.env, minOAuthValidityMs: options?.minOAuthValidityMs,
             })) ?? undefined;
         },
         async refresh(options?: { signal?: AbortSignal }) {
