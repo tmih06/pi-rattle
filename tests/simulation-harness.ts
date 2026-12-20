@@ -5,8 +5,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import type { PromptOptions } from "../../src/core/agent-session.ts";
-import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, ToolLoadout } from "../../src/core/extensions/types.ts";
+import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
+import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
 import { wrapToolDefinition } from "../../src/core/tools/tool-definition-wrapper.ts";
@@ -113,6 +113,22 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let runSystemPrompt: string | undefined;
     let bridgedTools = false;
     let nextCallback = 0;
+    let extensionBindings: ExtensionBindings | undefined;
+    let emitLifecycle: (event: SessionStartEvent | SessionShutdownEvent) => Promise<void> = async () => {};
+    let runner = createRunner();
+    function createRunner() {
+        const current = {
+            onError(listener: Parameters<typeof extensionErrorListeners.add>[0]) {
+                extensionErrorListeners.add(listener);
+                return () => extensionErrorListeners.delete(listener);
+            },
+            getActiveTools() {
+                if (current !== runner) throw new Error("This extension runner is stale after reload.");
+                return [...activeToolNames];
+            },
+        };
+        return current;
+    }
     let missingToolCallback: number | undefined;
     let declaredTools: ToolLoadout["declared"] = [];
     let hiddenDeclarations = new Set<string>();
@@ -283,7 +299,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         events.push(event);
         for (const listener of listeners) listener(event);
     };
-    if (options.extensionFactories) {
+    async function installExtensions(reloading = false) {
+        if (!options.extensionFactories) return;
         type Handler<Event, Result> = (event: Event, context: unknown) => Result | undefined | Promise<Result | undefined>;
         type CompactHandler = Handler<SessionBeforeCompactEvent, SessionBeforeCompactResult>;
         type MessageHandler = Handler<MessageEndEvent, MessageEndEventResult>;
@@ -291,11 +308,26 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const handlers = new Set<CompactHandler>();
         const messageHandlers = new Set<MessageHandler>();
         const startHandlers = new Set<StartHandler>();
-        const hookContext = new Proxy({}, {
-            get(_target, key) {
+        const sessionStarts = new Set<Handler<SessionStartEvent, void>>();
+        const sessionShutdowns = new Set<Handler<SessionShutdownEvent, void>>();
+        const hookContext = new Proxy({
+            cwd: tempDir,
+            get model() { return model; },
+            get hasUI() { return extensionBindings?.uiContext !== undefined; },
+            get ui() { return extensionBindings?.uiContext; },
+        }, {
+            get(target, key) {
+                if (key in target) return Reflect.get(target, key);
                 throw new Error(`Unsupported native simulation: extension context ${String(key)}`);
             },
         });
+        emitLifecycle = async (event) => {
+            if (event.type === "session_start") {
+                for (const handler of [...sessionStarts]) await handler(event, hookContext);
+            } else {
+                for (const handler of [...sessionShutdowns]) await handler(event, hookContext);
+            }
+        };
         const fixtureAPI = new Proxy({
             registerTool(tool: Parameters<ExtensionAPI["registerTool"]>[0]) {
                 if (isStreaming) throw new Error("Unsupported native simulation: dynamic extension tool registration");
@@ -308,7 +340,17 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getActiveTools: () => [...activeToolNames],
             getAllTools,
             getSettings: () => structuredClone(modelSettings),
-            on(event: string, handler: CompactHandler | MessageHandler | StartHandler) {
+            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void>) {
+                if (event === "session_start") {
+                    const registered = handler as Handler<SessionStartEvent, void>;
+                    sessionStarts.add(registered);
+                    return () => { sessionStarts.delete(registered); };
+                }
+                if (event === "session_shutdown") {
+                    const registered = handler as Handler<SessionShutdownEvent, void>;
+                    sessionShutdowns.add(registered);
+                    return () => { sessionShutdowns.delete(registered); };
+                }
                 if (event === "session_before_compact") {
                     handlers.add(handler as CompactHandler);
                     return () => { handlers.delete(handler as CompactHandler); };
@@ -338,6 +380,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 if ((exposure === "direct" || exposure === "model-only") && !activeToolNames.includes(name)) activeToolNames.push(name);
             }
         }
+        missingToolCallback = undefined;
         if ([...extensionTools.values()].some((tool) => tool.directCallError)) {
             missingToolCallback = ++nextCallback;
             native.callbacks.set(missingToolCallback, (missing: string) => {
@@ -372,6 +415,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return result;
             });
             await native.request("extension.setCompactionHooks", { session_before_compact: id });
+        } else if (reloading) {
+            await native.request("extension.setCompactionHooks", null);
         }
         if (messageHandlers.size > 0) {
             const id = ++nextCallback;
@@ -384,6 +429,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return message === event.message ? null : { message };
             });
             await native.request("extension.setMessageEndHook", id);
+        } else if (reloading) {
+            await native.request("extension.setMessageEndHook", null);
         }
         if (startHandlers.size > 0) {
             const id = ++nextCallback;
@@ -405,8 +452,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return { systemPrompt: runSystemPrompt, messages };
             });
             await native.request("extension.setBeforeStartHook", id);
+        } else if (reloading) {
+            await native.request("extension.setBeforeStartHook", null);
         }
     }
+    await installExtensions();
     function enqueue(method: string, responses: Parameters<Harness["setResponses"]>[0]) {
         const steps = responses.map((response) => {
             if (typeof response !== "function") return response;
@@ -482,11 +532,31 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "getActiveToolNames") return () => [...activeToolNames];
             if (key === "getCallableToolNames") return () => getToolLoadout().callable.map(({ name }) => name);
             if (key === "getAllTools") return getAllTools;
-            if (key === "extensionRunner") return {
-                onError: (listener: Parameters<typeof extensionErrorListeners.add>[0]) => {
-                    extensionErrorListeners.add(listener);
-                    return () => extensionErrorListeners.delete(listener);
-                },
+            if (key === "extensionRunner") return runner;
+            if (key === "bindExtensions") return async (bindings: ExtensionBindings) => {
+                extensionBindings = { ...extensionBindings, ...bindings };
+                await write;
+                journal = await native.request("session.state");
+                await emitLifecycle({ type: "session_start", reason: "startup" });
+                if (extensionTools.size > 0) applyToolLoadout();
+                await write;
+            };
+            if (key === "reload") return async (options?: { beforeSessionStart?: () => void | Promise<void> }) => {
+                if (isStreaming) throw new Error("Wait for the current response to finish before reloading.");
+                if (isCompacting) throw new Error("Wait for compaction to finish before reloading.");
+                await write;
+                await emitLifecycle({ type: "session_shutdown", reason: "reload" });
+                await write;
+                journal = await native.request("session.state");
+                runner = createRunner();
+                extensionTools.clear();
+                await installExtensions(true);
+                if (extensionBindings) {
+                    await options?.beforeSessionStart?.();
+                    await emitLifecycle({ type: "session_start", reason: "reload" });
+                    if (extensionTools.size > 0) applyToolLoadout();
+                }
+                await write;
             };
             if (key === "setActiveToolsByName") return setActiveTools;
             if (key === "systemPrompt" && (bridgedTools || runSystemPrompt !== undefined)) return runSystemPrompt ?? systemPrompt;
