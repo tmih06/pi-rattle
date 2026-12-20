@@ -147,9 +147,23 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<
     if rpc {
         if !agent_api { return Err("RPC is not supported for this provider API"); }
         let (mut session, _, sections, mut transport) = open_agent(args, agent_dir, params, &settings, true)?;
-        if let Some((_, journal)) = saved.as_ref() { session.restore(journal.messages()); }
         let id = rpc_id.ok_or("Could not create RPC session ID")?;
-        return run_rpc(&mut session, &rpc_model, &sections, &mut transport, id.trim(), agent_dir, saved.as_mut());
+        let (path, mut journal) = match saved {
+            Some((path, mut journal)) => {
+                if journal.thinking_level().is_none() { journal.append_thinking_level("off")?; }
+                (Some(path), journal)
+            }
+            None => {
+                let mut journal = Journal::in_memory(id.trim())?;
+                journal.append_model(field(&rpc_model, "provider").ok_or("No provider selected")?,
+                    field(&rpc_model, "id").ok_or("No model selected")?)?;
+                journal.append_thinking_level("off")?;
+                (None, journal)
+            }
+        };
+        session.restore(journal.messages());
+        return run_rpc(&mut session, &rpc_model, &sections, &mut transport, id.trim(), agent_dir,
+            path.as_deref(), &mut journal);
     }
     let answer = if agent_api {
         run_agent(args, agent_dir, params, &settings, prompt, json_output, saved.as_mut().map(|(_, journal)| journal))?
@@ -454,10 +468,9 @@ fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>,
 }
 
 fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &mut PrintTransport, session_id: &str,
-           agent_dir: &PathBuf, mut saved: Option<&mut (String, Journal)>) -> Result<u8, &'static str> {
+           agent_dir: &PathBuf, path: Option<&str>, journal: &mut Journal) -> Result<u8, &'static str> {
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     transport.rpc = Some(RpcInput::new());
-    let mut session_name = saved.as_deref().and_then(|(_, journal)| journal.name()).map(String::from);
     loop {
         let Some(line) = transport.rpc.as_mut().unwrap().next()? else { return Ok(0); };
         if line.trim().is_empty() { continue; }
@@ -478,29 +491,41 @@ fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &m
                     continue;
                 }
                 rpc_response(id, command, Ok(Some(object([("disposition", text("started"))]))))?;
-                transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, model, session_id, saved.as_deref(),
-                    session_name.as_deref(), true));
+                transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, model, session_id, path,
+                    journal.name(), true));
                 session.live_prompt(&Value::Array(vec![text(prompt), object([
                     ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]), model, transport,
-                    saved.as_deref_mut().map(|(_, journal)| journal))?;
+                    Some(journal))?;
                 let input = transport.rpc.as_mut().unwrap();
                 input.state = None;
                 for abort in input.aborts.drain(..) { rpc_response(abort.as_ref(), "abort", Ok(None))?; }
             }
             "get_messages" => rpc_response(id, command, Ok(Some(object([("messages", Value::Array(session.messages().to_vec()))]))))?,
             "get_state" => rpc_response(id, command, Ok(Some(rpc_state(session, model, session_id,
-                saved.as_deref(), session_name.as_deref(), false))))?,
+                path, journal.name(), false))))?,
+            "get_entries" => {
+                let since = json::get(&request, "since");
+                let result = match since {
+                    Some(Value::Text(since)) => journal.entries_since(Some(since.as_str())),
+                    None => journal.entries_since(None),
+                    _ => None,
+                };
+                if let Some(entries) = result {
+                    rpc_response(id, command, Ok(Some(entries)))?;
+                } else {
+                    let since = since.and_then(json::text).unwrap_or("null");
+                    rpc_response(id, command, Err(format!("Entry not found: {}", since).as_str()))?;
+                }
+            }
+            "get_fork_messages" => rpc_response(id, command, Ok(Some(journal.fork_messages())))?,
             "set_session_name" => {
                 match field(&request, "name").map(session_file::sanitize_name).filter(|name| !name.is_empty()) {
                     Some(name) => {
-                        if let Some((_, journal)) = saved.as_deref_mut() {
-                            if let Err(error) = journal.set_name(name.as_str()) {
-                                rpc_response(id, command, Err(error))?;
-                                continue;
-                            }
+                        if let Err(error) = journal.set_name(name.as_str()) {
+                            rpc_response(id, command, Err(error))?;
+                            continue;
                         }
                         transport.event(object([("type", text("session_info_changed")), ("name", text(name.as_str()))]))?;
-                        session_name = Some(name);
                         rpc_response(id, command, Ok(None))?;
                     }
                     None => rpc_response(id, command, Err("Session name cannot be empty"))?,
@@ -542,7 +567,7 @@ fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &m
     }
 }
 
-fn rpc_state(session: &Session, model: &Value, session_id: &str, saved: Option<&(String, Journal)>,
+fn rpc_state(session: &Session, model: &Value, session_id: &str, path: Option<&str>,
              name: Option<&str>, streaming: bool) -> Value {
     let queue = session.queue_modes();
     let compaction = session.compaction_snapshot();
@@ -552,7 +577,7 @@ fn rpc_state(session: &Session, model: &Value, session_id: &str, saved: Option<&
         ("steeringMode", json::get(&queue, "steeringMode").cloned().unwrap_or(Value::Null)),
         ("followUpMode", json::get(&queue, "followUpMode").cloned().unwrap_or(Value::Null)),
     ];
-    if let Some((path, _)) = saved { state.push(("sessionFile", text(path.as_str()))); }
+    if let Some(path) = path { state.push(("sessionFile", text(path))); }
     state.push(("sessionId", text(session_id)));
     if let Some(name) = name { state.push(("sessionName", text(name))); }
     state.extend([

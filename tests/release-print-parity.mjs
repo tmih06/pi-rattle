@@ -368,6 +368,37 @@ try {
     const expectedSavedRpc = await replayRpc(process.execPath, [upstream]);
     const actualSavedRpc = await replayRpc(candidate, []);
     assert.deepEqual(actualSavedRpc, expectedSavedRpc, "Resume explicit JSONL session in RPC");
+    const historyReplay = async (file, prefix, saved) => {
+        const request = (id, type, fields = {}) => JSON.stringify({ id, type, ...fields });
+        const handle = saved ? ["--session", sessionPath] : ["--no-session", "--model", "mock-openai/demo"];
+        await writeFile(sessionPath, sessionSeed);
+        const { stdout, stderr } = await execute(file,
+            [...prefix, ...handle, "--no-tools", "--thinking", "off", "--mode", "rpc"], options, [
+                request("all", "get_entries"),
+                request("since", "get_entries", { since: saved ? "previous" : "missing" }),
+                request("missing", "get_entries", { since: "missing" }),
+                request("fork", "get_fork_messages"),
+                "",
+            ].join("\n"));
+        assert.equal(stderr, "");
+        const result = Object.fromEntries(stdout.trimEnd().split("\n").map(JSON.parse).map(({ id, ...record }) => [id, record]));
+        assert.deepEqual(result.fork.data.messages, saved ? [{ entryId: "previous", text: "previous prompt" }] : []);
+        assert.equal(result.missing.error, "Entry not found: missing");
+        assert.equal(result.all.data.leafId, result.all.data.entries.at(-1).id);
+        if (saved) {
+            assert.equal(result.since.data.entries.length, 1);
+            assert.equal(result.since.data.entries[0].type, "thinking_level_change");
+        }
+        const ids = new Map(result.all.data.entries.map(({ id }, index) => [id, id === "model" || id === "previous" ? id : index]));
+        return JSON.parse(JSON.stringify(result, (key, value) => {
+            if (key === "timestamp") return "<normalized>";
+            if (["id", "parentId", "leafId", "entryId"].includes(key) && ids.has(value)) return ids.get(value);
+            return value;
+        }));
+    };
+    for (const saved of [true, false]) {
+        assert.deepEqual(await historyReplay(candidate, [], saved), await historyReplay(process.execPath, [upstream], saved));
+    }
     const defaultDir = join(agent, "sessions", `--${work.slice(1).replaceAll("/", "-")}--`);
     const configuredDir = join(work, "custom sessions");
     const modelArgs = ["--model", "mock-openai/demo", "--no-tools", "--thinking", "off"];

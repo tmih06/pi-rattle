@@ -151,6 +151,7 @@ unsafe extern "C" {
 
 pub struct Journal {
     file: Option<fs::File>,
+    persistent: bool,
     path: PathBuf,
     header: Value,
     entries: Vec<Value>,
@@ -161,6 +162,12 @@ pub struct Journal {
 
 impl Journal {
     pub fn header(&self) -> &Value { &self.header }
+
+    pub fn in_memory(id: &str) -> Result<Journal, &'static str> {
+        let mut journal = Journal::new(None, PathBuf::new(), ephemeral_header(id)?);
+        journal.persistent = false;
+        Ok(journal)
+    }
 
     pub fn pending(directory: &PathBuf, id: &str) -> Result<Journal, &'static str> {
         let header = ephemeral_header(id)?;
@@ -234,7 +241,7 @@ impl Journal {
     }
 
     fn new(file: Option<fs::File>, path: PathBuf, header: Value) -> Journal {
-        Journal { file, path, header, entries: Vec::new(), by_id: HashMap::new(), leaf: None, serial: 0 }
+        Journal { file, persistent: true, path, header, entries: Vec::new(), by_id: HashMap::new(), leaf: None, serial: 0 }
     }
 
     fn create(path: PathBuf, parent: Option<&PathBuf>, entries: &[&Value]) -> Result<Journal, &'static str> {
@@ -417,7 +424,7 @@ impl Journal {
         fields.push((String::from("timestamp"), timestamp(millis)?));
         let entry = Value::Object(fields);
         if self.by_id.contains_key(field(&entry, "id").unwrap_or("")) { return Err("duplicate session entry ID"); }
-        if self.file.is_none() && kind == "message" &&
+        if self.persistent && self.file.is_none() && kind == "message" &&
             matches!(json::get(&entry, "message").and_then(|message| field(message, "role")), Some("user" | "assistant")) {
             let parent = self.path.as_path().parent().ok_or("missing session directory")?;
             fs::create_dir_all(parent).map_err(|_| "could not create session directory")?;
@@ -535,6 +542,31 @@ impl Journal {
         object([("header", self.header.clone()), ("entries", Value::Array(self.entries.clone())),
             ("leafId", self.leaf_id()), ("messages", Value::Array(self.messages())), ("model", model),
             ("thinkingLevel", text(self.thinking_level().unwrap_or("off")))])
+    }
+
+    pub fn entries_since(&self, since: Option<&str>) -> Option<Value> {
+        let start = match since {
+            Some(id) => self.by_id.get(id).copied()? + 1,
+            None => 0,
+        };
+        Some(object([("entries", Value::Array(self.entries[start..].to_vec())), ("leafId", self.leaf_id())]))
+    }
+
+    pub fn fork_messages(&self) -> Value {
+        let messages = self.entries.iter().filter_map(|entry| {
+            if field(entry, "type") != Some("message") { return None; }
+            let message = json::get(entry, "message")?;
+            if field(message, "role") != Some("user") { return None; }
+            let content = match json::get(message, "content")? {
+                Value::Text(content) => content.clone(),
+                Value::Array(blocks) => blocks.iter().filter(|block| field(block, "type") == Some("text"))
+                    .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join(""),
+                _ => return None,
+            };
+            if content.is_empty() { return None; }
+            Some(object([("entryId", text(field(entry, "id")?)), ("text", Value::Text(content))]))
+        }).collect();
+        object([("messages", Value::Array(messages))])
     }
 
     pub fn last_compaction_time(&self) -> u64 {
