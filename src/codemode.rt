@@ -87,13 +87,44 @@ fn source_options(input: &str) -> Result<(&str, u32), String> {
     Ok((code, timeout))
 }
 
+fn format_output(result: &Value) -> String {
+    let mut output = String::new();
+    let value = json::get(result, "value").map(|value| json::text(value)
+        .map(String::from).unwrap_or_else(|| json::stringify(value)));
+    let items = match json::get(result, "text") {
+        Some(Value::Array(items)) => &items[..],
+        _ => &[],
+    };
+    let total = items.len() + usize::from(value.is_some());
+    for (index, item) in items.iter().filter_map(json::text).chain(value.as_deref()).enumerate() {
+        if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
+        if total > 1 { output.push_str(format!("==> text {}/{} <==\n", index + 1, total).as_str()); }
+        output.push_str(item);
+    }
+    if let Some(Value::Array(lines)) = json::get(result, "console").filter(|value| matches!(value, Value::Array(lines) if !lines.is_empty())) {
+        if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
+        output.push_str("<console_output>\n");
+        for line in lines {
+            if let Value::Array(parts) = line {
+                for (index, part) in parts.iter().filter_map(json::text).enumerate() {
+                    if index > 0 { output.push(' '); }
+                    output.push_str(part);
+                }
+            }
+            output.push('\n');
+        }
+        output.push_str("</console_output>");
+    }
+    output
+}
+
 pub fn run(code: &str, journal: &mut Journal) -> Result<(Value, Vec<Value>), &'static str> {
     if code.len() > 1024 * 1024 { return Err("Codemode script exceeds 1 MiB"); }
     let (code, timeout) = match source_options(code) {
         Ok(options) => options,
         Err(error) => return Ok((object([("isError", Value::Bool(true)), ("error", Value::Text(error))]), Vec::new())),
     };
-    let mut source = format!("(async function(load, store) {{\n{}\n}})", code);
+    let mut source = format!("(async function(load, store, text, console) {{\n{}\n}})", code);
     let mut state = json::stringify(&store_state(journal.branch_values()));
     let (size, state_size) = (source.len(), state.len());
     source.push('\0');
@@ -102,7 +133,11 @@ pub fn run(code: &str, journal: &mut Journal) -> Result<(Value, Vec<Value>), &'s
     let status = unsafe { pi_script_run(source.as_bytes().as_ptr(), size, state.as_bytes().as_ptr(), state_size,
         timeout, receive, &mut output) };
     if status != 0 {
-        let error = if status == -2 { "Script timed out" } else { "Script failed" };
+        let error = match status {
+            -2 => "Script timed out",
+            -3 => "Script output exceeded its limits",
+            _ => "Script failed",
+        };
         return Ok((object([("isError", Value::Bool(true)), ("error", text(error))]), Vec::new()));
     }
     let serialized = str::from_utf8(&output).map_err(|_| "Invalid codemode output encoding")?;
@@ -129,9 +164,9 @@ pub fn run(code: &str, journal: &mut Journal) -> Result<(Value, Vec<Value>), &'s
                 ("data", object([("set", Value::Object(set)), ("delete", Value::Array(deleted))]))])])?;
         }
     }
-    let result = match json::get(&result, "value") {
-        Some(value) => object([("isError", Value::Bool(false)), ("value", value.clone())]),
-        None => object([("isError", Value::Bool(false))]),
-    };
-    Ok((result, entries))
+    let mut reply = vec![(String::from("isError"), Value::Bool(false))];
+    if let Some(value) = json::get(&result, "value") { reply.push((String::from("value"), value.clone())); }
+    let output = format_output(&result);
+    if !output.is_empty() { reply.push((String::from("output"), Value::Text(output))); }
+    Ok((Value::Object(reply), entries))
 }

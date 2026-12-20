@@ -57,6 +57,12 @@ describe("codemode options and store", () => {
         expect(appended).toHaveLength(2);
         expect((await rpc.run('store("count", undefined);\nreturn load("count") === undefined;'))?.value).toBe(true);
         expect((await rpc.storeEntries()).at(-1)).toEqual({ set: {}, delete: ["count"] });
+        const result = await rpc.run('text("one\\ntwo");\nconsole.log("a");\nconsole.log("b", { x: 2 });\ntext("three\\n");\nreturn 4;');
+        expect(result).toEqual({
+            isError: false,
+            value: 4,
+            output: "==> text 1/3 <==\none\ntwo\n==> text 2/3 <==\nthree\n==> text 3/3 <==\n4\n<console_output>\na\nb {\"x\":2}\n</console_output>",
+        });
     });
 
     it("appends nothing for failed scripts or scripts without writes", async () => {

@@ -234,7 +234,56 @@ typedef struct {
     JSValue values;
     JSValue changes;
     uint32_t count;
+    JSValue text;
+    JSValue console;
+    uint32_t text_count;
+    uint32_t console_count;
+    size_t output_bytes;
+    int overflow;
 } ScriptStore;
+
+static JSValue script_output(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv, int console) {
+    (void)self;
+    ScriptStore *store = JS_GetContextOpaque(ctx);
+    if (store->overflow) return JS_ThrowRangeError(ctx, "Script output exceeded its limits");
+    JSValue line = console ? JS_NewArray(ctx) : JS_UNDEFINED;
+    if (JS_IsException(line)) return line;
+    for (int i = 0; i < (console ? argc : 1); i++) {
+        JSValueConst value = i < argc ? argv[i] : JS_UNDEFINED;
+        JSValue part = JS_IsObject(value) ? JS_JSONStringify(ctx, value, JS_UNDEFINED, JS_UNDEFINED) : JS_UNDEFINED;
+        if (console && JS_IsException(part)) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            part = JS_UNDEFINED;
+        }
+        if (JS_IsUndefined(part)) part = JS_ToString(ctx, value);
+        if (JS_IsException(part)) { JS_FreeValue(ctx, line); return part; }
+        size_t length;
+        const char *bytes = JS_ToCStringLen(ctx, &length, part);
+        if (!bytes) { JS_FreeValue(ctx, part); JS_FreeValue(ctx, line); return JS_EXCEPTION; }
+        JS_FreeCString(ctx, bytes);
+        length += i != 0;
+        if (length > 1024 * 1024 - store->output_bytes) {
+            store->overflow = 1;
+            JS_FreeValue(ctx, part);
+            JS_FreeValue(ctx, line);
+            return JS_ThrowRangeError(ctx, "Script output exceeded its limits");
+        }
+        store->output_bytes += length;
+        if (!console) line = part;
+        else if (JS_SetPropertyUint32(ctx, line, (uint32_t)i, part) < 0) {
+            JS_FreeValue(ctx, line);
+            return JS_EXCEPTION;
+        }
+    }
+    if (store->text_count + store->console_count >= 100000) {
+        store->overflow = 1;
+        JS_FreeValue(ctx, line);
+        return JS_ThrowRangeError(ctx, "Script output exceeded its limits");
+    }
+    int status = console ? JS_SetPropertyUint32(ctx, store->console, store->console_count++, line)
+        : JS_SetPropertyUint32(ctx, store->text, store->text_count++, line);
+    return status < 0 ? JS_EXCEPTION : JS_UNDEFINED;
+}
 
 static JSValue script_load(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
     (void)self;
@@ -289,28 +338,39 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     JS_SetInterruptHandler(execution.runtime, interrupted, &execution);
     JSContext *ctx = execution.ctx = JS_NewContext(execution.runtime);
     if (!ctx) { JS_FreeRuntime(execution.runtime); return -1; }
-    ScriptStore store = {JS_ParseJSON(ctx, state, state_size, "<store>"), JS_NewArray(ctx), 0};
+    ScriptStore store = {.values = JS_ParseJSON(ctx, state, state_size, "<store>"), .changes = JS_NewArray(ctx),
+        .text = JS_NewArray(ctx), .console = JS_NewArray(ctx)};
     JS_SetContextOpaque(ctx, &store);
     JSValue result = JS_EXCEPTION;
-    if (JS_IsObject(store.values) && !JS_IsException(store.changes) && JS_SetPrototype(ctx, store.values, JS_NULL) >= 0) {
+    JSValue console = JS_NewObject(ctx);
+    static const char *levels[] = {"log", "info", "warn", "error", "debug"};
+    int ready = !JS_IsException(console);
+    for (size_t i = 0; ready && i < sizeof(levels) / sizeof(levels[0]); i++) {
+        ready = JS_SetPropertyStr(ctx, console, levels[i], JS_NewCFunctionMagic(ctx, script_output,
+            levels[i], 1, JS_CFUNC_generic_magic, 1)) >= 0;
+    }
+    if (ready && JS_IsObject(store.values) && !JS_IsException(store.changes) && !JS_IsException(store.text) &&
+        !JS_IsException(store.console) && JS_SetPrototype(ctx, store.values, JS_NULL) >= 0) {
         JSValue fn = JS_Eval(ctx, source, size, "<codemode>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
         if (JS_IsFunction(ctx, fn)) {
-            JSValue args[] = {JS_NewCFunction(ctx, script_load, "load", 1), JS_NewCFunction(ctx, script_store, "store", 2)};
-            result = JS_Call(ctx, fn, JS_UNDEFINED, 2, args);
-            JS_FreeValue(ctx, args[0]);
-            JS_FreeValue(ctx, args[1]);
+            JSValue args[] = {JS_NewCFunction(ctx, script_load, "load", 1), JS_NewCFunction(ctx, script_store, "store", 2),
+                JS_NewCFunctionMagic(ctx, script_output, "text", 1, JS_CFUNC_generic_magic, 0), JS_DupValue(ctx, console)};
+            result = JS_Call(ctx, fn, JS_UNDEFINED, 4, args);
+            for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) JS_FreeValue(ctx, args[i]);
         }
         JS_FreeValue(ctx, fn);
     }
     JSPromiseStateEnum settled = drain(&execution, result);
-    int ok = settled == JS_PROMISE_FULFILLED;
+    int ok = settled == JS_PROMISE_FULFILLED && !store.overflow;
     JSValue envelope = JS_NewObject(ctx);
     if (ok) {
         JSValue value = JS_PromiseResult(ctx, result);
         ok = JS_SetPropertyStr(ctx, envelope, "value", value) >= 0 &&
-             JS_SetPropertyStr(ctx, envelope, "changes", JS_DupValue(ctx, store.changes)) >= 0;
+             JS_SetPropertyStr(ctx, envelope, "changes", JS_DupValue(ctx, store.changes)) >= 0 &&
+             JS_SetPropertyStr(ctx, envelope, "text", JS_DupValue(ctx, store.text)) >= 0 &&
+             JS_SetPropertyStr(ctx, envelope, "console", JS_DupValue(ctx, store.console)) >= 0;
     }
-    int status = interrupted(execution.runtime, &execution) ? -2 : -1;
+    int status = interrupted(execution.runtime, &execution) ? -2 : store.overflow ? -3 : -1;
     if (ok) {
         JSValue encoded = JS_JSONStringify(ctx, envelope, JS_UNDEFINED, JS_UNDEFINED);
         size_t length = 0;
@@ -324,6 +384,9 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     JS_FreeValue(ctx, envelope);
     JS_FreeValue(ctx, store.values);
     JS_FreeValue(ctx, store.changes);
+    JS_FreeValue(ctx, store.text);
+    JS_FreeValue(ctx, store.console);
+    JS_FreeValue(ctx, console);
     JS_FreeContext(ctx);
     JS_FreeRuntime(execution.runtime);
     return status;
