@@ -142,15 +142,14 @@ try {
     await new Promise((done) => server.listen(0, "127.0.0.1", done));
     const origin = `http://127.0.0.1:${server.address().port}`;
     const baseUrl = `${origin}/v1`;
-    await writeFile(join(agent, "models.json"), JSON.stringify({ providers: {
+    const providers = {
         "mock-openai": { baseUrl, api: "openai-completions", apiKey: "$FIXTURE_KEY", authHeader: true,
             headers: { "X-Shared": "provider", "X-Provider": "$FIXTURE_KEY", "X-Literal": "FIXTURE_KEY" },
             models: [{ id: "demo", headers: { "x-shared": "model" } }] },
         "mock-anthropic": { baseUrl: origin, api: "anthropic-messages", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
         "mock-google": { baseUrl: `${origin}/v1beta`, api: "google-generative-ai", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
-        "opencode-go": { baseUrl, api: "openai-responses", apiKey: "$FIXTURE_KEY",
-            headers: { "X-Provider": "$FIXTURE_KEY" }, models: [{ id: "demo" }] },
-    } }));
+    };
+    await writeFile(join(agent, "models.json"), JSON.stringify({ providers }));
     const options = { cwd: work, timeout: 20000, env: {
         HOME: work, PATH: process.env.PATH, NO_COLOR: "1", PI_OFFLINE: "1", FIXTURE_KEY: "fixture",
         PI_CODING_AGENT_DIR: agent, PI_PACKAGE_DIR: resolve(upstream, "../.."),
@@ -294,6 +293,51 @@ try {
         return normalize({ stdout: records.filter(({ type }) => type === "response").map(JSON.stringify).join("\n"), stderr: "" });
     };
     assert.deepEqual(await abortExchange(candidate, []), await abortExchange(process.execPath, [upstream]));
+    const modelExchange = async (file, prefix) => {
+        const commands = [
+            { id: "models", type: "get_available_models" },
+            { id: "invalid", type: "set_model", provider: "mock-openai", modelId: "missing" },
+            { id: "set", type: "set_model", provider: "mock-anthropic", modelId: "demo" },
+            { id: "cycle", type: "cycle_model" },
+            { id: "state", type: "get_state" },
+        ];
+        const before = requests.length;
+        const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-session", "--no-tools",
+            "--thinking", "off", "--mode", "rpc"], options);
+        const records = {};
+        let stderr = "";
+        child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+        const send = (record) => child.stdin.write(JSON.stringify(record) + "\n");
+        createInterface({ input: child.stdout }).on("line", (line) => {
+            const record = JSON.parse(line);
+            if (record.type === "agent_settled") {
+                if (records.cycle) child.stdin.end();
+                else send(commands.shift());
+            }
+            if (record.type !== "response") return;
+            records[record.id] = record;
+            if (record.command === "prompt") return;
+            if (record.id === "set" || record.id === "state") send({
+                id: record.id + "-prompt", type: "prompt", message: "selected model",
+            });
+            else send(commands.shift());
+        });
+        send(commands.shift());
+        const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+        try {
+            assert.equal(await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); }), 0, stderr);
+        } finally { clearTimeout(timer); }
+        assert.equal(stderr, "");
+        assert.equal(records.invalid.error, "Model not found: mock-openai/missing");
+        assert.equal(records.set.data.provider, "mock-anthropic");
+        assert.equal(records.state.data.model.provider, records.cycle.data.model.provider);
+        const providerPaths = requests.slice(before).map(({ path }) => path);
+        assert.equal(providerPaths[0], "/v1/messages");
+        assert.equal(providerPaths.length, 2);
+        delete records.state.data.sessionId;
+        return { records, providerPaths };
+    };
+    assert.deepEqual(await modelExchange(candidate, []), await modelExchange(process.execPath, [upstream]));
     const cancelRetry = async (file, prefix) => {
         await writeFile(join(agent, "settings.json"), JSON.stringify({
             retry: { enabled: true, maxRetries: 1, baseDelayMs: 10000 },
@@ -725,6 +769,11 @@ try {
         assert.equal(system.split("global instructions").length, disabled ? 1 : 2);
     }
     requests.length = 0;
+    await writeFile(join(agent, "models.json"), JSON.stringify({ providers: {
+        ...providers,
+        "opencode-go": { baseUrl, api: "openai-responses", apiKey: "$FIXTURE_KEY",
+            headers: { "X-Provider": "$FIXTURE_KEY" }, models: [{ id: "demo" }] },
+    } }));
     const result = await execute(candidate, ["--model", "opencode-go/demo", "--no-session", "--no-tools", "-p", "hello"], options);
     assert.equal(result.stdout, "héllo\n");
     assert.equal(result.stderr, "");

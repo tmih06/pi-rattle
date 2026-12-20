@@ -118,7 +118,14 @@ fn model_parameters(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, jour
         .or_else(|| saved_model.map(|(provider, _)| provider))
         .or_else(|| field(settings, "defaultProvider")).ok_or("No provider selected; use --provider")?;
     let id = qualified.filter(|(prefix, _)| *prefix == name).map(|(_, id)| id).unwrap_or(selected);
-    let spec = configured(&models, name);
+    provider_model_parameters(&models, &credentials, name, id, args.value("--api-key"), prompt,
+        session_id_hint.or_else(|| args.value("--session-id")))
+}
+
+fn provider_model_parameters(models: &Value, credentials: &Value, name: &str, id: &str,
+                             api_key: Option<&str>, prompt: &str, session_id_hint: Option<&str>)
+    -> Result<(Value, Value), &'static str> {
+    let spec = configured(models, name);
     let model = spec.and_then(|spec| match json::get(spec, "models") {
         Some(Value::Array(models)) => models.iter().find(|model| field(model, "id") == Some(id)),
         _ => None,
@@ -129,10 +136,10 @@ fn model_parameters(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, jour
         .or_else(|| defaults.map(|(api, _, _)| api)).ok_or("No API configured for model")?;
     let url = model.and_then(|model| field(model, "baseUrl")).or_else(|| spec.and_then(|spec| field(spec, "baseUrl")))
         .or_else(|| defaults.map(|(_, url, _)| url)).ok_or("No base URL configured for model")?;
-    let credential = json::get(&credentials, name).filter(|credential| field(credential, "type") == Some("api_key"));
+    let credential = json::get(credentials, name).filter(|credential| field(credential, "type") == Some("api_key"));
     let stored = credential
         .and_then(|credential| resolve_key_with_env(field(credential, "key")?, json::get(credential, "env")));
-    let key = args.value("--api-key").map(String::from).or(stored)
+    let key = api_key.map(String::from).or(stored)
         .or_else(|| defaults.and_then(|(_, _, variable)| env::var(variable).ok()).filter(|value| !value.is_empty()))
         .or_else(|| spec.and_then(|spec| field(spec, "apiKey")).and_then(resolve_key))
         .filter(|value| !value.is_empty()).ok_or("No API key found for the selected provider")?;
@@ -142,13 +149,13 @@ fn model_parameters(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, jour
     if matches!(name, "opencode" | "opencode-go") {
         let generated;
         let id = if let Some(id) = session_id_hint { id } else {
-            generated = session_id(args)?;
+            generated = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
             generated.trim()
         };
         fields.push((String::from("opencodeSession"), text(id)));
     }
     fields.push((String::from("provider"), text(name)));
-    let header_env = if args.value("--api-key").is_none() {
+    let header_env = if api_key.is_none() {
         credential.and_then(|credential| json::get(credential, "env"))
     } else { None };
     let mut headers = Vec::new();
@@ -193,6 +200,35 @@ fn absolute_path(path: &str, cwd: &PathBuf) -> Result<PathBuf, &'static str> {
     if let Some(relative) = path.strip_prefix("~/") {
         Ok(env::home_dir().ok_or("Could not resolve session path")?.join(relative))
     } else { Ok(cwd.join(path)) }
+}
+
+fn rpc_models(agent_dir: &PathBuf, current: &Value, current_params: &Value, session_id: &str)
+    -> Result<Vec<(Value, Value)>, &'static str> {
+    let models = Value::Object(storage::read(&agent_dir.join("models.json"), true)?);
+    let credentials = Value::Object(storage::read(&agent_dir.join("auth.json"), true)?);
+    let mut available = Vec::new();
+    let current_provider = field(current, "provider");
+    let current_id = field(current, "id");
+    if let Some(Value::Object(providers)) = json::get(&models, "providers") {
+        for (name, spec) in providers {
+            let Some(Value::Array(definitions)) = json::get(spec, "models") else { continue; };
+            for definition in definitions {
+                if !matches!(field(definition, "type"), None | Some("chat")) { continue; }
+                let Some(id) = field(definition, "id") else { continue; };
+                if current_provider == Some(name.as_str()) && current_id == Some(id) {
+                    available.push((current_params.clone(), current.clone()));
+                } else if let Ok(parameters) = provider_model_parameters(
+                    &models, &credentials, name.as_str(), id, None, "", Some(session_id),
+                ) {
+                    available.push(parameters);
+                }
+            }
+        }
+    }
+    if !available.iter().any(|(_, model)| field(model, "provider") == current_provider && field(model, "id") == current_id) {
+        available.push((current_params.clone(), current.clone()));
+    }
+    Ok(available)
 }
 
 fn session_directories(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, cwd: &PathBuf)
@@ -576,6 +612,42 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
             "get_messages" => rpc_response(id, command, Ok(Some(object([("messages", Value::Array(session.messages().to_vec()))]))))?,
             "get_state" => rpc_response(id, command, Ok(Some(rpc_state(session, &model, active_id.as_str(),
                 path.as_deref(), journal.name(), false, pending))))?,
+            "get_available_models" | "set_model" | "cycle_model" => {
+                let changed = (|| {
+                    let available = rpc_models(agent_dir, &model, &transport.params, active_id.as_str())?;
+                    if command == "get_available_models" {
+                        return Ok(Some(object([("models", Value::Array(available.into_iter().map(|(_, model)| model).collect()))])));
+                    }
+                    let index = if command == "set_model" {
+                        let provider = field(&request, "provider");
+                        let model_id = field(&request, "modelId");
+                        available.iter().position(|(_, candidate)| field(candidate, "provider") == provider
+                            && field(candidate, "id") == model_id).ok_or_else(|| format!("Model not found: {}/{}",
+                                provider.unwrap_or("undefined"), model_id.unwrap_or("undefined")))?
+                    } else {
+                        if available.len() < 2 { return Ok(Some(Value::Null)); }
+                        available.iter().position(|(_, candidate)| field(candidate, "provider") == field(&model, "provider")
+                            && field(candidate, "id") == field(&model, "id")).map_or(0, |index| (index + 1) % available.len())
+                    };
+                    let (params, next_model) = available.into_iter().nth(index).ok_or("Model not found")?;
+                    if !field(&params, "api").is_some_and(supports_agent) {
+                        return Err(String::from("RPC is not supported for this provider API"));
+                    }
+                    let (_, _, next_sections, next_transport) = open_agent(args, agent_dir, params, &settings, true)?;
+                    journal.append_model(field(&next_model, "provider").ok_or("No provider selected")?,
+                        field(&next_model, "id").ok_or("No model selected")?)?;
+                    transport.params = next_transport.params;
+                    transport.tools = next_transport.tools;
+                    sections = next_sections;
+                    model = next_model;
+                    if command == "set_model" { return Ok(Some(model.clone())); }
+                    Ok(Some(object([("model", model.clone()), ("thinkingLevel", text("off")), ("isScoped", Value::Bool(false))])))
+                })();
+                match changed {
+                    Ok(result) => rpc_response(id, command, Ok(result))?,
+                    Err(message) => rpc_response(id, command, Err(message.as_str()))?,
+                }
+            }
             "switch_session" => {
                 let replacement = (|| {
                     let target_path = absolute_path(field(&request, "sessionPath").ok_or("Expected a session path")?, &cwd)?;
