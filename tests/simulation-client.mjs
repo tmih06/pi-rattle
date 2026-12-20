@@ -73,7 +73,7 @@ export class NativeSimulation {
                     if (code === "TOOL" && request.method === "tool.run") this.operations++;
                     request.reject(new Error(code === "BUSY" ? message : `Native ${code}: ${message}`));
                 } else {
-                    if (request.method === "tool.run" || request.method === "cli.parse" || request.method === "settings.providerRetry" || request.method.startsWith("find.") || (request.method.startsWith("session.") &&
+                    if (request.method === "tool.run" || request.method === "cli.parse" || request.method === "settings.providerRetry" || request.method === "settings.memory.reload" || request.method.startsWith("find.") || (request.method.startsWith("session.") &&
                         request.method !== "session.open" && request.method !== "session.applySettings")) this.operations++;
                     request.resolve(response.result);
                 }

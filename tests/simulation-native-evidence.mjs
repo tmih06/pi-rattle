@@ -56,6 +56,10 @@ certify("7925-toolcall-start-metadata.test.ts", "session.prompt");
 certify("7497-session-discovery-symlink.test.ts", "session.discover");
 certify("7269-cli-end-of-options.test.ts", "cli.parse");
 certify("7572-provider-retry-settings-merge.test.ts", "settings.providerRetry");
+certify("3616-settings-inmemory-reload.test.ts", "settings.memory.reload", [
+    "preserves initial settings after direct reload",
+    "preserves initial settings after an unrelated setter, flush, and reload",
+]);
 certify("11613-bash-timeout-after-shell-exit.test.ts", "tool.run");
 certify("8989-fork-compaction-label-boundary.test.ts", "session.fork");
 

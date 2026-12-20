@@ -47,6 +47,9 @@ sed -i -e 's|from "../../../src/core/settings-manager.ts"|from "../simulation-se
     -e 's/it("preserves global provider settings not overridden by the project", () => {/it("preserves global provider settings not overridden by the project", async () => {/' \
     -e 's/expect(settingsManager.getProviderRetrySettings()/expect(await settingsManager.getProviderRetrySettings()/' \
     "$suite/regressions/7572-provider-retry-settings-merge.test.ts"
+sed -i -e 's|from "../../../src/core/settings-manager.ts"|from "../simulation-settings.ts"|' \
+    -e 's/= SettingsManager.inMemory(/= await SettingsManager.inMemory(/' \
+    "$suite/regressions/3616-settings-inmemory-reload.test.ts"
 sed -i 's|from "../../../src/core/tools/bash.ts"|from "../simulation-bash.ts"|' \
     "$suite/regressions/11613-bash-timeout-after-shell-exit.test.ts"
 sed -i -e 's|import { type CompactionEntry, SessionManager } from "../../../src/core/session-manager.ts";|import type { CompactionEntry } from "../../../src/core/session-manager.ts";\nimport { SessionManager } from "../simulation-session-fork.ts";|' \
