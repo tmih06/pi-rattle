@@ -50,6 +50,7 @@ const candidate = resolve(process.env.PI_CANDIDATE ?? "build/pi");
 const work = await mkdtemp(join(tmpdir(), "pi-release-print-"));
 const agent = join(work, "agent");
 const requests = [];
+const mcpRequests = [];
 const image = {
     type: "image", mimeType: "image/png",
     data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
@@ -76,7 +77,23 @@ const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const path = new URL(request.url, "http://localhost").pathname;
-    requests.push({ path, headers: request.headers, body: JSON.parse(Buffer.concat(chunks)) });
+    const body = JSON.parse(Buffer.concat(chunks));
+    if (path === "/mcp-fixture") {
+        mcpRequests.push({ method: body.method, session: request.headers["mcp-session-id"] });
+        if (body.method === "notifications/initialized") {
+            response.writeHead(202).end();
+            return;
+        }
+        const result = body.method === "initialize"
+            ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+            : body.method === "tools/list"
+                ? { tools: [{ name: "echo", inputSchema: { type: "object", properties: { value: { type: "string" } } } }] }
+                : { content: [{ type: "text", text: "http:" + body.params.arguments.value }] };
+        response.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "fixture-session" });
+        response.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+        return;
+    }
+    requests.push({ path, headers: request.headers, body });
     if (requests.at(-1).body.messages?.at(-1)?.content?.[0]?.text === "retry cancellation fixture") {
         response.writeHead(429, { "Content-Type": "application/json" });
         response.end(JSON.stringify({ error: { message: "rate limit fixture", type: "rate_limit_error" } }));
@@ -84,7 +101,18 @@ const server = createServer(async (request, response) => {
     }
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     if (path === "/v1/chat/completions") {
-        const { messages } = requests.at(-1).body;
+        const { messages, tools } = body;
+        const mcpName = /^MCP fixture (http|stdio)$/.exec(messages.at(-1).content?.[0]?.text ?? messages.at(-1).content);
+        if (mcpName && tools?.some(({ function: definition }) => definition.name === `mcp__${mcpName[1]}__echo`)) {
+            const chunks = [
+                openai({ role: "assistant", tool_calls: [{ index: 0, id: "mcp-fixture", type: "function",
+                    function: { name: `mcp__${mcpName[1]}__echo`, arguments: '{"value":"sample"}' } }] }),
+                openai({}, "tool_calls"),
+            ];
+            for (const chunk of chunks) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            response.end("data: [DONE]\n\n");
+            return;
+        }
         if (messages.at(-1).content?.[0]?.text === "abort fixture") {
             response.flushHeaders();
             onAbortFixture();
@@ -1068,6 +1096,37 @@ try {
     const printText = await execute(candidate, [...lifecycleArgs, "-p", "hello"], options);
     assert.equal(printText.stdout, "héllo\n");
     console.log("Native print extensions: JSON startup entries and clean text output passed");
+    const stdioFixture = join(work, "mcp-stdio-fixture.mjs");
+    await writeFile(stdioFixture, `import { createInterface } from "node:readline";
+        for await (const line of createInterface({ input: process.stdin })) {
+            const request = JSON.parse(line);
+            if (request.id === undefined) continue;
+            const result = request.method === "initialize"
+                ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+                : request.method === "tools/list"
+                    ? { tools: [{ name: "echo", inputSchema: { type: "object" } }] }
+                    : { content: [{ type: "text", text: "stdio:" + request.params.arguments.value }] };
+            console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
+        }`);
+    await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
+        http: { url: origin + "/mcp-fixture", exposure: "direct" },
+        stdio: { command: process.execPath, args: [stdioFixture], exposure: "direct" },
+    } }));
+    const mcpArgs = ["--model", "mock-openai/demo", "--no-builtin-tools", "--no-session", "--no-extensions", "-p"];
+    for (const transport of ["http", "stdio"]) {
+        const start = requests.length;
+        const result = await execute(candidate, [...mcpArgs, `MCP fixture ${transport}`], options);
+        assert.equal(result.stdout, "héllo\n");
+        const [first, second] = requests.slice(start);
+        assert.deepEqual(first.body.tools.map(({ function: tool }) => tool.name), ["mcp__http__echo", "mcp__stdio__echo"]);
+        assert.deepEqual(second.body.messages.at(-1).content, `${transport}:sample`);
+    }
+    assert.ok(mcpRequests.some(({ method, session }) => method === "tools/call" && session === "fixture-session"));
+    const beforeDisabled = mcpRequests.length;
+    await execute(candidate, ["--no-mcp", ...mcpArgs, "MCP fixture http"], options);
+    assert.equal(mcpRequests.length, beforeDisabled);
+    assert.ok(!requests.at(-1).body.tools?.length);
+    console.log("Native direct MCP: HTTP session and stdio tool round trips; --no-mcp disables connections");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

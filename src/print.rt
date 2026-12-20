@@ -80,7 +80,7 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
     }
     if rpc {
         if !agent_api { return Err("RPC is not supported for this provider API"); }
-        let (mut session, _, sections, mut transport) = open_agent(args, agent_dir, params, &settings, true)?;
+        let (mut session, _, sections, mut transport) = open_agent(args, agent_dir, params, &settings, true, trusted)?;
         let id = rpc_id.ok_or("Could not create RPC session ID")?;
         let (path, mut journal) = match saved {
             Some((path, mut journal)) => {
@@ -348,6 +348,7 @@ fn open_saved_session(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value)
 struct PrintTransport {
     params: Value,
     tools: Vec<Value>,
+    mcp_tools: Vec<crate::mcp::DirectTool>,
     json_output: bool,
     rpc: Option<RpcInput>,
 }
@@ -512,6 +513,10 @@ fn clear_queues(steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) ->
 }
 
 impl LiveTransport for PrintTransport {
+    fn execute_tool(&mut self, name: &str, args: &Value) -> Option<Result<Value, String>> {
+        self.mcp_tools.iter().find(|tool| tool.name == name).map(|tool| tool.call(args))
+    }
+
     fn take_pending(&mut self) -> (VecDeque<Value>, VecDeque<Value>) {
         match self.rpc.as_mut() {
             Some(rpc) => (std::mem::take(&mut rpc.steer), std::mem::take(&mut rpc.follow_up)),
@@ -584,7 +589,7 @@ fn write_json(value: &Value) -> Result<(), &'static str> {
     if crate::write(1, json::stringify_record(value).as_str()) { Ok(()) } else { Err("Could not write JSON output") }
 }
 
-fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, json_output: bool)
+fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, json_output: bool, trusted: bool)
     -> Result<(Session, Value, Value, PrintTransport), &'static str> {
     let enabled = !args.has("--no-tools") && !args.has("--no-builtin-tools");
     let names = if enabled { args.value("--tools").unwrap_or("read,bash,edit,write") } else { "" };
@@ -592,34 +597,40 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     let mut definitions = Vec::new();
     let mut active = Vec::new();
     let api = field(&params, "api").ok_or("No API configured")?;
+    let definition = |name: &str, description: &str, schema: Value| {
+        if api == "anthropic-messages" {
+            return object([("name", text(name)), ("description", text(description)), ("input_schema", schema)]);
+        }
+        if api == "google-generative-ai" {
+            return object([("name", text(name)), ("description", text(description)), ("parametersJsonSchema", schema)]);
+        }
+        let function = object([("name", text(name)), ("description", text(description)), ("parameters", schema)]);
+        object([("type", text("function")), ("function", function)])
+    };
     for name in names.split(',').map(str::trim) {
         if excluded.split(',').map(str::trim).any(|tool| tool == name) ||
             active.iter().any(|tool| json::text(tool) == Some(name)) { continue; }
         if let Some((description, schema)) = tools::definition(name) {
             active.push(text(name));
-            if api == "anthropic-messages" {
-                definitions.push(object([("name", text(name)), ("description", text(description)), ("input_schema", schema)]));
-                continue;
-            }
-            if api == "google-generative-ai" {
-                definitions.push(object([("name", text(name)), ("description", text(description)), ("parametersJsonSchema", schema)]));
-                continue;
-            }
-            let function = object([("name", text(name)), ("description", text(description)), ("parameters", schema)]);
-            definitions.push(object([("type", text("function")), ("function", function)]));
+            definitions.push(definition(name, description, schema));
         }
     }
+    let mcp_tools = if args.has("--no-mcp") || args.has("--no-tools") { Vec::new() } else {
+        let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+        crate::mcp::direct_tools(agent_dir, &cwd, trusted, args.value("--tools"), excluded)
+    };
+    definitions.extend(mcp_tools.iter().map(|tool| definition(tool.name.as_str(), tool.description.as_str(), tool.schema.clone())));
     let mut session = Session::new();
     let sections = system_sections(args, agent_dir, &params, &active)?;
     session.configure(&object([("initialActiveToolNames", Value::Array(active)), ("settings", settings.clone())]));
     let model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text(api)),
         ("provider", text(field(&params, "provider").ok_or("No provider configured")?))]);
-    Ok((session, model, sections, PrintTransport { params, tools: definitions, json_output, rpc: None }))
+    Ok((session, model, sections, PrintTransport { params, tools: definitions, mcp_tools, json_output, rpc: None }))
 }
 
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompt: &str, json_output: bool,
              journal: Option<&mut Journal>, trusted: bool) -> Result<Value, &'static str> {
-    let (mut session, model, sections, mut transport) = open_agent(args, agent_dir, params, settings, json_output)?;
+    let (mut session, model, sections, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted)?;
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     let extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
     let mut memory;
@@ -819,12 +830,13 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     let thinking = models::thinking_level(Some(&next_model), None, model_thinking(&settings, &next_model)
                         .or_else(|| field(&settings, "defaultThinkingLevel")).unwrap_or(previous.as_str()));
                     set_param(&mut params, "thinkingLevel", text(thinking));
-                    let (_, _, next_sections, next_transport) = open_agent(args, agent_dir, params, &settings, true)?;
+                    let (_, _, next_sections, next_transport) = open_agent(args, agent_dir, params, &settings, true, trusted)?;
                     journal.append_model(field(&next_model, "provider").ok_or("No provider selected")?,
                         field(&next_model, "id").ok_or("No model selected")?)?;
                     if thinking != previous.as_str() { journal.append_thinking_level(thinking)?; }
                     transport.params = next_transport.params;
                     transport.tools = next_transport.tools;
+                    transport.mcp_tools = next_transport.mcp_tools;
                     sections = next_sections;
                     model = next_model;
                     if command == "set_model" { return Ok(Some(model.clone())); }
@@ -874,7 +886,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     set_param(&mut params, "thinkingLevel", text(thinking));
                     env::set_current_dir(&target).map_err(|_| "Could not change session working directory")?;
                     let prepared: Result<(Session, Value, Value, PrintTransport), &'static str> = (|| {
-                        let opened = open_agent(args, agent_dir, params, &next_settings, true)?;
+                        let opened = open_agent(args, agent_dir, params, &next_settings, true, loaded.trusted)?;
                         if let (Some(raw), Some(directory)) = (imported.as_deref(), import_directory.as_ref()) {
                             next.import_into(directory, raw)?;
                         }
