@@ -2,6 +2,7 @@
 
 use crate::cli::Args;
 use crate::json::{self, Value};
+use crate::models;
 use crate::process;
 use crate::storage;
 use std::{env, fs, slice};
@@ -9,9 +10,10 @@ use std::path::PathBuf;
 use std::vec::Vec;
 
 type Receive = extern "C" fn(&mut Vec<u8>, *const u8, usize);
+type Thinking = extern "C" fn(*const u8, usize, *const u8, usize) -> i32;
 
 unsafe extern "C" {
-    fn pi_extension_load(source: *const u8, length: usize) -> usize;
+    fn pi_extension_load(source: *const u8, length: usize, thinking: Thinking) -> usize;
     fn pi_extension_free(handle: usize);
     fn pi_extension_event(handle: usize, event: *const u8, length: usize, receive: Receive, output: &mut Vec<u8>) -> i32;
 }
@@ -24,6 +26,14 @@ impl Drop for Extension {
 
 extern "C" fn receive(output: &mut Vec<u8>, bytes: *const u8, count: usize) {
     output.extend_from_slice(unsafe { slice::from_raw_parts(bytes, count) });
+}
+
+extern "C" fn clamp_thinking(model: *const u8, size: usize, level: *const u8, level_size: usize) -> i32 {
+    let Ok(model) = std::str::from_utf8(unsafe { slice::from_raw_parts(model, size) }) else { return -1; };
+    let Ok(model @ Value::Object(_)) = json::parse(model) else { return -1; };
+    let Ok(level) = std::str::from_utf8(unsafe { slice::from_raw_parts(level, level_size) }) else { return -1; };
+    models::THINKING_LEVELS.iter().position(|item| *item == models::thinking_level(Some(&model), None, level))
+        .map_or(-1, |index| index as i32)
 }
 
 pub struct Extensions(Vec<Extension>);
@@ -87,7 +97,8 @@ impl Extensions {
                 let esbuild = env::var("PI_RATTLE_ESBUILD").ok();
                 let (code, output, truncated) = process::run(
                     &[esbuild.as_deref().unwrap_or("esbuild"), path_str, "--bundle", "--platform=node",
-                        "--format=esm", "--log-level=silent"], 10_000)
+                        "--format=esm", "--log-level=silent", "--external:@earendil-works/pi-ai/models",
+                        "--external:@mariozechner/pi-ai/models"], 10_000)
                     .map_err(|_| "Could not run esbuild to strip extension types")?;
                 if code != 0 || truncated { return Err("Could not strip extension types"); }
                 output
@@ -99,7 +110,7 @@ impl Extensions {
             };
             let length = source.len();
             source.push('\0');
-            let handle = unsafe { pi_extension_load(source.as_bytes().as_ptr(), length) };
+            let handle = unsafe { pi_extension_load(source.as_bytes().as_ptr(), length, clamp_thinking) };
             if handle == 0 { return Err("Could not load extension factory"); }
             extensions.push(Extension(handle));
             loaded.push(path);

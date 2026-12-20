@@ -4,6 +4,8 @@
 #include <time.h>
 #include "quickjs.h"
 
+typedef int (*thinking_fn)(const char *, size_t, const char *, size_t);
+
 typedef struct {
     JSRuntime *runtime;
     JSContext *ctx;
@@ -12,6 +14,7 @@ typedef struct {
     uint32_t handlers_len;
     uint32_t actions_len;
     uint64_t deadline;
+    thinking_fn thinking;
 } Extension;
 
 typedef void (*receive_fn)(void *, const char *, size_t);
@@ -81,6 +84,49 @@ static int settle(Extension *ext, JSValue result) {
     return state == JS_PROMISE_NOT_A_PROMISE || state == JS_PROMISE_FULFILLED;
 }
 
+static JSValue clamp_thinking(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    (void)self;
+    if (argc < 2 || !JS_IsObject(argv[0]) || !JS_IsString(argv[1]))
+        return JS_ThrowTypeError(ctx, "expected model and thinking level");
+    static const char *levels[] = {"off", "minimal", "low", "medium", "high", "xhigh", "max"};
+    Extension *ext = JS_GetContextOpaque(ctx);
+    JSValue encoded = JS_JSONStringify(ctx, argv[0], JS_UNDEFINED, JS_UNDEFINED);
+    if (JS_IsException(encoded)) return encoded;
+    size_t model_size, level_size;
+    const char *model = JS_ToCStringLen(ctx, &model_size, encoded);
+    const char *level = JS_ToCStringLen(ctx, &level_size, argv[1]);
+    int selected = model && level ? ext->thinking(model, model_size, level, level_size) : -1;
+    if (model) JS_FreeCString(ctx, model);
+    if (level) JS_FreeCString(ctx, level);
+    JS_FreeValue(ctx, encoded);
+    if (selected < 0 || selected >= (int)(sizeof(levels) / sizeof(levels[0])))
+        return JS_ThrowTypeError(ctx, "invalid model or thinking level");
+    return JS_NewString(ctx, levels[selected]);
+}
+
+static const char models_module[] = "@earendil-works/pi-ai/models";
+
+static char *normalize_module(JSContext *ctx, const char *base, const char *name, void *opaque) {
+    (void)base;
+    (void)opaque;
+    return js_strdup(ctx, !strcmp(name, "@mariozechner/pi-ai/models") ? models_module : name);
+}
+
+static int init_models_module(JSContext *ctx, JSModuleDef *module) {
+    return JS_SetModuleExport(ctx, module, "clampThinkingLevel", JS_NewCFunction(ctx, clamp_thinking, "clampThinkingLevel", 2));
+}
+
+static JSModuleDef *load_module(JSContext *ctx, const char *name, void *opaque) {
+    (void)opaque;
+    if (strcmp(name, models_module)) {
+        JS_ThrowReferenceError(ctx, "cannot load extension module '%s'", name);
+        return NULL;
+    }
+    JSModuleDef *module = JS_NewCModule(ctx, name, init_models_module);
+    if (!module || JS_AddModuleExport(ctx, module, "clampThinkingLevel") < 0) return NULL;
+    return module;
+}
+
 void pi_extension_free(Extension *ext) {
     if (!ext) return;
     JS_FreeValue(ext->ctx, ext->handlers);
@@ -90,7 +136,7 @@ void pi_extension_free(Extension *ext) {
     free(ext);
 }
 
-Extension *pi_extension_load(const char *source, size_t len) {
+Extension *pi_extension_load(const char *source, size_t len, thinking_fn thinking) {
     Extension *ext = calloc(1, sizeof(*ext));
     if (!ext) return NULL;
     ext->runtime = JS_NewRuntime();
@@ -98,6 +144,8 @@ Extension *pi_extension_load(const char *source, size_t len) {
     JS_SetMemoryLimit(ext->runtime, 32 * 1024 * 1024);
     JS_SetMaxStackSize(ext->runtime, 512 * 1024);
     JS_SetInterruptHandler(ext->runtime, interrupted, ext);
+    JS_SetModuleLoaderFunc(ext->runtime, normalize_module, load_module, NULL);
+    ext->thinking = thinking;
     ext->ctx = JS_NewContext(ext->runtime);
     if (!ext->ctx) { JS_FreeRuntime(ext->runtime); free(ext); return NULL; }
     JSContext *ctx = ext->ctx;
