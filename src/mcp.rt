@@ -1,9 +1,10 @@
 #![dialect(Rust)]
 
-use crate::{http, json, process::Duplex, sse};
+use crate::{http, json, process::Duplex, sse, storage, trust};
 use crate::json::Value;
 use crate::models::field;
 use std::string::{String, ToString};
+use std::path::PathBuf;
 use std::vec::Vec;
 
 const VERSION: &str = "2025-06-18";
@@ -128,4 +129,90 @@ fn text(value: &str) -> Value { Value::Text(String::from(value)) }
 
 fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(key, value)| (String::from(key), value)).collect())
+}
+
+pub fn list(agent: &PathBuf, cwd: &PathBuf, as_json: bool, write: &mut dyn FnMut(u32, &str) -> bool) -> u8 {
+    let global = agent.join("mcp.json");
+    let project = cwd.join(".pi").join("mcp.json");
+    let trusted = matches!(trust::decision(agent, cwd), Ok(Some(true)));
+    let note = if !trusted && std::fs::metadata(&project).is_ok() {
+        Some(format!("{} is ignored because the project is not trusted. Start pi in the project to trust it.",
+            project.as_path().to_str().unwrap_or(".pi/mcp.json")))
+    } else { None };
+    let mut entries = Vec::new();
+    let mut errors = Vec::new();
+    for (path, scope) in [(&global, "global"), (&project, "project")] {
+        if scope == "project" && !trusted { continue; }
+        let source = path.as_path().to_str().unwrap_or("mcp.json");
+        let config = match storage::read(path, false) {
+            Ok(config) => Value::Object(config),
+            Err(error) => { errors.push(text(format!("{}: {}", source, error).as_str())); continue; }
+        };
+        let Some(servers) = json::get(&config, "mcpServers") else { continue; };
+        let Value::Object(servers) = servers else {
+            errors.push(text(format!("{}: expected an object with an \"mcpServers\" object", source).as_str()));
+            continue;
+        };
+        for (name, config) in servers {
+            let key = name.as_str();
+            let transport = field(config, "url").or_else(|| field(config, "command"));
+            let Some(transport) = transport else {
+                errors.push(text(format!("{}: server \"{}\" needs \"command\" or \"url\"", source, key).as_str()));
+                continue;
+            };
+            let mut label = String::from(transport);
+            if field(config, "url").is_none() {
+                if let Some(Value::Array(args)) = json::get(config, "args") {
+                    for arg in args.iter().filter_map(json::text) { label.push(' '); label.push_str(arg); }
+                }
+            }
+            let enabled = !matches!(json::get(config, "enabled"), Some(Value::Bool(false)));
+            let exposure = field(config, "exposure").filter(|value| *value != "codemode-deferred").unwrap_or("codemode");
+            let result = if !enabled { Ok(Value::Array(Vec::new())) }
+                else if ["auth", "headers", "env", "cwd", "bearerTokenEnvVar"].iter().any(|key| json::get(config, key).is_some()) {
+                    Err("MCP transport options are not supported")
+                } else { tools(config) };
+            let state = if !enabled { "disabled" } else if result.is_ok() { "connected" } else { "error" };
+            let mut names = Vec::new();
+            if let Ok(Value::Array(tools)) = &result {
+                names.extend(tools.iter().filter_map(|tool| field(tool, "name")).map(text));
+            }
+            let mut report = vec![(String::from("name"), text(key)), (String::from("scope"), text(scope)),
+                (String::from("source"), text(source)), (String::from("enabled"), Value::Bool(enabled)),
+                (String::from("exposure"), text(exposure)), (String::from("transport"), Value::Text(label)),
+                (String::from("state"), text(state)), (String::from("tools"), Value::Array(names))];
+            if let Err(message) = result { report.push((String::from("error"), text(message))); }
+            json::set_entry(&mut entries, name.clone(), Value::Object(report));
+        }
+    }
+    let reports: Vec<Value> = entries.into_iter().map(|(_, report)| report).collect();
+    let failed = !errors.is_empty() || reports.iter().any(|report| field(report, "state") == Some("error"));
+    if as_json {
+        let mut result = vec![(String::from("servers"), Value::Array(reports)), (String::from("errors"), Value::Array(errors))];
+        if let Some(note) = note { result.push((String::from("note"), Value::Text(note))); }
+        write(1, (json::stringify_pretty(&Value::Object(result)) + "\n").as_str());
+    } else {
+        if reports.is_empty() && errors.is_empty() {
+            write(1, format!("No MCP servers configured. Add them to {} or .pi/mcp.json.\n",
+                global.as_path().to_str().unwrap_or("mcp.json")).as_str());
+        }
+        for report in &reports {
+            let state = field(report, "state").unwrap_or("error");
+            let names: Vec<&str> = match json::get(report, "tools") {
+                Some(Value::Array(values)) => values.iter().filter_map(json::text).collect(),
+                _ => Vec::new(),
+            };
+            let display = if state == "connected" {
+                format!("connected, {} tool{}", names.len(), if names.len() == 1 { "" } else { "s" })
+            } else { String::from(state) };
+            write(1, format!("{}: {} ({}, {})\n  {}\n", field(report, "name").unwrap_or(""), display,
+                field(report, "exposure").unwrap_or(""), field(report, "scope").unwrap_or(""),
+                field(report, "transport").unwrap_or("")).as_str());
+            if !names.is_empty() { write(1, format!("  tools: {}\n", names.join(", ")).as_str()); }
+            if let Some(error) = field(report, "error") { write(1, format!("  {}\n", error).as_str()); }
+        }
+        for error in errors.iter().filter_map(json::text) { write(1, format!("config error: {}\n", error).as_str()); }
+        if let Some(note) = note { write(1, format!("{}\n", note).as_str()); }
+    }
+    if failed { 1 } else { 0 }
 }

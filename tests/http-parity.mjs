@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { createServer } from "node:http";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { NativeSimulation } from "./simulation-client.mjs";
 
 const { SseDecoder } = await import(pathToFileURL(resolve(
@@ -72,17 +75,37 @@ try {
         rl.on("line", (line) => {
             const { method, id, params } = JSON.parse(line);
             if (method === "notifications/initialized" && id === undefined) { initialized = true; return; }
-            const result = method === "initialize" ? { protocolVersion: "2025-06-18" }
+            const result = method === "initialize" ? { protocolVersion: "2025-06-18",
+                capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
                 : !initialized ? null
-                : method === "tools/list" ? { tools: [{ name: "echo" }] }
+                : method === "tools/list" ? { tools: [{ name: "echo", inputSchema: { type: "object" } }] }
                 : { content: [{ type: "text", text: params.arguments.text }] };
             process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/message" }) + "\\n");
             process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
         });
     `] };
-    assert.deepEqual(await native.request("mcp.tools", stdio), [{ name: "echo" }]);
+    assert.deepEqual(await native.request("mcp.tools", stdio), [{ name: "echo", inputSchema: { type: "object" } }]);
     assert.deepEqual(await native.request("mcp.tools", { ...stdio, name: "echo", arguments: { text: "hello" } }),
         { content: [{ type: "text", text: "hello" }] });
+    const agentDir = await mkdtemp(join(process.cwd(), "build", "mcp-list-"));
+    try {
+        await writeFile(join(agentDir, "mcp.json"), JSON.stringify({
+            mcpServers: { local: stdio, disabled: { command: "not-run", enabled: false } },
+        }));
+        const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir, NO_COLOR: "1" };
+        const exec = promisify(execFile);
+        const upstream = resolve(process.env.PI_ROOT ?? "../pi", "packages/coding-agent/dist/cli.js");
+        const release = realpathSync(process.env.PI_CANDIDATE ?? "build/pi");
+        for (const args of [["mcp", "list"], ["mcp", "list", "--json"]]) {
+            const [actual, expected] = await Promise.all([
+                exec(release, args, { env, timeout: 15000 }),
+                exec(process.execPath, [upstream, ...args], { env, timeout: 15000 }),
+            ]);
+            assert.deepEqual(actual, expected);
+        }
+    } finally {
+        await rm(agentDir, { recursive: true, force: true });
+    }
 } finally {
     try {
         await native.close();
@@ -93,3 +116,4 @@ try {
 console.log("HTTP fixture: native POST, SSE differential and protocol restriction passed");
 console.log("MCP HTTP fixture: native initialize, session headers, paginated tools/list and tools/call passed");
 console.log("MCP stdio fixture: native initialize, notification handling, tools/list and tools/call passed");
+console.log("MCP list: release text and JSON matched pinned Pi");
