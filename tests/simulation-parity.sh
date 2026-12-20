@@ -37,6 +37,7 @@ cp "$root/tests/simulation-harness.ts" "$suite/harness.ts"
 cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,simulation-native-evidence.mjs,simulation-session-discovery.ts,simulation-cli.ts,simulation-settings.ts,simulation-bash.ts,simulation-session-fork.ts,simulation-inline-extensions.ts,simulation-resources.ts} "$suite"
 cp "$root/tests/simulation-json-event.ts" "$suite"
 cp "$root/tests/simulation-rpc-extension.ts" "$suite"
+cp "$root/tests/simulation-theme-export.ts" "$suite/regressions/5596-missing-theme-export.test.ts"
 rpc_start="$suite/regressions/10470-rpc-session-replacement-start-once.test.ts"
 {
     printf '%s\n' 'import { describe, expect, test } from "vitest";' 'import { startRpc } from "../simulation-rpc-extension.ts";'

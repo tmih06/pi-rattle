@@ -7,11 +7,11 @@ import { createInterface } from "node:readline";
 import { expect } from "vitest";
 
 type Record = { id?: string; type: string; success?: boolean; error?: string; entry?: Entry;
-    data?: { entries?: Entry[]; sessionFile?: string } };
+    data?: { entries?: Entry[]; sessionFile?: string; path?: string } };
 type Entry = { id: string; type: string; customType?: string; data?: string; message?: { role: string } };
-type Command = { type: string; message?: string; sessionPath?: string; entryId?: string };
+type Command = { type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string };
 
-export async function startRpc() {
+export async function startRpc(options: { extension?: boolean; settings?: object; response?: string } = {}) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     const binary = process.env.PI_RATTLE_RELEASE;
     if (!state || !binary) throw new Error("Native release RPC fixture unavailable");
@@ -24,7 +24,7 @@ export async function startRpc() {
         for await (const _chunk of request) { /* Drain the simulated provider request. */ }
         response.writeHead(200, { "Content-Type": "text/event-stream" });
         const chunks = [
-            { id: "fixture", model: "demo", choices: [{ index: 0, delta: { role: "assistant", content: "reply" } }] },
+            { id: "fixture", model: "demo", choices: [{ index: 0, delta: { role: "assistant", content: options.response ?? "reply" } }] },
             { id: "fixture", model: "demo", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
         ];
         for (const chunk of chunks) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
@@ -46,7 +46,8 @@ export async function startRpc() {
         api: "openai-completions", baseUrl: `http://127.0.0.1:${address.port}/v1`,
         apiKey: "offline-test", models: [{ id: "demo" }],
     } } }));
-    await writeFile(extension, `
+    if (options.settings) await writeFile(join(agent, "settings.json"), JSON.stringify(options.settings));
+    if (options.extension !== false) await writeFile(extension, `
 let starts: number = 0;
 export default function (pi: { on: Function; appendEntry: Function }) {
     pi.on("session_start", async (event: { reason: string }) => {
@@ -57,7 +58,7 @@ export default function (pi: { on: Function; appendEntry: Function }) {
 }
 `);
     const child = spawn(binary, ["--agent-dir", agent, "--model", "fixture/demo", "--no-tools",
-        "--extension", extension, "--mode", "rpc"], { cwd: root });
+        ...(options.extension === false ? [] : ["--extension", extension]), "--mode", "rpc"], { cwd: root });
     const records: Record[] = [];
     let stderr = "";
     let serial = 0;
@@ -100,9 +101,9 @@ export default function (pi: { on: Function; appendEntry: Function }) {
         .map((entry) => entry.data);
     await send({ type: "get_state" });
     return {
-        send, starts, streamedStartEntries,
-        async promptOnce() {
-            await send({ type: "prompt", message: "hello" });
+        send, starts, streamedStartEntries, root, agent,
+        async promptOnce(message = "hello") {
+            await send({ type: "prompt", message });
             await waitFor(({ type }) => type === "agent_settled");
             const user = (await entries()).find(({ message }) => message?.role === "user");
             expect(user).toBeDefined();

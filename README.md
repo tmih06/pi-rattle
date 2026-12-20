@@ -6,7 +6,7 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 | --- | --- |
 | CLI | Argument parsing, help, version, and selected input diagnostics. Single-prompt text print supports native built-in tool turns with OpenAI Chat Completions, Anthropic Messages, and Google Gemini; the Responses path is text-only. JSON print emits a session header and agent events; OpenAI and Anthropic JSON output is covered by the differential. |
 | Data and settings | JSON/JSONL codec, scoped settings reads and writes with Pi-compatible lock directories, selected legacy migrations, and persisted project trust with ancestor lookup. Native context-file discovery loads global and ancestor instructions into release prompts and honors `--no-context-files`. CLI approval flags remain session-only; interactive trust prompts are not implemented. |
-| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 207/569 credited, 179 uncredited Vitest passes, 182 failed, 1 upstream skip (119 files). |
+| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 208/569 credited, 179 uncredited Vitest passes, 181 failed, 1 upstream skip (119 files). |
 | Providers | Faux model registry, literal and callback-based response FIFO, and libcurl HTTP/TLS transport. Native text streaming covers OpenAI Chat Completions and Responses, Anthropic Messages, and Google Gemini SSE. Text print reads selected models and API keys from CLI flags, environment, or local configuration. For registered OAuth fixtures, the native simulation runtime checks expiry, persists rotated credentials, and applies configured auth headers. Release OAuth and provider lifecycle parity are not implemented. |
 | Agent | Live faux text, thinking, and tool-call deltas, steer/follow-up queueing, abortable faux streams and retries, and tool dispatch with results and subsequent agent turns. |
 | Built-in tools | Initial native text read/write/edit, directory listing, ripgrep search, fd find, and bash execution. Release print exposes these tools with OpenAI Chat Completions, Anthropic Messages, and Google Gemini; output/UI parity, image reads and interactive subprocess cancellation are incomplete. |
@@ -25,6 +25,8 @@ Native stored API-key resolution supports `!command` values and reports a failed
 Release RPC passes inline image attachments through prompts, steering, and follow-up queues. OpenAI Chat Completions image delivery is covered by the differential; image conversion, resizing, and Responses image requests are not implemented.
 
 Release RPC embeds QuickJS-ng for explicit `--extension` files that export a default factory. Standalone TypeScript modules are stripped to JavaScript with esbuild; the factory and lifecycle callbacks execute inside the release process. Supported extension APIs are `on("session_start", handler)`, `on("session_shutdown", handler)`, and `appendEntry`. Module imports, automatic discovery, the rest of the extension API, and print/TUI extension loading are not implemented.
+
+RPC `export_html` writes a static transcript and uses a fallback palette when the configured theme is missing. It supports hex colors from user theme files in the agent directory; it does not reproduce Pi's interactive HTML viewer or implement TUI theme selection.
 
 ## Build
 

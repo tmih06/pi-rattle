@@ -1,0 +1,90 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::models::field;
+use crate::session_file::Journal;
+use std::{fs, env};
+use std::path::PathBuf;
+use std::string::String;
+
+fn escape(output: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            _ => output.push(ch),
+        }
+    }
+}
+
+fn color(theme: &Value, group: &str, key: &str, fallback: &'static str) -> String {
+    let mut value = json::get(theme, group).and_then(|section| field(section, key));
+    for _ in 0..16 {
+        let Some(candidate) = value else { break; };
+        if candidate.starts_with('#') && matches!(candidate.len(), 4 | 7)
+            && candidate.as_bytes()[1..].iter().all(|byte| byte.is_ascii_hexdigit()) {
+            return String::from(candidate);
+        }
+        value = json::get(theme, "vars").and_then(|vars| field(vars, candidate));
+    }
+    String::from(fallback)
+}
+
+fn user_theme(agent: &PathBuf, name: &str) -> Value {
+    if name.is_empty() || name.contains('/') || matches!(name, "system" | "dark" | "light") {
+        return Value::Null;
+    }
+    let path = agent.join("themes").join(format!("{}.json", name).as_str());
+    if !fs::metadata(&path).is_ok_and(|stat| stat.is_file() && stat.len() <= 1024 * 1024) {
+        return Value::Null;
+    }
+    fs::read_to_string(&path).ok().and_then(|contents| json::parse(contents.as_str()).ok())
+        .unwrap_or(Value::Null)
+}
+
+pub fn write(journal: &Journal, agent: &PathBuf, settings: &Value, output: Option<&str>,
+             themes_enabled: bool) -> Result<String, &'static str> {
+    let file = journal.path().as_path();
+    let stem = file.file_stem().and_then(|stem| stem.to_str()).ok_or("Cannot export in-memory session to HTML")?;
+    if !fs::metadata(journal.path()).is_ok_and(|stat| stat.is_file()) {
+        return Err("Nothing to export yet - start a conversation first");
+    }
+    let path = match output.filter(|path| !path.is_empty()) {
+        Some(path) => match path.strip_prefix("~/") {
+            Some(relative) => env::home_dir().ok_or("Could not resolve home directory")?.join(relative),
+            None => PathBuf::from(path),
+        },
+        None => PathBuf::from(format!("pi-session-{}.html", stem).as_str()),
+    };
+    let name = field(settings, "theme").unwrap_or("system");
+    let theme = if themes_enabled { user_theme(agent, name) } else { Value::Null };
+    let light = name == "light" || field(&theme, "appearance") == Some("light");
+    let fg = color(&theme, "colors", "text", if light { "#222222" } else { "#dddddd" });
+    let page = color(&theme, "export", "pageBg", if light { "#f4f4f4" } else { "#18181e" });
+    let card = color(&theme, "export", "cardBg", if light { "#ffffff" } else { "#1e1e24" });
+    let mut html = format!("<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\"><title>Pi session</title>\n<style>body{{margin:2rem auto;max-width:70rem;padding:0 1rem;font-family:system-ui;color:{};background:{}}} article{{background:{};padding:1rem;margin:1rem 0}} pre{{white-space:pre-wrap;overflow-wrap:anywhere}}</style>\n<h1>", fg, page, card);
+    escape(&mut html, journal.name().unwrap_or("Pi session"));
+    html.push_str("</h1>\n");
+    for message in journal.messages() {
+        html.push_str("<article><strong>");
+        escape(&mut html, field(&message, "role").unwrap_or("message"));
+        html.push_str("</strong><pre>");
+        match json::get(&message, "content") {
+            Some(Value::Text(content)) => escape(&mut html, content.as_str()),
+            Some(Value::Array(blocks)) => {
+                for block in blocks {
+                    if let Some(content) = field(block, "text").or_else(|| field(block, "thinking")) {
+                        escape(&mut html, content);
+                    }
+                }
+            }
+            _ => (),
+        }
+        html.push_str("</pre></article>\n");
+    }
+    html.push_str("</html>\n");
+    fs::write(&path, html.as_bytes()).map_err(|_| "Could not write session export")?;
+    Ok(String::from(path.as_path().to_str().ok_or("Invalid export path")?))
+}
