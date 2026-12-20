@@ -609,8 +609,8 @@ impl Session {
                 control.emit(object([("type", text("auto_retry_end")), ("success", Value::Bool(true)), ("attempt", number(attempt))]))?;
                 attempt = 0;
             }
-            let (tool_results, terminate) = if json::get(&assistant, "stopReason").and_then(json::text) == Some("toolUse") && !control.aborted {
-                execute_tools(&assistant, &mut self.tool_serial, &self.sequential_tools, &self.native_tools, &mut control)?
+            let (tool_results, terminate) = if matches!(stop, "toolUse" | "length") && !control.aborted {
+                execute_tools(&assistant, stop == "length", &mut self.tool_serial, &self.sequential_tools, &self.native_tools, &mut control)?
             } else { (Vec::new(), false) };
             let continue_tools = !tool_results.is_empty() && !terminate;
             for result in &tool_results { additions.push(result.clone()); }
@@ -1382,7 +1382,7 @@ fn bash_context(message: &Value) -> Option<Value> {
     Some(context_text(message, content))
 }
 
-fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], native: &[Value], control: &mut Control<'_>) -> Result<(Vec<Value>, bool), &'static str> {
+fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequential: &[Value], native: &[Value], control: &mut Control<'_>) -> Result<(Vec<Value>, bool), &'static str> {
     let Some(Value::Array(blocks)) = json::get(assistant, "content") else { return Err("expected assistant content"); };
     let mut messages = Vec::new();
     let mut terminate = true;
@@ -1404,6 +1404,14 @@ fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], nati
         let mut args = json::get(block, "arguments").cloned().unwrap_or(Value::Null);
         control.emit(object([("type", text("tool_execution_start")), ("toolCallId", text(id)),
             ("toolName", text(name)), ("args", args.clone())]))?;
+        if truncated {
+            let error = format!("Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.", name);
+            let local = Some(Ok(tool_error(error.as_str(), false)));
+            let (message, _) = finish_tool(name, id, args, &Value::Null, local, false, control)?;
+            messages.push(message);
+            terminate = false;
+            continue;
+        }
         *serial += 1;
         let callback = Value::Text(serial.to_string());
         let tool = declared(name);
