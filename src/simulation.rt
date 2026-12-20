@@ -185,12 +185,8 @@ fn main() -> u8 {
                 Some(provider) => resolve_model_auth(registry.as_ref().unwrap(), provider, &params, &mut deferred).map_err(|message| ("AUTH", message)),
                 None => Err(("PARAMS", "expected provider ID")),
             },
-            "models.streamFixture" => {
-                let registry = registry.as_ref().unwrap();
-                registry.stream_fixture(&params, |provider, request| resolve_model_auth(registry, provider, request, &mut deferred))
-                    .and_then(|(callback, args)| fixture_callback(&callback, "callback", args, &mut deferred))
-                    .map_err(|message| ("PROVIDER", message))
-            }
+            "models.streamFixture" => stream_fixture(registry.as_ref().unwrap(), &params, &mut deferred)
+                .map_err(|message| ("PROVIDER", message)),
             "models.registerVirtual" => registry.as_mut().unwrap().register_virtual(&params)
                 .map(|_| Value::Null).map_err(|message| ("PARAMS", message)),
             "models.get" => {
@@ -511,9 +507,10 @@ fn main() -> u8 {
                                     Err(("AUTH", "No API key found"))
                                 } else {
                                     let request_model = models::model_with_auth(model, auth.as_ref());
+                                    let mut stream = |params: &Value, deferred: &mut VecDeque<Value>| stream_fixture(registry, params, deferred);
                                     match session.summarize(journal, &request_model, &mut faux, &mut deferred,
                                         json::get(&params, "instructions").and_then(json::text), reason,
-                                        method == "session.autoCompact" && is_true(&params, "willRetry"), &params, auth.as_ref()) {
+                                        method == "session.autoCompact" && is_true(&params, "willRetry"), &params, auth.as_ref(), &mut stream) {
                                         Ok(value) => Ok(value),
                                         Err(error) => {
                                             tool_error = error;
@@ -676,6 +673,11 @@ fn custom_find(params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, 
     ]);
     let matches = fixture_callback(params, "glob", vec![simulation_text(pattern), simulation_text(root.as_str()), options], deferred)?;
     tools::custom_find_result(root.as_str(), &matches, limit)
+}
+
+fn stream_fixture(registry: &models::Registry, params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+    registry.stream_fixture(params, |provider, request| resolve_model_auth(registry, provider, request, deferred))
+        .and_then(|(callback, args)| fixture_callback(&callback, "callback", args, deferred))
 }
 
 fn resolve_model_auth(registry: &models::Registry, provider: &str, params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {

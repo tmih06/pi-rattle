@@ -8,6 +8,8 @@ function certify(file, method, titles) {
 // the same native entry point; mixed suites require individual case titles.
 certify("3302-find-path-glob.test.ts", "tool.run");
 certify("8964-extension-provider-streaming.test.ts", ["models.registerProvider", "models.streamFixture"]);
+certify("6768-copilot-compaction-base-url.test.ts",
+    ["credentials.modify", "models.registerProvider", "models.streamFixture", "session.summarize"]);
 certify("8537-custom-message-tool-result-ordering.test.ts", ["session.prompt", "session.addCustom"], [
     "appends the message after the turn's tool results instead of between call and result",
     "keeps session entries and message events in the same order as agent state",

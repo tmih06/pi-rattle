@@ -125,6 +125,12 @@ for (const options of [{}, {
         assert.deepEqual(routed.options.env, { LOCAL: "provider", SHARED: "request" });
         assert.deepEqual(routed.options.headers, { "x-custom": "request" });
         assert.equal((await native.request("models.get", reference)).baseUrl, external.baseUrl);
+        const requested = { ...external, ...reference, baseUrl: "https://request.invalid/v1" };
+        const override = await native.request("models.streamFixture", { model: requested, context: { messages: [] } });
+        assert.equal(override.model.baseUrl, "https://resolved.invalid/v1");
+        native.callbacks.set(9101, () => ({ auth: { apiKey: "fixture-resolved" }, source: "fixture" }));
+        const preserved = await native.request("models.streamFixture", { model: requested, context: { messages: [] } });
+        assert.equal(preserved.model.baseUrl, requested.baseUrl);
         await native.request("session.setModel", models[0]);
         await native.request("models.unregisterProvider", "custom");
         await native.request("faux.setResponses", [third]);
