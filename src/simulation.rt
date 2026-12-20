@@ -417,7 +417,19 @@ fn append_session_metadata(method: &str, params: &Value, journal: Option<&mut se
 
 fn execute_bash(params: &Value, journal: Option<&mut session_file::Journal>, session: &mut agent::Session) -> Result<Value, &'static str> {
     let command = json::get(params, "command").and_then(json::text).ok_or("expected bash command")?;
-    let (code, output, truncated) = tools::run_bash(command, 0)?;
+    let stream = is_true(params, "stream");
+    let token = json::get(params, "streamToken").cloned().unwrap_or(Value::Null);
+    let mut on_chunk = |bytes: &[u8]| {
+        let data = bytes.iter().map(|byte| Value::Number(byte.to_string())).collect();
+        let event = Value::Object(vec![(String::from("type"), simulation_text("bash_output_bytes")),
+            (String::from("streamToken"), token.clone()), (String::from("data"), Value::Array(data))]);
+        let frame = Value::Object(vec![(String::from("kind"), simulation_text("event")),
+            (String::from("event"), event)]);
+        let _ = io::write_all(1, json::stringify_record(&frame).as_bytes());
+    };
+    let (code, output, truncated) = if stream {
+        process::run_with(&["/bin/bash", "--noprofile", "--norc", "-c", command], 0, Some(&mut on_chunk))?
+    } else { tools::run_bash(command, 0)? };
     let tail = tools::bash_tail(output.as_str());
     let exclude = matches!(json::get(params, "excludeFromContext"), Some(Value::Bool(true)));
     let result = vec![

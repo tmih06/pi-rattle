@@ -18,6 +18,8 @@ import { convertToLlm } from "../../src/core/messages.ts";
 import { buildSessionProjection } from "../../src/core/session-manager.ts";
 import { expandPromptTemplate } from "../../src/core/prompt-templates.ts";
 import { stripFrontmatter } from "../../src/utils/frontmatter.ts";
+import { splitIncompleteAnsiSuffix, stripAnsi } from "../../src/utils/ansi.ts";
+import { sanitizeBinaryOutput } from "../../src/utils/shell.ts";
 import { createVirtualModel, getVirtualModelState, type ModelRouteRequest } from "../../src/core/virtual-models.ts";
 import { createToolNameMatcher, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
@@ -322,6 +324,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let pending = 0;
     let isStreaming = false;
     const activeBash = new Set<AbortController>();
+    const bashStreams = new Map<number, (bytes: number[]) => void>();
     const pendingBash: Extract<Harness["session"]["messages"][number], { role: "bashExecution" }>[] = [];
     let promptSignal: AbortController | undefined;
     let isCompacting = false;
@@ -333,7 +336,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let followUp: readonly string[] = [];
     let onStarted: (() => void) | undefined;
     const faux = { state: { callCount: 0 } };
-    native.onEvent = (event: Harness["events"][number]) => {
+    native.onEvent = (event: Harness["events"][number] | { type: "bash_output_bytes"; streamToken: number; data: number[] }) => {
+        if (event.type === "bash_output_bytes") {
+            bashStreams.get(event.streamToken)?.(event.data);
+            return;
+        }
         if (event.type === "entry_appended" && "session" in event) {
             journal = event.session;
             messages = journal.messages;
@@ -1104,18 +1111,19 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     }
     async function executeBash(command: string, onChunk?: (chunk: string) => void,
         options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations }) {
+        function emitChunk(delta: string) {
+            onChunk?.(delta);
+            const event = { type: "bash_execution_update", id: options?.id, delta } as const;
+            events.push(event);
+            for (const listener of listeners) listener(event);
+        }
         if (options?.operations) {
             const controller = new AbortController();
             activeBash.add(controller);
             try {
                 const result = await executeBashWithOperations(command, tempDir, options.operations, {
                     signal: controller.signal,
-                    onChunk(delta) {
-                        onChunk?.(delta);
-                        const event = { type: "bash_execution_update", id: options.id, delta } as const;
-                        events.push(event);
-                        for (const listener of listeners) listener(event);
-                    },
+                    onChunk: emitChunk,
                 });
                 recordBashResult(command, result, options);
                 if (!isStreaming) await write;
@@ -1124,12 +1132,29 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 activeBash.delete(controller);
             }
         }
-        if (onChunk || options?.id !== undefined) throw new Error("Unsupported native simulation: streaming local bash");
         await write;
-        const snapshot = await native.request("session.executeBash", { command, excludeFromContext: options?.excludeFromContext });
-        journal = snapshot.session;
-        messages = snapshot.messages;
-        return snapshot.result;
+        const token = ++nextCallback;
+        const decoder = new TextDecoder();
+        let pendingAnsi = "";
+        const emitSanitized = (raw: string) => {
+            const delta = sanitizeBinaryOutput(stripAnsi(raw)).replace(/\r/g, "");
+            if (delta) emitChunk(delta);
+        };
+        bashStreams.set(token, (data) => {
+            const { complete, pending } = splitIncompleteAnsiSuffix(pendingAnsi + decoder.decode(Uint8Array.from(data), { stream: true }));
+            pendingAnsi = pending;
+            emitSanitized(complete);
+        });
+        try {
+            const snapshot = await native.request("session.executeBash", { command, excludeFromContext: options?.excludeFromContext,
+                stream: true, streamToken: token });
+            emitSanitized(pendingAnsi + decoder.decode());
+            journal = snapshot.session;
+            messages = snapshot.messages;
+            return snapshot.result;
+        } finally {
+            bashStreams.delete(token);
+        }
     }
     async function navigateTree(targetId: string, options: NonNullable<Parameters<Harness["session"]["navigateTree"]>[1]> = {}) {
         if (isStreaming || preflightCount > 0) throw new Error("Wait for the current response to finish before navigating the session tree.");

@@ -4,34 +4,40 @@ use std::slice;
 use std::string::String;
 use std::vec::Vec;
 
-type Receive = extern "C" fn(&mut Output, *const u8, usize);
+type Receive = extern "C" fn(&mut Output<'_>, *const u8, usize);
 
 unsafe extern "C" {
-    fn pi_process_run(args: *const u8, length: usize, timeout_ms: i32, receive: Receive, output: &mut Output) -> i32;
+    fn pi_process_run(args: *const u8, length: usize, timeout_ms: i32, receive: Receive, output: &mut Output<'_>) -> i32;
 }
 
 const MAX_BYTES: usize = 1024 * 1024;
 
-struct Output {
+struct Output<'a> {
     bytes: Vec<u8>,
     truncated: bool,
+    on_chunk: Option<&'a mut dyn FnMut(&[u8])>,
 }
 
-extern "C" fn receive(output: &mut Output, bytes: *const u8, count: usize) {
+extern "C" fn receive(output: &mut Output<'_>, bytes: *const u8, count: usize) {
     let bytes = unsafe { slice::from_raw_parts(bytes, count) };
+    if let Some(callback) = output.on_chunk.as_deref_mut() { callback(bytes); }
     let take = count.min(MAX_BYTES - output.bytes.len());
     output.bytes.extend_from_slice(&bytes[..take]);
     if take < count { output.truncated = true; }
 }
 
 pub fn run(args: &[&str], timeout_ms: i32) -> Result<(i32, String, bool), &'static str> {
+    run_with(args, timeout_ms, None)
+}
+
+pub fn run_with(args: &[&str], timeout_ms: i32, on_chunk: Option<&mut dyn FnMut(&[u8])>) -> Result<(i32, String, bool), &'static str> {
     let mut packed = Vec::new();
     for arg in args {
         if arg.as_bytes().contains(&0) { return Err("process argument contains NUL"); }
         packed.extend_from_slice(arg.as_bytes());
         packed.push(0);
     }
-    let mut output = Output { bytes: Vec::new(), truncated: false };
+    let mut output = Output { bytes: Vec::new(), truncated: false, on_chunk };
     let status = unsafe { pi_process_run(packed.as_ptr(), packed.len(), timeout_ms, receive, &mut output) };
     if status == -256 { return Err("command timed out"); }
     if status < 0 { return Err("could not run process"); }

@@ -59,7 +59,15 @@ try {
     assert.equal(bash.structuredContent.exit_code, 7);
     await assert.rejects(run("bash", { command: "sleep 2", timeout: 0.02 }), /tool execution failed/);
     await native.request("session.open", { path: join(directory, "session.jsonl") });
-    const execution = await native.request("session.executeBash", { command: "printf hello" });
+    const output = [];
+    native.onEvent = (event) => {
+        if (event.type === "bash_output_bytes") {
+            assert.equal(event.streamToken, 7);
+            output.push(...event.data);
+        }
+    };
+    const execution = await native.request("session.executeBash", { command: "printf hello", stream: true, streamToken: 7 });
+    assert.equal(Buffer.from(output).toString("utf8"), "hello");
     assert.deepEqual(execution.result, { output: "hello", exitCode: 0, cancelled: false, truncated: false });
     assert.equal(execution.messages.at(-1).role, "bashExecution");
     assert.deepEqual(execution.session.entries.at(-1).message, execution.messages.at(-1));
