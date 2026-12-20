@@ -15,6 +15,7 @@ certify("8537-custom-message-tool-result-ordering.test.ts", ["session.prompt", "
     "keeps session entries and message events in the same order as agent state",
 ]);
 certify("2781-skill-collision-precedence.test.ts", "resources.reload");
+certify("2753-reload-stale-resource-settings.test.ts", ["resources.reload", "session.reload"]);
 certify("6324-branch-summary-ambient-auth.test.ts", ["session.summarizeBranch", "session.branch"], [
     "summarizes tree branches when request auth has no API key",
 ]);

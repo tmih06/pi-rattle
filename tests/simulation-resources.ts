@@ -25,6 +25,7 @@ export class DefaultPackageManager {
 
 export class DefaultResourceLoader {
     private snapshot: {
+        settings: { globalSettings: { prompts?: string[] } };
         skills: { skills: Array<{ name: string; description: string; filePath: string }>; diagnostics: Diagnostics };
         prompts: { prompts: Array<{ name: string; description: string; filePath: string; content: string }>; diagnostics: Diagnostics };
         agentsFiles: Array<{ path: string; content: string }>;
@@ -34,11 +35,31 @@ export class DefaultResourceLoader {
         promptPaths?: string[]; skillPaths?: string[];
         settingsManager?: { reloadResources(options: object): Promise<NonNullable<DefaultResourceLoader["snapshot"]>> } }) {}
 
+    private native: NativeSimulation | undefined;
+
+    async startSession() {
+        const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
+        if (!state) throw new Error("Native resource session used outside a test");
+        const native = new NativeSimulation(process.env.PI_RATTLE_SIMULATION, this.options.cwd);
+        this.native = native;
+        state.sessions.push(native);
+        state.cleanups.push(() => native.close());
+        await native.hello();
+        await native.request("init", {});
+        await this.reload();
+    }
+
     async reload() {
         const { settingsManager, ...options } = this.options;
-        this.snapshot = settingsManager
+        this.snapshot = this.native ? await this.native.request("resources.reload", options) : settingsManager
             ? await settingsManager.reloadResources(options)
             : await request("resources.reload", options);
+    }
+
+    async reloadSession() {
+        if (!this.native) throw new Error("Call startSession() before reloadSession()");
+        const { settingsManager: _, ...options } = this.options;
+        this.snapshot = await this.native.request("session.reload", options);
     }
 
     getSkills() {
@@ -48,6 +69,11 @@ export class DefaultResourceLoader {
     getPrompts() {
         if (!this.snapshot) throw new Error("Call reload() before getPrompts()");
         return this.snapshot.prompts;
+    }
+
+    getGlobalSettings() {
+        if (!this.snapshot) throw new Error("Call reload() before getGlobalSettings()");
+        return this.snapshot.settings.globalSettings;
     }
 
     getAgentsFiles() {

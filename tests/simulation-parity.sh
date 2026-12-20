@@ -98,6 +98,22 @@ sed -i 's|from "../../../src/core/resource-loader.ts"|from "../simulation-inline
     "$suite/regressions/6260-inline-extension-naming.test.ts"
 sed -i 's|from "../../../src/core/resource-loader.ts"|from "../simulation-resources.ts"|' \
     "$suite/regressions/2781-skill-collision-precedence.test.ts"
+reload_settings="$suite/regressions/2753-reload-stale-resource-settings.test.ts"
+{
+    sed -n '1,3p' "$reload_settings"
+    printf '%s\n' 'import { afterEach, describe, expect, it } from "vitest";' 'import { DefaultResourceLoader } from "../simulation-resources.ts";'
+    sed -n '/^describe(/,/writeFileSync(join(promptsDir, "test.md")/p' "$reload_settings"
+    printf '%s\n' '        cleanups.push(() => {' \
+        '            if (existsSync(tempDir)) rmSync(tempDir, { recursive: true, force: true });' \
+        '        });' \
+        '        const loader = new DefaultResourceLoader({ cwd: tempDir, agentDir, noSkills: true });' \
+        '        await loader.startSession();'
+    sed -n '/expect(runtime.session.promptTemplates/,$p' "$reload_settings" |
+        sed -e 's/runtime.session.promptTemplates/loader.getPrompts().prompts/g' \
+            -e 's/runtime.session.reload()/loader.reloadSession()/g' \
+            -e 's/runtime.services.settingsManager.getGlobalSettings()/loader.getGlobalSettings()/g'
+} >"$reload_settings.native"
+mv "$reload_settings.native" "$reload_settings"
 sed -i 's|from "../../../src/core/package-manager.ts"|from "../simulation-resources.ts"|' \
     "$suite/regressions/7187-malformed-package-manifest.test.ts"
 sed -i -E 's/^(\s*)((harness\.session|api\?)\.setSessionName\()/\1await \2/' \
