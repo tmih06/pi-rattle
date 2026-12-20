@@ -632,6 +632,56 @@ try {
             message: { role: "user", content: [{ type: "text", text: "previous prompt" }], timestamp: 1 } },
     ].map(JSON.stringify).join("\n") + "\n";
     const savedArgs = ["--session", sessionPath, "--no-tools", "--thinking", "off", "--mode", "json", "hello"];
+    const compactExchange = async (file, prefix) => {
+        const compactPath = join(work, "compact.jsonl");
+        const received = requests.length;
+        await writeFile(join(agent, "settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
+        await writeFile(compactPath, sessionSeed + [
+            { type: "message", id: "reply", parentId: "previous", timestamp: sessionHeader.timestamp,
+                message: { role: "assistant", content: [{ type: "text", text: "previous reply" }],
+                    api: "openai-completions", provider: "mock-openai", model: "demo", stopReason: "stop", timestamp: 2,
+                    usage: { input: 5, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 8 } } },
+            { type: "message", id: "last", parentId: "reply", timestamp: sessionHeader.timestamp,
+                message: { role: "user", content: [{ type: "text", text: "retained prompt" }], timestamp: 3 } },
+            { type: "thinking_level_change", id: "thinking", parentId: "last", timestamp: sessionHeader.timestamp, thinkingLevel: "off" },
+        ].map(JSON.stringify).join("\n") + "\n");
+        const child = spawn(file, [...prefix, "--session", compactPath, "--thinking", "off", "--mode", "rpc"], options);
+        let stderr = "";
+        const records = [];
+        const send = (id, type, fields = {}) => child.stdin.write(JSON.stringify({ id, type, ...fields }) + "\n");
+        child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+        createInterface({ input: child.stdout }).on("line", (line) => {
+            const record = JSON.parse(line);
+            records.push(record);
+            if (record.id === "compact") send("again", "compact");
+            if (record.id === "again") child.stdin.end();
+        });
+        send("compact", "compact", { customInstructions: "Preserve fixture details." });
+        const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+        try {
+            const code = await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
+            assert.equal(code, 0, stderr);
+        } finally { clearTimeout(timer); }
+        assert.equal(stderr, "");
+        assert.equal(requests.length - received, 1, JSON.stringify(records));
+        const { messages, tools } = requests.at(-1).body;
+        assert.equal(tools, undefined);
+        assert.deepEqual(messages.map((message) => message.role), ["system", "user"]);
+        const compacted = records.find((record) => record.id === "compact");
+        assert.equal(compacted.success, true, JSON.stringify(records));
+        assert.equal(compacted.data.firstKeptEntryId, "last");
+        assert.equal(compacted.data.summary, "héllo");
+        assert.equal(records.find((record) => record.id === "again").error, "Already compacted");
+        const persisted = (await readFile(compactPath, "utf8")).trimEnd().split("\n").map(JSON.parse).at(-1);
+        assert.equal(persisted.type, "compaction");
+        assert.equal(persisted.summary, compacted.data.summary);
+        assert.equal(persisted.firstKeptEntryId, compacted.data.firstKeptEntryId);
+        assert.equal(persisted.parentId, "thinking");
+        await rm(join(agent, "settings.json"), { force: true });
+        return { records, messages };
+    };
+    assert.deepEqual(await compactExchange(candidate, []), await compactExchange(process.execPath, [upstream]),
+        "Manual RPC compaction");
     const switchProject = join(work, "switch-project");
     await mkdir(switchProject);
     await writeFile(join(switchProject, "AGENTS.md"), "Switched project instructions");
@@ -936,7 +986,7 @@ try {
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
-    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, sequential RPC and active request abort; native read tool round trips; Bash RPC and cancellation; JSONL journal creation, resume, partial IDs, cross-project restore and fork; Responses SSE fixture passed");
+    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, sequential RPC and active request abort; native read tool round trips; Bash RPC and cancellation; manual RPC compaction; JSONL journal creation, resume, partial IDs, cross-project restore and fork; Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

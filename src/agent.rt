@@ -335,6 +335,34 @@ impl Session {
         self.run_prompt(args, &mut Provider::new(), model, thinking, &mut VecDeque::new(), journal, Some(transport))
     }
 
+    pub fn live_compact(&mut self, journal: &mut Journal, model: &Value, instructions: Option<&str>,
+                        transport: &mut dyn LiveTransport) -> Result<Value, String> {
+        let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, model, self.compact_reserve, self.compact_keep);
+        let Some((keep_from, history, split)) = journal.prepare_compaction(keep) else {
+            let error = if journal.leaf_entry().and_then(|entry| json::get(entry, "type")).and_then(json::text) == Some("compaction") {
+                "Already compacted"
+            } else { "Nothing to compact (session too small)" };
+            transport.event(object([("type", text("compaction_start")), ("reason", text("manual"))]))?;
+            transport.event(object([("type", text("compaction_end")), ("reason", text("manual")),
+                ("aborted", Value::Bool(false)), ("willRetry", Value::Bool(false)),
+                ("errorMessage", Value::Text(format!("Compaction failed: {}", error)))]))?;
+            return Err(String::from(error));
+        };
+        let tokens = journal.projected_context_tokens();
+        let mut faux = Provider::new();
+        let mut deferred = VecDeque::new();
+        let mut control = Control::new(&mut deferred, &mut faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
+            &self.message_end_hook, &mut self.tool_loadout);
+        (control.steer, control.follow_up) = transport.take_pending();
+        control.transport = Some(transport);
+        let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "manual", instructions, &self.retry,
+            (split, self.compact_enabled, reserve, keep), false, &mut control);
+        control.transport.as_mut().unwrap().restore_pending(std::mem::take(&mut control.steer), std::mem::take(&mut control.follow_up));
+        let result = result??;
+        self.messages = journal.messages();
+        Ok(result)
+    }
+
     fn run_prompt<'a>(&'a mut self, args: &Value, faux: &'a mut Provider, model: &Value, thinking: &str,
                       deferred: &'a mut VecDeque<Value>, mut journal: Option<&mut Journal>,
                       transport: Option<&'a mut dyn LiveTransport>) -> Result<Value, &'static str> {
@@ -957,6 +985,7 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
                         reason: &str, instructions: Option<&str>, retry: &Retry,
                         control: &mut Control<'_>) -> Result<(Result<Value, String>, bool), &'static str> {
     let custom_stream = matches!(control.summary_callback, Some(Value::Number(_)));
+    let live = control.transport.is_some();
     let mut conversation = String::from(if custom_stream { "<conversation>\n# Conversation\n" } else { "<conversation>\n" });
     for message in history {
         let speaker = match json::get(message, "role").and_then(json::text) {
@@ -972,12 +1001,14 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
             conversation.push_str("\n\n");
         }
     }
+    if live && conversation.ends_with("\n\n") { conversation.pop(); }
     conversation.push_str("</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.");
+    if live { conversation.push_str(SUMMARY_FORMAT); }
     if let Some(instructions) = instructions {
-        conversation.push_str("\n\nAdditional instructions: ");
+        conversation.push_str(if live { "\n\nAdditional focus: " } else { "\n\nAdditional instructions: " });
         conversation.push_str(instructions);
     }
-    let prompt = [user_message(conversation.as_str(), Some(&object([("textBlock", Value::Bool(custom_stream))])))];
+    let prompt = [user_message(conversation.as_str(), Some(&object([("textBlock", Value::Bool(custom_stream || live))])))];
     let routed_model;
     let model = if json::get(model, "api").and_then(json::text) == Some("pi-virtual") && !control.compaction_cancelled() {
         let route = control.route_model(model, journal.thinking_level().unwrap_or("off"), "direct",
@@ -995,8 +1026,16 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
         let response = match control.summary_callback.clone() {
             Some(Value::Number(callback)) => {
                 let system = object([("role", text("system")), ("timestamp", number(0)),
-                    ("content", text("You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."))]);
+                    ("content", text(SUMMARY_SYSTEM))]);
                 run_callback(&callback, model, vec![system, prompt[0].clone()], control.faux.calls(), control)
+            }
+            _ if live => {
+                let system = object([("role", text("system")), ("timestamp", number(0)), ("content", text(SUMMARY_SYSTEM))]);
+                let result = control.transport.as_mut().unwrap().complete(&[system, prompt[0].clone()], &mut control.steer, &mut control.follow_up);
+                if result.as_ref().ok().is_some_and(|assistant| json::get(assistant, "stopReason").and_then(json::text) == Some("aborted")) {
+                    control.aborted = true;
+                }
+                result
             }
             _ => next_response(model, &[], &prompt, control),
         };
@@ -1023,7 +1062,9 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
             if summary.is_empty() {
                 Err(String::from("summary is empty"))
             } else {
-                journal.append_generated_compaction(summary.as_str(), keep_from, tokens, None, json::get(&response, "usage"), false)
+                let details = if live { Some(object([("readFiles", Value::Array(Vec::new())),
+                    ("modifiedFiles", Value::Array(Vec::new()))])) } else { None };
+                journal.append_generated_compaction(summary.as_str(), keep_from, tokens, details.as_ref(), json::get(&response, "usage"), false)
                     .map_err(String::from)
             }
         }
@@ -1034,6 +1075,10 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
     };
     Ok((completed, cancelled))
 }
+
+const SUMMARY_SYSTEM: &str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
+
+const SUMMARY_FORMAT: &str = "\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages.";
 
 fn message_text(message: &Value) -> String {
     match json::get(message, "content") {

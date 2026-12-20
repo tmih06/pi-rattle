@@ -491,7 +491,10 @@ impl LiveTransport for PrintTransport {
 
     fn complete(&mut self, messages: &[Value], steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<Value, &'static str> {
         let mut failure = None;
-        let result = provider::chat_turn(&self.params, messages, &self.tools, &mut || {
+        let compacting = self.rpc.as_ref().and_then(|rpc| rpc.state.as_ref())
+            .is_some_and(|state| matches!(json::get(state, "isCompacting"), Some(Value::Bool(true))));
+        let tools = if compacting { &[] } else { self.tools.as_slice() };
+        let result = provider::chat_turn(&self.params, messages, tools, &mut || {
             match self.rpc.as_mut().map(|rpc| rpc.poll(steer, follow_up, false)).transpose() {
                 Ok(result) => !result.is_some_and(|(aborted, _)| aborted),
                 Err(error) => { failure = Some(error); false }
@@ -706,6 +709,19 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                 for abort in input.aborts.drain(..) { rpc_response(abort.as_ref(), "abort", Ok(None))?; }
             }
             "get_messages" => rpc_response(id, command, Ok(Some(object([("messages", Value::Array(session.messages().to_vec()))]))))?,
+            "compact" => {
+                let mut state = rpc_state(session, &model, active_id.as_str(), path.as_deref(), journal, false, pending);
+                set_param(&mut state, "isCompacting", Value::Bool(true));
+                transport.rpc.as_mut().unwrap().state = Some(state);
+                let result = session.live_compact(journal, &model, field(&request, "customInstructions"), transport);
+                let input = transport.rpc.as_mut().unwrap();
+                input.state = None;
+                for abort in input.aborts.drain(..) { rpc_response(abort.as_ref(), "abort", Ok(None))?; }
+                match result {
+                    Ok(result) => rpc_response(id, command, Ok(Some(result)))?,
+                    Err(error) => rpc_response(id, command, Err(error.as_str()))?,
+                }
+            }
             "get_session_stats" => rpc_response(id, command, Ok(Some(journal.stats(active_id.as_str(), path.as_deref(), &model))))?,
             "get_state" => rpc_response(id, command, Ok(Some(rpc_state(session, &model, active_id.as_str(),
                 path.as_deref(), journal, false, pending))))?,
