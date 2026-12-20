@@ -266,7 +266,10 @@ impl Session {
                      deferred: &'a mut VecDeque<Value>, instructions: Option<&str>, reason: &str, will_retry: bool,
                      params: &Value, auth: Option<&Value>, stream_fixture: &'a mut StreamFixture<'a>) -> Result<Value, String> {
         let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, model, self.compact_reserve, self.compact_keep);
-        let Some((keep_from, history, split)) = journal.prepare_compaction(keep) else {
+        let preparation = if value_field(model, "api") == Some("pi-virtual") {
+            journal.prepare_routed_compaction(keep)
+        } else { journal.prepare_compaction(keep) };
+        let Some((keep_from, history, split)) = preparation else {
             return if reason == "manual" { Err(String::from("Nothing to compact (session too small)")) } else { Ok(Value::Null) };
         };
         let tokens = self.messages.iter().map(session_file::estimate).sum();
@@ -963,6 +966,11 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, his
                       will_retry: bool, control: &mut Control<'_>) -> Result<Result<Value, String>, &'static str> {
     control.emit(object([("type", text("compaction_start")), ("reason", text(reason))]))?;
     let (split, enabled, reserve, keep) = settings;
+    let routed = value_field(model, "api") == Some("pi-virtual");
+    let (history, prefix) = if split && routed {
+        history.split_at(history.iter().rposition(|message| matches!(value_field(message, "role"),
+            Some("user" | "bashExecution" | "custom" | "branchSummary" | "compactionSummary"))).unwrap_or(0))
+    } else { (history, &[][..]) };
     let before = if control.compaction_cancelled() || json::get(control.compaction_hooks, "session_before_compact").is_none() {
         Ok(Value::Null)
     } else {
@@ -970,8 +978,8 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, his
             ("willRetry", Value::Bool(will_retry)), ("branchEntries", journal.branch_values()),
             ("customInstructions", instructions.map(text).unwrap_or(Value::Null)),
             ("preparation", object([("firstKeptEntryId", text(keep_from)), ("tokensBefore", number(tokens)),
-                ("messagesToSummarize", Value::Array(if split { Vec::new() } else { history.to_vec() })),
-                ("turnPrefixMessages", Value::Array(if split { history.to_vec() } else { Vec::new() })),
+                ("messagesToSummarize", Value::Array(if split && !routed { Vec::new() } else { history.to_vec() })),
+                ("turnPrefixMessages", Value::Array(if split && !routed { history.to_vec() } else { prefix.to_vec() })),
                 ("isSplitTurn", Value::Bool(split)), ("settings", object([("enabled", Value::Bool(enabled)),
                     ("reserveTokens", number(reserve)), ("keepRecentTokens", number(keep))]))]))]);
         control.compaction_hook("session_before_compact", event)
@@ -993,7 +1001,7 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, his
         };
         (saved.map_err(String::from), false)
     } else {
-        summarize_compaction(journal, model, keep_from, history, tokens, reason, instructions, retry, control)?
+        summarize_compaction(journal, model, keep_from, history, prefix, tokens, reason, instructions, retry, control)?
     };
     let mut fields = vec![(String::from("type"), text("compaction_end")), (String::from("reason"), text(reason)),
         (String::from("aborted"), Value::Bool(aborted))];
@@ -1038,11 +1046,89 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, his
     Ok(completed)
 }
 
-fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
+fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], prefix: &[Value], tokens: u64,
                         reason: &str, instructions: Option<&str>, retry: &Retry,
                         control: &mut Control<'_>) -> Result<(Result<Value, String>, bool), &'static str> {
     let custom_stream = matches!(control.summary_callback, Some(Value::Number(_)));
     let live = control.transport.is_some();
+    let first = if history.is_empty() { prefix } else { history };
+    let prompt = compaction_prompt(first, history.is_empty(), custom_stream, live, instructions);
+    let routed_model;
+    let model = if json::get(model, "api").and_then(json::text) == Some("pi-virtual") && !control.compaction_cancelled() {
+        let route = control.route_model(model, journal.thinking_level().unwrap_or("off"), "direct",
+            std::slice::from_ref(&prompt), &Value::Null, None)?;
+        if control.compaction_cancelled() { return Ok((Err(String::from("Compaction cancelled")), true)); }
+        let Some(physical) = json::get(&route, "model") else { return Ok((Err(String::from("Virtual model summarization routing failed")), false)); };
+        routed_model = physical.clone();
+        control.reasoning = json::get(&route, "thinkingLevel").cloned();
+        &routed_model
+    } else { model };
+    let mut summary = String::from("No prior history.");
+    let mut usage = None;
+    for (prompt, turn_prefix) in [(Some(prompt), history.is_empty()), (
+        if !history.is_empty() && !prefix.is_empty() { Some(compaction_prompt(prefix, true, custom_stream, live, instructions)) } else { None }, true,
+    )] {
+        let Some(prompt) = prompt else { continue; };
+        let response = compaction_response(model, prompt, reason, retry, control)?;
+        let stop = response.as_ref().ok().and_then(|message| value_field(message, "stopReason"));
+        if control.compaction_cancelled() || stop == Some("aborted") {
+            return Ok((Err(String::from("Compaction cancelled")), true));
+        }
+        let response = match response {
+            Ok(response) if stop == Some("stop") => response,
+            _ if stop == Some("length") => return Ok((Err(String::from("generation hit the token cap and the summary is incomplete")), false)),
+            Ok(response) => return Ok((Err(String::from(json::get(&response, "errorMessage").or_else(|| json::get(&response, "callbackError"))
+                .and_then(json::text).unwrap_or("summarization failed"))), false)),
+            Err(_) => return Ok((Err(String::from("summarization failed")), false)),
+        };
+        let generated = message_text(&response);
+        if generated.is_empty() { return Ok((Err(String::from("summary is empty")), false)); }
+        if turn_prefix {
+            summary.push_str("\n\n---\n\n**Turn Context (split turn):**\n\n");
+            summary.push_str(generated.as_str());
+        } else { summary = generated; }
+        if let Some(next) = json::get(&response, "usage") {
+            usage = Some(match usage {
+                Some(previous) => combine_summary_usage(previous, next),
+                None => next.clone(),
+            });
+        }
+    }
+    let details = if live { Some(object([("readFiles", Value::Array(Vec::new())),
+        ("modifiedFiles", Value::Array(Vec::new()))])) } else { None };
+    Ok((journal.append_generated_compaction(summary.as_str(), keep_from, tokens, details.as_ref(), usage.as_ref(), false)
+        .map_err(String::from), false))
+}
+
+fn combine_summary_usage(previous: Value, next: &Value) -> Value {
+    fn add_fields(fields: &mut Vec<(String, Value)>, next: &Value) {
+        if let Value::Object(values) = next {
+            for (key, value) in values {
+                match value {
+                    Value::Number(value) => {
+                        let old = fields.iter().find(|(name, _)| name == key)
+                            .and_then(|(_, value)| match value { Value::Number(value) => value.as_str().parse::<f64>().ok(), _ => None });
+                        let sum = old.unwrap_or(0.0) + value.as_str().parse::<f64>().unwrap_or(0.0);
+                        json::set_entry(fields, key.clone(), Value::Number(sum.to_string()));
+                    }
+                    Value::Object(_) => {
+                        let mut nested = match fields.iter().find(|(name, _)| name == key) {
+                            Some((_, Value::Object(nested))) => nested.clone(), _ => Vec::new(),
+                        };
+                        add_fields(&mut nested, value);
+                        json::set_entry(fields, key.clone(), Value::Object(nested));
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+    let Value::Object(mut fields) = previous else { return next.clone(); };
+    add_fields(&mut fields, next);
+    Value::Object(fields)
+}
+
+fn compaction_prompt(history: &[Value], turn_prefix: bool, custom_stream: bool, live: bool, instructions: Option<&str>) -> Value {
     let mut conversation = String::from(if custom_stream { "<conversation>\n# Conversation\n" } else { "<conversation>\n" });
     for message in history {
         let speaker = match json::get(message, "role").and_then(json::text) {
@@ -1059,23 +1145,22 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
         }
     }
     if live && conversation.ends_with("\n\n") { conversation.pop(); }
-    conversation.push_str("</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.");
-    if live { conversation.push_str(SUMMARY_FORMAT); }
+    if turn_prefix {
+        conversation.push_str("</conversation>\n\nSummarize the beginning of the current turn so another LLM can continue from the retained messages. Include the original request, progress, and context needed to understand the rest of the turn.");
+    } else {
+        conversation.push_str("</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.");
+        if live { conversation.push_str(SUMMARY_FORMAT); }
+    }
     if let Some(instructions) = instructions {
         conversation.push_str(if live { "\n\nAdditional focus: " } else { "\n\nAdditional instructions: " });
         conversation.push_str(instructions);
     }
-    let prompt = [user_message(conversation.as_str(), Some(&object([("textBlock", Value::Bool(custom_stream || live))])))];
-    let routed_model;
-    let model = if json::get(model, "api").and_then(json::text) == Some("pi-virtual") && !control.compaction_cancelled() {
-        let route = control.route_model(model, journal.thinking_level().unwrap_or("off"), "direct",
-            &prompt, &Value::Null, None)?;
-        if control.compaction_cancelled() { return Ok((Err(String::from("Compaction cancelled")), true)); }
-        let Some(physical) = json::get(&route, "model") else { return Ok((Err(String::from("Virtual model summarization routing failed")), false)); };
-        routed_model = physical.clone();
-        control.reasoning = json::get(&route, "thinkingLevel").cloned();
-        &routed_model
-    } else { model };
+    user_message(conversation.as_str(), Some(&object([("textBlock", Value::Bool(custom_stream || live))])))
+}
+
+fn compaction_response(model: &Value, prompt: Value, reason: &str, retry: &Retry, control: &mut Control<'_>)
+                       -> Result<Result<Value, &'static str>, &'static str> {
+    let live = control.transport.is_some();
     let mut attempt = 0;
     let mut delay = retry.delay.min(retry.max_delay);
     let response = loop {
@@ -1084,17 +1169,17 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
             Some(Value::Number(callback)) => {
                 let system = object([("role", text("system")), ("timestamp", number(0)),
                     ("content", text(SUMMARY_SYSTEM))]);
-                run_callback(&callback, model, vec![system, prompt[0].clone()], control.faux.calls(), control)
+                run_callback(&callback, model, vec![system, prompt.clone()], control.faux.calls(), control)
             }
             _ if live => {
                 let system = object([("role", text("system")), ("timestamp", number(0)), ("content", text(SUMMARY_SYSTEM))]);
-                let result = control.transport.as_mut().unwrap().complete(&[system, prompt[0].clone()], &mut control.steer, &mut control.follow_up);
+                let result = control.transport.as_mut().unwrap().complete(&[system, prompt.clone()], &mut control.steer, &mut control.follow_up);
                 if result.as_ref().ok().is_some_and(|assistant| json::get(assistant, "stopReason").and_then(json::text) == Some("aborted")) {
                     control.aborted = true;
                 }
                 result
             }
-            _ => next_response(model, &[], &prompt, control),
+            _ => next_response(model, &[], std::slice::from_ref(&prompt), control),
         };
         let error = response.as_ref().ok()
             .filter(|message| json::get(message, "stopReason").and_then(json::text) == Some("error"))
@@ -1110,27 +1195,7 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
         delay = delay.saturating_mul(2).min(retry.max_delay);
     };
     if attempt > 0 { control.emit(object([("type", text("summarization_retry_finished"))]))?; }
-    let stop = response.as_ref().ok().and_then(|message| json::get(message, "stopReason")).and_then(json::text);
-    let cancelled = control.compaction_cancelled() || stop == Some("aborted");
-    let completed = match response {
-        _ if cancelled => Err(String::from("Compaction cancelled")),
-        Ok(response) if stop == Some("stop") => {
-            let summary = message_text(&response);
-            if summary.is_empty() {
-                Err(String::from("summary is empty"))
-            } else {
-                let details = if live { Some(object([("readFiles", Value::Array(Vec::new())),
-                    ("modifiedFiles", Value::Array(Vec::new()))])) } else { None };
-                journal.append_generated_compaction(summary.as_str(), keep_from, tokens, details.as_ref(), json::get(&response, "usage"), false)
-                    .map_err(String::from)
-            }
-        }
-        _ if stop == Some("length") => Err(String::from("generation hit the token cap and the summary is incomplete")),
-        Ok(response) => Err(String::from(json::get(&response, "errorMessage").or_else(|| json::get(&response, "callbackError"))
-            .and_then(json::text).unwrap_or("summarization failed"))),
-        Err(_) => Err(String::from("summarization failed")),
-    };
-    Ok((completed, cancelled))
+    Ok(response)
 }
 
 const SUMMARY_SYSTEM: &str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
@@ -1917,6 +1982,26 @@ impl<'a> Control<'a> {
     self.wait_with_boundary(callback, None)
  }
 
+ fn stream_routed_faux(&mut self, request: &Value) -> Result<Value, &'static str> {
+    let model = json::get(request, "model").ok_or("expected model")?;
+    let Some(Value::Array(messages)) = json::get(request, "context").and_then(|context| json::get(context, "messages")) else {
+        return Err("expected provider context");
+    };
+    let mut result = self.faux.next()?;
+    if let Some(Value::Number(callback)) = json::get(&result, "callback") {
+        result = run_callback(callback, model, messages.clone(), self.faux.calls(), self)?;
+    }
+    let usage = if usage_tokens(&result) == 0 {
+        Some(crate::faux::estimate_usage(crate::faux::estimate_input(messages), &result))
+    } else { None };
+    let Value::Object(fields) = &mut result else { return Err("expected an assistant response"); };
+    if let Some(usage) = usage { json::set_entry(fields, String::from("usage"), usage); }
+    for (target, source) in [("api", "api"), ("provider", "provider"), ("model", "id")] {
+        if let Some(value) = json::get(model, source) { json::set_entry(fields, String::from(target), value.clone()); }
+    }
+    Ok(object([("events", Value::Array(Vec::new())), ("result", result)]))
+ }
+
  fn wait_with_boundary(&mut self, callback: Option<&Value>, boundary: Option<(&Journal, &[Value], bool)>) -> Result<Option<Value>, &'static str> {
     if let Some(index) = self.tool_replies.iter().position(|reply| same_callback(callback, json::get(reply, "callback"))) {
         return Ok(Some(self.tool_replies.swap_remove(index)));
@@ -1964,7 +2049,12 @@ impl<'a> Control<'a> {
             }
             Some("models.streamFixture") if self.stream_fixture.is_some() => {
                 let params = json::get(&reply, "params").unwrap_or(&Value::Null);
-                let result = self.stream_fixture.as_mut().unwrap()(params, self.deferred);
+                let result = if json::get(params, "model").is_some_and(|model| value_field(model, "api") == Some("faux") &&
+                    self.physical_model(value_field(model, "provider"), value_field(model, "id")).is_some()) {
+                    self.stream_routed_faux(params)
+                } else {
+                    self.stream_fixture.as_mut().unwrap()(params, self.deferred)
+                };
                 respond(id, result)?;
             }
             Some("faux.setResponses" | "faux.appendResponses") => {

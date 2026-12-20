@@ -212,13 +212,17 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         },
         streamSimple(model: Model, context: unknown, options?: unknown) {
             const stream = createAssistantMessageEventStream();
-            void write.then(() => native.request("models.streamFixture", { model, context, options })).then(({ events, result }) => {
+            const result = write.then(() => native.request("models.streamFixture", { model, context, options })).then(({ events, result }) => {
                 for (const event of events) stream.push(event);
                 stream.end(result);
+                return result;
             }).catch((error: unknown) => {
                 reportExtensionError("provider", error, model.provider);
                 stream.end();
+                throw error;
             });
+            void result.catch(() => {});
+            stream.result = () => result;
             return stream;
         },
         unregisterProvider(provider: string) {

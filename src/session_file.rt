@@ -1014,14 +1014,18 @@ impl Journal {
     }
 
     pub fn prepare_compaction(&self, keep_tokens: u64) -> Option<(String, Vec<Value>, bool)> {
-        self.prepare_compaction_cut(keep_tokens, false)
+        self.prepare_compaction_cut(keep_tokens, false, false)
+    }
+
+    pub fn prepare_routed_compaction(&self, keep_tokens: u64) -> Option<(String, Vec<Value>, bool)> {
+        self.prepare_compaction_cut(keep_tokens, false, true)
     }
 
     pub fn prepare_length_recovery(&self, keep_tokens: u64) -> Option<(String, Vec<Value>, bool)> {
-        self.prepare_compaction_cut(keep_tokens, true)
+        self.prepare_compaction_cut(keep_tokens, true, false)
     }
 
-    fn prepare_compaction_cut(&self, keep_tokens: u64, length_recovery: bool) -> Option<(String, Vec<Value>, bool)> {
+    fn prepare_compaction_cut(&self, keep_tokens: u64, length_recovery: bool, routed: bool) -> Option<(String, Vec<Value>, bool)> {
         let branch = self.branch_entries();
         if field(branch.last()?, "type") == Some("compaction") { return None; }
         let start = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"))
@@ -1034,7 +1038,7 @@ impl Journal {
         let role = |index: usize| visible[index - start].as_ref().and_then(|message| field(message, "role"));
         let candidates: Vec<usize> = (start..branch.len()).filter(|&index| match role(index) {
             Some("user") => true,
-            Some("assistant" | "bashExecution" | "custom" | "branchSummary" | "compactionSummary") => length_recovery,
+            Some("assistant" | "bashExecution" | "custom" | "branchSummary" | "compactionSummary") => length_recovery || routed,
             _ => false,
         }).collect();
         let mut cut = *candidates.first()?;
@@ -1043,7 +1047,7 @@ impl Journal {
             let tokens = message.as_ref().map_or(0, estimate);
             if tokens == 0 { continue; }
             count = count.saturating_add(tokens);
-            if count >= keep_tokens && (length_recovery || role(start + offset) == Some("user")) {
+            if count >= keep_tokens && (routed || length_recovery || role(start + offset) == Some("user")) {
                 cut = candidates.iter().copied().find(|&candidate| candidate >= start + offset)
                     .unwrap_or(*candidates.last()?);
                 break;
@@ -1068,7 +1072,7 @@ impl Journal {
         if !length_recovery && !(start..cut).any(|index| role(index).is_some_and(|role| role != "system")) {
             cut = (cut + 1..branch.len()).find(|&index| role(index) == Some("assistant"))?;
         }
-        let split = if length_recovery {
+        let split = if routed || length_recovery {
             !matches!(role(cut), Some("user" | "bashExecution" | "custom" | "branchSummary" | "compactionSummary"))
                 && (start..cut).any(|index| matches!(role(index), Some("user" | "bashExecution" | "custom" | "branchSummary" | "compactionSummary")))
         } else { cut != original_cut };
