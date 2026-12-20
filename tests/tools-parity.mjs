@@ -57,6 +57,8 @@ try {
     const bash = await run("bash", { command: "printf stdout; printf stderr >&2; exit 7" });
     assert.equal(content(bash), "stdoutstderr\n\nCommand exited with code 7");
     assert.equal(bash.structuredContent.exit_code, 7);
+    assert.equal(typeof bash.structuredContent.wall_time_seconds, "number");
+    assert.ok(bash.structuredContent.wall_time_seconds >= 0);
     await assert.rejects(run("bash", { command: "sleep 2", timeout: 0.02 }), /tool execution failed/);
     const ticker = `"${process.execPath}" -e "let i=0; const timer = setInterval(() => { console.log('TICK' + ++i); if (i === 15) clearInterval(timer); }, 20)"`;
     const afterExit = await run("bash", {
