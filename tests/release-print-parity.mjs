@@ -371,13 +371,18 @@ try {
     const historyReplay = async (file, prefix, saved) => {
         const request = (id, type, fields = {}) => JSON.stringify({ id, type, ...fields });
         const handle = saved ? ["--session", sessionPath] : ["--no-session", "--model", "mock-openai/demo"];
-        await writeFile(sessionPath, sessionSeed);
+        const branchEntries = [
+            { type: "label", id: "old-label", parentId: "previous", timestamp: "2026-01-01T00:00:02.000Z", targetId: "previous", label: "old" },
+            { type: "label", id: "current-label", parentId: "previous", timestamp: "2026-01-01T00:00:01.000Z", targetId: "previous", label: "current" },
+        ];
+        await writeFile(sessionPath, sessionSeed + branchEntries.map((entry) => JSON.stringify(entry) + "\n").join(""));
         const { stdout, stderr } = await execute(file,
             [...prefix, ...handle, "--no-tools", "--thinking", "off", "--mode", "rpc"], options, [
                 request("all", "get_entries"),
                 request("since", "get_entries", { since: saved ? "previous" : "missing" }),
                 request("missing", "get_entries", { since: "missing" }),
                 request("fork", "get_fork_messages"),
+                request("tree", "get_tree"),
                 "",
             ].join("\n"));
         assert.equal(stderr, "");
@@ -385,11 +390,17 @@ try {
         assert.deepEqual(result.fork.data.messages, saved ? [{ entryId: "previous", text: "previous prompt" }] : []);
         assert.equal(result.missing.error, "Entry not found: missing");
         assert.equal(result.all.data.leafId, result.all.data.entries.at(-1).id);
+        assert.equal(result.tree.data.leafId, result.all.data.leafId);
+        assert.equal(result.tree.data.tree[0].entry.id, result.all.data.entries[0].id);
         if (saved) {
-            assert.equal(result.since.data.entries.length, 1);
-            assert.equal(result.since.data.entries[0].type, "thinking_level_change");
+            assert.deepEqual(result.since.data.entries.slice(0, 2), branchEntries);
+            assert.equal(result.since.data.entries.at(-1).type, "thinking_level_change");
+            const previous = result.tree.data.tree[0].children[0];
+            assert.equal(previous.label, "current");
+            assert.equal(previous.labelTimestamp, branchEntries[1].timestamp);
+            assert.deepEqual(previous.children.map(({ entry }) => entry.id), ["current-label", "old-label"]);
         }
-        const ids = new Map(result.all.data.entries.map(({ id }, index) => [id, id === "model" || id === "previous" ? id : index]));
+        const ids = new Map(result.all.data.entries.map(({ id }, index) => [id, index]));
         return JSON.parse(JSON.stringify(result, (key, value) => {
             if (key === "timestamp") return "<normalized>";
             if (["id", "parentId", "leafId", "entryId"].includes(key) && ids.has(value)) return ids.get(value);

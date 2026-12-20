@@ -569,6 +569,48 @@ impl Journal {
         object([("messages", Value::Array(messages))])
     }
 
+    pub fn tree(&self) -> Value {
+        let mut labels = HashMap::new();
+        let mut parents = Vec::new();
+        let mut children = Vec::new();
+        for entry in &self.entries {
+            let parent = field(entry, "parentId").and_then(|id| self.by_id.get(id)).copied();
+            parents.push(parent);
+            children.push(Vec::new());
+            if field(entry, "type") == Some("label") {
+                if let Some(target) = field(entry, "targetId") {
+                    labels.insert(target, entry);
+                }
+            }
+        }
+        let mut nodes = Vec::new();
+        for (index, entry) in self.entries.iter().enumerate().rev() {
+            let siblings: &mut Vec<(usize, Value)> = &mut children[index];
+            siblings.sort_by(|(left, _), (right, _)| {
+                field(&self.entries[*left], "timestamp").cmp(&field(&self.entries[*right], "timestamp"))
+                    .then(left.cmp(right))
+            });
+            let descendants = std::mem::take(siblings).into_iter().map(|(_, node)| node).collect();
+            let mut fields = vec![(String::from("entry"), entry.clone()),
+                (String::from("children"), Value::Array(descendants))];
+            if let Some(label) = field(entry, "id").and_then(|id| labels.get(id)).copied() {
+                if let Some(value) = field(label, "label").filter(|value| !value.is_empty()) {
+                    fields.push((String::from("label"), text(value)));
+                    if let Some(stamp) = json::get(label, "timestamp") {
+                        fields.push((String::from("labelTimestamp"), stamp.clone()));
+                    }
+                }
+            }
+            let node = Value::Object(fields);
+            match parents[index] {
+                Some(parent) => children[parent].push((index, node)),
+                None => nodes.push(node),
+            }
+        }
+        nodes.reverse();
+        object([("tree", Value::Array(nodes)), ("leafId", self.leaf_id())])
+    }
+
     pub fn last_compaction_time(&self) -> u64 {
         let branch = self.branch_entries();
         branch.iter().rev().find(|entry| field(entry, "type") == Some("compaction"))
