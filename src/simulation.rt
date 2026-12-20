@@ -445,25 +445,15 @@ fn main() -> u8 {
             })().map_err(|message| ("SESSION", message)),
             "session.summarizeBranch" => match selected_model.as_ref() {
                 Some(model) => {
+                    let registry = registry.as_ref().unwrap();
                     let custom = matches!(json::get(&params, "callback"), Some(Value::Number(_)));
                     let provider = field(model, "provider").unwrap_or("");
-                    let resolved = resolve_model_auth(registry.as_ref().unwrap(), provider, &Value::Null, &mut deferred);
-                    match resolved {
-                        Err(message) if !custom => Err(("AUTH", message)),
-                        result => {
-                            let resolution = result.unwrap_or(Value::Null);
-                            let mut auth = json::get(&resolution, "auth").cloned();
-                            if let (Some(Value::Object(fields)), Some(env)) = (&mut auth, json::get(&resolution, "env")) {
-                                json::set_entry(fields, String::from("env"), env.clone());
-                            }
-                            if auth.is_none() && !custom && !configured_auth {
-                                Err(("AUTH", "No API key found"))
-                            } else {
-                                let request_model = models::model_with_auth(model, auth.as_ref());
-                                session.summarize_branch(&params, &request_model, &mut faux, &mut deferred, auth.as_ref())
-                                    .map_err(|message| ("SESSION", message))
-                            }
-                        }
+                    if !custom && registry.stream_callback(provider).is_some() {
+                        let mut stream = |request: &Value, deferred: &mut VecDeque<Value>| stream_fixture(registry, request, deferred);
+                        session.summarize_branch(&params, model, &mut faux, &mut deferred, None, Some(&mut stream))
+                            .map_err(|message| ("SESSION", message))
+                    } else {
+                        summarize_faux_branch(&mut session, &params, model, &mut faux, &mut deferred, registry, custom, configured_auth)
                     }
                 }
                 _ => Err(("AUTH", "No API key found")),
@@ -685,6 +675,25 @@ fn custom_find(params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, 
     ]);
     let matches = fixture_callback(params, "glob", vec![simulation_text(pattern), simulation_text(root.as_str()), options], deferred)?;
     tools::custom_find_result(root.as_str(), &matches, limit)
+}
+
+fn summarize_faux_branch(session: &mut agent::Session, params: &Value, model: &Value, faux: &mut faux::Provider,
+                        deferred: &mut VecDeque<Value>, registry: &models::Registry, custom: bool,
+                        configured_auth: bool) -> Result<Value, (&'static str, &'static str)> {
+    let provider = field(model, "provider").unwrap_or("");
+    let resolved = resolve_model_auth(registry, provider, &Value::Null, deferred);
+    let resolution = match resolved {
+        Err(message) if !custom => return Err(("AUTH", message)),
+        result => result.unwrap_or(Value::Null),
+    };
+    let mut auth = json::get(&resolution, "auth").cloned();
+    if let (Some(Value::Object(fields)), Some(env)) = (&mut auth, json::get(&resolution, "env")) {
+        json::set_entry(fields, String::from("env"), env.clone());
+    }
+    if auth.is_none() && !custom && !configured_auth { return Err(("AUTH", "No API key found")); }
+    let request_model = models::model_with_auth(model, auth.as_ref());
+    session.summarize_branch(params, &request_model, faux, deferred, auth.as_ref(), None)
+        .map_err(|message| ("SESSION", message))
 }
 
 fn stream_fixture(registry: &models::Registry, params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {

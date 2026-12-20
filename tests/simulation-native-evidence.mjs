@@ -42,6 +42,7 @@ certify("agent-session-codemode.test.ts", ["rpc.codemode", "rpc.get_entries"], [
 certify("6324-branch-summary-ambient-auth.test.ts", ["session.summarizeBranch", "session.branch"], [
     "summarizes tree branches when request auth has no API key",
 ]);
+certify("11520-sdk-summary-oauth-auth.test.ts", ["session.summarizeBranch", "session.branch"]);
 certify("7187-malformed-package-manifest.test.ts", "resources.resolvePackages");
 certify("8328-zero-usage-auto-compaction.test.ts", "session.checkCompaction");
 certify("agent-session-compaction-model-overrides.test.ts", "session.prompt", [

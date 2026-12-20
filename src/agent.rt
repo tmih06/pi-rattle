@@ -286,7 +286,9 @@ impl Session {
     }
 
     pub fn summarize_branch(&mut self, params: &Value, model: &Value, faux: &mut Provider,
-                            deferred: &mut VecDeque<Value>, auth: Option<&Value>) -> Result<Value, &'static str> {
+                            deferred: &mut VecDeque<Value>, auth: Option<&Value>,
+                            stream: Option<&mut dyn FnMut(&Value, &mut VecDeque<Value>) -> Result<Value, &'static str>>)
+                            -> Result<Value, &'static str> {
         let history = json::get(params, "history").and_then(|value| match value {
             Value::Array(messages) => Some(messages), _ => None,
         }).ok_or("expected branch history")?;
@@ -308,6 +310,27 @@ impl Session {
         }
         if let Some(instructions) = instructions { conversation.push_str(instructions); }
         let message = user_message(conversation.as_str(), Some(&object([("textBlock", Value::Bool(true))])));
+        let response = if let Some(stream) = stream {
+            let request = object([("model", model.clone()),
+                ("context", object([("messages", Value::Array(vec![message]))]))]);
+            let reply = stream(&request, deferred)?;
+            json::get(&reply, "result").cloned().ok_or("expected provider stream result")?
+        } else {
+            self.summarize_branch_faux(params, model, faux, deferred, auth, message)?
+        };
+        if matches!(json::get(&response, "stopReason").and_then(json::text), Some("error" | "aborted" | "length")) {
+            return Err("Branch summarization failed");
+        }
+        if matches!(&response, Value::Null) { return Ok(Value::Null); }
+        let mut fields = vec![(String::from("summary"), Value::Text(message_text(&response))),
+            (String::from("fromHook"), Value::Bool(false))];
+        if let Some(usage) = json::get(&response, "usage") { fields.push((String::from("usage"), usage.clone())); }
+        Ok(Value::Object(fields))
+    }
+
+    fn summarize_branch_faux(&mut self, params: &Value, model: &Value, faux: &mut Provider,
+                             deferred: &mut VecDeque<Value>, auth: Option<&Value>, message: Value)
+                             -> Result<Value, &'static str> {
         let mut loadout = None;
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all,
             &self.compaction_hooks, &self.message_end_hook, &mut loadout);
@@ -317,14 +340,7 @@ impl Session {
             Some(Value::Number(callback)) => run_callback(callback, model, vec![message], control.faux.calls(), &mut control)?,
             _ => next_response(model, &[], &[message], &mut control)?,
         };
-        if matches!(json::get(&response, "stopReason").and_then(json::text), Some("error" | "aborted" | "length")) {
-            if control.aborted { return Ok(Value::Null); }
-            return Err("Branch summarization failed");
-        }
-        let mut fields = vec![(String::from("summary"), Value::Text(message_text(&response))),
-            (String::from("fromHook"), Value::Bool(false))];
-        if let Some(usage) = json::get(&response, "usage") { fields.push((String::from("usage"), usage.clone())); }
-        Ok(Value::Object(fields))
+        if control.aborted { Ok(Value::Null) } else { Ok(response) }
     }
 
     pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, thinking: &str, deferred: &mut VecDeque<Value>, journal: Option<&mut Journal>) -> Result<Value, &'static str> {
