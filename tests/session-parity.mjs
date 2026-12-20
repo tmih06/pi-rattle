@@ -39,8 +39,11 @@ try {
         const refreshed = await native.request("session.refreshContext");
         assert.deepEqual(refreshed.messages, [question, answer]);
         assert.equal(refreshed.lastAssistantText, "seeded answer");
+        const transient = { ...question, content: "edited agent context" };
+        await native.request("session.replaceMessages", [transient, answer]);
+        assert.deepEqual(await native.request("session.state"), state);
         native.callbacks.set(4, ({ messages }) => {
-            assert.deepEqual(messages[0], question);
+            assert.deepEqual(messages[0], transient);
             return fauxAssistantMessage("continued");
         });
         await native.request("faux.setResponses", [{ callback: 4 }]);

@@ -49,7 +49,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         sequentialTools: options.tools?.filter((tool) => tool.executionMode === "sequential").map((tool) => tool.name),
     });
     if (options.extensionFactories || options.resourceLoader || options.sessionManager || options.modelsJson) {
-        throw new Error("Unsupported native simulation: custom harness fixtures");
+        const kinds = ["extensionFactories", "resourceLoader", "sessionManager", "modelsJson"] as const;
+        throw new Error(`Unsupported native simulation: custom harness fixtures (${kinds.filter((kind) => options[kind] !== undefined).join(", ")})`);
     }
     let journal = await native.request("session.open", { path: join(tempDir, "session.jsonl") });
     type MessageEntry = {
@@ -76,6 +77,17 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const events: Harness["events"] = [];
     const listeners = new Set<(event: Harness["events"][number]) => void>();
     let messages: Harness["session"]["messages"] = [];
+    const agent = {
+        state: {
+            get messages() { return messages; },
+            set messages(next: Harness["session"]["messages"]) {
+                messages = next;
+                const snapshot = structuredClone(next);
+                write = write.then(() => native.request("session.replaceMessages", snapshot));
+                void write.catch(() => {});
+            },
+        },
+    };
     let lastAssistantText: string | undefined;
     let pending = 0;
     let isStreaming = false;
@@ -183,6 +195,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 }
             };
             if (key === "messages") return messages;
+            if (key === "agent") return agent;
             if (key === "getLastAssistantText") return () => lastAssistantText;
             if (key === "refreshContext") return () => {
                 write = write.then(async () => {
@@ -294,6 +307,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getEntry: (id: string) => entries().find((entry: { id: string }) => entry.id === id),
             getEntries: entries,
             getEntryCount: () => entries().length,
+            buildSessionContext: () => ({
+                messages: [...journal.messages, ...Array.from(pendingEntries.values(), (entry) => entry.message)],
+                thinkingLevel: "off",
+                model: journal.model,
+            }),
             appendMessage: (message: Parameters<Harness["sessionManager"]["appendMessage"]>[0]) => {
                 let id: string;
                 do { id = randomUUID().replaceAll("-", "").slice(0, 8); }
