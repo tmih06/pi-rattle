@@ -7,9 +7,11 @@ import { createInterface } from "node:readline";
 import { expect } from "vitest";
 
 type Record = { id?: string; type: string; success?: boolean; error?: string; entry?: Entry;
-    data?: { entries?: Entry[]; sessionFile?: string; path?: string; value?: unknown; isError?: boolean; error?: string } };
+    data?: { entries?: Entry[]; sessionFile?: string; path?: string; value?: unknown; isError?: boolean; error?: string;
+        messages?: unknown[] } };
 type Entry = { id: string; type: string; customType?: string; data?: unknown; message?: { role: string } };
-type Command = { type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string; code?: string };
+type Command = { type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string; code?: string;
+    position?: "at" };
 
 export async function startRpc(options: { extension?: boolean | ((root: string) => Promise<string>); settings?: object; response?: string } = {}) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
@@ -71,11 +73,11 @@ export default function (pi: { on: Function; appendEntry: Function }) {
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
         await closed;
     });
-    async function waitFor(match: (record: Record) => boolean) {
+    async function waitFor(match: (record: Record) => boolean, start = 0) {
         return new Promise<Record>((resolve, reject) => {
             const timer = setTimeout(() => reject(new Error(`Timed out waiting for native RPC: ${stderr}`)), 4000);
             notify = () => {
-                const record = records.find(match);
+                const record = records.slice(start).find(match);
                 if (record || child.exitCode !== null || child.signalCode !== null) {
                     clearTimeout(timer);
                     if (record) resolve(record);
@@ -85,12 +87,12 @@ export default function (pi: { on: Function; appendEntry: Function }) {
             notify();
         });
     }
-    async function send(command: Command) {
+    async function send(command: Command, success = true) {
         const id = String(++serial);
         child.stdin.write(JSON.stringify({ ...command, id }) + "\n");
         const reply = await waitFor((record) => record.type === "response" && record.id === id);
-        expect(reply.error).toBeUndefined();
-        expect(reply.success).toBe(true);
+        if (success) expect(reply.error).toBeUndefined();
+        expect(reply.success).toBe(success);
         evidence.operations++;
         evidence.replies.add(`rpc.${command.type}`);
         return reply;
@@ -104,8 +106,9 @@ export default function (pi: { on: Function; appendEntry: Function }) {
     return {
         send, starts, streamedStartEntries, entries, records, root, agent,
         async promptOnce(message = "hello") {
+            const start = records.length;
             await send({ type: "prompt", message });
-            await waitFor(({ type }) => type === "agent_settled");
+            await waitFor(({ type }) => type === "agent_settled", start);
             const user = (await entries()).find(({ message }) => message?.role === "user");
             expect(user).toBeDefined();
             return user?.id ?? "";
