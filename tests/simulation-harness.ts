@@ -380,6 +380,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let isCompacting = false;
     let compactionSignal: AbortController | undefined;
     let compactionRun: Promise<unknown> | undefined;
+    let standaloneCompaction: AbortController | undefined;
     let isRetrying = false;
     let retryAttempt = 0;
     let steering: readonly string[] = [];
@@ -1185,11 +1186,27 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         return result;
     }
     async function compactSession(instructions?: string, automatic?: { reason: "threshold" | "overflow"; willRetry: boolean }) {
-        await write;
-        if (!automatic && isStreaming) await native.request("session.abort");
-        const run = automatic ? native.request("session.autoCompact", automatic) : native.request("session.summarize", { instructions });
-        compactionRun = run;
+        const controller = new AbortController();
+        standaloneCompaction = controller;
+        const stream = agent.streamFunction;
+        const callback = stream ? ++nextCallback : undefined;
+        let errorMessage: string | undefined;
+        if (callback !== undefined && stream) {
+            native.callbacks.set(callback, async (context, _options, _state, selected) => {
+                const response = await (await stream(selected, context, {
+                    signal: controller.signal, cacheRetention: "none",
+                })).result();
+                errorMessage = response.errorMessage;
+                return response;
+            });
+        }
+        let run: Promise<any> | undefined;
         try {
+            await write;
+            if (!automatic && isStreaming) await native.request("session.abort");
+            const params = { ...automatic, instructions, callback, aborted: controller.signal.aborted };
+            run = native.request(automatic ? "session.autoCompact" : "session.summarize", params);
+            compactionRun = run;
             const snapshot = await run;
             if (!snapshot) return false;
             journal = snapshot.session;
@@ -1203,8 +1220,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
                 throw new Error(`No API key found for ${model?.provider ?? models[0].provider}.`);
             }
+            if (errorMessage && error instanceof Error && error.message === "Native SESSION: Compaction failed: summarization failed") {
+                throw new Error(`Compaction failed: ${errorMessage}`);
+            }
             throw error;
         } finally {
+            if (callback !== undefined) native.callbacks.delete(callback);
+            if (standaloneCompaction === controller) standaloneCompaction = undefined;
             if (compactionRun === run) compactionRun = undefined;
         }
     }
@@ -1541,6 +1563,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             };
             if (key === "abortRetry") return () => { void native.request("session.abortRetry").catch(() => {}); };
             if (key === "abortCompaction") return () => {
+                standaloneCompaction?.abort();
                 void native.request("session.abortCompaction").catch(() => {});
                 compactionSignal?.abort();
             };
@@ -1548,6 +1571,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 const pendingCompaction = compactionRun;
                 const abort = native.request("session.abort");
                 navigation?.abort();
+                standaloneCompaction?.abort();
                 promptSignal?.abort();
                 compactionSignal?.abort();
                 await abort;

@@ -188,7 +188,8 @@ impl Session {
     }
 
     pub fn summarize(&mut self, journal: &mut Journal, model: &Value, faux: &mut Provider,
-                     deferred: &mut VecDeque<Value>, instructions: Option<&str>, reason: &str, will_retry: bool) -> Result<Value, &'static str> {
+                     deferred: &mut VecDeque<Value>, instructions: Option<&str>, reason: &str, will_retry: bool,
+                     params: &Value) -> Result<Value, &'static str> {
         let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) else {
             return if reason == "manual" { Err("Nothing to compact (session too small)") } else { Ok(Value::Null) };
         };
@@ -196,6 +197,8 @@ impl Session {
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
         control.compaction_only = true;
+        control.summary_callback = json::get(params, "callback").cloned();
+        control.compaction_aborted = matches!(json::get(params, "aborted"), Some(Value::Bool(true)));
         let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, reason, instructions, &self.retry,
             (split, self.compact_enabled, self.compact_reserve, self.compact_keep), will_retry, &mut control)?;
         let result = match result {
@@ -717,7 +720,8 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, his
 fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
                         reason: &str, instructions: Option<&str>, retry: &Retry,
                         control: &mut Control<'_>) -> Result<(Result<Value, &'static str>, bool), &'static str> {
-    let mut conversation = String::from("<conversation>\n");
+    let custom_stream = matches!(control.summary_callback, Some(Value::Number(_)));
+    let mut conversation = String::from(if custom_stream { "<conversation>\n# Conversation\n" } else { "<conversation>\n" });
     for message in history {
         let speaker = match json::get(message, "role").and_then(json::text) {
             Some("user") => "[User]: ",
@@ -737,7 +741,7 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
         conversation.push_str("\n\nAdditional instructions: ");
         conversation.push_str(instructions);
     }
-    let prompt = [user_message(conversation.as_str(), None)];
+    let prompt = [user_message(conversation.as_str(), Some(&object([("textBlock", Value::Bool(custom_stream))])))];
     let routed_model;
     let model = if json::get(model, "api").and_then(json::text) == Some("pi-virtual") && !control.compaction_cancelled() {
         let route = control.route_model(model, journal.thinking_level().unwrap_or("off"), "direct",
@@ -752,7 +756,14 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
     let mut delay = retry.delay.min(retry.max_delay);
     let response = loop {
         if control.compaction_cancelled() { break Ok(aborted(Value::Object(Vec::new()))); }
-        let response = next_response(model, &[], &prompt, control);
+        let response = match control.summary_callback.clone() {
+            Some(Value::Number(callback)) => {
+                let system = object([("role", text("system")), ("timestamp", number(0)),
+                    ("content", text("You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."))]);
+                run_callback(&callback, model, vec![system, prompt[0].clone()], control.faux.calls(), control)
+            }
+            _ => next_response(model, &[], &prompt, control),
+        };
         let error = response.as_ref().ok()
             .filter(|message| json::get(message, "stopReason").and_then(json::text) == Some("error"))
             .and_then(|message| json::get(message, "errorMessage").and_then(json::text));
@@ -1210,6 +1221,7 @@ struct Control<'a> {
     tool_loadout: &'a mut Option<Value>,
     run_system_prompt: Option<String>,
     reasoning: Option<Value>,
+    summary_callback: Option<Value>,
     compacting: bool,
     compaction_only: bool,
     compaction_aborted: bool,
@@ -1223,7 +1235,7 @@ impl<'a> Control<'a> {
  fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
         compaction_hooks: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
     Self { deferred, faux, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
-        compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, compacting: false, compaction_only: false, compaction_aborted: false,
+        compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, compacting: false, compaction_only: false, compaction_aborted: false,
         keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), tool_replies: Vec::new() }
  }
 
