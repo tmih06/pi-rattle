@@ -100,6 +100,7 @@ certify("agent-session-bash-persistence.test.ts", "session.executeBash", [
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 certify("3686-session-name-event.test.ts", "session.setSessionName");
 certify("5996-session-name-newlines.test.ts", "session.setSessionName");
+certify("9789-context-handler-system-messages.test.ts", "session.prompt");
 
 export function nativeEvidence(file, title) {
     if ((file === "agent-session-queue.test.ts" && title === "runs direct steering and follow-up messages through input handlers") ||
@@ -131,6 +132,7 @@ export function nativeEvidence(file, title) {
         return "session.summarize";
     }
     if (file === "agent-session-model-extension.test.ts") {
+        if (title === "allows extension context handlers to modify messages before the LLM call") return "session.prompt";
         if (title === "persists the requested default thinking level even when the current model clamps it") {
             return "session.setThinkingLevel";
         }

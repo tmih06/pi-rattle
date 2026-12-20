@@ -249,7 +249,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let beforeSettleCallback: number | undefined;
     let agentStartCallback: number | undefined;
     let agentEndCallback: number | undefined;
-    let contextCallback: number | undefined;
+    let contextCallbacks: { context: number[]; context_with_system: number[] } | undefined;
     let routeModelCallback: number | undefined;
     let collectingCustom: CustomMessageEntryDraft[] | undefined;
     let startingCustom: CustomMessageEntryDraft[] | undefined;
@@ -330,7 +330,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
             systemPrompt, missingTool: missingToolCallback, beforeTool: beforeToolCallback, afterTool: afterToolCallback,
             turnStart: turnStartCallback, turnEnd: turnEndCallback, beforeSettle: beforeSettleCallback,
-            agentStart: agentStartCallback, agentEnd: agentEndCallback, context: contextCallback, routeModel: routeModelCallback };
+            agentStart: agentStartCallback, agentEnd: agentEndCallback, context: contextCallbacks, routeModel: routeModelCallback };
         write = write.then(() => native.request("session.setToolLoadout", params));
         void write.catch(() => {});
     }
@@ -481,7 +481,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const faux = { state: { callCount: 0 } };
     let onSessionName: (event: { type: "session_info_changed"; name: string | undefined }) => void = () => {};
     native.onEvent = (event: Harness["events"][number] | { type: "bash_output_bytes"; streamToken: number; data: number[] } |
-        { type: "session_info_changed"; name: string | null; session: typeof journal }) => {
+        { type: "session_info_changed"; name: string | null; session: typeof journal } |
+        { type: "extension_error"; event: string; error: string }) => {
+        if (event.type === "extension_error") {
+            reportExtensionError(event.event, event.error);
+            return;
+        }
         if (event.type === "bash_output_bytes") {
             bashStreams.get(event.streamToken)?.(event.data);
             return;
@@ -556,8 +561,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const settleBoundaries = new Set<Handler<AgentBeforeSettleEvent, TurnEndEventResult>>();
         const agentStarts = new Set<Handler<AgentStartEvent, void>>();
         const agentEnds = new Set<Handler<AgentEndEvent, void>>();
-        const contexts = new Set<Handler<ContextEvent, ContextEventResult>>();
-        const systemContexts = new Set<Handler<ContextWithSystemEvent, ContextEventResult>>();
+        const contexts = { context: [] as number[], context_with_system: [] as number[] };
         const mcpChanges = new Set<Handler<McpServersChangeEvent, void>>();
         inputCallbacks = [];
         const treePreflights = new Set<Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult>>();
@@ -812,15 +816,23 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     agentEnds.add(registered);
                     return () => { agentEnds.delete(registered); };
                 }
-                if (event === "context") {
-                    const registered = handler as Handler<ContextEvent, ContextEventResult>;
-                    contexts.add(registered);
-                    return () => { contexts.delete(registered); };
-                }
-                if (event === "context_with_system") {
-                    const registered = handler as Handler<ContextWithSystemEvent, ContextEventResult>;
-                    systemContexts.add(registered);
-                    return () => { systemContexts.delete(registered); };
+                if (event === "context" || event === "context_with_system") {
+                    const registered = handler as Handler<ContextEvent | ContextWithSystemEvent, ContextEventResult>;
+                    const id = ++nextCallback;
+                    contexts[event].push(id);
+                    native.callbacks.set(id, async (input: ContextEvent | ContextWithSystemEvent) => {
+                        const original = [...input.messages];
+                        try {
+                            const result = await registered(input, hookContext);
+                            const messages = result?.messages ?? input.messages;
+                            return { messages, sameReferences: original.length === messages.length &&
+                                original.every((message, index) => message === messages[index]) };
+                        } catch (error) {
+                            reportExtensionError(event, error);
+                            return null;
+                        }
+                    });
+                    return () => { contexts[event] = contexts[event].filter((callback) => callback !== id); };
                 }
                 if (event === "mcp_servers_change") {
                     const registered = handler as Handler<McpServersChangeEvent, void>;
@@ -951,7 +963,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
         const hadLoadoutHooks = beforeToolCallback !== undefined || afterToolCallback !== undefined ||
             turnStartCallback !== undefined || turnEndCallback !== undefined || beforeSettleCallback !== undefined ||
-            agentStartCallback !== undefined || agentEndCallback !== undefined || contextCallback !== undefined || routeModelCallback !== undefined;
+            agentStartCallback !== undefined || agentEndCallback !== undefined || contextCallbacks !== undefined || routeModelCallback !== undefined;
         routeModelCallback = virtualModels.size ? ++nextCallback : undefined;
         if (routeModelCallback !== undefined) native.callbacks.set(routeModelCallback, async ({ branch, failedMessage, ...request }) => {
             const { model: virtual, reason } = request as ModelRouteRequest;
@@ -978,37 +990,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return { error: error instanceof Error ? error.message : String(error) };
             }
         });
-        contextCallback = contexts.size || systemContexts.size ? ++nextCallback : undefined;
-        if (contextCallback !== undefined) native.callbacks.set(contextCallback, async (messages: ContextEvent["messages"]) => {
-            for (const handler of [...contexts]) {
-                try {
-                    const conversation = messages.filter(({ role }) => role !== "system");
-                    const original = [...conversation];
-                    const event: ContextEvent = { type: "context", messages: conversation };
-                    const result = await handler(event, hookContext);
-                    const updated = result?.messages ?? conversation;
-                    if (updated.length !== original.length || updated.some((message, index) => message !== original[index])) {
-                        const head = getCurrentSystemMessage(messages);
-                        messages = head ? [head, ...updated] : updated;
-                    }
-                } catch (error) {
-                    reportExtensionError("context", error);
-                }
-            }
-            for (const handler of [...systemContexts]) {
-                try {
-                    const hadHead = messages[0]?.role === "system";
-                    const result = await handler({ type: "context_with_system", messages }, hookContext);
-                    messages = result?.messages ?? messages;
-                    if (hadHead && messages[0]?.role !== "system") {
-                        reportExtensionError("context_with_system", "Handler removed the leading system message; the request has no prompt or initial tool declarations. Keep it at index 0 or replace a dropped prefix with getCurrentSystemMessage().");
-                    }
-                } catch (error) {
-                    reportExtensionError("context_with_system", error);
-                }
-            }
-            return messages;
-        });
+        contextCallbacks = contexts.context.length || contexts.context_with_system.length ? contexts : undefined;
         function registerBoundary<Event extends TurnEndEvent | AgentBeforeSettleEvent>(
             type: Event["type"], handlers: Set<Handler<Event, TurnEndEventResult>>,
         ) {
@@ -1128,7 +1110,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
         if (extensionTools.size > 0 || beforeToolCallback !== undefined || afterToolCallback !== undefined ||
             turnStartCallback !== undefined || turnEndCallback !== undefined || beforeSettleCallback !== undefined ||
-            agentStartCallback !== undefined || agentEndCallback !== undefined || contextCallback !== undefined ||
+            agentStartCallback !== undefined || agentEndCallback !== undefined || contextCallbacks !== undefined ||
             routeModelCallback !== undefined || hadLoadoutHooks) {
             bridgedTools = true;
             applyToolLoadout();

@@ -849,12 +849,38 @@ fn message_text(message: &Value) -> String {
 }
 
 fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mut Control<'_>) -> Result<Value, &'static str> {
-    let transformed = if let Some(callback) = control.loadout_hook("context") {
+    let context_hooks = control.tool_loadout.as_ref().and_then(|loadout| json::get(loadout, "context")).cloned();
+    let transformed = if let Some(Value::Object(hooks)) = context_hooks {
         let mut messages: Vec<Value> = prior.iter().chain(current.iter()).cloned().collect();
         prepare_request_system(&mut messages, control);
-        let result = control.extension_hook(callback, Value::Array(messages))?;
+        for (kind, callbacks) in hooks {
+            let Value::Array(callbacks) = callbacks else { continue; };
+            for callback in callbacks {
+                let system = kind == "context_with_system";
+                let had_head = messages.first().is_some_and(is_system);
+                let visible = messages.iter().filter(|message| system || !is_system(message)).cloned().collect();
+                let result = control.extension_hook(callback, object([("type", text(kind.as_str())), ("messages", Value::Array(visible))]))?;
+                if control.aborted { return Ok(aborted(Value::Null)); }
+                let Some(Value::Array(updated)) = json::get(&result, "messages") else { continue; };
+                if system {
+                    messages = updated.clone();
+                    if had_head && !messages.first().is_some_and(is_system) {
+                        control.emit(object([("type", text("extension_error")), ("event", text("context_with_system")),
+                            ("error", text("Handler removed the leading system message; the request has no prompt or initial tool declarations. Keep it at index 0 or replace a dropped prefix with getCurrentSystemMessage()."))]))?;
+                    }
+                } else if matches!(json::get(&result, "sameReferences"), Some(Value::Bool(true))) {
+                    let mut updated = updated.iter();
+                    for message in messages.iter_mut().filter(|message| !is_system(message)) {
+                        if let Some(replacement) = updated.next() { *message = replacement.clone(); }
+                    }
+                } else {
+                    let head = replay_system(&messages);
+                    messages = head.into_iter().chain(updated.iter().cloned()).collect();
+                }
+            }
+        }
         if control.aborted { return Ok(aborted(Value::Null)); }
-        match result { Value::Array(messages) => Some(messages), _ => return Err("expected transformed context messages") }
+        Some(messages)
     } else { None };
     let mut assistant = match control.faux.next() {
         Ok(value) => value,
@@ -909,6 +935,44 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
     Ok(assistant)
 }
 
+fn is_system(message: &Value) -> bool {
+    json::get(message, "role").and_then(json::text) == Some("system")
+}
+
+fn replay_system(messages: &[Value]) -> Option<Value> {
+    let mut content = Vec::new();
+    let mut sections = Vec::new();
+    let mut tools = Vec::new();
+    let mut timestamp = None;
+    for message in messages.iter().filter(|message| is_system(message)) {
+        if timestamp.is_none() { timestamp = json::get(message, "timestamp").cloned(); }
+        match json::get(message, "content") {
+            Some(Value::Text(value)) if !value.is_empty() => content.push(value.clone()),
+            Some(Value::Array(blocks)) => {
+                let parts: Vec<&str> = blocks.iter().filter(|block| json::get(block, "type").and_then(json::text) == Some("text"))
+                    .filter_map(|block| json::get(block, "text").and_then(json::text)).collect();
+                let value = parts.join("\n");
+                if !value.is_empty() { content.push(value); }
+            }
+            _ => (),
+        }
+        if let Some(Value::Object(fields)) = json::get(message, "sections") {
+            for (name, value) in fields {
+                if matches!(value, Value::Null) { sections.retain(|(key, _)| key != name); }
+                else { json::set_entry(&mut sections, name.clone(), value.clone()); }
+            }
+        }
+        apply_tool_deltas(&mut tools, message);
+    }
+    if timestamp.is_none() && tools.is_empty() { return None; }
+    let mut fields = vec![(String::from("role"), text("system")),
+        (String::from("content"), Value::Text(content.join("\n\n"))),
+        (String::from("timestamp"), timestamp.unwrap_or_else(|| number(0)))];
+    if !sections.is_empty() { fields.push((String::from("sections"), Value::Object(sections))); }
+    if !tools.is_empty() { fields.push((String::from("toolsAdded"), Value::Array(tools))); }
+    Some(Value::Object(fields))
+}
+
 fn prepare_request_system(messages: &mut Vec<Value>, control: &Control<'_>) {
     let loadout = control.tool_loadout.as_ref();
     let forced = control.run_system_prompt.as_ref();
@@ -945,17 +1009,7 @@ fn update_tool_declarations(prior: &[Value], current: &mut Vec<Value>, loadout: 
     let Some(Value::Array(desired)) = json::get(loadout, "modelTools").or_else(|| json::get(loadout, "tools")) else { return; };
     let mut declared: Vec<Value> = Vec::new();
     for message in prior.iter().chain(current.iter()) {
-        if json::get(message, "role").and_then(json::text) != Some("system") { continue; }
-        if let Some(Value::Array(removed)) = json::get(message, "toolsRemoved") {
-            declared.retain(|tool| !removed.iter().any(|entry| same_tool_name(entry, tool)));
-        }
-        if let Some(Value::Array(added)) = json::get(message, "toolsAdded") {
-            for tool in added {
-                if let Some(index) = declared.iter().position(|entry| same_tool_name(entry, tool)) {
-                    declared[index] = tool.clone();
-                } else { declared.push(tool.clone()); }
-            }
-        }
+        if is_system(message) { apply_tool_deltas(&mut declared, message); }
     }
     let added: Vec<Value> = desired.iter().filter(|tool| !declared.iter().any(|entry| {
         same_tool_name(entry, tool) && json::stringify(entry) == json::stringify(tool)
@@ -976,6 +1030,19 @@ fn update_tool_declarations(prior: &[Value], current: &mut Vec<Value>, loadout: 
     fields.push((String::from("content"), text("")));
     fields.push((String::from("timestamp"), timestamp.clone()));
     current.insert(0, Value::Object(fields));
+}
+
+fn apply_tool_deltas(tools: &mut Vec<Value>, message: &Value) {
+    if let Some(Value::Array(removed)) = json::get(message, "toolsRemoved") {
+        tools.retain(|tool| !removed.iter().any(|entry| same_tool_name(entry, tool)));
+    }
+    if let Some(Value::Array(added)) = json::get(message, "toolsAdded") {
+        for tool in added {
+            if let Some(index) = tools.iter().position(|entry| same_tool_name(entry, tool)) {
+                tools[index] = tool.clone();
+            } else { tools.push(tool.clone()); }
+        }
+    }
 }
 
 fn same_tool_name(left: &Value, right: &Value) -> bool {
