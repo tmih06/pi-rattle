@@ -79,6 +79,10 @@ const server = createServer(async (request, response) => {
     const path = new URL(request.url, "http://localhost").pathname;
     const body = JSON.parse(Buffer.concat(chunks));
     if (path === "/mcp-fixture") {
+        if (request.headers.authorization !== "Bearer fixture") {
+            response.writeHead(401).end();
+            return;
+        }
         mcpRequests.push({ method: body.method, session: request.headers["mcp-session-id"] });
         if (body.method === "notifications/initialized") {
             response.writeHead(202).end();
@@ -1115,7 +1119,7 @@ try {
             console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
         }`);
     await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
-        http: { url: origin + "/mcp-fixture", exposure: "direct" },
+        http: { url: origin + "/mcp-fixture", exposure: "direct", headers: { Authorization: "Bearer ${FIXTURE_KEY}" } },
         stdio: { command: process.execPath, args: [stdioFixture], exposure: "direct" },
     } }));
     const mcpArgs = ["--model", "mock-openai/demo", "--no-builtin-tools", "--no-session", "--no-extensions", "-p"];
@@ -1139,7 +1143,7 @@ try {
     await execute(candidate, ["--no-mcp", ...mcpArgs, "MCP fixture http"], options);
     assert.equal(mcpRequests.length, beforeDisabled);
     assert.ok(!requests.at(-1).body.tools?.length);
-    console.log("Native direct MCP: HTTP session and stdio process reused for tool calls; --no-mcp disables connections");
+    console.log("Native direct MCP: authenticated HTTP session and stdio process reused for tool calls; --no-mcp disables connections");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

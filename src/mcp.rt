@@ -16,7 +16,7 @@ struct Client {
     next: u64,
 }
 
-enum Transport { Http(String), Stdio(Duplex) }
+enum Transport { Http { url: String, headers: String }, Stdio(Duplex) }
 
 impl Client {
     fn send(&mut self, method: &str, params: Value, notification: bool) -> Result<Value, &'static str> {
@@ -34,7 +34,10 @@ impl Client {
         }
         let record = json::stringify_record(&Value::Object(fields));
         let message = match &mut self.transport {
-            Transport::Http(url) => Self::http(url.as_str(), &mut self.session, headers.as_str(), record.as_str(), method, id.as_str(), notification)?,
+            Transport::Http { url, headers: configured } => {
+                headers.push_str(configured.as_str());
+                Self::http(url.as_str(), &mut self.session, headers.as_str(), record.as_str(), method, id.as_str(), notification)?
+            }
             Transport::Stdio(child) => {
                 child.write(record.as_bytes())?;
                 if notification { return Ok(Value::Null); }
@@ -87,10 +90,42 @@ fn matches_id(message: &Value, id: &str) -> bool {
     matches!(json::get(message, "id"), Some(Value::Number(value)) if value.as_str() == id)
 }
 
+fn configured_headers(params: &Value) -> Result<String, &'static str> {
+    let Some(configured) = json::get(params, "headers") else { return Ok(String::new()); };
+    let Value::Object(configured) = configured else { return Err("Expected MCP HTTP headers"); };
+    let mut fields = Vec::new();
+    for (name, value) in configured {
+        let value = json::text(value).ok_or("Expected MCP HTTP header string")?;
+        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&byte)) {
+            return Err("Invalid MCP HTTP header");
+        }
+        let name = name.to_ascii_lowercase();
+        let value = crate::credentials::resolve_stored_key(value, None).ok_or("Could not resolve MCP HTTP header")?;
+        if value.bytes().any(|byte| (byte < 32 && byte != b'\t') || byte == 127) {
+            return Err("Invalid MCP HTTP header");
+        }
+        if !matches!(name.as_str(), "content-type" | "accept" | "mcp-protocol-version" | "mcp-session-id") {
+            json::set_entry(&mut fields, name, Value::Text(value));
+        }
+    }
+    let mut headers = String::new();
+    for (name, value) in fields {
+        headers.push('\n');
+        headers.push_str(name.as_str());
+        headers.push_str(": ");
+        headers.push_str(json::text(&value).unwrap_or(""));
+    }
+    Ok(headers)
+}
+
 fn connect(params: &Value) -> Result<Client, &'static str> {
+    if ["auth", "env", "cwd", "bearerTokenEnvVar"].iter().any(|key| json::get(params, key).is_some()) {
+        return Err("MCP transport options are not supported");
+    }
     let transport = match (field(params, "url"), field(params, "command")) {
-        (Some(url), None) => Transport::Http(String::from(url)),
+        (Some(url), None) => Transport::Http { url: String::from(url), headers: configured_headers(params)? },
         (None, Some(command)) => {
+            if json::get(params, "headers").is_some() { return Err("MCP HTTP headers require a URL"); }
             let mut argv = vec![command];
             if let Some(args) = json::get(params, "args") {
                 let Value::Array(args) = args else { return Err("Expected MCP process arguments"); };
@@ -180,8 +215,7 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
     }
     let mut direct = DirectTools::default();
     for (server, config) in servers {
-        if matches!(json::get(&config, "enabled"), Some(Value::Bool(false))) ||
-            ["auth", "headers", "env", "cwd", "bearerTokenEnvVar"].iter().any(|key| json::get(&config, key).is_some()) {
+        if matches!(json::get(&config, "enabled"), Some(Value::Bool(false))) {
             continue;
         }
         let overrides = json::get(&config, "toolExposure");
@@ -283,10 +317,7 @@ pub fn list(agent: &PathBuf, cwd: &PathBuf, as_json: bool, write: &mut dyn FnMut
             }
             let enabled = !matches!(json::get(config, "enabled"), Some(Value::Bool(false)));
             let exposure = field(config, "exposure").filter(|value| *value != "codemode-deferred").unwrap_or("codemode");
-            let result = if !enabled { Ok(Value::Array(Vec::new())) }
-                else if ["auth", "headers", "env", "cwd", "bearerTokenEnvVar"].iter().any(|key| json::get(config, key).is_some()) {
-                    Err("MCP transport options are not supported")
-                } else { tools(config) };
+            let result = if !enabled { Ok(Value::Array(Vec::new())) } else { tools(config) };
             let state = if !enabled { "disabled" } else if result.is_ok() { "connected" } else { "error" };
             let mut names = Vec::new();
             if let Ok(Value::Array(tools)) = &result {

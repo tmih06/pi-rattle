@@ -57,13 +57,17 @@ try {
     assert.deepEqual(requests, [{ method: "POST", contentType: "application/json", body }]);
     await assert.rejects(native.request("http.postSse", { url: "file:///dev/null" }), /transfer failed/);
     const endpoint = url.replace("/fixture", "/mcp");
-    assert.deepEqual(await native.request("mcp.tools", { url: endpoint }), [{ name: "search" }, { name: "read" }]);
+    assert.deepEqual(await native.request("mcp.tools", { url: endpoint, headers: { "X-Fixture": "value" } }), [{ name: "search" }, { name: "read" }]);
     assert.deepEqual(await native.request("mcp.tools", { url: endpoint, name: "search", arguments: { query: "hello" } }),
         { content: [{ type: "text", text: "hello" }] });
     assert.deepEqual(mcpRequests.map(({ message }) => message.method), [
         "initialize", "notifications/initialized", "tools/list", "tools/list",
         "initialize", "notifications/initialized", "tools/call",
     ]);
+    assert.ok(mcpRequests.slice(0, 4).every(({ headers }) => headers["x-fixture"] === "value"));
+    await assert.rejects(native.request("mcp.tools", { url: endpoint, headers: { "X-Fixture": "one\nX-Other: two" } }),
+        /Invalid MCP HTTP header/);
+    assert.equal(mcpRequests.length, 7);
     for (const { message, headers } of mcpRequests.filter(({ message }) => message.method !== "initialize")) {
         assert.equal(headers["mcp-protocol-version"], "2025-03-26");
         assert.equal(headers["mcp-session-id"], "fixture-session");
