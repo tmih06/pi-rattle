@@ -11,7 +11,7 @@ type Record = { id?: string; type: string; success?: boolean; error?: string; en
 type Entry = { id: string; type: string; customType?: string; data?: unknown; message?: { role: string } };
 type Command = { type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string; code?: string };
 
-export async function startRpc(options: { extension?: boolean; settings?: object; response?: string } = {}) {
+export async function startRpc(options: { extension?: boolean | ((root: string) => Promise<string>); settings?: object; response?: string } = {}) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     const binary = process.env.PI_RATTLE_RELEASE;
     if (!state || !binary) throw new Error("Native release RPC fixture unavailable");
@@ -47,7 +47,8 @@ export async function startRpc(options: { extension?: boolean; settings?: object
         apiKey: "offline-test", models: [{ id: "demo" }],
     } } }));
     if (options.settings) await writeFile(join(agent, "settings.json"), JSON.stringify(options.settings));
-    if (options.extension !== false) await writeFile(extension, `
+    const entryPath = typeof options.extension === "function" ? await options.extension(root) : extension;
+    if (options.extension !== false && typeof options.extension !== "function") await writeFile(extension, `
 let starts: number = 0;
 export default function (pi: { on: Function; appendEntry: Function }) {
     pi.on("session_start", async (event: { reason: string }) => {
@@ -58,7 +59,7 @@ export default function (pi: { on: Function; appendEntry: Function }) {
 }
 `);
     const child = spawn(binary, ["--agent-dir", agent, "--model", "fixture/demo", "--no-tools",
-        ...(options.extension === false ? [] : ["--extension", extension]), "--mode", "rpc"], { cwd: root });
+        ...(options.extension === false ? [] : ["--extension", entryPath]), "--mode", "rpc"], { cwd: root });
     const records: Record[] = [];
     let stderr = "";
     let serial = 0;

@@ -16,6 +16,7 @@ certify("8537-custom-message-tool-result-ordering.test.ts", ["session.prompt", "
 ]);
 certify("2781-skill-collision-precedence.test.ts", "resources.reload");
 certify("2753-reload-stale-resource-settings.test.ts", ["resources.reload", "session.reload"]);
+certify("8092-extension-realpath-jiti.test.ts", "rpc.get_entries");
 certify("agent-session-codemode.test.ts", ["rpc.codemode", "rpc.get_entries"], [
     "persists store() writes as custom entries for later calls",
     "appends nothing for failed scripts or scripts without writes",
