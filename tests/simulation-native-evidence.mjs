@@ -115,6 +115,11 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "lax-message-content.test.ts" && [
+        "normalizes null or missing content when loading session message entries",
+        "normalizes null content when loading custom message entries",
+        "keeps valid message content untouched when loading session entries",
+    ].includes(title)) return "session.entryMessages";
     if (file === "3616-settings-inmemory-reload.test.ts" &&
         title === "preserves initial settings when DefaultResourceLoader reloads") return "resources.reload";
     if (["7290-json-stream-linear.test.ts", "7911-json-stream-usage.test.ts",

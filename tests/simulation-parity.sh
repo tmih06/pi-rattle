@@ -44,6 +44,10 @@ sed -i -e 's/it(\(.*\), () => {/it(\1, async () => {/' -e 's/expect(relativizeFi
     "$suite/regressions/6104-find-root-relativization.test.ts"
 sed -i 's|from "../../../src/core/session-manager.ts"|from "../simulation-session-discovery.ts"|' \
     "$suite/regressions/7497-session-discovery-symlink.test.ts"
+sed -i -e 's|import { type SessionEntry, sessionEntryToContextMessages } from "../../src/core/session-manager.ts";|import type { SessionEntry } from "../../src/core/session-manager.ts";\nimport { sessionEntryToContextMessages } from "./simulation-session-discovery.ts";|' \
+    -e 's/it("\(.*when loading .*\)", () => {/it("\1", async () => {/' \
+    -e 's/= sessionEntryToContextMessages(/= await sessionEntryToContextMessages(/' \
+    "$suite/lax-message-content.test.ts"
 sed -i -e 's|from "../../../src/cli/args.ts"|from "../simulation-cli.ts"|' \
     -e 's/const parsed = parseArgs(/const parsed = await parseArgs(/' \
     -e 's/it("stops parsing options while retaining @file handling", () => {/it("stops parsing options while retaining @file handling", async () => {/' \
