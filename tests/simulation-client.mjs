@@ -67,7 +67,7 @@ export class NativeSimulation {
                 cancelDeadline(request.timer);
                 if (response.error) {
                     const { code, message } = response.error;
-                    if (request.method === "session.setModel" && code === "AUTH") this.operations++;
+                    if (code === "AUTH" && ["session.setModel", "session.prompt"].includes(request.method)) this.operations++;
                     request.reject(new Error(code === "BUSY" ? message : `Native ${code}: ${message}`));
                 } else {
                     if (request.method.startsWith("session.") &&

@@ -128,6 +128,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     onStarted = undefined;
                     isIdle = true;
                 }
+                if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
+                    throw new Error(`No API key found for ${model.provider}.`);
+                }
                 throw error;
             });
             if (snapshot.queued) {
@@ -147,6 +150,25 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (typeof key !== "string") return undefined;
             if (key === "then") return undefined;
             if (key === "prompt") return prompt;
+            if (key === "sendUserMessage") return async (
+                content: Parameters<Harness["session"]["sendUserMessage"]>[0],
+                options?: Parameters<Harness["session"]["sendUserMessage"]>[1],
+            ) => {
+                if (typeof content === "string") {
+                    await prompt(content, { streamingBehavior: options?.deliverAs,
+                        expandPromptTemplates: options?.expandPromptTemplates ?? false, source: "extension" });
+                } else {
+                    const text: string[] = [];
+                    const images: NonNullable<PromptOptions["images"]> = [];
+                    for (const part of content) {
+                        if (part.type === "text") text.push(part.text);
+                        else images.push(part);
+                    }
+                    await prompt(text.join("\n"), { images: images.length ? images : undefined,
+                        streamingBehavior: options?.deliverAs,
+                        expandPromptTemplates: options?.expandPromptTemplates ?? false, source: "extension" });
+                }
+            };
             if (key === "messages") return messages;
             if (key === "model") return model;
             if (key === "compact") return async (instructions?: string) => {
