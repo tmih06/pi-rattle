@@ -19,18 +19,49 @@ pub fn discover(root: &str) -> Value {
         let Ok(project) = project else { continue; };
         let directory = project.path();
         if !fs::metadata(&directory).is_ok_and(|stat| stat.is_dir()) { continue; }
-        let Ok(files) = fs::read_dir(&directory) else { continue; };
-        for file in files {
-            let Ok(file) = file else { continue; };
-            let path = file.path();
-            let Some(spelling) = path.as_path().to_str() else { continue; };
-            if !spelling.ends_with(".jsonl") { continue; }
-            if let Some(info) = session_info(&path, spelling) { sessions.push(info); }
-        }
+        list_directory(&directory, &mut sessions);
     }
+    sort_sessions(&mut sessions);
+    Value::Array(sessions)
+}
+
+fn list_directory(directory: &PathBuf, sessions: &mut Vec<Value>) {
+    let Ok(files) = fs::read_dir(directory) else { return; };
+    for file in files {
+        let Ok(file) = file else { continue; };
+        let path = file.path();
+        let Some(spelling) = path.as_path().to_str() else { continue; };
+        if !spelling.ends_with(".jsonl") { continue; }
+        if let Some(info) = session_info(&path, spelling) { sessions.push(info); }
+    }
+}
+
+fn sort_sessions(sessions: &mut Vec<Value>) {
     sessions.sort_by(|left, right| field(right, "modified").cmp(&field(left, "modified"))
         .then_with(|| field(right, "path").cmp(&field(left, "path"))));
-    Value::Array(sessions)
+}
+
+pub enum SessionMatch {
+    Local(PathBuf),
+    Global(PathBuf, String),
+}
+
+pub fn resolve_id(directory: &PathBuf, root: &PathBuf, cwd: &str, custom_dir: bool, id: &str) -> Option<SessionMatch> {
+    if let Some(path) = find_session(directory, cwd, Some(id)) { return Some(SessionMatch::Local(path)); }
+    let mut local = Vec::new();
+    list_directory(directory, &mut local);
+    sort_sessions(&mut local);
+    let prefix = |info: &&Value| field(info, "id").is_some_and(|candidate| candidate.starts_with(id));
+    if let Some(path) = local.iter().filter(|info| !custom_dir || field(info, "cwd") == Some(cwd))
+        .find(prefix).and_then(|info| field(info, "path")) {
+        return Some(SessionMatch::Local(PathBuf::from(path)));
+    }
+    let all = if custom_dir { local } else {
+        let Value::Array(sessions) = discover(root.as_path().to_str()?) else { return None; };
+        sessions
+    };
+    let found = all.iter().find(|info| field(info, "id") == Some(id)).or_else(|| all.iter().find(prefix))?;
+    Some(SessionMatch::Global(PathBuf::from(field(found, "path")?), String::from(field(found, "cwd")?)))
 }
 
 pub fn find_session(directory: &PathBuf, cwd: &str, id: Option<&str>) -> Option<PathBuf> {
@@ -140,6 +171,23 @@ impl Journal {
 
     pub fn path(&self) -> &PathBuf { &self.path }
 
+    pub fn clone_from(source: &PathBuf, directory: &PathBuf, id: &str) -> Result<Journal, &'static str> {
+        let original = Journal::read_existing(source.clone())?;
+        let mut fork = Journal::pending(directory, id)?;
+        let Value::Object(fields) = &mut fork.header else { return Err("invalid session header"); };
+        fields.push((String::from("parentSession"), text(source.as_path().to_str().ok_or("invalid parent session path")?)));
+        fs::create_dir_all(directory).map_err(|_| "could not create session directory")?;
+        let mut options = fs::OpenOptions::new();
+        options.append(true).create_new(true).mode(0o600);
+        fork.file = Some(options.open(&fork.path).map_err(|_| "could not create session file")?);
+        let entries = original.entries.iter().collect::<Vec<_>>();
+        if let Err(error) = fork.write_initial(&entries) {
+            let _ = fs::remove_file(&fork.path);
+            return Err(error);
+        }
+        Ok(fork)
+    }
+
     pub fn is_pending(&self) -> bool { self.file.is_none() }
 
     pub fn name(&self) -> Option<&str> {
@@ -156,27 +204,33 @@ impl Journal {
         let mut options = fs::OpenOptions::new();
         options.append(true).mode(0o600);
         match fs::metadata(&path) {
-            Ok(stat) => {
-                if !stat.is_file() || stat.len() > 64 * 1024 * 1024 { return Err("invalid session file"); }
-                let input = fs::read_to_string(&path).map_err(|_| "could not read session file")?;
-                let mut lines = input.as_str().lines();
-                let header = json::parse_record(lines.next().ok_or("missing session header")?).map_err(|_| "invalid session header")?;
-                if field(&header, "type") != Some("session") || field(&header, "id").is_none()
-                    || !matches!(json::get(&header, "version"), Some(Value::Number(version)) if version.as_str() == "3") {
-                    return Err("expected a version 3 session file");
-                }
-                if !input.as_str().ends_with('\n') { return Err("incomplete session file"); }
-                let file = options.open(&path).map_err(|_| "could not open session file")?;
-                let mut journal = Journal::new(Some(file), path, header);
-                for line in lines {
-                    let entry = json::parse_record(line).map_err(|_| "invalid session entry")?;
-                    journal.index(entry)?;
-                }
+            Ok(_) => {
+                let mut journal = Journal::read_existing(path)?;
+                journal.file = Some(options.open(&journal.path).map_err(|_| "could not open session file")?);
                 Ok(journal)
             }
             Err(error) if matches!(error.kind(), ErrorKind::NotFound) => Journal::create(path, None, &[]),
             Err(_) => Err("could not inspect session file"),
         }
+    }
+
+    fn read_existing(path: PathBuf) -> Result<Journal, &'static str> {
+        let stat = fs::metadata(&path).map_err(|_| "could not inspect session file")?;
+        if !stat.is_file() || stat.len() > 64 * 1024 * 1024 { return Err("invalid session file"); }
+        let input = fs::read_to_string(&path).map_err(|_| "could not read session file")?;
+        let mut lines = input.as_str().lines();
+        let header = json::parse_record(lines.next().ok_or("missing session header")?).map_err(|_| "invalid session header")?;
+        if field(&header, "type") != Some("session") || field(&header, "id").is_none()
+            || !matches!(json::get(&header, "version"), Some(Value::Number(version)) if version.as_str() == "3") {
+            return Err("expected a version 3 session file");
+        }
+        if !input.as_str().ends_with('\n') { return Err("incomplete session file"); }
+        let mut journal = Journal::new(None, path, header);
+        for line in lines {
+            let entry = json::parse_record(line).map_err(|_| "invalid session entry")?;
+            journal.index(entry)?;
+        }
+        Ok(journal)
     }
 
     fn new(file: Option<fs::File>, path: PathBuf, header: Value) -> Journal {

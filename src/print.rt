@@ -4,7 +4,7 @@ use crate::agent::{LiveTransport, Session};
 use crate::cli::Args;
 use crate::credentials::{resolve_key, resolve_key_with_env};
 use crate::json::{self, Value};
-use crate::session_file::{self, Journal};
+use crate::session_file::{self, Journal, SessionMatch};
 use crate::{context_files, provider, settings as config, storage, tools};
 use std::{env, fs, io};
 use std::collections::VecDeque;
@@ -21,10 +21,15 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<
         [prompt] => *prompt,
         _ => return Err("Only one prompt is supported in text mode"),
     };
-    if !args.files.is_empty() || args.has("--resume") || args.value("--fork").is_some() {
+    if !args.files.is_empty() || args.has("--resume") {
         return Err("Attachments and session selection are not supported in this mode");
     }
-    let mut saved = open_saved_session(args, agent_dir, &settings)?;
+    let mut saved = if args.has("--no-session") { None } else {
+        match open_saved_session(args, agent_dir, &settings)? {
+            Ok(saved) => Some(saved),
+            Err(code) => return Ok(code),
+        }
+    };
     if let Some((path, journal)) = saved.as_ref() {
         if let Some(project) = field(journal.header(), "cwd").filter(|project| !project.is_empty()) {
             let launch = env::current_dir().map_err(|_| "Could not read working directory")?;
@@ -163,35 +168,63 @@ fn absolute_path(path: &str, cwd: &PathBuf) -> Result<PathBuf, &'static str> {
 }
 
 fn open_saved_session(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value)
-    -> Result<Option<(String, Journal)>, &'static str> {
-    if args.has("--no-session") { return Ok(None); }
+    -> Result<Result<(String, Journal), u8>, &'static str> {
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     let spelling = cwd.as_path().to_str().ok_or("Invalid working directory")?;
     let env_dir = env::var("PI_CODING_AGENT_SESSION_DIR").ok();
     let override_dir = args.value("--session-dir").filter(|path| !path.is_empty())
         .or_else(|| env_dir.as_ref().map(|path| path.as_str()).filter(|path| !path.is_empty()))
         .or_else(|| field(settings, "sessionDir").filter(|path| !path.is_empty()));
-    let directory = if let Some(path) = override_dir { absolute_path(path, &cwd)? } else {
+    let root = cwd.join(agent_dir).join("sessions");
+    let default_dir = {
         let project: String = spelling.strip_prefix('/').unwrap_or(spelling).chars().map(|ch| {
             if matches!(ch, '/' | '\\' | ':') { '-' } else { ch }
         }).collect();
-        cwd.join(agent_dir).join("sessions").join(format!("--{}--", project))
+        root.join(format!("--{}--", project))
     };
+    let directory = if let Some(path) = override_dir { absolute_path(path, &cwd)? } else { default_dir.clone() };
     let explicit = args.value("--session").filter(|path| !path.is_empty());
     let custom_id = args.value("--session-id");
-    let existing = if let Some(path) = explicit {
-        if path.contains('/') || path.contains('\\') || path.ends_with(".jsonl") {
-            Some(fs::canonicalize(absolute_path(path, &cwd)?).map_err(|_| "Could not find session file")?)
-        } else {
-            Some(session_file::find_session(&directory, spelling, Some(path)).ok_or("Could not find session file")?)
+    let fork = args.value("--fork").filter(|path| !path.is_empty());
+    let mut clone = fork.is_some();
+    let existing = if let Some(source) = fork.or(explicit) {
+        if let Some(id) = custom_id.filter(|_| clone) {
+            if session_file::find_session(&directory, spelling, Some(id)).is_some() {
+                crate::write(2, format!("Session already exists with id '{}'\n", id).as_str());
+                return Ok(Err(1));
+            }
         }
+        if source.contains('/') || source.contains('\\') || source.ends_with(".jsonl") {
+            Some(fs::canonicalize(absolute_path(source, &cwd)?).map_err(|_| "Could not find session file")?)
+        } else { match session_file::resolve_id(&directory, &root, spelling, override_dir.is_some() && directory != default_dir, source) {
+            Some(SessionMatch::Local(path)) => Some(path),
+            Some(SessionMatch::Global(path, project)) => {
+                if !clone {
+                    crate::write(2, format!("Session found in different project: {}\nFork this session into current directory? [y/N] ", project).as_str());
+                    let mut answer = String::new();
+                    io::stdin().read_line(&mut answer).map_err(|_| "Could not read session confirmation")?;
+                    let answer = answer.trim_end_matches('\n').trim_end_matches('\r');
+                    if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
+                        crate::write(2, "Aborted.\n");
+                        return Ok(Err(0));
+                    }
+                    clone = true;
+                }
+                Some(path)
+            }
+            None => {
+                crate::write(2, format!("No session found matching '{}'\n", source).as_str());
+                return Ok(Err(1));
+            }
+        } }
     } else if args.has("--continue") {
         session_file::find_session(&directory, spelling, None)
     } else if custom_id.is_some() {
         session_file::find_session(&directory, spelling, custom_id)
     } else { None };
     let journal = if let Some(path) = existing {
-        Journal::open(path.as_path().to_str().ok_or("Invalid session path")?)?
+        if clone { Journal::clone_from(&path, &directory, session_id(args)?.trim())? }
+        else { Journal::open(path.as_path().to_str().ok_or("Invalid session path")?)? }
     } else {
         if let Some(id) = custom_id.filter(|_| !args.has("--continue")) {
             crate::write(2, format!("Warning: No project session found with id '{}'; creating a new session with that id.\n", id).as_str());
@@ -199,7 +232,7 @@ fn open_saved_session(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value)
         Journal::pending(&directory, session_id(args)?.trim())?
     };
     let path = String::from(journal.path().as_path().to_str().ok_or("Invalid session path")?);
-    Ok(Some((path, journal)))
+    Ok(Ok((path, journal)))
 }
 
 struct PrintTransport {

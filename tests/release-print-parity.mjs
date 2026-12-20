@@ -8,9 +8,9 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
-function execute(file, args, options) {
+function execute(file, args, options, input) {
     const result = exec(file, args, options);
-    result.child.stdin.end();
+    result.child.stdin.end(input);
     return result;
 }
 async function rpcExchange(file, args, options) {
@@ -381,6 +381,39 @@ try {
         return { stdout: failure.stdout, stderr: failure.stderr };
     };
     assert.deepEqual(await missingCwd(candidate, []), await missingCwd(process.execPath, [upstream]));
+    const source = await readFile(sessionPath, "utf8");
+    const byId = async (file, prefix) => {
+        const local = join(defaultDir, "prefix-local.jsonl");
+        const remoteDir = join(agent, "sessions", "--remote-fixture--");
+        const remote = join(remoteDir, "remote.jsonl");
+        const custom = join(work, "forks");
+        await mkdir(remoteDir, { recursive: true });
+        await writeFile(local, source.replace('"saved-session"', '"local-session-id"'));
+        await writeFile(remote, source.replace('"saved-session"', '"remote-session-id"').replace(JSON.stringify(work), JSON.stringify(otherProject)));
+        try {
+            const flags = ["--no-tools", "--thinking", "off", "-p", "hello"];
+            const restored = await execute(file, [...prefix, "--session", "local-sess", ...flags], options);
+            const decline = await execute(file, [...prefix, "--session", "remote-session-id", ...flags], options, "n\n");
+            const accepted = await execute(file, [...prefix, "--session", "remote-sess", "--no-tools", "--thinking", "off", "--mode", "rpc"], options, "yes\n");
+            const forkFiles = (await readdir(defaultDir)).filter((name) => name !== "prefix-local.jsonl");
+            const fork = (await Promise.all(forkFiles.map((name) => readFile(join(defaultDir, name), "utf8"))))
+                .map((content) => JSON.parse(content.split("\n")[0])).find(({ parentSession }) => parentSession === remote);
+            assert.equal(fork?.cwd, work);
+            await rm(join(defaultDir, `${fork.timestamp.replace(/[:.]/g, "-")}_${fork.id}.jsonl`));
+            const cloned = await execute(file, [...prefix, "--fork", remote, "--session-dir", custom,
+                "--session-id", "explicit-fork", ...flags], options);
+            const [forkName] = await readdir(custom);
+            const [header, ...entries] = (await readFile(join(custom, forkName), "utf8")).trimEnd().split("\n").map(JSON.parse);
+            assert.equal(header.id, "explicit-fork");
+            assert.equal(header.cwd, work);
+            assert.equal(header.parentSession, remote);
+            assert.deepEqual(entries.slice(0, 2), source.trimEnd().split("\n").slice(1, 3).map(JSON.parse));
+            return [restored, decline, accepted, cloned];
+        } finally {
+            await Promise.all([rm(local), rm(remoteDir, { recursive: true, force: true }), rm(custom, { recursive: true, force: true })]);
+        }
+    };
+    assert.deepEqual(await byId(candidate, []), await byId(process.execPath, [upstream]), "Local prefix and global ID session selection");
     requests.length = 0;
     const parent = join(work, "parent");
     const project = join(parent, "project");
@@ -414,7 +447,7 @@ try {
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
-    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, sequential RPC and active request abort; native read tool round trips; JSONL journal creation, resume, and cross-project restore; Responses SSE fixture passed");
+    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, sequential RPC and active request abort; native read tool round trips; JSONL journal creation, resume, partial IDs, cross-project restore and fork; Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });
