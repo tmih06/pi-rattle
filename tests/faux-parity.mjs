@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { NativeSimulation } from "./simulation-client.mjs";
@@ -14,7 +15,7 @@ const second = fauxAssistantMessage("second", { timestamp: 2 });
 const third = fauxAssistantMessage("third", { timestamp: 3 });
 
 for (const options of [{}, {
-    provider: "fixture", settings: { images: { autoResize: false } },
+    provider: "fixture", settings: { images: { autoResize: false }, shellPath: "~/bin/../custom shell", shellCommandPrefix: "export A=B\n" },
     models: [{ id: "first", reasoning: true, contextWindow: 4096 }, { id: "second", name: "Second", input: ["text"] }],
 }]) {
     const native = new NativeSimulation(binary, process.cwd());
@@ -24,6 +25,8 @@ for (const options of [{}, {
         await native.request("init", options);
         assert.equal(await native.request("settings.getTransport"), "auto");
         assert.equal(await native.request("settings.getImageAutoResize"), options.settings === undefined);
+        assert.equal(await native.request("settings.getShellCommandPrefix"), options.settings?.shellCommandPrefix ?? null);
+        assert.equal(await native.request("settings.getShellPath"), options.settings ? resolve(homedir(), "custom shell") : null);
         assert.equal(await native.request("settings.setTransport", "sse"), "sse");
         await assert.rejects(native.request("settings.setTransport", "invalid"), /invalid transport/);
         assert.equal(await native.request("settings.getTransport"), "sse");

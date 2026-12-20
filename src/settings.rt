@@ -94,6 +94,45 @@ pub fn image_auto_resize(settings: &Value) -> bool {
     !matches!(json::get(settings, "images").and_then(|images| json::get(images, "autoResize")), Some(Value::Bool(false)))
 }
 
+pub fn shell_command_prefix(settings: &Value) -> Option<&str> {
+    json::get(settings, "shellCommandPrefix").and_then(json::text)
+}
+
+pub fn shell_path(settings: &Value) -> Result<Option<String>, &'static str> {
+    let Some(path) = json::get(settings, "shellPath").and_then(json::text) else { return Ok(None); };
+    if path == "~" || path.starts_with("~/") {
+        let mut home = env::home_dir().ok_or("could not resolve home directory")?;
+        if path != "~" {
+            for part in path[2..].split('/') {
+                match part {
+                    ".." => { home.pop(); }
+                    "" | "." => (),
+                    _ => home.push(part),
+                }
+            }
+        }
+        return home.to_str().map(|home| Some(String::from(home))).ok_or("shell path is not UTF-8");
+    }
+    let Some(url) = path.strip_prefix("file://") else { return Ok(Some(String::from(path))); };
+    let slash = url.find('/').ok_or("invalid file URL")?;
+    let host = &url[..slash];
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") { return Err("invalid file URL host"); }
+    let path = &url[slash..];
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let mut decoded = Vec::new();
+    let mut bytes = path.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let hi = bytes.next().and_then(|b| (b as char).to_digit(16)).ok_or("invalid file URL escape")?;
+            let lo = bytes.next().and_then(|b| (b as char).to_digit(16)).ok_or("invalid file URL escape")?;
+            let byte = (hi * 16 + lo) as u8;
+            if byte == b'/' { return Err("encoded slash in file URL"); }
+            decoded.push(byte);
+        } else { decoded.push(byte); }
+    }
+    String::from_utf8(decoded).map(Some).map_err(|_| "invalid UTF-8 in file URL")
+}
+
 pub struct Memory {
     stored: Object,
     pending: Object,
