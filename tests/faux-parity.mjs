@@ -437,8 +437,18 @@ try {
             refreshes++;
             return fresh;
         });
-        await native.request("models.registerProvider", { provider: "oauth", config: { oauthAuth: 9201, oauthRefresh: 9202 } });
+        const snapshot = await native.request("models.registerProvider", { provider: "oauth", config: {
+            oauthAuth: 9201, oauthRefresh: 9202, api: "openai-completions", baseUrl: "https://fixture.invalid",
+            models: [{ id: "oauth-model" }],
+        } });
+        assert.deepEqual(snapshot.available.filter(({ provider }) => provider === "oauth").map(({ id }) => id), ["oauth-model"]);
+        const withoutCredential = await native.request("models.registerProvider", { provider: "no-oauth", config: {
+            oauthAuth: 9201, oauthRefresh: 9202, api: "openai-completions", baseUrl: "https://fixture.invalid",
+            models: [{ id: "unavailable" }],
+        } });
+        assert.equal(withoutCredential.available.some(({ provider }) => provider === "no-oauth"), false);
     }
+    assert.equal(refreshes, 0);
     const expected = { auth: { headers: { Authorization: "Bearer fixture-fresh" } }, source: "OAuth" };
     assert.deepEqual(await Promise.all(oauthSessions.map((native) => native.request("models.getAuth", { provider: "oauth" }))),
         [expected, expected]);

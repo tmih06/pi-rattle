@@ -235,6 +235,8 @@ impl Registry {
     }
 
     pub fn snapshot(&self) -> Value {
+        let credentials = self.auth_path.as_ref().and_then(|path| storage::read(path, true).ok())
+            .map(Value::Object).unwrap_or(Value::Null);
         let mut providers = Vec::new();
         for name in std::iter::once(&self.faux_provider).chain(self.extensions.iter().map(|entry| &entry.0)) {
             if providers.iter().any(|provider| field(provider, "id") == Some(name.as_str())) { continue; }
@@ -249,9 +251,15 @@ impl Registry {
             }
             providers.push(Value::Object(fields));
         }
-        let available = self.models.iter().filter(|model| is_chat(&model.fields) && (field(&model.fields, "api") == Some("pi-virtual")
-            || self.auth_callback(model.provider.as_str()).is_some()
-            || !matches!(self.auth(model.provider.as_str()), Value::Null))).map(|model| model.fields.clone()).collect();
+        let available = self.models.iter().filter(|model| {
+            let provider = model.provider.as_str();
+            let oauth = self.extension(provider).and_then(|config| json::get(config, "oauthAuth"));
+            is_chat(&model.fields) && (field(&model.fields, "api") == Some("pi-virtual")
+                || self.auth_callback(provider).is_some()
+                || matches!(oauth, Some(Value::Number(_))) &&
+                    json::get(&credentials, provider).is_some_and(|credential| field(credential, "type") == Some("oauth"))
+                || !matches!(self.auth(provider), Value::Null))
+        }).map(|model| model.fields.clone()).collect();
         object([("models", self.list()), ("available", Value::Array(available)), ("providers", Value::Array(providers))])
     }
 
