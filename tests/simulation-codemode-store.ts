@@ -1,3 +1,5 @@
+import { readFile, rm, stat } from "node:fs/promises";
+import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
 import { startRpc } from "./simulation-rpc-extension.ts";
 
@@ -42,6 +44,34 @@ describe("codemode options and store", () => {
         const { n, error } = result?.value as { n: number; error: string };
         expect(error).toContain("out of memory");
         expect(n).toBeLessThan(512);
+    });
+
+    // #10678
+    it("formats output at the item limit in linear time", async () => {
+        const rpc = await setup();
+        const startedAt = performance.now();
+        const result = await rpc.run('for (let i = 0; i < 100000; i++) text("");');
+        const elapsed = performance.now() - startedAt;
+        try {
+            expect(result?.isError).toBe(false);
+            expect(result?.output).toContain("==> text 100000/100000 <==");
+            expect(elapsed).toBeLessThan(5000);
+            expect(result?.output).toMatch(/^Warning: truncated output/);
+            expect(result?.fullOutputPath).toBeTruthy();
+            const full = await readFile(result.fullOutputPath, "utf8");
+            expect(full.startsWith("==> text 1/100000 <==\n")).toBe(true);
+            expect(full.endsWith("==> text 100000/100000 <==\n")).toBe(true);
+            expect((await stat(result.fullOutputPath)).mode & 0o777).toBe(0o600);
+        } finally {
+            if (result?.fullOutputPath) await rm(result.fullOutputPath, { force: true });
+        }
+        const unicode = await rpc.run('// @options: {"max_output_tokens": 1}\ntext("x😀y😀z");');
+        try {
+            expect(unicode?.output).toContain("\n\nx…1 tokens truncated…z\n");
+            expect(await readFile(unicode.fullOutputPath, "utf8")).toBe("x😀y😀z");
+        } finally {
+            if (unicode?.fullOutputPath) await rm(unicode.fullOutputPath, { force: true });
+        }
     });
 
     it("persists store() writes as custom entries for later calls", async () => {

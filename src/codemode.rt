@@ -3,7 +3,9 @@
 use crate::json::{self, Value};
 use crate::models::field;
 use crate::session_file::Journal;
-use std::{slice, str};
+use std::{env, fs, slice, str};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::string::String;
 use std::vec::Vec;
 
@@ -40,7 +42,9 @@ fn store_state(branch: Value) -> Value {
     Value::Object(state)
 }
 
-fn source_options(input: &str) -> Result<(&str, u32), String> {
+const DEFAULT_TOKENS: u64 = 10_000;
+
+fn source_options(input: &str) -> Result<(&str, u32, u64), String> {
     const PREFIX: &str = "// @options:";
     const FIELDS: &str = "`max_output_tokens` and `timeout_ms`";
     if input.trim().is_empty() {
@@ -53,7 +57,7 @@ fn source_options(input: &str) -> Result<(&str, u32), String> {
             return Err(format!("The {} line must be the first line of the input; found one on line {}", PREFIX, index + 2));
         }
     }
-    let Some(directive) = first.strip_prefix(PREFIX) else { return Ok((input, 1000)); };
+    let Some(directive) = first.strip_prefix(PREFIX) else { return Ok((input, 1000, DEFAULT_TOKENS)); };
     let code = input.find('\n').map(|offset| &input[offset..]).unwrap_or("");
     if code.trim().is_empty() {
         return Err(String::from("The @options line must be followed by JavaScript source on subsequent lines"));
@@ -68,23 +72,25 @@ fn source_options(input: &str) -> Result<(&str, u32), String> {
         }
     }
     let mut timeout = 1000;
+    let mut tokens = DEFAULT_TOKENS;
     for (key, value) in &fields {
         let number = match value {
             Value::Number(value) => value.as_str().parse::<f64>().ok(),
             _ => None,
         };
         if key.as_str() == "max_output_tokens" {
-            if !number.map(|n| n >= 0.0 && n <= 9007199254740991.0 && (n as u64) as f64 == n).unwrap_or(false) {
+            let Some(number) = number.filter(|n| *n >= 0.0 && *n <= 9007199254740991.0 && ((*n as u64) as f64) == *n) else {
                 return Err(String::from("@options field `max_output_tokens` must be a non-negative safe integer"));
-            }
-            return Err(String::from("Codemode output token budgets are not implemented"));
+            };
+            tokens = number as u64;
+            continue;
         }
         let Some(number) = number.filter(|n| *n >= 1.0 && *n <= 2147483647.0 && ((*n as u32) as f64) == *n) else {
             return Err(String::from("@options field `timeout_ms` must be a positive integer up to 2147483647"));
         };
         timeout = number as u32;
     }
-    Ok((code, timeout))
+    Ok((code, timeout, tokens))
 }
 
 fn format_output(result: &Value) -> String {
@@ -118,9 +124,52 @@ fn format_output(result: &Value) -> String {
     output
 }
 
+fn spill(output: &str) -> Result<String, &'static str> {
+    let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create output filename")?;
+    let path = env::temp_dir().join(format!("pi-codemode-{}.txt", uuid.trim()));
+    let name = path.as_path().to_str().ok_or("Invalid output filename")?;
+    let mut options = fs::OpenOptions::new();
+    let mut file = options.create_new(true).write(true).mode(0o600).open(&path)
+        .map_err(|_| "Could not create output file")?;
+    if file.write_all(output.as_bytes()).is_err() {
+        let _ = fs::remove_file(&path);
+        return Err("Could not write output file");
+    }
+    Ok(String::from(name))
+}
+
+fn output_budget(output: String, tokens: u64) -> (String, Option<String>) {
+    let length = output.encode_utf16().count();
+    let budget = (tokens * 4) as usize;
+    if length <= budget { return (output, None); }
+    let mut head = 0;
+    let mut tail = output.len();
+    let mut units = 0;
+    for (index, ch) in output.char_indices() {
+        units += ch.len_utf16();
+        if units <= budget / 2 { head = index + ch.len_utf8(); }
+        if units - ch.len_utf16() >= length - (budget - budget / 2) {
+            tail = index;
+            break;
+        }
+    }
+    let mut shown = format!("Warning: truncated output (original token count: {})\nTotal output lines: {}\n\n{}…{} tokens truncated…{}",
+        (length + 3) / 4, output.split('\n').count(), &output[..head], (length - budget + 3) / 4, &output[tail..]);
+    match spill(output.as_str()) {
+        Ok(path) => {
+            shown.push_str(format!("\n\n[Full output: {} (read with offset/limit)]", path).as_str());
+            (shown, Some(path))
+        }
+        Err(error) => {
+            shown.push_str(format!("\n\n[Could not save the full output: {}]", error).as_str());
+            (shown, None)
+        }
+    }
+}
+
 pub fn run(code: &str, journal: &mut Journal) -> Result<(Value, Vec<Value>), &'static str> {
     if code.len() > 1024 * 1024 { return Err("Codemode script exceeds 1 MiB"); }
-    let (code, timeout) = match source_options(code) {
+    let (code, timeout, tokens) = match source_options(code) {
         Ok(options) => options,
         Err(error) => return Ok((object([("isError", Value::Bool(true)), ("error", Value::Text(error))]), Vec::new())),
     };
@@ -166,7 +215,8 @@ pub fn run(code: &str, journal: &mut Journal) -> Result<(Value, Vec<Value>), &'s
     }
     let mut reply = vec![(String::from("isError"), Value::Bool(false))];
     if let Some(value) = json::get(&result, "value") { reply.push((String::from("value"), value.clone())); }
-    let output = format_output(&result);
+    let (output, path) = output_budget(format_output(&result), tokens);
     if !output.is_empty() { reply.push((String::from("output"), Value::Text(output))); }
+    if let Some(path) = path { reply.push((String::from("fullOutputPath"), Value::Text(path))); }
     Ok((Value::Object(reply), entries))
 }
