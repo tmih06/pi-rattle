@@ -121,7 +121,7 @@ try {
         settings: { enabledModels: ["faux/second"] } });
     await useSession(async (native) => {
         const turn = await addTurn(native, "single question", "retained answer");
-        await native.request("extension.setCompactionHooks", { session_before_compact: 1 });
+        await native.request("extension.setCompactionHooks", { session_before_compact: [1, 2, 3] });
         native.callbacks.set(1, ({ reason, preparation, branchEntries }) => {
             assert.equal(reason, "manual");
             assert.equal(preparation.isSplitTurn, true);
@@ -129,10 +129,13 @@ try {
             assert.equal(preparation.firstKeptEntryId, turn.leafId);
             assert.deepEqual(branchEntries, turn.entries);
             return {
-                compaction: { firstKeptEntryId: preparation.firstKeptEntryId, summary: "fixture checkpoint",
+                compaction: { firstKeptEntryId: preparation.firstKeptEntryId, summary: "first checkpoint",
                     tokensBefore: preparation.tokensBefore, details: { source: "fixture" } },
             };
         });
+        native.callbacks.set(2, () => null);
+        native.callbacks.set(3, () => ({ compaction: { firstKeptEntryId: turn.leafId, summary: "fixture checkpoint",
+            details: { source: "fixture" } } }));
         const summarized = await native.request("session.summarize");
         assert.equal(summarized.result.summary, "fixture checkpoint");
         assert.equal(summarized.calls, 1);

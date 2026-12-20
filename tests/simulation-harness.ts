@@ -1145,40 +1145,46 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             bridgedTools = true;
             applyToolLoadout();
         }
-        const compactionHooks: Record<string, number> = {};
+        const compactionHooks: Record<string, number[]> = {};
         if (handlers.size > 0) {
-            const id = ++nextCallback;
-            native.callbacks.set(id, async (input: Omit<SessionBeforeCompactEvent, "signal">) => {
-                const signal = compactionSignal?.signal;
-                if (!signal || signal.aborted) return { cancel: true };
-                const event = { ...input, customInstructions: input.customInstructions ?? undefined, signal };
-                let result: SessionBeforeCompactResult | null = null;
-                for (const handler of [...handlers]) {
-                    const returned = await handler(event, hookContext);
-                    if (returned?.cancel) return returned;
-                    if (returned) result = returned;
-                }
-                return result;
+            compactionHooks.session_before_compact = [...handlers].map((handler) => {
+                const id = ++nextCallback;
+                native.callbacks.set(id, async (input: Omit<SessionBeforeCompactEvent, "signal">) => {
+                    const signal = compactionSignal!.signal;
+                    const event = { ...input, customInstructions: input.customInstructions ?? undefined, signal };
+                    try {
+                        return await handler(event, hookContext) ?? null;
+                    } catch (error) {
+                        reportExtensionError(event.type, error);
+                        return null;
+                    }
+                });
+                return id;
             });
-            compactionHooks.session_before_compact = id;
         }
         if (compactedHandlers.size > 0) {
-            const id = ++nextCallback;
-            native.callbacks.set(id, async ({ session: snapshot, ...event }: SessionCompactEvent & { session: typeof journal }) => {
-                journal = snapshot;
-                messages = journal.messages;
-                await emit(compactedHandlers, event);
-                return null;
+            compactionHooks.session_compact = [...compactedHandlers].map((handler) => {
+                const id = ++nextCallback;
+                native.callbacks.set(id, async ({ session: snapshot, ...event }: SessionCompactEvent & { session: typeof journal }) => {
+                    journal = snapshot;
+                    messages = journal.messages;
+                    try { await handler(event, hookContext); }
+                    catch (error) { reportExtensionError(event.type, error); }
+                    return null;
+                });
+                return id;
             });
-            compactionHooks.session_compact = id;
         }
         if (compactFailedHandlers.size > 0) {
-            const id = ++nextCallback;
-            native.callbacks.set(id, async (event: SessionCompactFailedEvent) => {
-                await emit(compactFailedHandlers, event);
-                return null;
+            compactionHooks.session_compact_failed = [...compactFailedHandlers].map((handler) => {
+                const id = ++nextCallback;
+                native.callbacks.set(id, async (event: SessionCompactFailedEvent) => {
+                    try { await handler(event, hookContext); }
+                    catch (error) { reportExtensionError(event.type, error); }
+                    return null;
+                });
+                return id;
             });
-            compactionHooks.session_compact_failed = id;
         }
         if (Object.keys(compactionHooks).length || reloading) {
             await native.request("extension.setCompactionHooks", compactionHooks);

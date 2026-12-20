@@ -103,6 +103,8 @@ certify("3686-session-name-event.test.ts", "session.setSessionName");
 certify("5996-session-name-newlines.test.ts", "session.setSessionName");
 certify("9789-context-handler-system-messages.test.ts", "session.prompt");
 certify("5998-blocked-tool-terminate.test.ts", "session.prompt");
+certify("6647-compaction-retries-transient-stream-drop.test.ts", "session.summarize");
+certify("7048-compaction-truncated-summary.test.ts", "session.summarize");
 certify("3982-message-end-cost-override.test.ts", "session.prompt");
 certify("1717-2113-agent-session-event-settlement.test.ts", "session.prompt", [
     "keeps persisted assistant/toolResult message order when extension message_end handlers yield",
