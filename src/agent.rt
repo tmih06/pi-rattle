@@ -126,20 +126,8 @@ impl Session {
         }
         let direct = usage_tokens(message);
         let tokens = if stop == "error" || direct == 0 {
-            let mut total: u64 = 0;
-            for candidate in self.messages.iter().rev() {
-                let candidate_stop = json::get(candidate, "stopReason").and_then(json::text).unwrap_or("");
-                if json::get(candidate, "role").and_then(json::text) == Some("assistant") && candidate_stop != "error" && candidate_stop != "aborted" {
-                    let tokens = usage_tokens(candidate);
-                    if tokens > 0 {
-                        if cutoff > 0 && setting(candidate, "timestamp", 0) <= cutoff { return Value::Null; }
-                        total = total.saturating_add(tokens);
-                        break;
-                    }
-                }
-                total = total.saturating_add(session_file::estimate(candidate));
-            }
-            total
+            let Some(tokens) = estimate_context(self.messages.iter().rev(), cutoff) else { return Value::Null; };
+            tokens
         } else { direct };
         if window > 0 && tokens > window.saturating_sub(self.compact_reserve) {
             object([("reason", text("threshold")), ("willRetry", Value::Bool(false))])
@@ -302,6 +290,30 @@ impl Session {
                     routing_error = Some(json::get(&route, "error").cloned().unwrap_or(text("Virtual model routing failed")));
                 }
             }
+            let routed_window = setting(&routed, "contextWindow", 0);
+            let routed_reserve = physical_reserve(routed_window, self.compact_reserve);
+            let virtual_request = json::get(model, "api").and_then(json::text) == Some("pi-virtual");
+            if virtual_request && routing_error.is_none() && self.compact_enabled && !control.aborted &&
+                routed_window > 0 && estimate_context(self.messages.iter().chain(current.iter()).rev(), 0).unwrap_or(0) >
+                    routed_window.saturating_sub(routed_reserve) {
+                if let Some(journal) = journal.as_deref_mut() {
+                    journal.append(&self.messages[previous..])?;
+                    journal.append(&current)?;
+                    previous = self.messages.len().saturating_add(current.len());
+                    if let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) {
+                        let tokens = estimate_context(self.messages.iter().chain(current.iter()).rev(), 0).unwrap_or(0);
+                        if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry,
+                            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), false, &mut control)?.is_ok() {
+                            self.messages = journal.messages();
+                            previous = self.messages.len();
+                            run_start = run_start.min(previous);
+                            current.clear();
+                            additions.clear();
+                        }
+                    }
+                }
+            }
+            control.reasoning = route_level.clone();
             let mut assistant = if control.aborted { aborted(Value::Object(Vec::new())) }
                 else if let Some(error) = routing_error {
                     object([("role", text("assistant")), ("content", Value::Array(Vec::new())),
@@ -316,9 +328,11 @@ impl Session {
             let mut assistant = stream_assistant(assistant, &mut control)?;
             control.close_message(&mut assistant)?;
             additions.push(assistant.clone());
-            let failed = json::get(&assistant, "stopReason").and_then(json::text) == Some("error");
+            let stop = json::get(&assistant, "stopReason").and_then(json::text).unwrap_or("");
+            let failed = stop == "error";
             let error = json::get(&assistant, "errorMessage").and_then(json::text).unwrap_or("Unknown error");
-            let overflow = failed && context_overflow(error);
+            let overflow = (failed && context_overflow(error)) || (stop == "length" && setting(
+                json::get(&assistant, "usage").unwrap_or(&Value::Null), "output", 0) < setting(&routed, "maxTokens", 0));
             let will_retry = self.retry.enabled && !control.aborted && failed && !overflow && attempt < self.retry.attempts && transient(error);
             if !failed && !control.aborted && attempt > 0 {
                 control.emit(object([("type", text("auto_retry_end")), ("success", Value::Bool(true)), ("attempt", number(attempt))]))?;
@@ -502,7 +516,11 @@ impl Session {
         let journal_snapshot = if let Some(journal) = journal {
             journal.append(&self.messages[previous..])?;
             if self.compact_enabled && !control.aborted {
-                if let Some(tokens) = threshold_tokens(&self.messages, &last_model, self.compact_reserve) {
+                let window = setting(&last_model, "contextWindow", 0);
+                let reserve = if json::get(model, "api").and_then(json::text) == Some("pi-virtual") {
+                    physical_reserve(window, self.compact_reserve)
+                } else { self.compact_reserve };
+                if let Some(tokens) = threshold_tokens(&self.messages, &last_model, reserve) {
                     if let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) {
                         if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry,
                             (split, self.compact_enabled, self.compact_reserve, self.compact_keep), false, &mut control)?.is_ok() {
@@ -541,6 +559,26 @@ fn usage_tokens(assistant: &Value) -> u64 {
         ["input", "output", "cacheRead", "cacheWrite"].into_iter()
             .fold(0u64, |sum, key| sum.saturating_add(setting(usage, key, 0)))
     }
+}
+
+fn physical_reserve(window: u64, reserve: u64) -> u64 {
+    if reserve >= window { 0 } else { reserve }
+}
+
+fn estimate_context<'a>(messages: impl Iterator<Item = &'a Value>, cutoff: u64) -> Option<u64> {
+    let mut total: u64 = 0;
+    for candidate in messages {
+        let stop = json::get(candidate, "stopReason").and_then(json::text).unwrap_or("");
+        if json::get(candidate, "role").and_then(json::text) == Some("assistant") && stop != "error" && stop != "aborted" {
+            let tokens = usage_tokens(candidate);
+            if tokens > 0 {
+                if cutoff > 0 && setting(candidate, "timestamp", 0) <= cutoff { return None; }
+                return Some(total.saturating_add(tokens));
+            }
+        }
+        total = total.saturating_add(session_file::estimate(candidate));
+    }
+    Some(total)
 }
 
 fn generate_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
@@ -633,6 +671,7 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
         if control.compaction_cancelled() { return Ok((Err("Compaction cancelled"), true)); }
         let Some(physical) = json::get(&route, "model") else { return Ok((Err("Virtual model summarization routing failed"), false)); };
         routed_model = physical.clone();
+        control.reasoning = json::get(&route, "thinkingLevel").cloned();
         &routed_model
     } else { model };
     let mut attempt = 0;
@@ -1013,8 +1052,10 @@ fn write_frame(frame: Value) -> Result<(), &'static str> {
 }
 
 fn run_callback(callback: &String, model: &Value, messages: Vec<Value>, calls: usize, control: &mut Control<'_>) -> Result<Value, &'static str> {
+    let options = control.reasoning.as_ref().filter(|level| json::text(level) != Some("off"))
+        .map(|level| object([("reasoning", level.clone())])).unwrap_or(Value::Null);
     let args = [
-        object([("messages", Value::Array(messages))]), Value::Null,
+        object([("messages", Value::Array(messages))]), options,
         object([("callCount", Value::Number(calls.to_string())), ("deferredFetchCount", number(0)),
             ("cancelledDeferred", Value::Array(Vec::new()))]),
         model.clone(),
@@ -1041,6 +1082,7 @@ struct Control<'a> {
     message_end_hook: &'a Value,
     tool_loadout: &'a mut Option<Value>,
     run_system_prompt: Option<String>,
+    reasoning: Option<Value>,
     compacting: bool,
     compaction_only: bool,
     compaction_aborted: bool,
@@ -1054,7 +1096,7 @@ impl<'a> Control<'a> {
  fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
         compaction_hooks: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
     Self { deferred, faux, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
-        compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, compacting: false, compaction_only: false, compaction_aborted: false,
+        compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, compacting: false, compaction_only: false, compaction_aborted: false,
         keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), tool_replies: Vec::new() }
  }
 
