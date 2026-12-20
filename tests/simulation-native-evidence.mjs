@@ -192,6 +192,8 @@ export function nativeEvidence(file, title) {
         title === "reloads models.json when opening /model") return ["models.get", "models.openSelector", "models.renderSelector"];
     if (file === "3217-scoped-model-order.test.ts" &&
         title === "preserves scoped model order in the /model scoped tab") return ["models.openSelector", "models.renderSelector"];
+    if (file === "3217-scoped-model-order.test.ts" &&
+        title === "propagates reordered scoped models back to the session state") return ["models.openScopedOrder", "models.scopedOrderInput"];
     if (file === "7209-model-selector-filter-resets-selection.test.ts" &&
         /^moves selection to the first row in the (All|Scoped) tab when typing a query$/.test(title)) {
         return ["models.openSelector", "models.selectorInput", "models.renderSelector"];

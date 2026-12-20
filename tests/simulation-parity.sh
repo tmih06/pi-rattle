@@ -81,10 +81,21 @@ mv "$model_filter.native" "$model_filter"
 scoped_order="$suite/regressions/3217-scoped-model-order.test.ts"
 sed -i \
     -e 's#import { ModelSelectorComponent }.*#import { modelSelectorRuntime } from "../simulation-model-selector.ts";#' \
-    -e 's/setKeybindings, type TUI/setKeybindings/' \
+    -e '/import { ScopedModelsSelectorComponent }/d' \
+    -e '/import { setKeybindings/d' \
+    -e '/import { KeybindingsManager }/d' \
+    -e '/import { initTheme }/d' \
+    -e '/import { createHarness,/d' \
+    -e 's/afterEach, beforeAll, beforeEach, //' \
     -e '/import { stripAnsi }/d' \
     -e '/^function createFakeTui(/,/^}/d' \
-    -e '/^\s*it("preserves scoped model order/,$ {s/await createHarness(/await modelSelectorRuntime(process.cwd(), /; /harnesses.push(harness);/d; s/harness.getModel(/(await harness.getModel("faux", /; s/)!;/))!;/;}' \
+    -e '/^[[:space:]]*const harnesses:/d' \
+    -e '/^[[:space:]]*\(beforeAll\|beforeEach\|afterEach\)(/,/^[[:space:]]*});/d' \
+    -e 's/await createHarness(/await modelSelectorRuntime(process.cwd(), /' \
+    -e '/harnesses.push(harness);/d' \
+    -e 's/harness.getModel(/(await harness.getModel("faux", /; s/)!;/))!;/' \
+    -e 's/new ScopedModelsSelectorComponent(/await harness.openScopedOrder(/' \
+    -e 's/selector.handleInput(/await selector.handleInput(/' \
     -e '/const selector = new ModelSelectorComponent(/,/^[[:space:]]*);/c\        const selector = await harness.openSelector(modelOne, [modelTwo, modelOne, modelThree]);' \
     -e 's/stripAnsi(selector.render(120).join("\\n"))/(await selector.render(120)).join("\\n")/g' \
     -e 's/await vi.waitFor(() => {/await vi.waitFor(async () => {/' "$scoped_order"
