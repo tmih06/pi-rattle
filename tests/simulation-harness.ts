@@ -483,6 +483,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let onSessionName: (event: { type: "session_info_changed"; name: string | undefined }) => void = () => {};
     native.onEvent = (event: Harness["events"][number] | { type: "bash_output_bytes"; streamToken: number; data: number[] } |
         { type: "session_info_changed"; name: string | null; session: typeof journal } |
+        { type: "message_start" | "message_end"; message: Harness["session"]["messages"][number]; session: typeof journal } |
         { type: "extension_error"; event: string; error: string }) => {
         if (event.type === "extension_error") {
             reportExtensionError(event.event, event.error);
@@ -538,7 +539,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             followUp = event.followUp;
             pendingMessageCount = event.pendingMessageCount;
         }
-        if (event.type === "message_end") messages = [...messages, event.message];
+        if ((event.type === "message_start" || event.type === "message_end") && "session" in event) {
+            journal = event.session;
+            messages = journal.messages;
+            event = { type: event.type, message: event.message };
+        } else if (event.type === "message_end") messages = [...messages, event.message];
         events.push(event);
         for (const listener of listeners) listener(event);
     };
@@ -1525,11 +1530,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 if (snapshot) {
                     journal = snapshot.session;
                     messages = journal.messages;
-                    for (const type of ["message_start", "message_end"] as const) {
-                        const event = { type, message: snapshot.message };
-                        events.push(event);
-                        for (const listener of listeners) listener(event);
-                    }
                 }
             });
             await write;

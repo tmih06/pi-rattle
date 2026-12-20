@@ -134,6 +134,10 @@ export function nativeEvidence(file, title) {
     ].includes(title)) return "session.recordBashResult";
     if (file === "agent-session-bash-persistence.test.ts" &&
         title === "defers bash results while streaming and flushes them before the next prompt") return ["session.recordBashResult", "session.prompt"];
+    if (file === "agent-session-bash-persistence.test.ts" &&
+        title === "persists user, assistant, toolResult, and custom messages in order") return ["session.addCustom", "session.prompt"];
+    if (file === "agent-session-bash-persistence.test.ts" &&
+        title === "persists aborted assistant messages") return ["session.abort", "session.prompt"];
     if (file === "agent-session-prompt.test.ts" && [
         "queues a custom message sent while before_agent_start runs into the starting run",
         "includes a custom message sent without triggerTurn while the run starts in its first request",
