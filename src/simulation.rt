@@ -158,7 +158,7 @@ fn main() -> u8 {
             "models.unregisterProvider" => json::text(&params).map(|name| registry.as_mut().unwrap().unregister_provider(name))
                 .ok_or(("PARAMS", "expected provider ID")),
             "models.getAuth" => match field(&params, "provider") {
-                Some(provider) => registry.as_ref().unwrap().resolve_auth(provider, &params).map_err(|message| ("AUTH", message)),
+                Some(provider) => resolve_model_auth(registry.as_ref().unwrap(), provider, &params).map_err(|message| ("AUTH", message)),
                 None => Err(("PARAMS", "expected provider ID")),
             },
             "models.streamFixture" => registry.as_ref().unwrap().stream_fixture(&params)
@@ -438,18 +438,31 @@ fn main() -> u8 {
                 match (journal.as_mut(), selected_model.as_ref()) {
                     (_, None) if method == "session.autoCompact" => Ok(Value::Null),
                     (_, None) => Err(("SESSION", "No model selected")),
-                    (Some(journal), Some(model)) if configured_auth || matches!(json::get(&params, "callback"), Some(Value::Number(_))) => {
-                        match session.summarize(journal, model, &mut faux, &mut deferred,
-                            json::get(&params, "instructions").and_then(json::text), reason,
-                            method == "session.autoCompact" && is_true(&params, "willRetry"), &params) {
-                            Ok(value) => Ok(value),
-                            Err(error) => {
-                                tool_error = error;
-                                Err(("SESSION", tool_error.as_str()))
+                    (Some(journal), Some(model)) => {
+                        let provider = field(model, "provider").unwrap_or("");
+                        let custom = matches!(json::get(&params, "callback"), Some(Value::Number(_)));
+                        let registry = registry.as_ref().unwrap();
+                        match resolve_model_auth(registry, provider, &Value::Null) {
+                            Err(message) => Err(("AUTH", message)),
+                            Ok(auth) => {
+                                let auth = json::get(&auth, "auth").filter(|auth| json::get(auth, "headers").is_some() ||
+                                    json::get(auth, "apiKey").and_then(json::text).is_some_and(|key| !key.is_empty()));
+                                if auth.is_none() && !custom && !configured_auth {
+                                    Err(("AUTH", "No API key found"))
+                                } else {
+                                    match session.summarize(journal, model, &mut faux, &mut deferred,
+                                        json::get(&params, "instructions").and_then(json::text), reason,
+                                        method == "session.autoCompact" && is_true(&params, "willRetry"), &params, auth) {
+                                        Ok(value) => Ok(value),
+                                        Err(error) => {
+                                            tool_error = error;
+                                            Err(("SESSION", tool_error.as_str()))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    (Some(_), _) => Err(("AUTH", "No API key found")),
                     (None, _) => Err(("SESSION", "no open session file")),
                 }
             }
@@ -602,6 +615,16 @@ fn custom_find(params: &Value) -> Result<Value, &'static str> {
     ]);
     let matches = fixture_callback(params, "glob", vec![simulation_text(pattern), simulation_text(root.as_str()), options])?;
     tools::custom_find_result(root.as_str(), &matches, limit)
+}
+
+fn resolve_model_auth(registry: &models::Registry, provider: &str, params: &Value) -> Result<Value, &'static str> {
+    if let Some(callback) = registry.auth_callback(provider) {
+        let credential = registry.auth(provider);
+        let credential = json::get(&credential, "auth").and_then(|auth| json::get(auth, "apiKey"))
+            .map(|key| Value::Object(vec![(String::from("type"), simulation_text("api_key")), (String::from("key"), key.clone())]))
+            .unwrap_or(Value::Null);
+        fixture_callback(callback, "authCallback", vec![credential])
+    } else { registry.resolve_auth(provider, params) }
 }
 
 fn fixture_callback(params: &Value, key: &str, args: Vec<Value>) -> Result<Value, &'static str> {

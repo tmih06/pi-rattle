@@ -3,8 +3,8 @@ import { runToolCall } from "@earendil-works/pi-agent-core";
 import type { AgentToolCall, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
@@ -151,6 +151,36 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             }
             write = write.then(async () => {
                 catalog = await native.request("models.registerProvider", { provider, config: { ...fields, streamCallback } });
+            });
+            void write.catch(() => {});
+        },
+        registerNativeProvider(provider: Parameters<Harness["session"]["modelRuntime"]["registerNativeProvider"]>[0]) {
+            if (provider.auth?.oauth || provider.refreshModels || provider.getDefaultModelId) {
+                throw new Error("Unsupported native simulation: native provider lifecycle");
+            }
+            const resolve = provider.auth?.apiKey?.resolve;
+            const authCallback = resolve && ++nextCallback;
+            if (authCallback && resolve) native.callbacks.set(authCallback, async (credential) =>
+                (await resolve({
+                    credential: credential ?? undefined,
+                    signal: new AbortController().signal,
+                    ctx: {
+                        env: async (name) => process.env[name],
+                        fileExists: async (path) => existsSync(path === "~" ? homedir() :
+                            path.startsWith("~/") ? join(homedir(), path.slice(2)) : path),
+                    },
+                })) ?? null);
+            const streamCallback = ++nextCallback;
+            native.callbacks.set(streamCallback, async (...args: Parameters<typeof provider.streamSimple>) => {
+                const stream = provider.streamSimple(...args);
+                const events = [];
+                for await (const event of stream) events.push(event);
+                return { events, result: await stream.result() };
+            });
+            write = write.then(async () => {
+                catalog = await native.request("models.registerProvider", { provider: provider.id, config: {
+                    name: provider.name, models: provider.getAllModels?.() ?? provider.getModels(), authCallback, streamCallback,
+                } });
             });
             void write.catch(() => {});
         },
@@ -1450,10 +1480,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const stream = agent.streamFunction;
         const callback = stream ? ++nextCallback : undefined;
         if (callback !== undefined && stream) {
-            native.callbacks.set(callback, async (context, _options, _state, selected) => {
+            native.callbacks.set(callback, async (context, options, _state, selected) => {
                 try {
                     return await (await stream(selected, context, {
-                        signal: controller.signal, cacheRetention: "none",
+                        ...options, signal: controller.signal, cacheRetention: "none",
                     })).result();
                 } catch (error) {
                     return { callbackError: error instanceof Error ? error.message : String(error) };

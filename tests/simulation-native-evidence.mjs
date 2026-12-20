@@ -25,6 +25,7 @@ certify("agent-session-compaction.test.ts", "session.summarize", [
     "throws when compacting without a model",
     "manually compacts with a custom streamFn when registry auth is absent",
     "persists usage from pi-generated manual compaction",
+    "manually compacts with provider-resolved bearer auth",
 ]);
 certify("5217-compaction-reason.test.ts", "session.autoCompact", [
     "reports threshold reason for auto-compaction",

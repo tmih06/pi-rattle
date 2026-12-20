@@ -247,7 +247,7 @@ impl Session {
 
     pub fn summarize(&mut self, journal: &mut Journal, model: &Value, faux: &mut Provider,
                      deferred: &mut VecDeque<Value>, instructions: Option<&str>, reason: &str, will_retry: bool,
-                     params: &Value) -> Result<Value, String> {
+                     params: &Value, auth: Option<&Value>) -> Result<Value, String> {
         let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, model, self.compact_reserve, self.compact_keep);
         let Some((keep_from, history, split)) = journal.prepare_compaction(keep) else {
             return if reason == "manual" { Err(String::from("Nothing to compact (session too small)")) } else { Ok(Value::Null) };
@@ -257,6 +257,7 @@ impl Session {
             &self.message_end_hook, &mut self.tool_loadout);
         control.compaction_only = true;
         control.summary_callback = json::get(params, "callback").cloned();
+        control.summary_auth = auth.cloned();
         control.compaction_aborted = matches!(json::get(params, "aborted"), Some(Value::Bool(true)));
         let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, reason, instructions, &self.retry,
             (split, self.compact_enabled, reserve, keep), will_retry, &mut control)?;
@@ -1485,8 +1486,16 @@ fn write_frame(frame: Value) -> Result<(), &'static str> {
 }
 
 fn run_callback(callback: &String, model: &Value, messages: Vec<Value>, calls: usize, control: &mut Control<'_>) -> Result<Value, &'static str> {
-    let options = control.reasoning.as_ref().filter(|level| json::text(level) != Some("off"))
-        .map(|level| object([("reasoning", level.clone())])).unwrap_or(Value::Null);
+    let mut options = Vec::new();
+    if let Some(level) = control.reasoning.as_ref().filter(|level| json::text(level) != Some("off")) {
+        options.push((String::from("reasoning"), level.clone()));
+    }
+    if let Some(auth) = control.summary_auth.as_ref() {
+        for key in ["apiKey", "headers"] {
+            if let Some(value) = json::get(auth, key) { options.push((String::from(key), value.clone())); }
+        }
+    }
+    let options = if options.is_empty() { Value::Null } else { Value::Object(options) };
     let args = [
         object([("messages", Value::Array(messages))]), options,
         object([("callCount", Value::Number(calls.to_string())), ("deferredFetchCount", number(0)),
@@ -1518,6 +1527,7 @@ struct Control<'a> {
     run_system_prompt: Option<String>,
     reasoning: Option<Value>,
     summary_callback: Option<Value>,
+    summary_auth: Option<Value>,
     compacting: bool,
     compaction_only: bool,
     compaction_aborted: bool,
@@ -1533,7 +1543,7 @@ impl<'a> Control<'a> {
  fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
         compaction_hooks: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
     Self { deferred, faux, transport: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
-        compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, compacting: false, compaction_only: false, compaction_aborted: false,
+        compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, summary_auth: None, compacting: false, compaction_only: false, compaction_aborted: false,
         keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(),
         passive_custom: Vec::new(), tool_replies: Vec::new() }
  }
