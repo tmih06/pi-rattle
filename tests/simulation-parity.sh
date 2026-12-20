@@ -245,6 +245,7 @@ mv "$user_bash.native" "$user_bash"
 cp "$root/tests/simulation-branch-oauth.ts" "$suite/regressions/11520-sdk-summary-oauth-auth.test.ts"
 codemode="$suite/agent-session-codemode.test.ts"
 sed -i '/it("marks where each text item starts/,/const harness = await setup();/s/const harness = await setup();/const harness = await createHarness({ initialActiveToolNames: ["codemode"] }); harnesses.push(harness);/' "$codemode"
+sed -i '/it("resolves bash calls to structured results/,/harnesses.push(harness);/{ /extensionFactories: \[createCodemodeExtension()\],/d; }' "$codemode"
 sed -i '/^\s*it("applies the timeout_ms option/,/^\s*it("resolves bash calls/{ /^\s*it("resolves bash calls/!d; }' "$codemode"
 sed -i '/^\s*it("persists store() writes as custom entries for later calls"/,/^\s*it("runs without a session/{ /^\s*it("runs without a session/!d; }; /^\s*it("loads the values written on the current branch"/,/^\s*it("folds store entries/{ /^\s*it("folds store entries/!d; }' "$codemode"
 sed -i -e 's|from "../../src/extensions/codemode/execute.ts"|from "./simulation-codemode-store.ts"|' \

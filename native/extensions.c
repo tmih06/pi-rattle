@@ -9,6 +9,7 @@
 typedef int (*thinking_fn)(const char *, size_t, const char *, size_t);
 typedef void (*receive_fn)(void *, const char *, size_t);
 typedef int (*cancel_fn)(void *);
+typedef void (*script_call_fn)(void *, const char *, size_t, const char *, size_t, receive_fn, void *);
 
 typedef struct {
     JSRuntime *runtime;
@@ -548,7 +549,48 @@ typedef struct {
     uint32_t image_count;
     size_t output_bytes;
     int overflow;
+    script_call_fn call;
+    void *host;
 } ScriptStore;
+
+typedef struct { JSContext *ctx; JSValue value; } ScriptReply;
+
+static void script_call_reply(void *opaque, const char *bytes, size_t size) {
+    ScriptReply *reply = opaque;
+    reply->value = JS_ParseJSON(reply->ctx, bytes, size, "<tool result>");
+}
+
+static JSValue script_call(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv,
+                           int magic, JSValue *data) {
+    (void)self;
+    (void)magic;
+    ScriptStore *store = JS_GetContextOpaque(ctx);
+    size_t name_size = 0, args_size = 0;
+    const char *name = JS_ToCStringLen(ctx, &name_size, data[0]);
+    JSValue args = JS_JSONStringify(ctx, argc ? argv[0] : JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED);
+    const char *bytes = JS_IsString(args) ? JS_ToCStringLen(ctx, &args_size, args) : NULL;
+    ScriptReply reply = {ctx, JS_UNDEFINED};
+    if (name && bytes && args_size <= 1024 * 1024) {
+        store->call(store->host, name, name_size, bytes, args_size, script_call_reply, &reply);
+    }
+    if (name) JS_FreeCString(ctx, name);
+    if (bytes) JS_FreeCString(ctx, bytes);
+    JS_FreeValue(ctx, args);
+    if (JS_IsException(reply.value)) return JS_EXCEPTION;
+    if (JS_IsUndefined(reply.value)) return JS_ThrowTypeError(ctx, "Invalid tool call");
+    JSValue error = JS_GetPropertyStr(ctx, reply.value, "error");
+    JSValue value = JS_UNDEFINED;
+    if (JS_IsUndefined(error)) {
+        value = JS_GetPropertyStr(ctx, reply.value, "value");
+        JS_FreeValue(ctx, error);
+    } else {
+        JSValue thrown = JS_NewError(ctx);
+        JS_SetPropertyStr(ctx, thrown, "message", error);
+        value = JS_Throw(ctx, thrown);
+    }
+    JS_FreeValue(ctx, reply.value);
+    return value;
+}
 
 static JSValue script_output(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv, int console) {
     (void)self;
@@ -723,7 +765,8 @@ static JSValue script_store(JSContext *ctx, JSValueConst self, int argc, JSValue
 }
 
 int pi_script_run(const char *source, size_t size, const char *state, size_t state_size,
-                  uint32_t timeout, receive_fn receive, void *output) {
+                  uint32_t timeout, receive_fn receive, void *output, const char *names, size_t names_size,
+                  script_call_fn call, void *host) {
     Extension execution = {0};
     execution.runtime = JS_NewRuntime();
     if (!execution.runtime) return -1;
@@ -734,12 +777,27 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     JSContext *ctx = execution.ctx = JS_NewContext(execution.runtime);
     if (!ctx) { JS_FreeRuntime(execution.runtime); return -1; }
     ScriptStore store = {.values = JS_ParseJSON(ctx, state, state_size, "<store>"), .changes = JS_NewArray(ctx),
-        .text = JS_NewArray(ctx), .console = JS_NewArray(ctx), .images = JS_NewArray(ctx)};
+        .text = JS_NewArray(ctx), .console = JS_NewArray(ctx), .images = JS_NewArray(ctx), .call = call, .host = host};
     JS_SetContextOpaque(ctx, &store);
     JSValue result = JS_EXCEPTION;
     JSValue console = JS_NewObject(ctx);
+    JSValue tools = JS_NewObjectProto(ctx, JS_NULL);
     static const char *levels[] = {"log", "info", "warn", "error", "debug"};
-    int ready = !JS_IsException(console);
+    int ready = !JS_IsException(console) && !JS_IsException(tools);
+    JSValue list = JS_ParseJSON(ctx, names, names_size, "<tool names>");
+    JSValue length = JS_GetPropertyStr(ctx, list, "length");
+    uint32_t count = 0;
+    ready = ready && JS_ToUint32(ctx, &count, length) == 0;
+    JS_FreeValue(ctx, length);
+    for (uint32_t i = 0; ready && i < count; i++) {
+        JSValue name = JS_GetPropertyUint32(ctx, list, i);
+        const char *property = JS_ToCString(ctx, name);
+        ready = property && JS_SetPropertyStr(ctx, tools, property,
+            JS_NewCFunctionData(ctx, script_call, 1, 0, 1, &name)) >= 0;
+        if (property) JS_FreeCString(ctx, property);
+        JS_FreeValue(ctx, name);
+    }
+    JS_FreeValue(ctx, list);
     for (size_t i = 0; ready && i < sizeof(levels) / sizeof(levels[0]); i++) {
         ready = JS_SetPropertyStr(ctx, console, levels[i], JS_NewCFunctionMagic(ctx, script_output,
             levels[i], 1, JS_CFUNC_generic_magic, 1)) >= 0;
@@ -750,8 +808,8 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
         if (JS_IsFunction(ctx, fn)) {
             JSValue args[] = {JS_NewCFunction(ctx, script_load, "load", 1), JS_NewCFunction(ctx, script_store, "store", 2),
                 JS_NewCFunctionMagic(ctx, script_output, "text", 1, JS_CFUNC_generic_magic, 0), JS_DupValue(ctx, console),
-                JS_NewCFunction(ctx, script_image, "image", 1)};
-            result = JS_Call(ctx, fn, JS_UNDEFINED, 5, args);
+                JS_NewCFunction(ctx, script_image, "image", 1), JS_DupValue(ctx, tools)};
+            result = JS_Call(ctx, fn, JS_UNDEFINED, 6, args);
             for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) JS_FreeValue(ctx, args[i]);
         }
         JS_FreeValue(ctx, fn);
@@ -785,6 +843,7 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     JS_FreeValue(ctx, store.console);
     JS_FreeValue(ctx, store.images);
     JS_FreeValue(ctx, console);
+    JS_FreeValue(ctx, tools);
     JS_FreeContext(ctx);
     JS_FreeRuntime(execution.runtime);
     return status;

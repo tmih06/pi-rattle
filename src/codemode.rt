@@ -10,14 +10,40 @@ use std::string::String;
 use std::vec::Vec;
 
 type Receive = extern "C" fn(&mut Vec<u8>, *const u8, usize);
+type CallReply = extern "C" fn(usize, *const u8, usize);
+type ScriptCall = extern "C" fn(&mut ScriptHost<'_>, *const u8, usize, *const u8, usize, CallReply, usize);
+
+struct ScriptHost<'a> {
+    call: Option<&'a mut dyn FnMut(&str, &Value) -> Result<Value, String>>,
+}
 
 unsafe extern "C" {
     fn pi_script_run(source: *const u8, size: usize, state: *const u8, state_size: usize,
-        timeout: u32, receive: Receive, output: &mut Vec<u8>) -> i32;
+        timeout: u32, receive: Receive, output: &mut Vec<u8>, names: *const u8, names_size: usize,
+        call: ScriptCall, host: &mut ScriptHost<'_>) -> i32;
 }
 
 extern "C" fn receive(output: &mut Vec<u8>, bytes: *const u8, count: usize) {
     output.extend_from_slice(unsafe { slice::from_raw_parts(bytes, count) });
+}
+
+extern "C" fn script_call(host: &mut ScriptHost<'_>, name: *const u8, name_size: usize, args: *const u8,
+    args_size: usize, reply: CallReply, output: usize) {
+    let result = (|| {
+        let name = str::from_utf8(unsafe { slice::from_raw_parts(name, name_size) }).map_err(|_| String::from("Invalid tool name"))?;
+        let args = str::from_utf8(unsafe { slice::from_raw_parts(args, args_size) }).map_err(|_| String::from("Invalid tool arguments"))?;
+        let args = json::parse(args).map_err(|_| String::from("Invalid tool arguments"))?;
+        let call = host.call.as_deref_mut().ok_or_else(|| String::from("Tools are unavailable"))?;
+        call(name, &args)
+    })();
+    let envelope = match result {
+        Ok(value) => object([("value", value)]),
+        Err(error) => object([("error", Value::Text(error))]),
+    };
+    let mut record = json::stringify(&envelope);
+    let size = record.len();
+    record.push('\0');
+    reply(output, record.as_bytes().as_ptr(), size);
 }
 
 fn text(value: &str) -> Value { Value::Text(String::from(value)) }
@@ -224,12 +250,13 @@ fn add_content(content: &mut Vec<Value>, output: &str) {
 }
 
 pub fn run(code: &str, journal: Option<&mut Journal>) -> Result<(Value, Vec<Value>), &'static str> {
-    run_script(code, journal, false)
+    run_script(code, journal, false, &[], None)
 }
 
-pub fn run_tool(args: &Value, journal: Option<&mut Journal>) -> Result<(Value, Vec<Value>), &'static str> {
+pub fn run_tool(args: &Value, journal: Option<&mut Journal>, names: &[Value],
+    call: &mut dyn FnMut(&str, &Value) -> Result<Value, String>) -> Result<(Value, Vec<Value>), &'static str> {
     let code = field(args, "code").ok_or("Expected codemode source")?;
-    let (mut result, entries) = run_script(code, journal, true)?;
+    let (mut result, entries) = run_script(code, journal, true, names, Some(call))?;
     if let Some(error) = field(&result, "error") {
         let content = Value::Array(vec![object([("type", text("text")), ("text", text(error))])]);
         if let Value::Object(fields) = &mut result {
@@ -246,7 +273,8 @@ pub fn run_tool(args: &Value, journal: Option<&mut Journal>) -> Result<(Value, V
     Ok((result, entries))
 }
 
-fn run_script(code: &str, journal: Option<&mut Journal>, tool: bool) -> Result<(Value, Vec<Value>), &'static str> {
+fn run_script(code: &str, journal: Option<&mut Journal>, tool: bool, names: &[Value],
+    call: Option<&mut dyn FnMut(&str, &Value) -> Result<Value, String>>) -> Result<(Value, Vec<Value>), &'static str> {
     let started = std::time::Instant::now();
     let sessionless = journal.is_none();
     if code.len() > 1024 * 1024 { return Err("Codemode script exceeds 1 MiB"); }
@@ -254,7 +282,7 @@ fn run_script(code: &str, journal: Option<&mut Journal>, tool: bool) -> Result<(
         Ok(options) => options,
         Err(error) => return Ok((object([("isError", Value::Bool(true)), ("error", Value::Text(error))]), Vec::new())),
     };
-    let mut source = format!("(async function(load, store, text, console, image) {{\n{}\n}})", code);
+    let mut source = format!("(async function(load, store, text, console, image, tools) {{\n{}\n}})", code);
     let mut state = match journal.as_ref().map(|journal| store_state(journal.branch_values())) {
         Some(Value::Object(state)) => json::stringify(&Value::Object(state.into_iter()
             .map(|(key, value)| (key, text(&json::stringify(&value)))).collect())),
@@ -264,8 +292,12 @@ fn run_script(code: &str, journal: Option<&mut Journal>, tool: bool) -> Result<(
     source.push('\0');
     state.push('\0');
     let mut output = Vec::new();
+    let mut names = json::stringify(&Value::Array(names.to_vec()));
+    let names_size = names.len();
+    names.push('\0');
+    let mut host = ScriptHost { call };
     let status = unsafe { pi_script_run(source.as_bytes().as_ptr(), size, state.as_bytes().as_ptr(), state_size,
-        timeout, receive, &mut output) };
+        timeout, receive, &mut output, names.as_bytes().as_ptr(), names_size, script_call, &mut host) };
     if status != 0 {
         let error = match status {
             -2 => "Script timed out",
