@@ -543,7 +543,7 @@ fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], nati
     for block in calls {
         let name = json::get(block, "name").and_then(json::text).ok_or("expected tool name")?;
         let id = json::get(block, "id").and_then(json::text).ok_or("expected tool call id")?;
-        let args = json::get(block, "arguments").cloned().unwrap_or(Value::Null);
+        let mut args = json::get(block, "arguments").cloned().unwrap_or(Value::Null);
         control.emit(object([("type", text("tool_execution_start")), ("toolCallId", text(id)),
             ("toolName", text(name)), ("args", args.clone())]))?;
         *serial += 1;
@@ -551,7 +551,29 @@ fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], nati
         let tool = declared(name);
         let builtin = if loadout.is_some() { matches!(tool.and_then(|tool| json::get(tool, "builtin")), Some(Value::Bool(true))) }
             else { native.iter().any(|tool| json::text(tool) == Some(name)) };
-        let local = if !control.aborted && builtin {
+        let mut blocked = None;
+        if !control.aborted && (builtin || tool.is_some()) {
+            if let Some(callback @ Value::Number(_)) = loadout.as_ref().and_then(|value| json::get(value, "beforeTool")).cloned() {
+                let event = object([("type", text("tool_call")), ("toolName", text(name)),
+                    ("toolCallId", text(id)), ("input", args.clone())]);
+                let reply = control.extension_hook(callback, event)?;
+                if let Some(input) = json::get(&reply, "input") { args = input.clone(); }
+                if control.aborted {
+                    blocked = Some(tool_error("Operation aborted", false));
+                } else if let Some(error) = json::get(&reply, "error").and_then(json::text) {
+                    blocked = Some(tool_error(error, false));
+                } else if matches!(json::get(&reply, "block"), Some(Value::Bool(true))) {
+                    let reason = json::get(&reply, "reason").and_then(json::text).filter(|reason| !reason.is_empty())
+                        .unwrap_or("Tool execution was blocked");
+                    let terminate = matches!(json::get(&reply, "terminate"), Some(Value::Bool(true)));
+                    blocked = Some(tool_error(reason, terminate));
+                }
+            }
+        }
+        let ran = blocked.is_none() && !control.aborted && (loadout.is_none() || tool.is_some());
+        let local = if let Some(result) = blocked {
+            Some(Ok(result))
+        } else if !control.aborted && builtin {
             tools::run(name, &args)
         } else if loadout.is_some() && tool.is_none() {
             let callback = loadout.as_ref().and_then(|loadout| json::get(loadout, "missingTool")).cloned();
@@ -561,18 +583,22 @@ fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], nati
             Some(Err(json::text(&error).map(String::from).unwrap_or_else(|| format!("Tool {} not found", name))))
         } else { None };
         if !control.aborted && local.is_none() {
-            write_frame(object([("kind", text("tool")), ("callback", callback.clone()), ("toolCall", block.clone())]))?;
+            let mut call = block.clone();
+            if let Value::Object(fields) = &mut call {
+                json::set_entry(fields, String::from("arguments"), args.clone());
+            }
+            write_frame(object([("kind", text("tool")), ("callback", callback.clone()), ("toolCall", call)]))?;
         }
-        pending.push_back((name, id, callback, local));
+        pending.push_back((name, id, args, callback, local, ran));
         if sequential {
-            let (name, id, callback, local) = pending.pop_front().unwrap();
-            let (message, stops) = finish_tool(name, id, &callback, local, control)?;
+            let (name, id, args, callback, local, ran) = pending.pop_front().unwrap();
+            let (message, stops) = finish_tool(name, id, args, &callback, local, ran, control)?;
             messages.push(message);
             terminate = terminate && stops;
         }
     }
-    for (name, id, callback, local) in pending {
-        let (message, stops) = finish_tool(name, id, &callback, local, control)?;
+    for (name, id, args, callback, local, ran) in pending {
+        let (message, stops) = finish_tool(name, id, args, &callback, local, ran, control)?;
         messages.push(message);
         terminate = terminate && stops;
     }
@@ -580,7 +606,13 @@ fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], nati
     Ok((messages, terminate))
 }
 
-fn finish_tool(name: &str, id: &str, callback: &Value, local: Option<Result<Value, String>>, control: &mut Control<'_>) -> Result<(Value, bool), &'static str> {
+fn tool_error(error: &str, terminate: bool) -> Value {
+    object([("content", Value::Array(vec![object([("type", text("text")), ("text", text(error))])])),
+        ("details", Value::Object(Vec::new())), ("isError", Value::Bool(true)), ("terminate", Value::Bool(terminate))])
+}
+
+fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Option<Result<Value, String>>,
+        ran: bool, control: &mut Control<'_>) -> Result<(Value, bool), &'static str> {
         let reply = match local {
             Some(Ok(result)) => Some(object([("result", result)])),
             Some(Err(error)) => Some(object([("error", Value::Text(error))])),
@@ -588,16 +620,37 @@ fn finish_tool(name: &str, id: &str, callback: &Value, local: Option<Result<Valu
             None => control.wait(Some(callback))?,
         };
         let result = reply.as_ref().and_then(|reply| json::get(reply, "result"));
-        let (result, is_error) = match result {
+        let (mut result, mut is_error) = match result {
             Some(result) => (result.clone(), matches!(json::get(result, "isError"), Some(Value::Bool(true)))),
             None => {
                 let error = if control.aborted { "Operation aborted" } else {
                     reply.as_ref().and_then(|reply| json::get(reply, "error")).and_then(json::text).unwrap_or("Tool failed")
                 };
-                (object([("content", Value::Array(vec![object([("type", text("text")), ("text", text(error))])])),
-                    ("details", Value::Object(Vec::new()))]), true)
+                (tool_error(error, false), true)
             }
         };
+        if ran && !control.aborted {
+            if let Some(hook @ Value::Number(_)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "afterTool")).cloned() {
+                let event = object([("type", text("tool_result")), ("toolName", text(name)),
+                    ("toolCallId", text(id)), ("input", args), ("isError", Value::Bool(is_error)), ("result", result.clone())]);
+                if let Value::Object(changes) = control.extension_hook(hook, event)? {
+                    if let Value::Object(fields) = &mut result {
+                        if changes.iter().any(|(key, _)| key == "content") {
+                            if let Some(index) = fields.iter().position(|(key, _)| key == "structuredContent") {
+                                fields.swap_remove(index);
+                            }
+                        }
+                        for (key, value) in changes {
+                            if key == "isError" {
+                                is_error = matches!(value, Value::Bool(true));
+                            } else {
+                                json::set_entry(fields, key, value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let terminate = matches!(json::get(&result, "terminate"), Some(Value::Bool(true)));
         control.emit(object([("type", text("tool_execution_end")), ("toolCallId", text(id)), ("toolName", text(name)),
             ("isError", Value::Bool(is_error)), ("result", result.clone())]))?;

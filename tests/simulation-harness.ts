@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
-import type { PendingNamespace, ToolRendererResolver, ToolRenderers } from "../../src/core/extensions/types.ts";
+import type { PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult } from "../../src/core/extensions/types.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
 import { wrapToolDefinition } from "../../src/core/tools/tool-definition-wrapper.ts";
@@ -138,6 +138,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         return current;
     }
     let missingToolCallback: number | undefined;
+    let beforeToolCallback: number | undefined;
+    let afterToolCallback: number | undefined;
     let declaredTools: ToolLoadout["declared"] = [];
     let hiddenDeclarations = new Set<string>();
     const getExposure = (name: string) => extensionTools.get(name)?.exposure ?? "direct";
@@ -204,7 +206,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         });
         systemPrompt = buildSystemPrompt({ ...promptOptions(), selectedTools: declarations.map(({ name }) => name) });
         const params = { tools: declarations, modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
-            systemPrompt, missingTool: missingToolCallback };
+            systemPrompt, missingTool: missingToolCallback, beforeTool: beforeToolCallback, afterTool: afterToolCallback };
         write = write.then(() => native.request("session.setToolLoadout", params));
         void write.catch(() => {});
     }
@@ -264,6 +266,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let lastAssistantText: string | undefined;
     let pending = 0;
     let isStreaming = false;
+    let promptSignal: AbortController | undefined;
     let isCompacting = false;
     let compactionSignal: AbortController | undefined;
     let compactionRun: Promise<unknown> | undefined;
@@ -276,6 +279,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     native.onEvent = (event: Harness["events"][number]) => {
         if (event.type === "agent_start") {
             isStreaming = true;
+            promptSignal = new AbortController();
             onStarted?.();
             onStarted = undefined;
         }
@@ -289,6 +293,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
         if (event.type === "agent_settled") {
             isStreaming = false;
+            promptSignal = undefined;
             runSystemPrompt = undefined;
         }
         if (event.type === "compaction_start") {
@@ -313,9 +318,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         type CompactHandler = Handler<SessionBeforeCompactEvent, SessionBeforeCompactResult>;
         type MessageHandler = Handler<MessageEndEvent, MessageEndEventResult>;
         type StartHandler = Handler<BeforeAgentStartEvent, BeforeAgentStartEventResult>;
+        type ToolCallHandler = Handler<ToolCallEvent, ToolCallEventResult>;
+        type ToolResultHandler = Handler<ToolResultEvent, ToolResultEventResult>;
         const handlers = new Set<CompactHandler>();
         const messageHandlers = new Set<MessageHandler>();
         const startHandlers = new Set<StartHandler>();
+        const toolCalls = new Set<ToolCallHandler>();
+        const toolResults = new Set<ToolResultHandler>();
         const sessionStarts = new Set<Handler<SessionStartEvent, void>>();
         const sessionShutdowns = new Set<Handler<SessionShutdownEvent, void>>();
         const hookContext = new Proxy({
@@ -323,6 +332,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             get model() { return model; },
             get hasUI() { return extensionBindings?.uiContext !== undefined; },
             get ui() { return extensionBindings?.uiContext; },
+            get signal() { return promptSignal?.signal; },
+            abort() {
+                void native.request("session.abort").catch(() => {});
+                promptSignal?.abort();
+            },
         }, {
             get(target, key) {
                 if (key in target) return Reflect.get(target, key);
@@ -360,7 +374,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 void entry.ready.then(finish, finish);
             },
             getPendingNamespaces: () => [...pendingNamespaces.values()],
-            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void>) {
+            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void>) {
                 if (event === "session_start") {
                     const registered = handler as Handler<SessionStartEvent, void>;
                     sessionStarts.add(registered);
@@ -382,6 +396,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 if (event === "before_agent_start") {
                     startHandlers.add(handler as StartHandler);
                     return () => { startHandlers.delete(handler as StartHandler); };
+                }
+                if (event === "tool_call") {
+                    toolCalls.add(handler as ToolCallHandler);
+                    return () => { toolCalls.delete(handler as ToolCallHandler); };
+                }
+                if (event === "tool_result") {
+                    toolResults.add(handler as ToolResultHandler);
+                    return () => { toolResults.delete(handler as ToolResultHandler); };
                 }
                 throw new Error(`Unsupported native simulation: extension hook ${event}`);
             },
@@ -416,7 +438,48 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return null;
             });
         }
-        if (extensionTools.size > 0) {
+        const hadToolHooks = beforeToolCallback !== undefined || afterToolCallback !== undefined;
+        beforeToolCallback = toolCalls.size > 0 ? ++nextCallback : undefined;
+        if (beforeToolCallback !== undefined) {
+            native.callbacks.set(beforeToolCallback, async (event: ToolCallEvent) => {
+                try {
+                    for (const handler of [...toolCalls]) {
+                        const result = await handler(event, hookContext);
+                        if (result?.block) return { ...result, input: event.input };
+                    }
+                    return { input: event.input };
+                } catch (error) {
+                    return { error: error instanceof Error ? error.message : `Extension failed, blocking execution: ${String(error)}` };
+                }
+            });
+        }
+        afterToolCallback = toolResults.size > 0 ? ++nextCallback : undefined;
+        if (afterToolCallback !== undefined) {
+            native.callbacks.set(afterToolCallback, async ({ result, ...metadata }: Pick<ToolResultEvent, "type" | "input" | "toolCallId" | "toolName" | "isError"> & { result: ToolResultEventResult }) => {
+                const event = { ...result, ...metadata, content: result.content ?? [] } as ToolResultEvent;
+                const changes: ToolResultEventResult = {};
+                for (const handler of [...toolResults]) {
+                    try {
+                        const change = await handler(event, hookContext);
+                        if (!change) continue;
+                        if (change.content !== undefined && change.structuredContent === undefined) {
+                            delete event.structuredContent;
+                            delete changes.structuredContent;
+                        }
+                        for (const key of ["content", "details", "structuredContent", "isError", "usage"] as const) {
+                            if (change[key] !== undefined) {
+                                Object.assign(event, { [key]: change[key] });
+                                Object.assign(changes, { [key]: change[key] });
+                            }
+                        }
+                    } catch (error) {
+                        reportExtensionError("tool_result", error);
+                    }
+                }
+                return changes;
+            });
+        }
+        if (extensionTools.size > 0 || beforeToolCallback !== undefined || afterToolCallback !== undefined || hadToolHooks) {
             bridgedTools = true;
             applyToolLoadout();
         }
@@ -696,6 +759,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "abort") return async () => {
                 const pendingCompaction = compactionRun;
                 const abort = native.request("session.abort");
+                promptSignal?.abort();
                 compactionSignal?.abort();
                 await abort;
                 await pendingCompaction?.catch(() => {});
