@@ -32,7 +32,9 @@ async function rpcExchange(file, args, options) {
         if (event.type !== "response") return;
         if (event.id === "before") send({ id: "steer-mode", type: "set_steering_mode", mode: "all" });
         if (event.id === "steer-mode") send({ id: "follow-up-mode", type: "set_follow_up_mode", mode: "all" });
-        if (event.id === "follow-up-mode") send({ id: "first", type: "prompt", message: "hello" });
+        if (event.id === "follow-up-mode") send({ id: "bad-name", type: "set_session_name", name: " \r\n " });
+        if (event.id === "bad-name") send({ id: "set-name", type: "set_session_name", name: " fixture\r\nname " });
+        if (event.id === "set-name") send({ id: "first", type: "prompt", message: "hello" });
         if (event.id === "messages") send({ id: "after", type: "get_state" });
         if (event.id === "after") child.stdin.end();
     });
