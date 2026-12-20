@@ -124,6 +124,24 @@ try {
     const recovered = SessionManager.open(overflowPath).buildSessionProjection().messages;
     assert.equal(recovered.some(({ errorMessage }) => errorMessage === "prompt is too long"), false);
     assert.equal(recovered.at(-1).content[0].text, "retried answer");
+    await useSession(async (native) => {
+        await addTurn(native, "old request", "old answer");
+        const turn = await addTurn(native, "recent request", "recent answer");
+        const events = [];
+        native.onEvent = (event) => events.push(event);
+        native.callbacks.set(3, ({ messages }) => {
+            assert.match(messages.at(-1).content, /Keep track of decisions/);
+            assert.match(messages.at(-1).content, /old request/);
+            return fauxAssistantMessage("manual checkpoint");
+        });
+        await native.request("faux.setResponses", [{ callback: 3 }]);
+        const compacted = await native.request("session.summarize", { instructions: "Keep track of decisions" });
+        assert.equal(compacted.result.firstKeptEntryId, turn.entries.at(-2).id);
+        assert.equal(compacted.result.summary, "manual checkpoint");
+        assert.deepEqual(events.map(({ type, reason }) => [type, reason]), [
+            ["compaction_start", "manual"], ["compaction_end", "manual"],
+        ]);
+    }, { path: join(directory, "manual.jsonl"), settings: { compaction: { keepRecentTokens: 1 } } });
 } finally {
     rmSync(directory, { recursive: true, force: true });
 }

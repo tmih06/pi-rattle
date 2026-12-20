@@ -149,6 +149,23 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "prompt") return prompt;
             if (key === "messages") return messages;
             if (key === "model") return model;
+            if (key === "compact") return async (instructions?: string) => {
+                await write;
+                if (!isIdle) await native.request("session.abort");
+                try {
+                    const snapshot = await native.request("session.summarize", { instructions });
+                    journal = snapshot.session;
+                    messages = journal.messages;
+                    pending = snapshot.pending;
+                    faux.state.callCount = snapshot.calls;
+                    return snapshot.result;
+                } catch (error) {
+                    if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
+                        throw new Error(`No API key found for ${model.provider}.`);
+                    }
+                    throw error;
+                }
+            };
             if (key === "executeBash") return async (
                 command: string,
                 onChunk?: (chunk: string) => void,
