@@ -27,6 +27,28 @@ async function addTurn(native, user, assistant) {
     return native.request("session.state");
 }
 try {
+    const seededPath = join(directory, "seeded.jsonl");
+    const seeded = await useSession(async (native) => {
+        const question = { role: "user", content: "seeded question", timestamp: 1 };
+        const answer = fauxAssistantMessage("seeded answer", { timestamp: 2 });
+        await native.request("session.appendMessage", { entryId: "10000001", message: question });
+        const state = await native.request("session.appendMessage", { entryId: "10000002", message: answer });
+        assert.equal(state.entries.at(-1).parentId, "10000001");
+        await assert.rejects(native.request("session.appendMessage", { entryId: "10000002", message: question }), /duplicate session entry ID/);
+        assert.deepEqual(await native.request("session.state"), state);
+        const refreshed = await native.request("session.refreshContext");
+        assert.deepEqual(refreshed.messages, [question, answer]);
+        assert.equal(refreshed.lastAssistantText, "seeded answer");
+        native.callbacks.set(4, ({ messages }) => {
+            assert.deepEqual(messages[0], question);
+            return fauxAssistantMessage("continued");
+        });
+        await native.request("faux.setResponses", [{ callback: 4 }]);
+        const prompted = await native.request("session.prompt", ["continue"]);
+        assert.equal(prompted.lastAssistantText, "continued");
+        return prompted.session;
+    }, { path: seededPath });
+    await useSession((_native, opened) => assert.deepEqual(opened, seeded), { path: seededPath });
     const original = await useSession(async (native, opened) => {
         assert.equal(opened.header.version, 3);
         assert.equal(opened.header.type, "session");

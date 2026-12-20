@@ -1,5 +1,6 @@
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import type { AgentToolCall, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,6 +52,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         throw new Error("Unsupported native simulation: custom harness fixtures");
     }
     let journal = await native.request("session.open", { path: join(tempDir, "session.jsonl") });
+    type MessageEntry = {
+        type: "message"; id: string; parentId: string | null; timestamp: string;
+        message: Parameters<Harness["sessionManager"]["appendMessage"]>[0];
+    };
+    const pendingEntries = new Map<string, MessageEntry>();
+    const entries = () => [...journal.entries, ...pendingEntries.values()];
+    const leafId = () => Array.from(pendingEntries.keys()).at(-1) ?? journal.leafId;
     const models: Harness["models"] = await native.request("models.list");
     const getModel = (id?: string) => id === undefined ? models[0] : models.find((model) => model.id === id);
     let model = models[0];
@@ -176,6 +184,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             };
             if (key === "messages") return messages;
             if (key === "getLastAssistantText") return () => lastAssistantText;
+            if (key === "refreshContext") return () => {
+                write = write.then(async () => {
+                    journal = await native.request("session.refreshContext");
+                    messages = journal.messages;
+                    lastAssistantText = journal.lastAssistantText ?? undefined;
+                });
+                void write.catch(() => {});
+            };
             if (key === "model") return model;
             if (key === "compact") return async (instructions?: string) => {
                 await write;
@@ -273,11 +289,24 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getSessionId: () => journal.header.id,
             getSessionFile: () => undefined,
             getHeader: () => journal.header,
-            getLeafId: () => journal.leafId,
-            getLeafEntry: () => journal.entries.find((entry: { id: string }) => entry.id === journal.leafId),
-            getEntry: (id: string) => journal.entries.find((entry: { id: string }) => entry.id === id),
-            getEntries: () => [...journal.entries],
-            getEntryCount: () => journal.entries.length,
+            getLeafId: leafId,
+            getLeafEntry: () => entries().find((entry: { id: string }) => entry.id === leafId()),
+            getEntry: (id: string) => entries().find((entry: { id: string }) => entry.id === id),
+            getEntries: entries,
+            getEntryCount: () => entries().length,
+            appendMessage: (message: Parameters<Harness["sessionManager"]["appendMessage"]>[0]) => {
+                let id: string;
+                do { id = randomUUID().replaceAll("-", "").slice(0, 8); }
+                while (pendingEntries.has(id) || journal.entries.some((entry: { id: string }) => entry.id === id));
+                message = structuredClone(message);
+                pendingEntries.set(id, { type: "message", id, parentId: leafId(), timestamp: new Date().toISOString(), message });
+                write = write.then(async () => {
+                    journal = await native.request("session.appendMessage", { entryId: id, message });
+                    pendingEntries.delete(id);
+                });
+                void write.catch(() => {});
+                return id;
+            },
         }, {
             get(target, key) {
                 if (key in target) return Reflect.get(target, key);
