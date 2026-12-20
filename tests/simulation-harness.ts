@@ -192,7 +192,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const mcpServers = new Map<string, RegisteredMcpServer>();
     const reportedMcpServers = new Set<string>();
     const noUi = createTestUiContext();
-    let prepareInput: ((event: InputEvent) => Promise<{ text: string; images: InputEvent["images"] } | undefined>) | undefined;
+    let inputCallbacks: number[] = [];
+    async function prepareInput(event: InputEvent) {
+        const handlers = inputCallbacks.slice();
+        let step = await native.request("session.inputStep", { event, handlers });
+        while (step?.callback !== undefined) {
+            const result = await native.callbacks.get(step.callback)?.(step.event);
+            step = await native.request("session.inputStep", { event: step.event, handlers, next: step.next, result });
+        }
+        return step?.event as InputEvent | undefined;
+    }
     let preflightCount = 0;
     let navigation: AbortController | undefined;
     let beforeTree: ((event: SessionBeforeTreeEvent) => Promise<SessionBeforeTreeResult | undefined>) | undefined;
@@ -539,7 +548,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const contexts = new Set<Handler<ContextEvent, ContextEventResult>>();
         const systemContexts = new Set<Handler<ContextWithSystemEvent, ContextEventResult>>();
         const mcpChanges = new Set<Handler<McpServersChangeEvent, void>>();
-        const inputHandlers = new Set<Handler<InputEvent, InputEventResult>>();
+        inputCallbacks = [];
         const treePreflights = new Set<Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult>>();
         const treeHandlers = new Set<Handler<SessionTreeEvent, void>>();
         const settledHandlers = new Set<Handler<AgentSettledEvent, void>>();
@@ -802,8 +811,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 }
                 if (event === "input") {
                     const registered = handler as Handler<InputEvent, InputEventResult>;
-                    inputHandlers.add(registered);
-                    return () => { inputHandlers.delete(registered); };
+                    const id = ++nextCallback;
+                    inputCallbacks.push(id);
+                    native.callbacks.set(id, async (event: InputEvent) => {
+                        try {
+                            return await registered(event, hookContext);
+                        } catch (error) {
+                            reportExtensionError(event.type, error);
+                        }
+                    });
+                    return () => { inputCallbacks = inputCallbacks.filter((callback) => callback !== id); };
                 }
                 if (event === "session_before_tree") {
                     const registered = handler as Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult>;
@@ -892,22 +909,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         };
         afterTree = (event) => emit(treeHandlers, event);
         afterSettled = (event) => emit(settledHandlers, event);
-        prepareInput = inputHandlers.size > 0 ? async (event) => {
-            let { text, images } = event;
-            for (const handler of [...inputHandlers]) {
-                try {
-                    const result = await handler({ ...event, text, images }, hookContext);
-                    if (result?.action === "handled") return undefined;
-                    if (result?.action === "transform") {
-                        text = result.text;
-                        images = result.images ?? images;
-                    }
-                } catch (error) {
-                    reportExtensionError(event.type, error);
-                }
-            }
-            return { text, images };
-        } : undefined;
         if (options.allowedToolNames) {
             for (const { name } of registeredTools()) {
                 const exposure = getExposure(name);
@@ -1243,7 +1244,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (navigation) throw new Error("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.");
             preflightCount++;
             try {
-                if (prepareInput && !customMessage) {
+                if (inputCallbacks.length && !customMessage) {
                     const prepared = await prepareInput({ type: "input", text: input, images: options?.images,
                         source: options?.source ?? "interactive",
                         streamingBehavior: isStreaming || directQueue ? options?.streamingBehavior : undefined });

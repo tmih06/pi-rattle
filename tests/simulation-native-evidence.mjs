@@ -100,6 +100,10 @@ certify("agent-session-bash-persistence.test.ts", "session.executeBash", [
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 
 export function nativeEvidence(file, title) {
+    if ((file === "agent-session-queue.test.ts" && title === "runs direct steering and follow-up messages through input handlers") ||
+        (file === "agent-session-model-extension.test.ts" && title === "allows extension input handlers to transform or handle input")) {
+        return ["session.inputStep", "session.prompt"];
+    }
     if (file === "agent-session-queue.test.ts" && [
         "dispatches extension commands immediately when prompted while idle",
         "throws when queueing an extension command with steer",

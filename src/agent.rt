@@ -1405,6 +1405,10 @@ impl<'a> Control<'a> {
                 let params = json::get(&reply, "params").unwrap_or(&Value::Null);
                 respond(id, Ok(resolve_command(params)))?;
             }
+            Some("session.inputStep") => {
+                let params = json::get(&reply, "params").unwrap_or(&Value::Null);
+                respond(id, input_step(params))?;
+            }
             Some("session.setSteeringMode" | "session.setFollowUpMode") => {
                 let mode = if method == Some("session.setSteeringMode") { &mut *self.steering_all } else { &mut *self.follow_up_all };
                 let result = set_queue_mode(mode, json::get(&reply, "params").unwrap_or(&Value::Null));
@@ -1504,6 +1508,34 @@ pub fn resolve_command(params: &Value) -> Value {
         return object([("error", Value::Text(format!("Extension command \"/{}\" cannot be queued. Use prompt() or execute the command when not streaming.", name)))]);
     }
     object([("callback", callback.clone()), ("args", text(args))])
+}
+
+pub fn input_step(params: &Value) -> Result<Value, &'static str> {
+    let Some(Value::Array(handlers)) = json::get(params, "handlers") else { return Err("expected input callbacks"); };
+    let index = match json::get(params, "next") {
+        None => 0,
+        Some(Value::Number(index)) => index.as_str().parse::<usize>().map_err(|_| "invalid input callback index")?,
+        _ => return Err("invalid input callback index"),
+    };
+    let Some(Value::Object(mut fields)) = json::get(params, "event").cloned() else { return Err("expected input event"); };
+    let result = json::get(params, "result").unwrap_or(&Value::Null);
+    match json::get(result, "action").and_then(json::text) {
+        Some("handled") => return Ok(Value::Null),
+        Some("transform") => {
+            let text = json::get(result, "text").and_then(json::text).ok_or("expected transformed input text")?;
+            json::set_entry(&mut fields, String::from("text"), Value::Text(String::from(text)));
+            if let Some(images @ Value::Array(_)) = json::get(result, "images") {
+                json::set_entry(&mut fields, String::from("images"), images.clone());
+            }
+        }
+        _ => (),
+    }
+    let event = Value::Object(fields);
+    match handlers.get(index) {
+        Some(callback) => Ok(object([("event", event), ("callback", callback.clone()),
+            ("next", Value::Number((index + 1).to_string()))])),
+        None => Ok(object([("event", event)])),
+    }
 }
 
 fn set_queue_mode(mode: &mut bool, args: &Value) -> Result<Value, &'static str> {
