@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+
+use crate::{http, json, sse};
+use crate::json::Value;
+use crate::models::field;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+const VERSION: &str = "2025-06-18";
+
+struct Client<'a> {
+    url: &'a str,
+    version: String,
+    session: Option<String>,
+    next: u64,
+}
+
+impl Client<'_> {
+    fn send(&mut self, method: &str, params: Value, notification: bool) -> Result<Value, &'static str> {
+        let mut headers = format!("Content-Type: application/json\nAccept: application/json, text/event-stream\nMCP-Protocol-Version: {}", self.version);
+        if let Some(session) = &self.session {
+            headers.push_str("\nMcp-Session-Id: ");
+            headers.push_str(session.as_str());
+        }
+        let mut fields = vec![(String::from("jsonrpc"), text("2.0")), (String::from("method"), text(method)),
+            (String::from("params"), params)];
+        let id = self.next.to_string();
+        if !notification {
+            fields.push((String::from("id"), Value::Number(id.clone())));
+            self.next += 1;
+        }
+        let response = http::exchange(self.url, headers.as_str(), json::stringify_record(&Value::Object(fields)).as_str())
+            .map_err(|_| "MCP HTTP transfer failed")?;
+        if !(200..300).contains(&response.status) { return Err("MCP server rejected the HTTP request"); }
+        if method == "initialize" {
+            self.session = response.headers.iter().find(|(name, _)| name == "mcp-session-id")
+                .map(|(_, value)| value.clone());
+            if self.session.as_ref().is_some_and(|id| id.is_empty() || !id.as_bytes().iter().all(|byte| (33..=126).contains(byte))) {
+                return Err("Invalid MCP session ID");
+            }
+        }
+        if notification { return Ok(Value::Null); }
+        let is_stream = response.headers.iter().any(|(name, value)| name == "content-type" &&
+            value.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream")));
+        let message = if is_stream {
+            let mut stream = sse::Decoder::new();
+            let mut events = stream.push(&response.body);
+            events.extend(stream.end());
+            events.into_iter().filter_map(|event| json::parse(event.data.as_str()).ok())
+                .find(|message| matches_id(message, id.as_str())).ok_or("No matching MCP SSE reply")?
+        } else {
+            let line = std::str::from_utf8(&response.body).map_err(|_| "Invalid MCP response encoding")?;
+            json::parse(line).map_err(|_| "Invalid MCP JSON response")?
+        };
+        if field(&message, "jsonrpc") != Some("2.0") || !matches_id(&message, id.as_str()) {
+            return Err("Invalid MCP response envelope");
+        }
+        if json::get(&message, "error").is_some() { return Err("MCP JSON-RPC request failed"); }
+        json::get(&message, "result").cloned().ok_or("Missing MCP result")
+    }
+}
+
+fn matches_id(message: &Value, id: &str) -> bool {
+    matches!(json::get(message, "id"), Some(Value::Number(value)) if value.as_str() == id)
+}
+
+pub fn http_tools(params: &Value) -> Result<Value, &'static str> {
+    let url = field(params, "url").ok_or("Expected MCP server URL")?;
+    let mut client = Client { url, version: String::from(VERSION), session: None, next: 1 };
+    let hello = client.send("initialize", object([("protocolVersion", text(VERSION)),
+        ("capabilities", object([])), ("clientInfo", object([("name", text("pi-rattle")), ("version", text("1.10.0"))]))]), false)?;
+    let version = field(&hello, "protocolVersion").ok_or("Missing MCP protocol version")?;
+    if !matches!(version, "2025-06-18" | "2025-03-26") { return Err("Unsupported MCP protocol version"); }
+    client.version = String::from(version);
+    client.send("notifications/initialized", object([]), true)?;
+    if let Some(name) = field(params, "name") {
+        let arguments = json::get(params, "arguments").cloned().unwrap_or_else(|| object([]));
+        return client.send("tools/call", object([("name", text(name)), ("arguments", arguments)]), false);
+    }
+    let mut tools = Vec::new();
+    let mut query = object([]);
+    for _ in 0..100 {
+        let page = client.send("tools/list", query, false)?;
+        let Some(Value::Array(list)) = json::get(&page, "tools") else { return Err("Invalid MCP tool list"); };
+        tools.extend(list.iter().cloned());
+        let Some(cursor) = field(&page, "nextCursor").filter(|cursor| !cursor.is_empty()) else {
+            return Ok(Value::Array(tools));
+        };
+        query = object([("cursor", text(cursor))]);
+    }
+    Err("Too many MCP tool pages")
+}
+
+fn text(value: &str) -> Value { Value::Text(String::from(value)) }
+
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(key, value)| (String::from(key), value)).collect())
+}
