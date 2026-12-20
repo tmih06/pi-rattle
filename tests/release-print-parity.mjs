@@ -1101,7 +1101,10 @@ try {
     assert.equal(printText.stdout, "héllo\n");
     console.log("Native print extensions: JSON startup entries and clean text output passed");
     const stdioFixture = join(work, "mcp-stdio-fixture.mjs");
+    await mkdir(join(work, "mcp-cwd"));
     await writeFile(stdioFixture, `import { createInterface } from "node:readline";
+        if (!process.cwd().endsWith("/mcp-cwd") || process.env.FIXTURE_KEY !== "child-fixture" ||
+            process.env.NO_COLOR !== "1") process.exit(1);
         let listed = false;
         for await (const line of createInterface({ input: process.stdin })) {
             const request = JSON.parse(line);
@@ -1120,7 +1123,8 @@ try {
         }`);
     await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
         http: { url: origin + "/mcp-fixture", exposure: "direct", headers: { Authorization: "Bearer ${FIXTURE_KEY}" } },
-        stdio: { command: process.execPath, args: [stdioFixture], exposure: "direct" },
+        stdio: { command: process.execPath, args: [stdioFixture], exposure: "direct",
+            cwd: "mcp-cwd", env: { FIXTURE_KEY: "child-${FIXTURE_KEY}" } },
     } }));
     const mcpArgs = ["--model", "mock-openai/demo", "--no-builtin-tools", "--no-session", "--no-extensions", "-p"];
     for (const transport of ["http", "stdio"]) {
@@ -1143,7 +1147,7 @@ try {
     await execute(candidate, ["--no-mcp", ...mcpArgs, "MCP fixture http"], options);
     assert.equal(mcpRequests.length, beforeDisabled);
     assert.ok(!requests.at(-1).body.tools?.length);
-    console.log("Native direct MCP: authenticated HTTP session and stdio process reused for tool calls; --no-mcp disables connections");
+    console.log("Native direct MCP: authenticated HTTP session and configured stdio process reused for tool calls; --no-mcp disables connections");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

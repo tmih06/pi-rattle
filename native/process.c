@@ -123,7 +123,25 @@ int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
-int32_t pi_duplex_open(const char *packed, size_t length, int32_t *child) {
+static char **duplex_env(const char *overrides, size_t length) {
+    size_t base = 0, extra = 0;
+    while (environ[base]) base++;
+    for (size_t i = 0; i < length; i += strlen(overrides + i) + 1) extra++;
+    char **env = calloc(base + extra + 1, sizeof(*env));
+    if (!env) return NULL;
+    memcpy(env, environ, base * sizeof(*env));
+    for (size_t i = 0; i < length; i += strlen(overrides + i) + 1) {
+        const char *entry = overrides + i;
+        size_t key_length = (size_t)(strchr(entry, '=') - entry) + 1;
+        size_t index = 0;
+        while (env[index] && strncmp(env[index], entry, key_length)) index++;
+        env[index] = (char *)entry;
+    }
+    return env;
+}
+
+int32_t pi_duplex_open(const char *packed, size_t length, const char *cwd,
+                       const char *overrides, size_t env_length, int32_t *child) {
     if (!length || packed[length - 1] || !packed[0]) return -1;
     char *argv[65] = {0};
     size_t count = 0;
@@ -133,6 +151,8 @@ int32_t pi_duplex_open(const char *packed, size_t length, int32_t *child) {
     }
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds)) return -1;
+    char **env = env_length ? duplex_env(overrides, env_length) : environ;
+    if (!env) { close(fds[0]); close(fds[1]); return -1; }
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
     int error = posix_spawn_file_actions_init(&actions);
@@ -142,13 +162,15 @@ int32_t pi_duplex_open(const char *packed, size_t length, int32_t *child) {
     if (!error) error = posix_spawn_file_actions_adddup2(&actions, fds[1], STDIN_FILENO);
     if (!error) error = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
     if (!error) error = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    if (!error && *cwd) error = posix_spawn_file_actions_addchdir_np(&actions, cwd);
     if (!error) error = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP);
     if (!error) error = posix_spawnattr_setpgroup(&attrs, 0);
     pid_t pid;
-    if (!error) error = posix_spawnp(&pid, argv[0], &actions, &attrs, argv, environ);
+    if (!error) error = posix_spawnp(&pid, argv[0], &actions, &attrs, argv, env);
     if (attrs_ready) posix_spawnattr_destroy(&attrs);
     if (actions_ready) posix_spawn_file_actions_destroy(&actions);
     close(fds[1]);
+    if (env_length) free(env);
     if (error) { close(fds[0]); return -1; }
     *child = pid;
     return fds[0];

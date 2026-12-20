@@ -3,6 +3,7 @@
 use crate::{http, json, process::Duplex, sse, storage, trust};
 use crate::json::Value;
 use crate::models::field;
+use std::env;
 use std::string::{String, ToString};
 use std::path::PathBuf;
 use std::vec::Vec;
@@ -118,20 +119,48 @@ fn configured_headers(params: &Value) -> Result<String, &'static str> {
     Ok(headers)
 }
 
-fn connect(params: &Value) -> Result<Client, &'static str> {
-    if ["auth", "env", "cwd", "bearerTokenEnvVar"].iter().any(|key| json::get(params, key).is_some()) {
+fn expand_home(value: &str) -> String {
+    let Some(rest) = value.strip_prefix("~/").or_else(|| if value == "~" { Some("") } else { None }) else {
+        return String::from(value);
+    };
+    let Some(home) = env::var("HOME").ok().filter(|home| !home.is_empty()) else { return String::from(value); };
+    if rest.is_empty() { home } else { format!("{}/{}", home.trim_end_matches('/'), rest) }
+}
+
+fn connect(params: &Value, cwd: &PathBuf) -> Result<Client, &'static str> {
+    if ["auth", "bearerTokenEnvVar"].iter().any(|key| json::get(params, key).is_some()) {
         return Err("MCP transport options are not supported");
     }
     let transport = match (field(params, "url"), field(params, "command")) {
-        (Some(url), None) => Transport::Http { url: String::from(url), headers: configured_headers(params)? },
+        (Some(url), None) => {
+            if json::get(params, "env").is_some() || json::get(params, "cwd").is_some() {
+                return Err("MCP subprocess options require a command");
+            }
+            Transport::Http { url: String::from(url), headers: configured_headers(params)? }
+        }
         (None, Some(command)) => {
             if json::get(params, "headers").is_some() { return Err("MCP HTTP headers require a URL"); }
-            let mut argv = vec![command];
+            let mut argv = vec![expand_home(command)];
             if let Some(args) = json::get(params, "args") {
                 let Value::Array(args) = args else { return Err("Expected MCP process arguments"); };
-                for arg in args { argv.push(json::text(arg).ok_or("Expected MCP process argument string")?); }
+                for arg in args { argv.push(expand_home(json::text(arg).ok_or("Expected MCP process argument string")?)); }
             }
-            Transport::Stdio(Duplex::open(&argv)?)
+            let mut overrides = Vec::new();
+            if let Some(vars) = json::get(params, "env") {
+                let Value::Object(vars) = vars else { return Err("Expected MCP subprocess environment"); };
+                for (key, value) in vars {
+                    let reference = json::text(value).ok_or("Expected MCP environment variable string")?;
+                    let value = crate::credentials::resolve_stored_key(reference, None).ok_or("Could not resolve MCP environment variable")?;
+                    overrides.push((key.clone(), value));
+                }
+            }
+            let directory = match json::get(params, "cwd") {
+                Some(path) => cwd.join(expand_home(json::text(path).ok_or("Expected MCP working directory string")?)),
+                None => cwd.clone(),
+            };
+            let directory = directory.as_path().to_str().ok_or("Invalid MCP working directory")?;
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            Transport::Stdio(Duplex::open(&argv, directory, &overrides)?)
         }
         _ => return Err("Expected exactly one MCP server URL or command"),
     };
@@ -145,8 +174,8 @@ fn connect(params: &Value) -> Result<Client, &'static str> {
     Ok(client)
 }
 
-pub fn tools(params: &Value) -> Result<Value, &'static str> {
-    let mut client = connect(params)?;
+pub fn tools(params: &Value, cwd: &PathBuf) -> Result<Value, &'static str> {
+    let mut client = connect(params, cwd)?;
     if let Some(name) = field(params, "name") {
         let arguments = json::get(params, "arguments").cloned().unwrap_or_else(|| object([]));
         return client.send("tools/call", object([("name", text(name)), ("arguments", arguments)]), false);
@@ -222,7 +251,7 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
         let default = field(&config, "exposure");
         if default != Some("direct") && !matches!(overrides, Some(Value::Object(fields))
             if fields.iter().any(|(_, value)| json::text(value) == Some("direct"))) { continue; }
-        let Ok(mut client) = connect(&config) else { continue; };
+        let Ok(mut client) = connect(&config, cwd) else { continue; };
         let Ok(definitions) = list_tools(&mut client) else { continue; };
         let connection = direct.connections.len();
         let start = direct.definitions.len();
@@ -317,7 +346,7 @@ pub fn list(agent: &PathBuf, cwd: &PathBuf, as_json: bool, write: &mut dyn FnMut
             }
             let enabled = !matches!(json::get(config, "enabled"), Some(Value::Bool(false)));
             let exposure = field(config, "exposure").filter(|value| *value != "codemode-deferred").unwrap_or("codemode");
-            let result = if !enabled { Ok(Value::Array(Vec::new())) } else { tools(config) };
+            let result = if !enabled { Ok(Value::Array(Vec::new())) } else { tools(config, cwd) };
             let state = if !enabled { "disabled" } else if result.is_ok() { "connected" } else { "error" };
             let mut names = Vec::new();
             if let Ok(Value::Array(tools)) = &result {
