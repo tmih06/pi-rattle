@@ -14,6 +14,7 @@ export class NativeSimulation {
     #fault;
     #stderr = "";
     operations = 0;
+    callbacks = new Map();
 
     constructor(binary, cwd) {
         this.#child = spawn(binary, [], { cwd, stdio: ["pipe", "pipe", "pipe"] });
@@ -26,6 +27,10 @@ export class NativeSimulation {
         lines.on("line", (line) => {
             try {
                 const response = JSON.parse(line);
+                if (response.kind === "callback") {
+                    void this.#answerCallback(response);
+                    return;
+                }
                 const request = this.#pending.get(response.id);
                 if (!request || ("result" in response) === ("error" in response)) {
                     throw new Error("Unexpected native simulation response");
@@ -51,6 +56,18 @@ export class NativeSimulation {
                 resolve();
             });
         });
+    }
+
+    async #answerCallback({ callback, args }) {
+        const run = this.callbacks.get(callback);
+        let reply;
+        try {
+            if (!run) throw new Error("Unknown simulation callback");
+            reply = JSON.stringify({ callback, result: await run(...args) });
+        } catch {
+            reply = JSON.stringify({ callback, error: "Simulation callback failed" });
+        }
+        if (!this.#fault) this.#child.stdin.write(reply + "\n");
     }
 
     #fail(error) {

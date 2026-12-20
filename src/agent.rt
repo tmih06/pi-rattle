@@ -2,6 +2,8 @@
 
 use crate::faux::Provider;
 use crate::json::{self, Value};
+use std::collections::VecDeque;
+use std::io;
 use std::string::{String, ToString};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,9 +33,9 @@ impl Session {
         }
     }
 
-    pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value) -> Result<Value, &'static str> {
+    pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
         let Value::Array(args) = args else { return Err("expected prompt arguments"); };
-        if args.len() != 1 {
+        if args.len() > 2 {
             return Err("prompt options are not supported");
         }
         let Some(prompt) = args.first().and_then(json::text) else { return Err("expected prompt text"); };
@@ -43,13 +45,24 @@ impl Session {
         if self.messages.is_empty() {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
-        current.push(object([("role", text("user")), ("content", text(prompt)), ("timestamp", timestamp)]));
+        let content = match args.get(1).and_then(|options| json::get(options, "images")) {
+            Some(Value::Array(images)) if !images.is_empty() => {
+                let mut parts = Vec::new();
+                parts.push(object([("type", text("text")), ("text", text(prompt))]));
+                for image in images {
+                    parts.push(image.clone());
+                }
+                Value::Array(parts)
+            }
+            _ => text(prompt),
+        };
+        current.push(object([("role", text("user")), ("content", content), ("timestamp", timestamp)]));
         let mut events = Vec::new();
         let mut attempt = 0u64;
         let mut delay = self.retry_delay.min(self.max_delay);
         let mut additions = Vec::new();
         loop {
-            let assistant = next_response(faux, model)?;
+            let assistant = next_response(faux, model, &self.messages, &current, deferred)?;
             let failed = json::get(&assistant, "stopReason").and_then(json::text) == Some("error");
             let error = json::get(&assistant, "errorMessage").and_then(json::text).unwrap_or("Unknown error");
             let will_retry = failed && attempt < self.retries && transient(error);
@@ -78,6 +91,8 @@ impl Session {
                 ("maxAttempts", number(self.retries)), ("delayMs", number(delay)), ("errorMessage", text(error))]));
             thread::sleep(Duration::from_millis(delay));
             delay = delay.saturating_mul(2).min(self.max_delay);
+            additions.pop();
+            self.messages.append(&mut additions);
             current = Vec::new();
         }
         for message in additions {
@@ -93,12 +108,16 @@ impl Session {
     }
 }
 
-fn next_response(faux: &mut Provider, model: &Value) -> Result<Value, &'static str> {
+fn next_response(faux: &mut Provider, model: &Value, prior: &[Value], current: &[Value], deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
     let mut assistant = match faux.next() {
         Ok(value) => value,
         Err(error) => object([("role", text("assistant")), ("content", Value::Array(Vec::new())),
             ("stopReason", text("error")), ("errorMessage", text(error))]),
     };
+    if let Some(Value::Number(callback)) = json::get(&assistant, "callback") {
+        let messages = prior.iter().chain(current.iter()).cloned().collect();
+        assistant = run_callback(callback, model, messages, faux.calls(), deferred)?;
+    }
     let Some(Value::Array(blocks)) = json::get(&assistant, "content") else { return Err("expected assistant content"); };
     if !blocks.iter().all(|block| json::get(block, "type").and_then(json::text) == Some("text")) {
         return Err("only text responses are supported");
@@ -110,6 +129,32 @@ fn next_response(faux: &mut Provider, model: &Value) -> Result<Value, &'static s
         }
     }
     Ok(assistant)
+}
+
+fn run_callback(callback: &String, model: &Value, messages: Vec<Value>, calls: usize, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+    let args = [
+        object([("messages", Value::Array(messages))]), Value::Null,
+        object([("callCount", Value::Number(calls.to_string())), ("deferredFetchCount", number(0)),
+            ("cancelledDeferred", Value::Array(Vec::new()))]),
+        model.clone(),
+    ];
+    let request = object([("kind", text("callback")), ("callback", Value::Number(callback.clone())),
+        ("args", Value::Array(args.into_iter().collect()))]);
+    io::write_all(1, json::stringify_record(&request).as_bytes()).map_err(|_| "callback write failed")?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match io::stdin().read_line(&mut line) {
+            Ok(count) if count > 0 => (),
+            _ => return Err("callback input closed"),
+        }
+        let reply = json::parse_record(line.as_str()).map_err(|_| "invalid callback reply")?;
+        if let Some(Value::Number(reply_id)) = json::get(&reply, "callback") {
+            if reply_id != callback { return Err("callback id mismatch"); }
+            return json::get(&reply, "result").cloned().ok_or("simulation callback failed");
+        }
+        deferred.push_back(reply);
+    }
 }
 
 fn setting(config: &Value, key: &str, default: u64) -> u64 {

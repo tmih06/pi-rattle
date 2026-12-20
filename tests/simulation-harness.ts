@@ -49,12 +49,20 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let messages: Harness["session"]["messages"] = [];
     let pending = 0;
     const faux = { state: { callCount: 0 } };
-    function enqueue(method: string, responses: unknown[]) {
+    let nextCallback = 0;
+    function enqueue(method: string, responses: Parameters<Harness["setResponses"]>[0]) {
+        const steps = responses.map((response) => {
+            if (typeof response !== "function") return response;
+            const callback = ++nextCallback;
+            native.callbacks.set(callback, (...args: Parameters<typeof response>) => {
+                native.callbacks.delete(callback);
+                if (args[1] === null) args[1] = undefined;
+                return response(...args);
+            });
+            return { callback };
+        });
         write = write.then(() => {
-            if (responses.some((response) => typeof response === "function")) {
-                throw new Error("Unsupported native simulation: scripted response callback");
-            }
-            return native.request(method, responses);
+            return native.request(method, steps);
         });
         void write.catch(() => {});
     }
@@ -94,8 +102,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         events,
         eventsOfType: (type: string) => events.filter((event) => event.type === type),
         getPendingResponseCount: () => pending,
-        setResponses: (responses: unknown[]) => enqueue("faux.setResponses", responses),
-        appendResponses: (responses: unknown[]) => enqueue("faux.appendResponses", responses),
+        setResponses: (responses: Parameters<Harness["setResponses"]>[0]) => enqueue("faux.setResponses", responses),
+        appendResponses: (responses: Parameters<Harness["appendResponses"]>[0]) => enqueue("faux.appendResponses", responses),
         cleanup: () => { void cleanup().catch(() => {}); },
     };
     return new Proxy(supported, {

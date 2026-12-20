@@ -40,8 +40,30 @@ for (const options of [{}, {
         await assert.rejects(native.request("faux.next"), /No more faux responses queued/);
         assert.equal(await native.request("faux.pending"), 0);
         assert.equal(await native.request("faux.calls"), 3);
+
+        let callbackArgs;
+        native.callbacks.set(1, async (...args) => {
+            callbackArgs = args;
+            return third;
+        });
+        await native.request("faux.setResponses", [{ callback: 1 }]);
+        const prompt = native.request("session.prompt", ["describe", {
+            images: [{ type: "image", mimeType: "image/png", data: "ZmFrZQ==" }],
+        }]);
+        const pending = native.request("faux.pending");
+        const snapshot = await prompt;
+        assert.equal(await pending, 0);
+        const [context, streamOptions, state, model] = callbackArgs;
+        assert.deepEqual(context.messages.at(-1).content, [
+            { type: "text", text: "describe" },
+            { type: "image", mimeType: "image/png", data: "ZmFrZQ==" },
+        ]);
+        assert.equal(streamOptions, null);
+        assert.equal(state.callCount, 4);
+        assert.deepEqual(model, models[0]);
+        assert.deepEqual(snapshot.messages.at(-1).content, third.content);
     } finally {
         await native.close();
     }
 }
-console.log("Faux fixtures: model defaults, custom registry, FIFO replacement and append passed");
+console.log("Faux fixtures: model registry, FIFO, and response callbacks passed");
