@@ -8,6 +8,7 @@ function certify(file, method, titles) {
 // the same native entry point; mixed suites require individual case titles.
 certify("3302-find-path-glob.test.ts", "tool.run");
 certify("2781-skill-collision-precedence.test.ts", "resources.discoverSkills");
+certify("8328-zero-usage-auto-compaction.test.ts", "session.checkCompaction");
 certify("agent-session-compaction.test.ts", "session.summarize", [
     "throws when compacting without a model",
     "manually compacts with a custom streamFn when registry auth is absent",
@@ -83,6 +84,15 @@ certify("8989-fork-compaction-label-boundary.test.ts", "session.fork");
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-compaction.test.ts" && [
+        "keeps overflow wording when a repeated length stop fills the context window",
+        "does not retry overflow recovery more than once",
+        "ignores stale pre-compaction assistant usage on pre-prompt checks",
+        "triggers threshold compaction for error messages using the last successful usage",
+        "does not trigger threshold compaction for error messages when no prior usage exists",
+        "does not trigger threshold compaction when only kept pre-compaction usage exists",
+        "does not trigger threshold compaction below the threshold or when disabled",
+    ].includes(title)) return "session.checkCompaction";
     if (file === "agent-session-compaction.test.ts" && [
         "notifies extensions when auto-compaction fails",
         "auto-compacts with a custom streamFn when registry auth is absent",

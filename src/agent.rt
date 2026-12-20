@@ -95,13 +95,12 @@ impl Session {
         }
     }
 
-    pub fn check_compaction(&mut self, params: &Value, model: Option<&Value>) -> Value {
-        let Some(message) = json::get(params, "message") else { return Value::Null; };
+    pub fn check_compaction(&mut self, params: &Value, model: Option<&Value>, cutoff: u64) -> Result<Value, &'static str> {
+        let Some(message) = json::get(params, "message") else { return Ok(Value::Null); };
         let stop = json::get(message, "stopReason").and_then(json::text).unwrap_or("");
-        let cutoff = setting(params, "compactedAt", 0);
         if !self.compact_enabled || (stop == "aborted" && !matches!(json::get(params, "skipAborted"), Some(Value::Bool(false)))) ||
             (cutoff > 0 && setting(message, "timestamp", 0) <= cutoff) {
-            return Value::Null;
+            return Ok(Value::Null);
         }
         let model = model.unwrap_or(&Value::Null);
         let window = setting(model, "contextWindow", 0);
@@ -118,21 +117,26 @@ impl Session {
         if overflow || truncated {
             let will_retry = stop != "stop";
             if will_retry && self.overflow_recovery_attempted {
-                return object([("errorMessage", text(if overflow {
+                let error = if overflow {
                     "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
-                } else { "Truncated response recovery failed after one compact-and-retry attempt." }))]);
+                } else { "Truncated response recovery failed after one compact-and-retry attempt." };
+                write_frame(object([("kind", text("event")), ("event", object([
+                    ("type", text("compaction_end")), ("reason", text("overflow")),
+                    ("aborted", Value::Bool(false)), ("willRetry", Value::Bool(false)), ("errorMessage", text(error))
+                ]))]))?;
+                return Ok(Value::Null);
             }
             if will_retry { self.overflow_recovery_attempted = true; }
-            return object([("reason", text("overflow")), ("willRetry", Value::Bool(will_retry))]);
+            return Ok(object([("reason", text("overflow")), ("willRetry", Value::Bool(will_retry))]));
         }
         let direct = usage_tokens(message);
         let tokens = if stop == "error" || direct == 0 {
-            let Some(tokens) = estimate_context(self.messages.iter().rev(), cutoff) else { return Value::Null; };
+            let Some(tokens) = estimate_context(self.messages.iter().rev(), cutoff) else { return Ok(Value::Null); };
             tokens
         } else { direct };
-        if window > 0 && tokens > window.saturating_sub(self.compact_reserve) {
+        Ok(if window > 0 && tokens > window.saturating_sub(self.compact_reserve) {
             object([("reason", text("threshold")), ("willRetry", Value::Bool(false))])
-        } else { Value::Null }
+        } else { Value::Null })
     }
 
     pub fn set_compaction_hooks(&mut self, hooks: Value) {

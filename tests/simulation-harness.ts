@@ -1520,17 +1520,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         },
         async _checkCompaction(this: { _runAutoCompaction: (reason: "threshold" | "overflow", willRetry: boolean) => Promise<unknown> }, message: unknown, skipAborted = true) {
             await write;
-            const boundary = getBranch().findLast((entry) => entry.type === "compaction");
-            const result = await native.request("session.checkCompaction", { message, skipAborted,
-                compactedAt: boundary ? Date.parse(boundary.timestamp) : undefined });
+            const result = await native.request("session.checkCompaction", { message, skipAborted });
             if (!result) return false;
-            if (result.errorMessage) {
-                const event = { type: "compaction_end", reason: "overflow", aborted: false,
-                    willRetry: false, errorMessage: result.errorMessage } as const;
-                events.push(event);
-                for (const listener of listeners) listener(event);
-                return false;
-            }
             return this._runAutoCompaction(result.reason, result.willRetry);
         },
     }, {
