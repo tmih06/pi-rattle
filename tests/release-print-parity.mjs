@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -73,13 +73,36 @@ const anthropic = [
     { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } },
     { type: "message_stop" },
 ];
+const oauthRequests = [];
+let oauthGeneration = 0;
 const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const path = new URL(request.url, "http://localhost").pathname;
-    const body = JSON.parse(Buffer.concat(chunks));
-    if (path === "/mcp-fixture") {
-        if (request.headers.authorization !== "Bearer fixture") {
+    const bytes = Buffer.concat(chunks);
+    if (path === "/mcp-token-fixture") {
+        const form = new URLSearchParams(bytes.toString());
+        oauthRequests.push("refresh");
+        if (request.headers.authorization !== "Basic " + Buffer.from("fixture-client:fixture-secret").toString("base64") ||
+            form.get("grant_type") !== "refresh_token" ||
+            form.get("refresh_token") !== `refresh+${oauthGeneration}` ||
+            form.get("resource") !== new URL("/mcp-oauth-fixture", `http://${request.headers.host}`).href) {
+            response.writeHead(400).end();
+            return;
+        }
+        oauthGeneration++;
+        response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+            token_type: "Bearer", access_token: `access-${oauthGeneration}`,
+            refresh_token: `refresh+${oauthGeneration}`, expires_in: 300,
+        }));
+        return;
+    }
+    const body = JSON.parse(bytes);
+    if (path === "/mcp-fixture" || path === "/mcp-oauth-fixture") {
+        const oauth = path === "/mcp-oauth-fixture";
+        const expected = oauth ? `Bearer access-${oauthGeneration}` : "Bearer fixture";
+        if (oauth) oauthRequests.push(body.method);
+        if (request.headers.authorization !== expected || (oauth && oauthGeneration === 0)) {
             response.writeHead(401).end();
             return;
         }
@@ -1260,6 +1283,36 @@ try {
     assert.equal(mcpRequests.length, beforeDisabled);
     assert.ok(!requests.at(-1).body.tools?.length);
     console.log("Native direct MCP: authenticated HTTP handles JSON and open SSE replies; configured stdio reuses its process; --no-mcp disables connections");
+    const oauthUrl = origin + "/mcp-oauth-fixture";
+    const oauthPath = join(agent, "mcp-auth.json");
+    const oauthKey = `mcp__http|${oauthUrl}`;
+    await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
+        http: { url: oauthUrl, exposure: "direct" },
+    } }));
+    const authState = { [oauthKey]: {
+        serverUrl: oauthUrl,
+        clientInformation: { client_id: "fixture-client", client_secret: "fixture-secret" },
+        tokens: { token_type: "Bearer", access_token: "access-0", refresh_token: "refresh+0" },
+        discovery: {
+            authorizationServerUrl: origin,
+            authorizationServerMetadata: { token_endpoint: origin + "/mcp-token-fixture" },
+            resourceMetadata: { resource: oauthUrl },
+        },
+    } };
+    await writeFile(oauthPath, JSON.stringify(authState), { mode: 0o600 });
+    await execute(candidate, [...mcpArgs, "MCP fixture http"], options);
+    assert.deepEqual(oauthRequests, ["initialize", "refresh", "initialize", "notifications/initialized", "tools/list", "tools/call"]);
+    const rotated = JSON.parse(await readFile(oauthPath, "utf8"));
+    assert.equal(rotated[oauthKey].tokens.refresh_token, "refresh+1");
+    assert.ok(rotated[oauthKey].tokensExpireAt > Date.now());
+    assert.equal((await stat(oauthPath)).mode & 0o777, 0o600);
+    rotated[oauthKey].tokensExpireAt = Date.now() - 1000;
+    await writeFile(oauthPath, JSON.stringify(rotated));
+    oauthRequests.length = 0;
+    await execute(candidate, [...mcpArgs, "MCP fixture http"], options);
+    assert.deepEqual(oauthRequests, ["refresh", "initialize", "notifications/initialized", "tools/list", "tools/call"]);
+    assert.equal(JSON.parse(await readFile(oauthPath, "utf8"))[oauthKey].tokens.refresh_token, "refresh+2");
+    console.log("Native MCP OAuth: loaded stored credentials, refreshed after HTTP 401 and before expiry, and persisted rotated tokens");
     const extensionTool = join(work, "extension-tool.ts");
     await writeFile(extensionTool, `
         export default (pi: { on: Function; registerTool: Function }) => pi.on("session_start", () =>

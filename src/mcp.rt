@@ -6,6 +6,7 @@ use crate::models::field;
 use std::env;
 use std::string::{String, ToString};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
 const VERSION: &str = "2025-06-18";
@@ -17,7 +18,162 @@ struct Client {
     next: u64,
 }
 
-enum Transport { Http { url: String, headers: String }, Stdio(Duplex) }
+enum Transport { Http { url: String, headers: String, oauth: Option<OAuth> }, Stdio(Duplex) }
+
+struct OAuth {
+    agent: PathBuf,
+    key: String,
+    url: String,
+}
+
+const AUTH_FILE: &str = "mcp-auth.json";
+
+impl OAuth {
+    fn load(&self) -> Result<Value, &'static str> {
+        storage::locked(&self.agent, AUTH_FILE, false, |path| {
+            Ok(self.state(&Value::Object(storage::read(path, true)?)).cloned().unwrap_or(Value::Null))
+        })
+    }
+
+    fn state<'a>(&self, states: &'a Value) -> Option<&'a Value> {
+        json::get(states, self.key.as_str()).or_else(|| json::get(states, self.url.as_str()))
+    }
+
+    fn token(&self) -> Result<Option<String>, &'static str> {
+        let state = self.load()?;
+        let access = json::get(&state, "tokens").and_then(|tokens| field(tokens, "access_token"));
+        if timestamp(&state, "tokensExpireAt").is_some_and(|expiry| expiry <= now_ms().saturating_add(30000)) {
+            if let Ok(token) = self.refresh(access) { return Ok(Some(token)); }
+        }
+        Ok(access.map(String::from))
+    }
+
+    fn refresh(&self, stale: Option<&str>) -> Result<String, &'static str> {
+        storage::locked_with_attempts(&self.agent, AUTH_FILE, false, 1250, |path| {
+            let states = Value::Object(storage::read(path, true)?);
+            let state = self.state(&states).ok_or("MCP server requires sign-in")?;
+            let tokens = json::get(state, "tokens").ok_or("MCP server requires sign-in")?;
+            let current = field(tokens, "access_token");
+            if current != stale {
+                return current.map(String::from).ok_or("MCP server requires sign-in");
+            }
+            let refresh = field(tokens, "refresh_token").filter(|token| !token.is_empty()).ok_or("MCP server requires sign-in")?;
+            let client = json::get(state, "clientInformation").ok_or("MCP server requires sign-in")?;
+            let id = field(client, "client_id").ok_or("MCP server requires sign-in")?;
+            let discovery = json::get(state, "discovery").ok_or("Missing stored MCP OAuth discovery")?;
+            let metadata = json::get(discovery, "authorizationServerMetadata").ok_or("Missing stored MCP OAuth metadata")?;
+            let endpoint = field(metadata, "token_endpoint").filter(|url| secure_oauth_endpoint(url))
+                .ok_or("Invalid stored MCP OAuth token endpoint")?;
+            let mut form = String::from("grant_type=refresh_token");
+            form_field(&mut form, "refresh_token", refresh);
+            if let Some(resource) = json::get(discovery, "resourceMetadata").and_then(|metadata| field(metadata, "resource")) {
+                form_field(&mut form, "resource", resource);
+            }
+            let mut headers = String::from("Accept: application/json\nContent-Type: application/x-www-form-urlencoded");
+            let secret = field(client, "client_secret");
+            let supported = match json::get(metadata, "token_endpoint_auth_methods_supported") {
+                Some(Value::Array(methods)) => methods.as_slice(),
+                _ => &[],
+            };
+            let supports = |method| supported.iter().any(|value| json::text(value) == Some(method));
+            let method = field(client, "token_endpoint_auth_method")
+                .filter(|method| matches!(*method, "client_secret_basic" | "client_secret_post" | "none") &&
+                    (supported.is_empty() || supports(method)))
+                .unwrap_or_else(|| {
+                    if secret.is_some() && (supported.is_empty() || supports("client_secret_basic")) { "client_secret_basic" }
+                    else if secret.is_some() && (supports("client_secret_post") || !supports("none")) { "client_secret_post" }
+                    else { "none" }
+                });
+            if method == "client_secret_basic" {
+                headers.push_str("\nAuthorization: Basic ");
+                headers.push_str(base64(format!("{}:{}", id, secret.ok_or("Missing MCP OAuth client secret")?).as_bytes()).as_str());
+            } else {
+                form_field(&mut form, "client_id", id);
+                if method == "client_secret_post" {
+                    form_field(&mut form, "client_secret", secret.ok_or("Missing MCP OAuth client secret")?);
+                }
+            }
+            let response = http::exchange(endpoint, headers.as_str(), form.as_str(), &mut |_| false)
+                .map_err(|_| "MCP OAuth refresh transfer failed")?;
+            if !(200..300).contains(&response.status) { return Err("MCP OAuth refresh was rejected"); }
+            let body = std::str::from_utf8(&response.body).map_err(|_| "Invalid MCP OAuth token response")?;
+            let updated = json::parse(body).map_err(|_| "Invalid MCP OAuth token response")?;
+            let access = field(&updated, "access_token").filter(|token| valid_bearer(token))
+                .ok_or("Invalid MCP OAuth access token")?.to_string();
+            if !field(&updated, "token_type").is_some_and(|kind| kind.eq_ignore_ascii_case("bearer")) {
+                return Err("Invalid MCP OAuth token type");
+            }
+            let expiry = timestamp(&updated, "expires_in").map(|seconds| now_ms().saturating_add(seconds.saturating_mul(1000)));
+            let Value::Object(mut updated) = updated else { return Err("Invalid MCP OAuth token response"); };
+            if !updated.iter().any(|(name, _)| name == "refresh_token") {
+                json::set_entry(&mut updated, String::from("refresh_token"), text(refresh));
+            }
+            let Value::Object(mut state) = state.clone() else { return Err("Invalid MCP OAuth state"); };
+            json::set_entry(&mut state, String::from("tokens"), Value::Object(updated));
+            state.retain(|(name, _)| name != "tokensExpireAt");
+            if let Some(expiry) = expiry { json::set_entry(&mut state, String::from("tokensExpireAt"), Value::Number(expiry.to_string())); }
+            let Value::Object(mut states) = states else { return Err("Invalid MCP OAuth states"); };
+            if !states.iter().any(|(key, _)| key == &self.key) {
+                states.retain(|(key, _)| key != &self.url);
+            }
+            json::set_entry(&mut states, self.key.clone(), Value::Object(state));
+            storage::replace_private(path, &Value::Object(states))?;
+            Ok(access)
+        })
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis() as u64).unwrap_or(0)
+}
+
+fn timestamp(state: &Value, key: &str) -> Option<u64> {
+    match json::get(state, key) { Some(Value::Number(value)) => value.parse().ok(), _ => None }
+}
+
+fn secure_oauth_endpoint(url: &str) -> bool {
+    if url.bytes().any(|byte| byte <= 32 || byte == 127 || byte == b'\\') { return false; }
+    let Some((scheme, rest)) = url.split_once("://") else { return false; };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') { return false; }
+    if scheme == "https" { return true; }
+    scheme == "http" && ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
+        authority.strip_prefix(host).is_some_and(|suffix| suffix.is_empty() ||
+            suffix.strip_prefix(':').is_some_and(|port| port.parse::<u16>().is_ok()))
+    })
+}
+
+fn valid_bearer(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
+}
+
+fn form_field(form: &mut String, name: &str, value: &str) {
+    form.push('&');
+    form.push_str(name);
+    form.push('=');
+    for byte in value.bytes() {
+        match byte {
+            b' ' => form.push('+'),
+            byte if byte.is_ascii_alphanumeric() || b"*-._".contains(&byte) => form.push(byte as char),
+            _ => form.push_str(format!("%{:02X}", byte).as_str()),
+        }
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::new();
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        output.push(alphabet[(a >> 2) as usize] as char);
+        output.push(alphabet[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+        output.push(if chunk.len() > 1 { alphabet[(((b & 15) << 2) | (c >> 6)) as usize] as char } else { '=' });
+        output.push(if chunk.len() > 2 { alphabet[(c & 63) as usize] as char } else { '=' });
+    }
+    output
+}
 
 impl Client {
     fn send(&mut self, method: &str, params: Value, notification: bool) -> Result<Value, &'static str> {
@@ -35,9 +191,9 @@ impl Client {
         }
         let record = json::stringify_record(&Value::Object(fields));
         let message = match &mut self.transport {
-            Transport::Http { url, headers: configured } => {
+            Transport::Http { url, headers: configured, oauth } => {
                 headers.push_str(configured.as_str());
-                Self::http(url.as_str(), &mut self.session, headers.as_str(), record.as_str(), method, id.as_str(), notification)?
+                Self::http(url.as_str(), &mut self.session, headers.as_str(), record.as_str(), method, id.as_str(), notification, oauth.as_ref())?
             }
             Transport::Stdio(child) => {
                 child.write(record.as_bytes())?;
@@ -60,15 +216,34 @@ impl Client {
     }
 
     fn http(url: &str, session: &mut Option<String>, headers: &str, record: &str, method: &str, id: &str,
-            notification: bool) -> Result<Value, &'static str> {
+            notification: bool, oauth: Option<&OAuth>) -> Result<Value, &'static str> {
         let mut reply = None;
-        let response = http::exchange(url, headers, record, &mut |event| {
+        let mut request = |token: Option<&str>| {
+          let mut headers = String::from(headers);
+          if let Some(token) = token {
+            if !valid_bearer(token) { return Err("Invalid stored MCP OAuth access token"); }
+            headers.push_str("\nAuthorization: Bearer ");
+            headers.push_str(token);
+          }
+          reply = None;
+          http::exchange(url, headers.as_str(), record, &mut |event| {
             if !notification {
                 reply = json::parse(event.data.as_str()).ok().filter(|message| matches_id(message, id));
             }
             reply.is_none() && !notification
-        })
-            .map_err(|_| "MCP HTTP transfer failed")?;
+          }).map_err(|_| "MCP HTTP transfer failed")
+        };
+        let token = if let Some(oauth) = oauth { oauth.token()? } else { None };
+        let mut response = request(token.as_deref())?;
+        if response.status == 401 {
+            if let Some(oauth) = oauth {
+                let insufficient_scope = response.headers.iter().any(|(name, value)| name == "www-authenticate" &&
+                    (value.contains("error=\"insufficient_scope\"") || value.contains("error=insufficient_scope")));
+                if insufficient_scope { return Err("MCP server requires sign-in"); }
+                let refreshed = oauth.refresh(token.as_deref())?;
+                response = request(Some(refreshed.as_str()))?;
+            }
+        }
         if !(200..300).contains(&response.status) { return Err("MCP server rejected the HTTP request"); }
         if method == "initialize" {
             *session = response.headers.iter().find(|(name, _)| name == "mcp-session-id")
@@ -129,7 +304,7 @@ fn expand_home(value: &str) -> String {
     if rest.is_empty() { home } else { format!("{}/{}", home.trim_end_matches('/'), rest) }
 }
 
-fn connect(params: &Value, cwd: &PathBuf) -> Result<Client, &'static str> {
+fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>) -> Result<Client, &'static str> {
     if ["auth", "bearerTokenEnvVar"].iter().any(|key| json::get(params, key).is_some()) {
         return Err("MCP transport options are not supported");
     }
@@ -138,7 +313,15 @@ fn connect(params: &Value, cwd: &PathBuf) -> Result<Client, &'static str> {
             if json::get(params, "env").is_some() || json::get(params, "cwd").is_some() {
                 return Err("MCP subprocess options require a command");
             }
-            Transport::Http { url: String::from(url), headers: configured_headers(params)? }
+            let headers = configured_headers(params)?;
+            let oauth = credentials.filter(|_| secure_oauth_endpoint(url) && !headers.contains("\nauthorization:"))
+                .map(|(agent, name)| {
+                    let suffix = url.split_once("://").map(|(_, suffix)| suffix).unwrap_or("");
+                    let url = if suffix.contains('/') || suffix.contains('?') || suffix.contains('#') { String::from(url) }
+                        else { format!("{}/", url) };
+                    OAuth { agent: agent.clone(), key: format!("mcp__{}|{}", name.replace('-', "_"), url), url }
+                });
+            Transport::Http { url: String::from(url), headers, oauth }
         }
         (None, Some(command)) => {
             if json::get(params, "headers").is_some() { return Err("MCP HTTP headers require a URL"); }
@@ -176,8 +359,8 @@ fn connect(params: &Value, cwd: &PathBuf) -> Result<Client, &'static str> {
     Ok(client)
 }
 
-pub fn tools(params: &Value, cwd: &PathBuf) -> Result<Value, &'static str> {
-    let mut client = connect(params, cwd)?;
+pub fn tools(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>) -> Result<Value, &'static str> {
+    let mut client = connect(params, cwd, credentials)?;
     if let Some(name) = field(params, "name") {
         let arguments = json::get(params, "arguments").cloned().unwrap_or_else(|| object([]));
         return client.send("tools/call", object([("name", text(name)), ("arguments", arguments)]), false);
@@ -271,11 +454,11 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
             for (name, server) in entries { json::set_entry(&mut servers, name.clone(), server.clone()); }
         }
     }
-    DirectTools::connect_servers(servers, cwd, allowed, excluded)
+    DirectTools::connect_servers(servers, cwd, Some(agent), allowed, excluded)
 }
 
 impl DirectTools {
-  pub fn connect_servers(servers: Vec<(String, Value)>, cwd: &PathBuf, allowed: Option<&str>, excluded: &str) -> Self {
+  pub fn connect_servers(servers: Vec<(String, Value)>, cwd: &PathBuf, agent: Option<&PathBuf>, allowed: Option<&str>, excluded: &str) -> Self {
     let mut direct = Self::default();
     for (server, config) in servers {
         if matches!(json::get(&config, "enabled"), Some(Value::Bool(false))) {
@@ -285,7 +468,7 @@ impl DirectTools {
         let default = field(&config, "exposure");
         if default != Some("direct") && !matches!(overrides, Some(Value::Object(fields))
             if fields.iter().any(|(_, value)| json::text(value) == Some("direct"))) { continue; }
-        let Ok(mut client) = connect(&config, cwd) else { continue; };
+        let Ok(mut client) = connect(&config, cwd, agent.map(|agent| (agent, server.as_str()))) else { continue; };
         let Ok(definitions) = list_tools(&mut client) else { continue; };
         let connection = direct.connections.len();
         let start = direct.definitions.len();
@@ -397,7 +580,7 @@ pub fn list(agent: &PathBuf, cwd: &PathBuf, as_json: bool, write: &mut dyn FnMut
             }
             let enabled = !matches!(json::get(config, "enabled"), Some(Value::Bool(false)));
             let exposure = field(config, "exposure").filter(|value| *value != "codemode-deferred").unwrap_or("codemode");
-            let result = if !enabled { Ok(Value::Array(Vec::new())) } else { tools(config, cwd) };
+            let result = if !enabled { Ok(Value::Array(Vec::new())) } else { tools(config, cwd, Some((agent, key))) };
             let state = if !enabled { "disabled" } else if result.is_ok() { "connected" } else { "error" };
             let mut names = Vec::new();
             if let Ok(Value::Array(tools)) = &result {
