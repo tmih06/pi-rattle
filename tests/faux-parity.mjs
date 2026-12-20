@@ -139,6 +139,15 @@ for (const options of [{}, {
         await native.request("faux.setResponses", [{ callback: 20 }, { callback: 21 }]);
         const refreshed = await native.request("session.prompt", ["refresh tools"]);
         assert.deepEqual(refreshed.messages.at(-1).content, third.content);
+        native.callbacks.set(22, ({ type, message }) => {
+            assert.equal(type, "message_end");
+            return message.role === "assistant" ? { message: { ...message, content: null } } : null;
+        });
+        await native.request("extension.setMessageEndHook", 22);
+        await native.request("faux.setResponses", [third]);
+        const replaced = await native.request("session.prompt", ["replace assistant"]);
+        assert.deepEqual(replaced.messages.at(-1).content, []);
+        assert.deepEqual(toolEvents.filter(({ type }) => type === "message_end").at(-1).message.content, []);
     } finally {
         await native.close();
     }

@@ -23,6 +23,7 @@ pub struct Session {
     compact_reserve: u64,
     compact_keep: u64,
     compaction_hooks: Value,
+    message_end_hook: Value,
 }
 
 struct Retry {
@@ -37,11 +38,16 @@ impl Session {
         Self { messages: Vec::new(), retry: Retry { enabled: true, attempts: 3, delay: 2000, max_delay: 60000 }, tool_serial: 0,
             sequential_tools: Vec::new(), steering_all: false, follow_up_all: false,
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
-            tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, compaction_hooks: Value::Null }
+            tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000,
+            compaction_hooks: Value::Null, message_end_hook: Value::Null }
     }
 
     pub fn set_tool_loadout(&mut self, params: &Value) -> Result<Value, &'static str> {
         set_tool_loadout(&mut self.tool_loadout, params)
+    }
+
+    pub fn set_message_end_hook(&mut self, callback: Value) {
+        self.message_end_hook = callback;
     }
 
     pub fn configure(&mut self, params: &Value) {
@@ -126,7 +132,8 @@ impl Session {
         let (keep_from, history, split) = journal.prepare_compaction(self.compact_keep)
             .ok_or("Nothing to compact (session too small)")?;
         let tokens = self.messages.iter().map(session_file::estimate).sum();
-        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks, &mut self.tool_loadout);
+        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
+            &self.message_end_hook, &mut self.tool_loadout);
         control.compaction_only = true;
         let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "manual", instructions, &self.retry,
             (split, self.compact_enabled, self.compact_reserve, self.compact_keep), &mut control)??;
@@ -148,7 +155,8 @@ impl Session {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
         current.push(user_message(prompt, args.get(1)));
-        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks, &mut self.tool_loadout);
+        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
+            &self.message_end_hook, &mut self.tool_loadout);
         let mut attempt = 0u64;
         let mut delay = self.retry.delay.min(self.retry.max_delay);
         let mut additions = Vec::new();
@@ -158,15 +166,15 @@ impl Session {
         control.emit(object([("type", text("agent_start"))]))?;
         loop {
             control.emit(object([("type", text("turn_start"))]))?;
-            for message in &current {
+            for message in &mut current {
                 control.emit_message("message_start", message)?;
-                control.emit_message("message_end", message)?;
+                control.close_message(message)?;
                 additions.push(message.clone());
             }
             let assistant = if control.aborted { aborted(Value::Object(Vec::new())) }
                 else { next_response(model, &self.messages, &current, &mut control)? };
-            let assistant = stream_assistant(assistant, &mut control)?;
-            control.emit_message("message_end", &assistant)?;
+            let mut assistant = stream_assistant(assistant, &mut control)?;
+            control.close_message(&mut assistant)?;
             additions.push(assistant.clone());
             let failed = json::get(&assistant, "stopReason").and_then(json::text) == Some("error");
             let error = json::get(&assistant, "errorMessage").and_then(json::text).unwrap_or("Unknown error");
@@ -558,9 +566,9 @@ fn finish_tool(name: &str, id: &str, callback: &Value, local: Option<Result<Valu
         for key in ["details", "usage"] {
             if let Some(value) = json::get(&result, key) { fields.push((String::from(key), value.clone())); }
         }
-        let message = Value::Object(fields);
+        let mut message = Value::Object(fields);
         control.emit_message("message_start", &message)?;
-        control.emit_message("message_end", &message)?;
+        control.close_message(&mut message)?;
         Ok((message, terminate))
 }
 
@@ -666,6 +674,7 @@ struct Control<'a> {
     aborted: bool,
     retry_cancelled: bool,
     compaction_hooks: &'a Value,
+    message_end_hook: &'a Value,
     tool_loadout: &'a mut Option<Value>,
     compacting: bool,
     compaction_only: bool,
@@ -675,9 +684,9 @@ struct Control<'a> {
 
 impl<'a> Control<'a> {
  fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
-        compaction_hooks: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
+        compaction_hooks: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
     Self { deferred, faux, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
-        compaction_hooks, tool_loadout, compacting: false, compaction_only: false, compaction_aborted: false, tool_replies: Vec::new() }
+        compaction_hooks, message_end_hook, tool_loadout, compacting: false, compaction_only: false, compaction_aborted: false, tool_replies: Vec::new() }
  }
 
  fn compaction_cancelled(&self) -> bool {
@@ -686,6 +695,10 @@ impl<'a> Control<'a> {
 
  fn compaction_hook(&mut self, kind: &str, event: Value) -> Result<Value, &'static str> {
     let Some(callback @ Value::Number(_)) = json::get(self.compaction_hooks, kind).cloned() else { return Ok(Value::Null); };
+    self.extension_hook(callback, event)
+ }
+
+ fn extension_hook(&mut self, callback: Value, event: Value) -> Result<Value, &'static str> {
     write_frame(object([("kind", text("callback")), ("callback", callback.clone()), ("args", Value::Array(vec![event]))]))?;
     match self.wait(Some(&callback))? {
         Some(reply) => json::get(&reply, "result").cloned().ok_or("simulation extension callback failed"),
@@ -716,6 +729,26 @@ impl<'a> Control<'a> {
 
  fn emit_message(&mut self, kind: &str, message: &Value) -> Result<(), &'static str> {
     self.emit(object([("type", text(kind)), ("message", message.clone())]))
+ }
+
+ fn close_message(&mut self, message: &mut Value) -> Result<(), &'static str> {
+    let role = json::get(message, "role").and_then(json::text);
+    if !self.aborted && role != Some("system") {
+        if let callback @ Value::Number(_) = self.message_end_hook.clone() {
+            let result = self.extension_hook(callback, object([("type", text("message_end")), ("message", message.clone())]))?;
+            if let Some(mut replacement @ Value::Object(_)) = json::get(&result, "message").cloned() {
+                if json::get(&replacement, "role").and_then(json::text) == role {
+                    if matches!(json::get(&replacement, "content"), None | Some(Value::Null)) {
+                        if let Value::Object(fields) = &mut replacement {
+                            json::set_entry(fields, String::from("content"), Value::Array(Vec::new()));
+                        }
+                    }
+                    *message = replacement;
+                }
+            }
+        }
+    }
+    self.emit_message("message_end", message)
  }
 
  fn emit(&mut self, event: Value) -> Result<(), &'static str> {

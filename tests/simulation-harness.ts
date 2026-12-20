@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { PromptOptions } from "../../src/core/agent-session.ts";
-import type { ExtensionAPI, ExtensionToolContext, SessionBeforeCompactEvent, SessionBeforeCompactResult } from "../../src/core/extensions/types.ts";
+import type { ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult } from "../../src/core/extensions/types.ts";
 import { buildSystemPrompt } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
 import type { Harness, HarnessOptions } from "./harness-fixtures.ts";
@@ -210,9 +210,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     };
     let nextCallback = 0;
     if (options.extensionFactories) {
-        type Handler = (event: SessionBeforeCompactEvent, context: unknown) =>
-            SessionBeforeCompactResult | undefined | Promise<SessionBeforeCompactResult | undefined>;
-        const handlers = new Set<Handler>();
+        type Handler<Event, Result> = (event: Event, context: unknown) => Result | undefined | Promise<Result | undefined>;
+        type CompactHandler = Handler<SessionBeforeCompactEvent, SessionBeforeCompactResult>;
+        type MessageHandler = Handler<MessageEndEvent, MessageEndEventResult>;
+        const handlers = new Set<CompactHandler>();
+        const messageHandlers = new Set<MessageHandler>();
+        const hookContext = new Proxy({}, {
+            get(_target, key) {
+                throw new Error(`Unsupported native simulation: extension context ${String(key)}`);
+            },
+        });
         const fixtureAPI = new Proxy({
             registerTool(tool: Parameters<ExtensionAPI["registerTool"]>[0]) {
                 if (tool.prepareLoadout || tool.directCallError || tool.namespace ||
@@ -225,10 +232,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             },
             setActiveTools,
             getActiveTools: () => [...activeToolNames],
-            on(event: string, handler: Handler) {
-                if (event !== "session_before_compact") throw new Error(`Unsupported native simulation: extension hook ${event}`);
-                handlers.add(handler);
-                return () => { handlers.delete(handler); };
+            on(event: string, handler: CompactHandler | MessageHandler) {
+                if (event === "session_before_compact") {
+                    handlers.add(handler as CompactHandler);
+                    return () => { handlers.delete(handler as CompactHandler); };
+                }
+                if (event === "message_end") {
+                    messageHandlers.add(handler as MessageHandler);
+                    return () => { messageHandlers.delete(handler as MessageHandler); };
+                }
+                throw new Error(`Unsupported native simulation: extension hook ${event}`);
             },
         }, {
             get(target, key) {
@@ -249,20 +262,27 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 const signal = compactionSignal?.signal;
                 if (!signal || signal.aborted) return { cancel: true };
                 const event = { ...input, customInstructions: input.customInstructions ?? undefined, signal };
-                const context = new Proxy({}, {
-                    get(_target, key) {
-                        throw new Error(`Unsupported native simulation: extension context ${String(key)}`);
-                    },
-                });
                 let result: SessionBeforeCompactResult | null = null;
                 for (const handler of [...handlers]) {
-                    const returned = await handler(event, context);
+                    const returned = await handler(event, hookContext);
                     if (returned?.cancel) return returned;
                     if (returned) result = returned;
                 }
                 return result;
             });
             await native.request("extension.setCompactionHooks", { session_before_compact: id });
+        }
+        if (messageHandlers.size > 0) {
+            const id = ++nextCallback;
+            native.callbacks.set(id, async (event: MessageEndEvent) => {
+                let message = event.message;
+                for (const handler of [...messageHandlers]) {
+                    const result = await handler({ ...event, message }, hookContext);
+                    if (result?.message?.role === message.role) message = result.message;
+                }
+                return message === event.message ? null : { message };
+            });
+            await native.request("extension.setMessageEndHook", id);
         }
     }
     function enqueue(method: string, responses: Parameters<Harness["setResponses"]>[0]) {
