@@ -3,16 +3,32 @@
 use crate::faux::Provider;
 use crate::json::{self, Value};
 use std::string::{String, ToString};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
 pub struct Session {
     messages: Vec<Value>,
+    retries: u64,
+    retry_delay: u64,
+    max_delay: u64,
 }
 
 impl Session {
     pub fn new() -> Self {
-        Self { messages: Vec::new() }
+        Self { messages: Vec::new(), retries: 3, retry_delay: 2000, max_delay: 60000 }
+    }
+
+    pub fn configure(&mut self, params: &Value) {
+        if let Some(retry) = json::get(params, "settings").and_then(|settings| json::get(settings, "retry")) {
+            self.retries = if matches!(json::get(retry, "enabled"), Some(Value::Bool(false))) {
+                0
+            } else {
+                setting(retry, "maxRetries", self.retries)
+            };
+            self.retry_delay = setting(retry, "baseDelayMs", self.retry_delay);
+            self.max_delay = setting(retry, "maxAgentDelayMs", self.max_delay);
+        }
     }
 
     pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value) -> Result<Value, &'static str> {
@@ -21,18 +37,6 @@ impl Session {
             return Err("prompt options are not supported");
         }
         let Some(prompt) = args.first().and_then(json::text) else { return Err("expected prompt text"); };
-        let Value::Object(mut assistant) = faux.next()? else { return Err("expected an assistant response"); };
-        let Value::Array(blocks) = json::get(&Value::Object(assistant.clone()), "content").cloned()
-            .unwrap_or(Value::Null) else { return Err("expected assistant content"); };
-        if !blocks.iter().all(|block| json::get(block, "type").and_then(json::text) == Some("text")) {
-            return Err("only text responses are supported");
-        }
-        for (target, source) in [("api", "api"), ("provider", "provider"), ("model", "id")] {
-            if let Some(value) = json::get(model, source) {
-                json::set_entry(&mut assistant, String::from(target), value.clone());
-            }
-        }
-        let assistant = Value::Object(assistant);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis()).unwrap_or(0);
         let timestamp = Value::Number(now.to_string());
         let mut current = Vec::new();
@@ -40,24 +44,96 @@ impl Session {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
         current.push(object([("role", text("user")), ("content", text(prompt)), ("timestamp", timestamp)]));
-        current.push(assistant.clone());
         let mut events = Vec::new();
-        events.push(object([("type", text("agent_start"))]));
-        events.push(object([("type", text("turn_start"))]));
-        for message in &current {
-            events.push(object([("type", text("message_start")), ("message", message.clone())]));
-            events.push(object([("type", text("message_end")), ("message", message.clone())]));
-            self.messages.push(message.clone());
+        let mut attempt = 0u64;
+        let mut delay = self.retry_delay.min(self.max_delay);
+        let mut additions = Vec::new();
+        loop {
+            let assistant = next_response(faux, model)?;
+            let failed = json::get(&assistant, "stopReason").and_then(json::text) == Some("error");
+            let error = json::get(&assistant, "errorMessage").and_then(json::text).unwrap_or("Unknown error");
+            let will_retry = failed && attempt < self.retries && transient(error);
+            current.push(assistant.clone());
+            events.push(object([("type", text("agent_start"))]));
+            events.push(object([("type", text("turn_start"))]));
+            for message in &current {
+                events.push(object([("type", text("message_start")), ("message", message.clone())]));
+                events.push(object([("type", text("message_end")), ("message", message.clone())]));
+                additions.push(message.clone());
+            }
+            if !failed && attempt > 0 {
+                events.push(object([("type", text("auto_retry_end")), ("success", Value::Bool(true)), ("attempt", number(attempt))]));
+            }
+            events.push(object([("type", text("turn_end")), ("message", assistant.clone()), ("toolResults", Value::Array(Vec::new()))]));
+            events.push(object([("type", text("agent_end")), ("messages", Value::Array(current)), ("willRetry", Value::Bool(will_retry))]));
+            if !will_retry {
+                if failed && attempt > 0 {
+                    events.push(object([("type", text("auto_retry_end")), ("success", Value::Bool(false)),
+                        ("attempt", number(attempt)), ("finalError", text(error))]));
+                }
+                break;
+            }
+            attempt += 1;
+            events.push(object([("type", text("auto_retry_start")), ("attempt", number(attempt)),
+                ("maxAttempts", number(self.retries)), ("delayMs", number(delay)), ("errorMessage", text(error))]));
+            thread::sleep(Duration::from_millis(delay));
+            delay = delay.saturating_mul(2).min(self.max_delay);
+            current = Vec::new();
         }
-        events.push(object([("type", text("turn_end")), ("message", assistant), ("toolResults", Value::Array(Vec::new()))]));
-        events.push(object([("type", text("agent_end")), ("messages", Value::Array(current))]));
+        for message in additions {
+            self.messages.push(message);
+        }
         events.push(object([("type", text("agent_settled")), ("aborted", Value::Bool(false))]));
         Ok(object([
             ("messages", Value::Array(self.messages.clone())),
             ("events", Value::Array(events)),
             ("pending", Value::Number(faux.pending().to_string())),
+            ("calls", Value::Number(faux.calls().to_string())),
         ]))
     }
+}
+
+fn next_response(faux: &mut Provider, model: &Value) -> Result<Value, &'static str> {
+    let mut assistant = match faux.next() {
+        Ok(value) => value,
+        Err(error) => object([("role", text("assistant")), ("content", Value::Array(Vec::new())),
+            ("stopReason", text("error")), ("errorMessage", text(error))]),
+    };
+    let Some(Value::Array(blocks)) = json::get(&assistant, "content") else { return Err("expected assistant content"); };
+    if !blocks.iter().all(|block| json::get(block, "type").and_then(json::text) == Some("text")) {
+        return Err("only text responses are supported");
+    }
+    let Value::Object(fields) = &mut assistant else { return Err("expected an assistant response"); };
+    for (target, source) in [("api", "api"), ("provider", "provider"), ("model", "id")] {
+        if let Some(value) = json::get(model, source) {
+            json::set_entry(fields, String::from(target), value.clone());
+        }
+    }
+    Ok(assistant)
+}
+
+fn setting(config: &Value, key: &str, default: u64) -> u64 {
+    match json::get(config, key) {
+        Some(Value::Number(value)) => value.as_str().parse::<u64>().unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn transient(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if ["insufficient_quota", "quota exceeded", "billing", "out of budget", "usage limit", "available balance"]
+        .iter().any(|word| lower.contains(*word)) {
+        return false;
+    }
+    ["overloaded", "server_busy", "rate limit", "rate_limit", "too many requests", "temporarily unavailable",
+        "fetch failed", "connection reset", "timeout", "internal server error"]
+        .iter().any(|word| lower.contains(*word))
+        || lower.split(|character: char| !character.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "429" | "500" | "502" | "503" | "504" | "520" | "524" | "525"))
+}
+
+fn number(value: u64) -> Value {
+    Value::Number(value.to_string())
 }
 
 fn text(value: &str) -> Value {

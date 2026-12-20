@@ -45,8 +45,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         throw new Error("Unsupported native simulation: custom harness fixtures");
     }
     const events: Harness["events"] = [];
+    const listeners = new Set<(event: Harness["events"][number]) => void>();
     let messages: Harness["session"]["messages"] = [];
     let pending = 0;
+    const faux = { state: { callCount: 0 } };
     function enqueue(method: string, responses: unknown[]) {
         write = write.then(() => {
             if (responses.some((response) => typeof response === "function")) {
@@ -60,8 +62,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const result = write.then(async () => {
             const snapshot = await native.request("session.prompt", args);
             messages = snapshot.messages;
-            events.push(...snapshot.events);
             pending = snapshot.pending;
+            faux.state.callCount = snapshot.calls;
+            for (const event of snapshot.events) {
+                events.push(event);
+                for (const listener of listeners) listener(event);
+            }
         });
         void result.catch(() => {});
         return result;
@@ -72,6 +78,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "then") return undefined;
             if (key === "prompt") return prompt;
             if (key === "messages") return messages;
+            if (key === "isRetrying") return false;
+            if (key === "subscribe") return (listener: (event: Harness["events"][number]) => void) => {
+                listeners.add(listener);
+                return () => { listeners.delete(listener); };
+            };
             return async (...args: unknown[]) => {
                 await write;
                 return native.request(`session.${key}`, args);
@@ -79,7 +90,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         },
     });
     const supported = {
-        session, tempDir,
+        session, tempDir, faux,
         events,
         eventsOfType: (type: string) => events.filter((event) => event.type === type),
         getPendingResponseCount: () => pending,
