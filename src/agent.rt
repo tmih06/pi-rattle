@@ -646,7 +646,16 @@ impl Session {
                 attempt = 0;
             }
             let (tool_results, terminate) = if matches!(stop, "toolUse" | "length") && !control.aborted {
-                execute_tools(&assistant, stop == "length", &mut self.tool_serial, &self.sequential_tools, &self.native_tools, &mut control)?
+                if let Some(journal) = journal.as_deref_mut() {
+                    if codemode_call(&assistant, &self.native_tools, control.tool_loadout.as_ref()) {
+                        let persisted_additions = previous.saturating_sub(self.messages.len());
+                        journal.append(&self.messages[previous.min(self.messages.len())..])?;
+                        journal.append(&additions[persisted_additions..])?;
+                        previous = self.messages.len() + additions.len();
+                    }
+                }
+                execute_tools(&assistant, stop == "length", &mut self.tool_serial, &self.sequential_tools, &self.native_tools,
+                    journal.as_deref_mut(), &mut control)?
             } else { (Vec::new(), false) };
             let continue_tools = !tool_results.is_empty() && !terminate;
             for result in &tool_results { additions.push(result.clone()); }
@@ -1495,7 +1504,20 @@ fn bash_context(message: &Value) -> Option<Value> {
     Some(context_text(message, content))
 }
 
-fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequential: &[Value], native: &[Value], control: &mut Control<'_>) -> Result<(Vec<Value>, bool), &'static str> {
+fn codemode_call(assistant: &Value, native: &[Value], loadout: Option<&Value>) -> bool {
+    let builtin = match loadout {
+        Some(loadout) => matches!(json::get(loadout, "tools"), Some(Value::Array(tools)) if tools.iter().any(|tool|
+            json::get(tool, "name").and_then(json::text) == Some("codemode") &&
+            matches!(json::get(tool, "builtin"), Some(Value::Bool(true))))),
+        None => native.iter().any(|tool| json::text(tool) == Some("codemode")),
+    };
+    builtin && matches!(json::get(assistant, "content"), Some(Value::Array(blocks)) if blocks.iter().any(|block|
+        json::get(block, "type").and_then(json::text) == Some("toolCall") &&
+        json::get(block, "name").and_then(json::text) == Some("codemode")))
+}
+
+fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequential: &[Value], native: &[Value],
+                 mut journal: Option<&mut Journal>, control: &mut Control<'_>) -> Result<(Vec<Value>, bool), &'static str> {
     let Some(Value::Array(blocks)) = json::get(assistant, "content") else { return Err("expected assistant content"); };
     let mut messages = Vec::new();
     let mut terminate = true;
@@ -1562,7 +1584,7 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
             Some(tool_error(error.as_str(), false))
         } else { blocked };
         if sequential {
-            let (local, ran) = start_tool(block, name, id, &args, &callback, builtin, blocked, control)?;
+            let (local, ran) = start_tool(block, name, id, &args, &callback, builtin, blocked, journal.as_deref_mut(), control)?;
             let (message, stops) = finish_tool(name, id, args, &callback, local, ran, control)?;
             messages.push(message);
             terminate = terminate && stops;
@@ -1572,7 +1594,7 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
     }
     let mut started = Vec::new();
     for (block, name, id, args, callback, builtin, blocked) in pending {
-        let (local, ran) = start_tool(block, name, id, &args, &callback, builtin, blocked, control)?;
+        let (local, ran) = start_tool(block, name, id, &args, &callback, builtin, blocked, journal.as_deref_mut(), control)?;
         started.push((name, id, args, callback, local, ran));
     }
     for (name, id, args, callback, local, ran) in started {
@@ -1585,10 +1607,22 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
 }
 
 fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Value, builtin: bool,
-              blocked: Option<Value>, control: &mut Control<'_>) -> Result<(Option<Result<Value, String>>, bool), &'static str> {
+              blocked: Option<Value>, mut journal: Option<&mut Journal>,
+              control: &mut Control<'_>) -> Result<(Option<Result<Value, String>>, bool), &'static str> {
     if let Some(result) = blocked { return Ok((Some(Ok(result)), false)); }
     if control.aborted { return Ok((None, false)); }
-    let local = if builtin {
+    let local = if builtin && name == "codemode" {
+        let (result, entries) = match crate::codemode::run_tool(args, journal.as_deref_mut()) {
+            Ok(result) => result,
+            Err(error) => return Ok((Some(Err(String::from(error))), true)),
+        };
+        if let Some(journal) = journal {
+            for entry in entries {
+                control.emit(object([("type", text("entry_appended")), ("entry", entry), ("session", journal.state())]))?;
+            }
+        }
+        Some(Ok(result))
+    } else if builtin {
         tools::run(name, args)
     } else {
         control.mcp_tools.as_mut().and_then(|tools| tools.call(name, args)).or_else(|| {

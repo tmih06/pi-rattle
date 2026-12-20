@@ -30,12 +30,14 @@ typedef struct {
     uint32_t bash_generation;
 } Extension;
 
+#ifdef PI_WITH_EXTENSION_STRIPPER
 extern const char pi_embedded_esbuild[], pi_embedded_esbuild_end[];
 extern int32_t pi_executable_open(const char *, size_t);
 
 int32_t pi_extension_stripper_open(void) {
     return pi_executable_open(pi_embedded_esbuild, (uintptr_t)pi_embedded_esbuild_end - (uintptr_t)pi_embedded_esbuild);
 }
+#endif
 
 static uint64_t now_ms(void) {
     struct timespec ts;

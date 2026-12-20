@@ -224,6 +224,29 @@ fn add_content(content: &mut Vec<Value>, output: &str) {
 }
 
 pub fn run(code: &str, journal: Option<&mut Journal>) -> Result<(Value, Vec<Value>), &'static str> {
+    run_script(code, journal, false)
+}
+
+pub fn run_tool(args: &Value, journal: Option<&mut Journal>) -> Result<(Value, Vec<Value>), &'static str> {
+    let code = field(args, "code").ok_or("Expected codemode source")?;
+    let (mut result, entries) = run_script(code, journal, true)?;
+    if let Some(error) = field(&result, "error") {
+        let content = Value::Array(vec![object([("type", text("text")), ("text", text(error))])]);
+        if let Value::Object(fields) = &mut result {
+            json::set_entry(fields, String::from("content"), content);
+        }
+    }
+    if let Value::Object(fields) = &mut result {
+        let mut details = vec![(String::from("calls"), Value::Array(Vec::new()))];
+        if let Some((_, path)) = fields.iter().find(|(key, _)| key == "fullOutputPath") {
+            details.push((String::from("fullOutputPath"), path.clone()));
+        }
+        json::set_entry(fields, String::from("details"), Value::Object(details));
+    }
+    Ok((result, entries))
+}
+
+fn run_script(code: &str, journal: Option<&mut Journal>, tool: bool) -> Result<(Value, Vec<Value>), &'static str> {
     let started = std::time::Instant::now();
     let sessionless = journal.is_none();
     if code.len() > 1024 * 1024 { return Err("Codemode script exceeds 1 MiB"); }
@@ -249,7 +272,12 @@ pub fn run(code: &str, journal: Option<&mut Journal>) -> Result<(Value, Vec<Valu
             -3 => "Script output exceeded its limits",
             _ => "Script failed",
         };
-        return Ok((object([("isError", Value::Bool(true)), ("error", text(error))]), Vec::new()));
+        let result = if tool {
+            object([("isError", Value::Bool(true)), ("content", Value::Array(vec![
+                header(false, started), object([("type", text("text")), ("text", text(&format!("Script error:\n{}", error)))]),
+            ]))])
+        } else { object([("isError", Value::Bool(true)), ("error", text(error))]) };
+        return Ok((result, Vec::new()));
     }
     let serialized = str::from_utf8(&output).map_err(|_| "Invalid codemode output encoding")?;
     let result = json::parse(serialized).map_err(|_| "Invalid codemode output")?;
@@ -295,12 +323,15 @@ pub fn run(code: &str, journal: Option<&mut Journal>) -> Result<(Value, Vec<Valu
         }
     }
     if !output.is_empty() { reply.push((String::from("output"), Value::Text(output))); }
-    if sessionless {
-        let deciseconds = (started.elapsed().as_millis() + 50) / 100;
-        content.insert(0, object([("type", text("text")), ("text",
-            text(&format!("Script completed\nWall time {}.{} seconds\nOutput:\n", deciseconds / 10, deciseconds % 10)))]));
-    }
-    if sessionless || !labels.is_empty() { reply.push((String::from("content"), Value::Array(content))); }
+    if sessionless || tool { content.insert(0, header(true, started)); }
+    if sessionless || tool || !labels.is_empty() { reply.push((String::from("content"), Value::Array(content))); }
     if let Some(path) = path { reply.push((String::from("fullOutputPath"), Value::Text(path))); }
     Ok((Value::Object(reply), entries))
+}
+
+fn header(success: bool, started: std::time::Instant) -> Value {
+    let deciseconds = (started.elapsed().as_millis() + 50) / 100;
+    let status = if success { "completed" } else { "failed" };
+    object([("type", text("text")), ("text",
+        text(&format!("Script {}\nWall time {}.{} seconds\nOutput:\n", status, deciseconds / 10, deciseconds % 10)))])
 }

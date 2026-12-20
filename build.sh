@@ -40,26 +40,28 @@ link_native() {
     done
     asset_flags+=("-DPI_BUILD_FD=\"$(realpath -- "$fd")\"" "-DPI_BUILD_RG=\"$(realpath -- "$rg")\"")
     if [[ $source == src/main.rt ]]; then
-        local quickjs=${QUICKJS_ROOT:-../quickjs-ng} unit
         local esbuild=${PI_BUILD_ESBUILD:-$(command -v esbuild || true)}
         if [[ ! -x $esbuild || $(od -An -tx1 -N4 "$esbuild" | tr -d ' \n') != 7f454c46 || $("$esbuild" --version) != 0.28.2 ]]; then
             printf 'Need the native Linux x86-64 esbuild 0.28.2 executable (PI_BUILD_ESBUILD); see README.md.\n' >&2
             exit 1
         fi
         asset_flags+=("-DPI_BUILD_ESBUILD=\"$(realpath -- "$esbuild")\"")
-        if [[ $(git -C "$quickjs" rev-parse HEAD 2>/dev/null) != 58bdcf0ce35594df30bf5cfbba3be8b454799cc0 ]]; then
-            printf 'Need QuickJS-ng v0.12.1; see README.md.\n' >&2
-            exit 1
-        fi
-        for unit in quickjs dtoa libregexp libunicode; do
-            "${CC:-cc}" -std=c11 -O3 -D_GNU_SOURCE -c "$quickjs/$unit.c" -o "$work/$unit.o"
-            quickjs_objects+=("$work/$unit.o")
-        done
-        "${CC:-cc}" -std=c11 -O3 -D_GNU_SOURCE -Wall -Wextra -Werror -isystem "$quickjs" \
-            -c native/extensions.c -o "$work/extensions.o"
-        quickjs_objects+=("$work/extensions.o")
-        libs+=(-lm -ldl -pthread)
     fi
+    local quickjs=${QUICKJS_ROOT:-../quickjs-ng} unit
+    if [[ $(git -C "$quickjs" rev-parse HEAD 2>/dev/null) != 58bdcf0ce35594df30bf5cfbba3be8b454799cc0 ]]; then
+        printf 'Need QuickJS-ng v0.12.1; see README.md.\n' >&2
+        exit 1
+    fi
+    for unit in quickjs dtoa libregexp libunicode; do
+        "${CC:-cc}" -std=c11 -O3 -D_GNU_SOURCE -c "$quickjs/$unit.c" -o "$work/$unit.o"
+        quickjs_objects+=("$work/$unit.o")
+    done
+    local extension_flags=()
+    if [[ $source == src/main.rt ]]; then extension_flags+=(-DPI_WITH_EXTENSION_STRIPPER); fi
+    "${CC:-cc}" -std=c11 -O3 -D_GNU_SOURCE -Wall -Wextra -Werror -isystem "$quickjs" "${extension_flags[@]}" \
+        -c native/extensions.c -o "$work/extensions.o"
+    quickjs_objects+=("$work/extensions.o")
+    libs+=(-lm -ldl -pthread)
     "${CC:-cc}" -c "${asset_flags[@]}" native/executables.S -o "$work/executables.o"
     "${CC:-cc}" -std=c11 -O3 -Wall -Wextra -Werror "${curl_cflags[@]}" "${yaml_cflags[@]}" \
         "$work/imports.o" "${sources[@]}" "$work/executables.o" "${quickjs_objects[@]}" \

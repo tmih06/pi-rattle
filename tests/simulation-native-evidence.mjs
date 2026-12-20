@@ -56,6 +56,9 @@ certify("agent-session-codemode.test.ts", ["rpc.codemode", "rpc.get_entries"], [
     "persists store() writes as custom entries for later calls",
     "appends nothing for failed scripts or scripts without writes",
 ]);
+certify("agent-session-codemode.test.ts", "session.prompt", [
+    "marks where each text item starts and puts console lines last in one text block",
+]);
 certify("6324-branch-summary-ambient-auth.test.ts", ["session.summarizeBranch", "session.branch"], [
     "summarizes tree branches when request auth has no API key",
 ]);
