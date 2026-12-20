@@ -1313,6 +1313,15 @@ try {
     assert.deepEqual(oauthRequests, ["refresh", "initialize", "notifications/initialized", "tools/list", "tools/call"]);
     assert.equal(JSON.parse(await readFile(oauthPath, "utf8"))[oauthKey].tokens.refresh_token, "refresh+2");
     console.log("Native MCP OAuth: loaded stored credentials, refreshed after HTTP 401 and before expiry, and persisted rotated tokens");
+    const savedAuth = JSON.parse(await readFile(oauthPath, "utf8"));
+    savedAuth[`mcp__other|${oauthUrl}`] = savedAuth[oauthKey];
+    await writeFile(oauthPath, JSON.stringify(savedAuth));
+    const logout = await execute(candidate, ["mcp", "logout", "http"], options);
+    assert.equal(logout.stdout, 'Signed out of MCP server "http".\n');
+    assert.deepEqual(Object.keys(JSON.parse(await readFile(oauthPath, "utf8"))), [`mcp__other|${oauthUrl}`]);
+    const repeatedLogout = await execute(candidate, ["mcp", "logout", "http"], options);
+    assert.equal(repeatedLogout.stdout, 'No stored credentials for MCP server "http".\n');
+    console.log("Native MCP OAuth logout: removed only the named server's credentials");
     const extensionTool = join(work, "extension-tool.ts");
     await writeFile(extensionTool, `
         export default (pi: { on: Function; registerTool: Function }) => pi.on("session_start", () =>

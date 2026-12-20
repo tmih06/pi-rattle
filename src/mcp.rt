@@ -29,6 +29,14 @@ struct OAuth {
 const AUTH_FILE: &str = "mcp-auth.json";
 
 impl OAuth {
+    fn configured(agent: &PathBuf, name: &str, url: &str, headers: &str) -> Option<Self> {
+        if !secure_oauth_endpoint(url) || headers.contains("\nauthorization:") { return None; }
+        let suffix = url.split_once("://").map(|(_, suffix)| suffix).unwrap_or("");
+        let url = if suffix.contains('/') || suffix.contains('?') || suffix.contains('#') { String::from(url) }
+            else { format!("{}/", url) };
+        Some(Self { agent: agent.clone(), key: format!("mcp__{}|{}", name.replace('-', "_"), url), url })
+    }
+
     fn load(&self) -> Result<Value, &'static str> {
         storage::locked(&self.agent, AUTH_FILE, false, |path| {
             Ok(self.state(&Value::Object(storage::read(path, true)?)).cloned().unwrap_or(Value::Null))
@@ -314,13 +322,7 @@ fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>)
                 return Err("MCP subprocess options require a command");
             }
             let headers = configured_headers(params)?;
-            let oauth = credentials.filter(|_| secure_oauth_endpoint(url) && !headers.contains("\nauthorization:"))
-                .map(|(agent, name)| {
-                    let suffix = url.split_once("://").map(|(_, suffix)| suffix).unwrap_or("");
-                    let url = if suffix.contains('/') || suffix.contains('?') || suffix.contains('#') { String::from(url) }
-                        else { format!("{}/", url) };
-                    OAuth { agent: agent.clone(), key: format!("mcp__{}|{}", name.replace('-', "_"), url), url }
-                });
+            let oauth = credentials.and_then(|(agent, name)| OAuth::configured(agent, name, url, headers.as_str()));
             Transport::Http { url: String::from(url), headers, oauth }
         }
         (None, Some(command)) => {
@@ -448,6 +450,10 @@ fn declarable(value: &Value) -> bool {
 }
 
 pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Option<&str>, excluded: &str) -> DirectTools {
+    DirectTools::connect_servers(configured_servers(agent, cwd, trusted), cwd, Some(agent), allowed, excluded)
+}
+
+fn configured_servers(agent: &PathBuf, cwd: &PathBuf, trusted: bool) -> Vec<(String, Value)> {
     let mut servers = Vec::new();
     for path in [Some(agent.join("mcp.json")), if trusted { Some(cwd.join(".pi").join("mcp.json")) } else { None }].into_iter().flatten() {
         let Ok(config) = storage::read(&path, false) else { continue; };
@@ -455,7 +461,46 @@ pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Opti
             for (name, server) in entries { json::set_entry(&mut servers, name.clone(), server.clone()); }
         }
     }
-    DirectTools::connect_servers(servers, cwd, Some(agent), allowed, excluded)
+    servers
+}
+
+pub fn logout(agent: &PathBuf, cwd: &PathBuf, name: &str, local: bool,
+    write: &mut dyn FnMut(u32, &str) -> bool) -> u8 {
+    let trusted = matches!(trust::decision(agent, cwd), Ok(Some(true)));
+    let servers = configured_servers(agent, cwd, trusted);
+    let result = (|| {
+        let Some((_, config)) = servers.iter().find(|(key, _)| key == name) else {
+            let names: Vec<&str> = servers.iter().map(|(key, _)| key.as_str()).collect();
+            return Err(format!("No MCP server named \"{}\". Configured: {}.", name,
+                if names.is_empty() { String::from("none") } else { names.join(", ") }));
+        };
+        if local {
+            let project = cwd.join(".pi").join("mcp.json");
+            let from_project = trusted && storage::read(&project, false).ok().is_some_and(|config|
+                json::get(&Value::Object(config), "mcpServers").is_some_and(|servers| json::get(servers, name).is_some()));
+            if !from_project {
+                let source = agent.join("mcp.json");
+                return Err(format!("MCP server \"{}\" is defined in {}, not in the project; omit --local.", name,
+                    source.as_path().to_str().unwrap_or("mcp.json")));
+            }
+        }
+        let headers = configured_headers(config).map_err(String::from)?;
+        let oauth = field(config, "url").and_then(|url| OAuth::configured(agent, name, url, headers.as_str()))
+            .ok_or_else(|| format!("MCP server \"{}\" does not use OAuth. Only HTTP servers without an Authorization header do.", name))?;
+        storage::locked_with_attempts(agent, AUTH_FILE, false, 1250, |path| {
+            let mut states = storage::read(path, true)?;
+            let key = if states.iter().any(|(key, _)| key == &oauth.key) { &oauth.key } else { &oauth.url };
+            let Some(index) = states.iter().position(|(item, _)| item == key) else { return Ok(false); };
+            states.remove(index);
+            storage::replace_private(path, &Value::Object(states))?;
+            Ok(true)
+        }).map_err(String::from)
+    })();
+    match result {
+        Ok(true) => if write(1, format!("Signed out of MCP server \"{}\".\n", name).as_str()) { 0 } else { 1 },
+        Ok(false) => if write(1, format!("No stored credentials for MCP server \"{}\".\n", name).as_str()) { 0 } else { 1 },
+        Err(message) => { write(2, format!("{}\n", message).as_str()); 1 }
+    }
 }
 
 impl DirectTools {
