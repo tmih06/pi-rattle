@@ -806,6 +806,30 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         void result.catch(() => {});
         return result;
     }
+    async function compactSession(instructions?: string, automatic?: { reason: "threshold" | "overflow"; willRetry: boolean }) {
+        await write;
+        if (!automatic && isStreaming) await native.request("session.abort");
+        const run = automatic ? native.request("session.autoCompact", automatic) : native.request("session.summarize", { instructions });
+        compactionRun = run;
+        try {
+            const snapshot = await run;
+            if (!snapshot) return false;
+            journal = snapshot.session;
+            messages = journal.messages;
+            pending = snapshot.pending;
+            faux.state.callCount = snapshot.calls;
+            lastAssistantText = snapshot.lastAssistantText ?? undefined;
+            return automatic ? snapshot.willRetry : snapshot.result;
+        } catch (error) {
+            if (automatic && error instanceof Error && error.message.startsWith("Native AUTH:")) return false;
+            if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
+                throw new Error(`No API key found for ${model?.provider ?? models[0].provider}.`);
+            }
+            throw error;
+        } finally {
+            if (compactionRun === run) compactionRun = undefined;
+        }
+    }
     async function navigateTree(targetId: string, options: NonNullable<Parameters<Harness["session"]["navigateTree"]>[1]> = {}) {
         if (isStreaming || preflightCount > 0) throw new Error("Wait for the current response to finish before navigating the session tree.");
         if (isCompacting || navigation) throw new Error("Wait for the current compaction or tree navigation to finish before navigating the session tree.");
@@ -949,28 +973,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 modelSettings = state.settings;
                 return { model, thinkingLevel, isScoped: snapshot.isScoped };
             };
-            if (key === "compact") return async (instructions?: string) => {
-                await write;
-                if (isStreaming) await native.request("session.abort");
-                try {
-                    const run = native.request("session.summarize", { instructions });
-                    compactionRun = run;
-                    const snapshot = await run;
-                    journal = snapshot.session;
-                    messages = journal.messages;
-                    pending = snapshot.pending;
-                    faux.state.callCount = snapshot.calls;
-                    lastAssistantText = snapshot.lastAssistantText ?? undefined;
-                    return snapshot.result;
-                } catch (error) {
-                    if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
-                        throw new Error(`No API key found for ${model?.provider ?? models[0].provider}.`);
-                    }
-                    throw error;
-                } finally {
-                    compactionRun = undefined;
-                }
-            };
+            if (key === "compact") return (instructions?: string) => compactSession(instructions);
+            if (key === "_runAutoCompaction") return (reason: "threshold" | "overflow", willRetry: boolean) =>
+                compactSession(undefined, { reason, willRetry });
             if (key === "executeBash") return async (
                 command: string,
                 onChunk?: (chunk: string) => void,

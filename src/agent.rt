@@ -133,18 +133,26 @@ impl Session {
     }
 
     pub fn summarize(&mut self, journal: &mut Journal, model: &Value, faux: &mut Provider,
-                     deferred: &mut VecDeque<Value>, instructions: Option<&str>) -> Result<Value, &'static str> {
-        let (keep_from, history, split) = journal.prepare_compaction(self.compact_keep)
-            .ok_or("Nothing to compact (session too small)")?;
+                     deferred: &mut VecDeque<Value>, instructions: Option<&str>, reason: &str, will_retry: bool) -> Result<Value, &'static str> {
+        let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) else {
+            return if reason == "manual" { Err("Nothing to compact (session too small)") } else { Ok(Value::Null) };
+        };
         let tokens = self.messages.iter().map(session_file::estimate).sum();
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
         control.compaction_only = true;
-        let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "manual", instructions, &self.retry,
-            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), &mut control)??;
+        let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, reason, instructions, &self.retry,
+            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), will_retry, &mut control)?;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) if reason == "manual" => return Err(error),
+            Err(_) => Value::Null,
+        };
+        let retry = will_retry && !matches!(&result, Value::Null);
         self.messages = journal.messages();
         Ok(object([("result", result), ("session", journal.state()), ("lastAssistantText", Self::last_assistant_text(&self.messages)),
-            ("calls", number(control.faux.calls() as u64)), ("pending", number(control.faux.pending() as u64))]))
+            ("calls", number(control.faux.calls() as u64)), ("pending", number(control.faux.pending() as u64)),
+            ("willRetry", Value::Bool(retry))]))
     }
 
     pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, deferred: &mut VecDeque<Value>, mut journal: Option<&mut Journal>) -> Result<Value, &'static str> {
@@ -242,7 +250,7 @@ impl Session {
                         journal.omit_leaf_message()?;
                         let tokens = self.messages.iter().map(session_file::estimate).sum();
                         let retry = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "overflow", None, &self.retry,
-                            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), &mut control)?;
+                            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), true, &mut control)?;
                         self.messages = journal.messages();
                         previous = self.messages.len();
                         if retry.is_ok() && !control.aborted {
@@ -289,7 +297,7 @@ impl Session {
                 if let Some(tokens) = threshold_tokens(&self.messages, model, self.compact_reserve) {
                     if let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) {
                         if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry,
-                            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), &mut control)?.is_ok() {
+                            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), false, &mut control)?.is_ok() {
                             self.messages = journal.messages();
                         }
                     }
@@ -325,9 +333,9 @@ fn threshold_tokens(messages: &[Value], model: &Value, reserve: u64) -> Option<u
 
 fn generate_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
                        reason: &str, instructions: Option<&str>, retry: &Retry, settings: (bool, bool, u64, u64),
-                       control: &mut Control<'_>) -> Result<Result<Value, &'static str>, &'static str> {
+                       will_retry: bool, control: &mut Control<'_>) -> Result<Result<Value, &'static str>, &'static str> {
     control.compacting = true;
-    let result = compact_with_hooks(journal, model, keep_from, history, tokens, reason, instructions, retry, settings, control);
+    let result = compact_with_hooks(journal, model, keep_from, history, tokens, reason, instructions, retry, settings, will_retry, control);
     control.compacting = false;
     control.compaction_aborted = false;
     result
@@ -335,14 +343,14 @@ fn generate_compaction(journal: &mut Journal, model: &Value, keep_from: &str, hi
 
 fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
                       reason: &str, instructions: Option<&str>, retry: &Retry, settings: (bool, bool, u64, u64),
-                      control: &mut Control<'_>) -> Result<Result<Value, &'static str>, &'static str> {
+                      will_retry: bool, control: &mut Control<'_>) -> Result<Result<Value, &'static str>, &'static str> {
     control.emit(object([("type", text("compaction_start")), ("reason", text(reason))]))?;
     let (split, enabled, reserve, keep) = settings;
     let before = if control.compaction_cancelled() || json::get(control.compaction_hooks, "session_before_compact").is_none() {
         Ok(Value::Null)
     } else {
         let event = object([("type", text("session_before_compact")), ("reason", text(reason)),
-            ("willRetry", Value::Bool(reason == "overflow")), ("branchEntries", journal.branch_values()),
+            ("willRetry", Value::Bool(will_retry)), ("branchEntries", journal.branch_values()),
             ("customInstructions", instructions.map(text).unwrap_or(Value::Null)),
             ("preparation", object([("firstKeptEntryId", text(keep_from)), ("tokensBefore", number(tokens)),
                 ("messagesToSummarize", Value::Array(if split { Vec::new() } else { history.to_vec() })),
@@ -376,7 +384,7 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, his
         Err(error) if !aborted => fields.push((String::from("errorMessage"), text(error))),
         Err(_) => (),
     }
-    fields.push((String::from("willRetry"), Value::Bool(completed.is_ok() && reason == "overflow")));
+    fields.push((String::from("willRetry"), Value::Bool(completed.is_ok() && will_retry)));
     control.compacting = false;
     control.emit(Value::Object(fields))?;
     Ok(completed)
