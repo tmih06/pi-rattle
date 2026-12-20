@@ -1,4 +1,4 @@
-import { clampThinkingLevel, getSupportedThinkingLevels, validateToolArguments } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, getCurrentSystemMessage, getSupportedThinkingLevels, validateToolArguments } from "@earendil-works/pi-ai";
 import type { AgentToolCall, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
 import { randomUUID } from "node:crypto";
@@ -11,6 +11,7 @@ import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, 
 import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventResult, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
 import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult, SessionTreeEvent } from "../../src/core/extensions/types.ts";
 import type { AgentBeforeSettleEvent, AgentEndEvent, AgentStartEvent, CustomMessageEntryDraft, SessionBoundaryDraft, TurnEndEvent, TurnEndEventResult } from "../../src/core/extensions/types.ts";
+import type { ContextEvent, ContextEventResult, ContextWithSystemEvent } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { buildSessionProjection } from "../../src/core/session-manager.ts";
 import { expandPromptTemplate } from "../../src/core/prompt-templates.ts";
@@ -169,6 +170,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let beforeSettleCallback: number | undefined;
     let agentStartCallback: number | undefined;
     let agentEndCallback: number | undefined;
+    let contextCallback: number | undefined;
     let collectingCustom: CustomMessageEntryDraft[] | undefined;
     let settledTriggers: CustomMessageEntryDraft[] | undefined;
     let declaredTools: ToolLoadout["declared"] = [];
@@ -243,7 +245,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const params = { tools: declarations, modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
             systemPrompt, missingTool: missingToolCallback, beforeTool: beforeToolCallback, afterTool: afterToolCallback,
             turnStart: turnStartCallback, turnEnd: turnEndCallback, beforeSettle: beforeSettleCallback,
-            agentStart: agentStartCallback, agentEnd: agentEndCallback };
+            agentStart: agentStartCallback, agentEnd: agentEndCallback, context: contextCallback };
         write = write.then(() => native.request("session.setToolLoadout", params));
         void write.catch(() => {});
     }
@@ -373,6 +375,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const settleBoundaries = new Set<Handler<AgentBeforeSettleEvent, TurnEndEventResult>>();
         const agentStarts = new Set<Handler<AgentStartEvent, void>>();
         const agentEnds = new Set<Handler<AgentEndEvent, void>>();
+        const contexts = new Set<Handler<ContextEvent, ContextEventResult>>();
+        const systemContexts = new Set<Handler<ContextWithSystemEvent, ContextEventResult>>();
         const mcpChanges = new Set<Handler<McpServersChangeEvent, void>>();
         const inputHandlers = new Set<Handler<InputEvent, InputEventResult>>();
         const treePreflights = new Set<Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult>>();
@@ -550,6 +554,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     agentEnds.add(registered);
                     return () => { agentEnds.delete(registered); };
                 }
+                if (event === "context") {
+                    const registered = handler as Handler<ContextEvent, ContextEventResult>;
+                    contexts.add(registered);
+                    return () => { contexts.delete(registered); };
+                }
+                if (event === "context_with_system") {
+                    const registered = handler as Handler<ContextWithSystemEvent, ContextEventResult>;
+                    systemContexts.add(registered);
+                    return () => { systemContexts.delete(registered); };
+                }
                 if (event === "mcp_servers_change") {
                     const registered = handler as Handler<McpServersChangeEvent, void>;
                     mcpChanges.add(registered);
@@ -673,7 +687,38 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
         const hadLoadoutHooks = beforeToolCallback !== undefined || afterToolCallback !== undefined ||
             turnStartCallback !== undefined || turnEndCallback !== undefined || beforeSettleCallback !== undefined ||
-            agentStartCallback !== undefined || agentEndCallback !== undefined;
+            agentStartCallback !== undefined || agentEndCallback !== undefined || contextCallback !== undefined;
+        contextCallback = contexts.size || systemContexts.size ? ++nextCallback : undefined;
+        if (contextCallback !== undefined) native.callbacks.set(contextCallback, async (messages: ContextEvent["messages"]) => {
+            for (const handler of [...contexts]) {
+                try {
+                    const conversation = messages.filter(({ role }) => role !== "system");
+                    const original = [...conversation];
+                    const event: ContextEvent = { type: "context", messages: conversation };
+                    const result = await handler(event, hookContext);
+                    const updated = result?.messages ?? conversation;
+                    if (updated.length !== original.length || updated.some((message, index) => message !== original[index])) {
+                        const head = getCurrentSystemMessage(messages);
+                        messages = head ? [head, ...updated] : updated;
+                    }
+                } catch (error) {
+                    reportExtensionError("context", error);
+                }
+            }
+            for (const handler of [...systemContexts]) {
+                try {
+                    const hadHead = messages[0]?.role === "system";
+                    const result = await handler({ type: "context_with_system", messages }, hookContext);
+                    messages = result?.messages ?? messages;
+                    if (hadHead && messages[0]?.role !== "system") {
+                        reportExtensionError("context_with_system", "Handler removed the leading system message; the request has no prompt or initial tool declarations. Keep it at index 0 or replace a dropped prefix with getCurrentSystemMessage().");
+                    }
+                } catch (error) {
+                    reportExtensionError("context_with_system", error);
+                }
+            }
+            return messages;
+        });
         function registerBoundary<Event extends TurnEndEvent | AgentBeforeSettleEvent>(
             type: Event["type"], handlers: Set<Handler<Event, TurnEndEventResult>>,
         ) {
@@ -793,7 +838,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
         if (extensionTools.size > 0 || beforeToolCallback !== undefined || afterToolCallback !== undefined ||
             turnStartCallback !== undefined || turnEndCallback !== undefined || beforeSettleCallback !== undefined ||
-            agentStartCallback !== undefined || agentEndCallback !== undefined || hadLoadoutHooks) {
+            agentStartCallback !== undefined || agentEndCallback !== undefined || contextCallback !== undefined || hadLoadoutHooks) {
             bridgedTools = true;
             applyToolLoadout();
         }

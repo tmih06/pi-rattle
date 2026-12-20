@@ -576,13 +576,33 @@ fn message_text(message: &Value) -> String {
 }
 
 fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mut Control<'_>) -> Result<Value, &'static str> {
+    let transformed = if let Some(callback) = control.loadout_hook("context") {
+        let mut messages: Vec<Value> = prior.iter().chain(current.iter()).cloned().collect();
+        if let Some(loadout) = control.tool_loadout.as_ref() {
+            let tools = json::get(loadout, "modelTools").or_else(|| json::get(loadout, "tools"))
+                .cloned().unwrap_or(Value::Array(Vec::new()));
+            let prompt = control.run_system_prompt.as_ref().map(|prompt| text(prompt.as_str()))
+                .or_else(|| json::get(loadout, "systemPrompt").cloned()).unwrap_or(text(""));
+            let head = object([("role", text("system")), ("content", prompt), ("timestamp", number(0)), ("toolsAdded", tools)]);
+            if messages.first().is_some_and(|message| json::get(message, "role").and_then(json::text) == Some("system")) {
+                messages[0] = head;
+            } else { messages.insert(0, head); }
+        }
+        let result = control.extension_hook(callback, Value::Array(messages))?;
+        if control.aborted { return Ok(aborted(Value::Null)); }
+        match result { Value::Array(messages) => Some(messages), _ => return Err("expected transformed context messages") }
+    } else { None };
     let mut assistant = match control.faux.next() {
         Ok(value) => value,
         Err(error) => object([("role", text("assistant")), ("content", Value::Array(Vec::new())),
             ("stopReason", text("error")), ("errorMessage", text(error))]),
     };
     if let Some(Value::Number(callback)) = json::get(&assistant, "callback") {
-        let mut messages: Vec<Value> = prior.iter().chain(current.iter()).filter_map(|message| {
+        let (history, input) = match transformed.as_ref() {
+            Some(messages) => (messages.as_slice(), &[][..]),
+            None => (prior, current),
+        };
+        let mut messages: Vec<Value> = history.iter().chain(input.iter()).filter_map(|message| {
             if json::get(message, "role").and_then(json::text) == Some("custom") {
                 let mut message = message.clone();
                 let content = match json::get(&message, "content") {
@@ -609,6 +629,7 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
             let content = format!("The conversation history before this point was compacted into the following summary:\n\n<summary>\n{}\n</summary>", summary);
             Some(context_text(message, content))
         }).collect();
+        if transformed.is_none() {
         if let Some(loadout) = control.tool_loadout.as_ref() {
             let tools = json::get(loadout, "modelTools").or_else(|| json::get(loadout, "tools"))
                 .cloned().unwrap_or(Value::Array(Vec::new()));
@@ -618,6 +639,7 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
                 ("timestamp", number(0)), ("toolsAdded", tools)]));
         } else if let Some(prompt) = control.run_system_prompt.as_ref() {
             messages.insert(0, object([("role", text("system")), ("content", text(prompt.as_str())), ("timestamp", number(0))]));
+        }
         }
         assistant = run_callback(callback, model, messages, control.faux.calls(), control)?;
     }
