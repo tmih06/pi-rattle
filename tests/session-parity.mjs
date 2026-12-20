@@ -140,7 +140,10 @@ try {
     await useSession(async (native) => {
         await addTurn(native, "old request", "old answer");
         const turn = await addTurn(native, "recent request", "recent answer");
-        await native.request("session.applySettings", { compaction: { keepRecentTokens: 1 } });
+        await native.request("session.applySettings", {
+            compaction: { keepRecentTokens: 1 },
+            retry: { maxRetries: 1, baseDelayMs: 200 },
+        });
         const events = [];
         native.onEvent = (event) => events.push(event);
         native.callbacks.set(3, ({ messages }) => {
@@ -148,14 +151,46 @@ try {
             assert.match(messages.at(-1).content, /old request/);
             return fauxAssistantMessage("manual checkpoint");
         });
-        await native.request("faux.setResponses", [{ callback: 3 }]);
+        const terminated = fauxAssistantMessage("", { stopReason: "error", errorMessage: "terminated" });
+        await native.request("faux.setResponses", [terminated, { callback: 3 }]);
         const compacted = await native.request("session.summarize", { instructions: "Keep track of decisions" });
         assert.equal(compacted.result.firstKeptEntryId, turn.entries.at(-2).id);
         assert.equal(compacted.result.summary, "manual checkpoint");
         assert.deepEqual(events.map(({ type, reason }) => [type, reason]), [
-            ["compaction_start", "manual"], ["compaction_end", "manual"],
+            ["compaction_start", "manual"],
+            ["summarization_retry_scheduled", undefined],
+            ["summarization_retry_attempt_start", "manual"],
+            ["summarization_retry_finished", undefined],
+            ["compaction_end", "manual"],
         ]);
+        assert.deepEqual(events[1], {
+            type: "summarization_retry_scheduled", attempt: 1, maxAttempts: 1, delayMs: 200, errorMessage: "terminated",
+        });
     }, { path: join(directory, "manual.jsonl") });
+    await useSession(async (native) => {
+        await addTurn(native, "old request", "old answer");
+        const before = await addTurn(native, "recent request", "recent answer");
+        let cancellation;
+        const events = [];
+        native.onEvent = (event) => {
+            events.push(event);
+            if (event.type === "summarization_retry_scheduled") cancellation = native.request("session.abort");
+        };
+        await native.request("faux.setResponses", [
+            fauxAssistantMessage("", { stopReason: "error", errorMessage: "terminated" }),
+            fauxAssistantMessage("must not be consumed"),
+        ]);
+        await assert.rejects(native.request("session.summarize"), /Compaction cancelled/);
+        await cancellation;
+        assert.equal(await native.request("faux.pending"), 1);
+        assert.deepEqual(await native.request("session.state"), before);
+        assert.deepEqual(events.map(({ type }) => type), [
+            "compaction_start", "summarization_retry_scheduled", "summarization_retry_finished", "compaction_end",
+        ]);
+        assert.equal(events.at(-1).aborted, true);
+    }, { path: join(directory, "abort-summary.jsonl"), settings: {
+        compaction: { keepRecentTokens: 1 }, retry: { baseDelayMs: 30_000 },
+    } });
 } finally {
     rmSync(directory, { recursive: true, force: true });
 }

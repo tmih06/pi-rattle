@@ -40,7 +40,6 @@ export class NativeSimulation {
                     return;
                 }
                 if (response.kind === "event") {
-                    this.onEvent(response.event);
                     if (response.ack) {
                         const ack = () => {
                             if (!this.#fault) this.#child.stdin.write('{"kind":"ack"}\n');
@@ -57,6 +56,7 @@ export class NativeSimulation {
                             nextTurn(ack);
                         }
                     }
+                    this.onEvent(response.event);
                     return;
                 }
                 const request = this.#pending.get(response.id);
