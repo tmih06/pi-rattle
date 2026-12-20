@@ -537,6 +537,36 @@ impl Journal {
         Ok(())
     }
 
+    pub fn prepare_tree_navigation(&self, id: &str) -> Option<Value> {
+        let index = *self.by_id.get(id)?;
+        let target = &self.entries[index];
+        let editor_text = if field(target, "type") == Some("custom_message") {
+            Some(json::get(target, "content").and_then(content_text).unwrap_or_default())
+        } else if field(target, "type") == Some("message") &&
+            json::get(target, "message").and_then(|message| field(message, "role")) == Some("user") {
+            Some(fork_user_text(target).unwrap_or_default())
+        } else {
+            None
+        };
+        let new_leaf = if editor_text.is_some() { json::get(target, "parentId").cloned().unwrap_or(Value::Null) }
+            else { text(id) };
+        let new_path = self.entries_to(json::text(&new_leaf).and_then(|id| self.by_id.get(id)).copied());
+        let old_path = self.branch_entries();
+        let shared = old_path.iter().zip(new_path.iter())
+            .take_while(|(old, new)| field(old, "id") == field(new, "id")).count();
+        let common = shared.checked_sub(1).and_then(|i| json::get(old_path[i], "id")).cloned().unwrap_or(Value::Null);
+        let old_leaf = self.leaf_id();
+        let no_op = json::text(&new_leaf) == Some(id) && json::text(&old_leaf) == Some(id);
+        let abandoned = &old_path[shared..];
+        let history = Self::project_branch_messages(abandoned).into_iter().map(|(_, message)| message).collect();
+        Some(object([
+            ("oldLeafId", old_leaf), ("newLeafId", new_leaf), ("commonAncestorId", common),
+            ("entriesToSummarize", Value::Array(abandoned.iter().map(|entry| (*entry).clone()).collect())),
+            ("history", Value::Array(history)), ("editorText", editor_text.map(Value::Text).unwrap_or(Value::Null)),
+            ("noOp", Value::Bool(no_op)),
+        ]))
+    }
+
     pub fn append_branch_summary(&mut self, from_id: Value, summary: &Value) -> Result<(), &'static str> {
         let content = json::get(summary, "summary").and_then(json::text).ok_or("expected branch summary")?;
         let millis = now();
@@ -830,6 +860,10 @@ impl Journal {
 
     fn projected_messages(&self) -> Vec<(usize, Value)> {
         let branch = self.branch_entries();
+        Self::project_branch_messages(&branch)
+    }
+
+    fn project_branch_messages(branch: &[&Value]) -> Vec<(usize, Value)> {
         let mut messages = Vec::new();
         let compacted = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"));
         let first_kept = compacted.and_then(|index| field(branch[index], "firstKeptEntryId"))
@@ -1076,7 +1110,11 @@ fn fork_user_text(entry: &Value) -> Option<String> {
     if field(entry, "type") != Some("message") { return None; }
     let message = json::get(entry, "message")?;
     if field(message, "role") != Some("user") { return None; }
-    match json::get(message, "content")? {
+    json::get(message, "content").and_then(content_text)
+}
+
+fn content_text(content: &Value) -> Option<String> {
+    match content {
         Value::Text(content) => Some(content.clone()),
         Value::Array(blocks) => Some(blocks.iter().filter(|block| field(block, "type") == Some("text"))
             .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("")),

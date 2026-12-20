@@ -16,7 +16,6 @@ import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult
 import type { AgentBeforeSettleEvent, AgentEndEvent, AgentStartEvent, CustomMessageEntryDraft, SessionBoundaryDraft, TurnEndEvent, TurnEndEventResult } from "../../src/core/extensions/types.ts";
 import type { ContextEvent, ContextEventResult, ContextWithSystemEvent, ModelSelectEvent, UserBashEvent, UserBashEventResult } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
-import { buildSessionProjection } from "../../src/core/session-manager.ts";
 import { NestedToolCallRunner } from "../../src/core/nested-tool-calls.ts";
 import { combineUsage } from "../../src/core/usage-totals.ts";
 import { createVirtualModel, getVirtualModelState, type ModelRouteRequest } from "../../src/core/virtual-models.ts";
@@ -1632,18 +1631,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         navigation = controller;
         try {
             await write;
-            const target = entries().find((entry: SessionEntry) => entry.id === targetId);
-            if (!target) throw new Error(`Entry ${targetId} not found`);
-            const editable = (target.type === "message" && target.message.role === "user") || target.type === "custom_message";
-            const editorText = editable ? getMessageText(target.type === "message" ? target.message : target) : undefined;
-            const newLeafId = editable ? target.parentId : targetId;
-            const oldLeafId = leafId() ?? null;
-            if (targetId === oldLeafId && newLeafId === targetId) return { cancelled: false };
+            const preparation = await native.request("session.prepareTreeNavigation", { targetId }).catch((error: Error) => {
+                if (error.message === "Native SESSION: session entry not found") throw new Error(`Entry ${targetId} not found`);
+                throw error;
+            });
+            const { newLeafId, oldLeafId, commonAncestorId, entriesToSummarize, history } = preparation;
+            const editorText = preparation.editorText ?? undefined;
+            if (preparation.noOp) return { cancelled: false };
             if (options.summarize && !model) throw new Error("No model available for summarization");
-            const oldBranch = oldLeafId === null ? [] : getBranch(oldLeafId);
-            const oldIds = new Set(oldBranch.map(({ id }) => id));
-            const commonAncestorId = newLeafId === null ? null : getBranch(newLeafId).findLast(({ id }) => oldIds.has(id))?.id ?? null;
-            const entriesToSummarize = oldBranch.slice(oldBranch.findIndex(({ id }) => id === commonAncestorId) + 1);
             const result = await beforeTree?.({
                 type: "session_before_tree", signal: controller.signal,
                 preparation: { ...options, targetId, oldLeafId, commonAncestorId, entriesToSummarize, userWantsSummary: options.summarize ?? false },
@@ -1661,8 +1656,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                         (await stream(routedModel, context, { ...requestOptions, signal: controller.signal })).result());
                 }
                 try {
-                    const history = buildSessionProjection(entriesToSummarize.map((entry, index) =>
-                        index === 0 ? { ...entry, parentId: null } : entry)).messages;
                     summary = await native.request("session.summarizeBranch", { history, callback,
                         instructions: result?.customInstructions ?? options.customInstructions,
                         replaceInstructions: result?.replaceInstructions ?? options.replaceInstructions });

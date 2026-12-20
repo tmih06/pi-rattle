@@ -177,6 +177,10 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "12576-tree-summary-selected-user-message.test.ts") {
+        if (title === "keeps selecting an assistant message at the leaf a no-op") return "session.prepareTreeNavigation";
+        return ["session.prepareTreeNavigation", "session.summarizeBranch", "session.branch"];
+    }
     if (file === "8611-thinking-toggle-pending-bash-output.test.ts" && title === "preserves partial bash output") {
         return ["transcript.event", "transcript.toggleThinking", "transcript.snapshot"];
     }
