@@ -17,8 +17,7 @@ async function execute(cwd: string, method: string, params: unknown) {
 }
 
 export function relativizeFindResultPath(path: string, root: string, platform: PlatformPath) {
-    if (platform.sep !== "/") throw new Error("Unsupported native simulation: Windows find paths");
-    return execute(process.cwd(), "find.relativize", { path, root });
+    return execute(process.cwd(), "find.relativize", { path, root, windows: platform.sep === "\\" });
 }
 
 export const createFindToolDefinition = ((cwd, options) => {
