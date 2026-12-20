@@ -137,11 +137,19 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 getAllModels: () => models };
         },
         registerProvider(provider: string, config: ProviderConfig) {
-            if (config.images || config.classifiers || config.oauth ||
+            if (config.images || config.classifiers || config.oauth?.modifyModels ||
                 config.refreshModels || config.getDefaultModelId) {
                 throw new Error("Unsupported native simulation: callable provider registration");
             }
-            const { streamSimple, ...fields } = config;
+            const { streamSimple, oauth, ...fields } = config;
+            const oauthAuth = oauth && ++nextCallback;
+            const oauthRefresh = oauth && ++nextCallback;
+            if (oauth && oauthAuth && oauthRefresh) {
+                native.callbacks.set(oauthAuth, (credential) => ({ apiKey: oauth.getApiKey(credential) }));
+                native.callbacks.set(oauthRefresh, async (credential) => ({
+                    ...await oauth.refreshToken(credential, new AbortController().signal), type: "oauth",
+                }));
+            }
             const streamCallback = streamSimple && ++nextCallback;
             if (streamCallback && streamSimple) {
                 native.callbacks.set(streamCallback, async (...args: Parameters<typeof streamSimple>) => {
@@ -152,7 +160,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 });
             }
             write = write.then(async () => {
-                catalog = await native.request("models.registerProvider", { provider, config: { ...fields, streamCallback } });
+                catalog = await native.request("models.registerProvider", { provider, config: {
+                    ...fields, streamCallback, oauthAuth, oauthRefresh,
+                } });
             });
             void write.catch(() => {});
         },

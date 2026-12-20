@@ -467,7 +467,7 @@ try {
         await native.hello();
         await native.request("init", { authPath });
         native.callbacks.set(9201, (credential) => ({
-            headers: { Authorization: `Bearer ${credential.access}` }, baseUrl: "https://enterprise.invalid/v1",
+            apiKey: credential.access, baseUrl: "https://enterprise.invalid/v1",
         }));
         native.callbacks.set(9202, (credential) => {
             assert.deepEqual(credential, credentials);
@@ -476,8 +476,9 @@ try {
         });
         const snapshot = await native.request("models.registerProvider", { provider: "oauth", config: {
             oauthAuth: 9201, oauthRefresh: 9202, api: "openai-completions", baseUrl: "https://fixture.invalid",
+            authHeader: true, headers: { "X-Fixture": "provider" },
             streamCallback: 9204,
-            models: [{ id: "oauth-model" }],
+            models: [{ id: "oauth-model", headers: { "x-fixture": "model" } }],
         } });
         assert.deepEqual(snapshot.available.filter(({ provider }) => provider === "oauth").map(({ id }) => id), ["oauth-model"]);
         const withoutCredential = await native.request("models.registerProvider", { provider: "no-oauth", config: {
@@ -488,15 +489,18 @@ try {
     }
     assert.equal(refreshes, 0);
     const expected = { auth: {
-        headers: { Authorization: "Bearer fixture-fresh" }, baseUrl: "https://enterprise.invalid/v1",
+        apiKey: "fixture-fresh", headers: { Authorization: "Bearer fixture-fresh", "X-Fixture": "provider" },
+        baseUrl: "https://enterprise.invalid/v1",
     }, source: "OAuth" };
     assert.deepEqual(await Promise.all(oauthSessions.map((native) => native.request("models.getAuth", { provider: "oauth" }))),
         [expected, expected]);
     assert.equal(refreshes, 1);
-    oauthSessions[0].callbacks.set(9204, (model, _context, options) => ({ baseUrl: model.baseUrl, headers: options.headers }));
+    oauthSessions[0].callbacks.set(9204, (model, _context, options) => ({
+        baseUrl: model.baseUrl, headers: options.headers, apiKey: options.apiKey,
+    }));
     assert.deepEqual(await oauthSessions[0].request("models.streamFixture", {
         model: { provider: "oauth", id: "oauth-model" }, context: { messages: [] },
-    }), expected.auth);
+    }), { ...expected.auth, headers: { Authorization: "Bearer fixture-fresh", "x-fixture": "model" } });
     await oauthSessions[0].request("models.registerProvider", { provider: "other", config: {
         apiKey: "fixture-configured", headers: { "X-Fixture": "$FIXTURE_HEADER" },
     } });

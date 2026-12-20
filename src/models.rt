@@ -170,7 +170,12 @@ impl Registry {
             }
             updated
         } else { credential.clone() };
-        let auth = call(config, "oauthAuth", vec![credential])?;
+        let env = json::get(&credential, "env").cloned();
+        let Value::Object(mut auth) = call(config, "oauthAuth", vec![credential])? else {
+            return Err("invalid OAuth request auth");
+        };
+        apply_auth_headers(Some(config), request, env.as_ref(), &mut auth)?;
+        let auth = Value::Object(auth);
         Ok(Some(object([("auth", auth), ("source", text("OAuth"))])))
     }
 
@@ -243,22 +248,7 @@ impl Registry {
         };
         let Some(key) = key.filter(|value| json::text(value).is_some_and(|key| !key.is_empty())) else { return Ok(Value::Null); };
         let mut fields = vec![(String::from("apiKey"), key.clone())];
-        let configured_headers = config.and_then(|config| json::get(config, "headers"));
-        let mut headers = Vec::new();
-        resolve_headers(configured_headers, env, &mut headers, false)?;
-        if matches!(config.and_then(|config| json::get(config, "authHeader")), Some(Value::Bool(true))) {
-            let mut authorization = String::from("Bearer ");
-            authorization.push_str(json::text(&key).unwrap_or(""));
-            json::set_entry(&mut headers, String::from("Authorization"), Value::Text(authorization));
-        }
-        if let Some(model) = json::get(request, "model") {
-            if let Some(Value::Array(models)) = config.and_then(|value| json::get(value, "models")) {
-                let definition = models.iter().rev().find(|definition| field(definition, "id") == field(model, "id")
-                    && field(definition, "type").unwrap_or("chat") == field(model, "type").unwrap_or("chat"));
-                resolve_headers(definition.and_then(|value| json::get(value, "headers")), env, &mut headers, true)?;
-            }
-        }
-        if !headers.is_empty() { fields.push((String::from("headers"), Value::Object(headers))); }
+        apply_auth_headers(config, request, env, &mut fields)?;
         let mut result = vec![(String::from("auth"), Value::Object(fields)), (String::from("source"), text(source))];
         if let Some(env) = credential_env { result.push((String::from("env"), env.clone())); }
         Ok(Value::Object(result))
@@ -463,6 +453,28 @@ fn resolve_headers(value: Option<&Value>, env: Option<&Value>, headers: &mut Vec
             json::set_entry(headers, name.clone(), Value::Text(value));
         }
     }
+    Ok(())
+}
+
+fn apply_auth_headers(config: Option<&Value>, request: &Value, env: Option<&Value>, auth: &mut Vec<(String, Value)>)
+    -> Result<(), &'static str> {
+    let mut headers = match auth.iter().find(|(name, _)| name.as_str() == "headers") {
+        Some((_, Value::Object(headers))) => headers.clone(),
+        _ => Vec::new(),
+    };
+    resolve_headers(config.and_then(|config| json::get(config, "headers")), env, &mut headers, false)?;
+    if matches!(config.and_then(|config| json::get(config, "authHeader")), Some(Value::Bool(true))) {
+        let key = auth.iter().find(|(name, _)| name.as_str() == "apiKey")
+            .and_then(|(_, value)| json::text(value)).filter(|key| !key.is_empty())
+            .ok_or("authHeader requires a resolved API key")?;
+        json::set_entry(&mut headers, String::from("Authorization"), Value::Text(format!("Bearer {}", key)));
+    }
+    if let (Some(model), Some(Value::Array(models))) = (json::get(request, "model"), config.and_then(|value| json::get(value, "models"))) {
+        let definition = models.iter().rev().find(|definition| field(definition, "id") == field(model, "id")
+            && field(definition, "type").unwrap_or("chat") == field(model, "type").unwrap_or("chat"));
+        resolve_headers(definition.and_then(|value| json::get(value, "headers")), env, &mut headers, true)?;
+    }
+    if !headers.is_empty() { json::set_entry(auth, String::from("headers"), Value::Object(headers)); }
     Ok(())
 }
 
