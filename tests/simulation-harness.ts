@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { PromptOptions } from "../../src/core/agent-session.ts";
-import type { ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult } from "../../src/core/extensions/types.ts";
-import { buildSystemPrompt } from "../../src/core/system-prompt.ts";
+import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult } from "../../src/core/extensions/types.ts";
+import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
 import type { Harness, HarnessOptions } from "./harness-fixtures.ts";
 import { NativeSimulation } from "./simulation-client.mjs";
@@ -109,7 +109,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let activeToolNames = (options.initialActiveToolNames ?? options.settings?.defaultTools ??
         (options.tools ? options.tools.map((tool) => tool.name) : ["read", "bash", "edit", "write"])).filter(enabled);
     let systemPrompt = "";
+    let runSystemPrompt: string | undefined;
     let bridgedTools = false;
+    const promptOptions = () => normalizeBuildSystemPromptOptions({
+        cwd: tempDir,
+        selectedTools: activeToolNames,
+        toolSnippets: Object.fromEntries([...builtins, ...extensionTools].flatMap(([name, tool]) =>
+            tool.promptSnippet ? [[name, tool.promptSnippet]] : [])),
+    });
     function applyToolLoadout() {
         const declarations = activeToolNames.flatMap((name) => {
             const extension = extensionTools.get(name);
@@ -121,12 +128,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 builtin: tool === builtin, executionMode: tool.executionMode,
             }] : [];
         });
-        systemPrompt = buildSystemPrompt({
-            cwd: tempDir,
-            selectedTools: declarations.map(({ name }) => name),
-            toolSnippets: Object.fromEntries([...builtins, ...extensionTools].flatMap(([name, tool]) =>
-                tool.promptSnippet ? [[name, tool.promptSnippet]] : [])),
-        });
+        systemPrompt = buildSystemPrompt({ ...promptOptions(), selectedTools: declarations.map(({ name }) => name) });
         const params = { tools: declarations, systemPrompt };
         write = write.then(() => native.request("session.setToolLoadout", params));
         void write.catch(() => {});
@@ -143,7 +145,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             const prepared = extension.prepareArguments ? { ...call, arguments: extension.prepareArguments(call.arguments) } : call;
             const context = new Proxy({
                 cwd: tempDir, model, thinkingLevel, signal, hasUI: false,
-                getSystemPrompt: () => systemPrompt,
+                getSystemPrompt: () => runSystemPrompt ?? systemPrompt,
             }, {
                 get(target, key) {
                     if (key in target) return Reflect.get(target, key);
@@ -208,7 +210,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             isRetrying = false;
             retryAttempt = 0;
         }
-        if (event.type === "agent_settled") isStreaming = false;
+        if (event.type === "agent_settled") {
+            isStreaming = false;
+            runSystemPrompt = undefined;
+        }
         if (event.type === "compaction_start") {
             isCompacting = true;
             compactionSignal = new AbortController();
@@ -230,8 +235,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         type Handler<Event, Result> = (event: Event, context: unknown) => Result | undefined | Promise<Result | undefined>;
         type CompactHandler = Handler<SessionBeforeCompactEvent, SessionBeforeCompactResult>;
         type MessageHandler = Handler<MessageEndEvent, MessageEndEventResult>;
+        type StartHandler = Handler<BeforeAgentStartEvent, BeforeAgentStartEventResult>;
         const handlers = new Set<CompactHandler>();
         const messageHandlers = new Set<MessageHandler>();
+        const startHandlers = new Set<StartHandler>();
         const hookContext = new Proxy({}, {
             get(_target, key) {
                 throw new Error(`Unsupported native simulation: extension context ${String(key)}`);
@@ -249,7 +256,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             },
             setActiveTools,
             getActiveTools: () => [...activeToolNames],
-            on(event: string, handler: CompactHandler | MessageHandler) {
+            on(event: string, handler: CompactHandler | MessageHandler | StartHandler) {
                 if (event === "session_before_compact") {
                     handlers.add(handler as CompactHandler);
                     return () => { handlers.delete(handler as CompactHandler); };
@@ -257,6 +264,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 if (event === "message_end") {
                     messageHandlers.add(handler as MessageHandler);
                     return () => { messageHandlers.delete(handler as MessageHandler); };
+                }
+                if (event === "before_agent_start") {
+                    startHandlers.add(handler as StartHandler);
+                    return () => { startHandlers.delete(handler as StartHandler); };
                 }
                 throw new Error(`Unsupported native simulation: extension hook ${event}`);
             },
@@ -300,6 +311,27 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return message === event.message ? null : { message };
             });
             await native.request("extension.setMessageEndHook", id);
+        }
+        if (startHandlers.size > 0) {
+            const id = ++nextCallback;
+            native.callbacks.set(id, async (input: Extract<BeforeAgentStartEvent, { messageType: "user" }>) => {
+                const systemPromptOptions = promptOptions();
+                const event = {
+                    ...input,
+                    images: input.images ?? undefined,
+                    systemPromptOptions,
+                    get systemPrompt() { return buildSystemPrompt(systemPromptOptions); },
+                };
+                const messages: NonNullable<BeforeAgentStartEventResult["message"]>[] = [];
+                for (const handler of [...startHandlers]) {
+                    const result = await handler(event, hookContext);
+                    if (result?.message) messages.push(result.message);
+                    if (result?.systemPrompt !== undefined) systemPromptOptions.forceSystemPrompt = result.systemPrompt;
+                }
+                runSystemPrompt = event.systemPrompt;
+                return { systemPrompt: runSystemPrompt, messages };
+            });
+            await native.request("extension.setBeforeStartHook", id);
         }
     }
     function enqueue(method: string, responses: Parameters<Harness["setResponses"]>[0]) {
@@ -376,7 +408,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "agent") return agent;
             if (key === "getActiveToolNames") return () => [...activeToolNames];
             if (key === "setActiveToolsByName") return setActiveTools;
-            if (key === "systemPrompt" && bridgedTools) return systemPrompt;
+            if (key === "systemPrompt" && (bridgedTools || runSystemPrompt !== undefined)) return runSystemPrompt ?? systemPrompt;
             if (key === "getLastAssistantText") return () => lastAssistantText;
             if (key === "refreshContext") return () => {
                 write = write.then(async () => {

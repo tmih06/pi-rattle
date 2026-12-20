@@ -24,6 +24,7 @@ pub struct Session {
     compact_keep: u64,
     compaction_hooks: Value,
     message_end_hook: Value,
+    before_start_hook: Value,
 }
 
 struct Retry {
@@ -39,7 +40,7 @@ impl Session {
             sequential_tools: Vec::new(), steering_all: false, follow_up_all: false,
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
             tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000,
-            compaction_hooks: Value::Null, message_end_hook: Value::Null }
+            compaction_hooks: Value::Null, message_end_hook: Value::Null, before_start_hook: Value::Null }
     }
 
     pub fn set_tool_loadout(&mut self, params: &Value) -> Result<Value, &'static str> {
@@ -48,6 +49,10 @@ impl Session {
 
     pub fn set_message_end_hook(&mut self, callback: Value) {
         self.message_end_hook = callback;
+    }
+
+    pub fn set_before_start_hook(&mut self, callback: Value) {
+        self.before_start_hook = callback;
     }
 
     pub fn configure(&mut self, params: &Value) {
@@ -157,6 +162,24 @@ impl Session {
         current.push(user_message(prompt, args.get(1)));
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
+        if let callback @ Value::Number(_) = self.before_start_hook.clone() {
+            let event = object([("type", text("before_agent_start")), ("messageType", text("user")),
+                ("prompt", text(prompt)), ("images", args.get(1).and_then(|options| json::get(options, "images")).cloned().unwrap_or(Value::Null))]);
+            let result = control.extension_hook(callback, event)?;
+            control.run_system_prompt = json::get(&result, "systemPrompt").and_then(json::text).map(String::from);
+            if let Some(Value::Array(messages)) = json::get(&result, "messages") {
+                for message in messages {
+                    if let Value::Object(mut fields) = message.clone() {
+                        json::set_entry(&mut fields, String::from("role"), text("custom"));
+                        json::set_entry(&mut fields, String::from("timestamp"), timestamp.clone());
+                        if matches!(json::get(message, "content"), None | Some(Value::Null)) {
+                            json::set_entry(&mut fields, String::from("content"), Value::Array(Vec::new()));
+                        }
+                        current.push(Value::Object(fields));
+                    }
+                }
+            }
+        }
         let mut attempt = 0u64;
         let mut delay = self.retry.delay.min(self.retry.max_delay);
         let mut additions = Vec::new();
@@ -431,6 +454,20 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
     };
     if let Some(Value::Number(callback)) = json::get(&assistant, "callback") {
         let mut messages: Vec<Value> = prior.iter().chain(current.iter()).filter_map(|message| {
+            if json::get(message, "role").and_then(json::text) == Some("custom") {
+                let mut message = message.clone();
+                let content = match json::get(&message, "content") {
+                    Some(Value::Text(value)) => Value::Array(vec![object([("type", text("text")), ("text", Value::Text(value.clone()))])]),
+                    Some(value @ Value::Array(_)) => value.clone(),
+                    _ => Value::Array(Vec::new()),
+                };
+                if let Value::Object(fields) = &mut message {
+                    json::set_entry(fields, String::from("role"), text("user"));
+                    json::set_entry(fields, String::from("content"), content);
+                    fields.retain(|(key, _)| matches!(key.as_str(), "role" | "content" | "timestamp"));
+                }
+                return Some(message);
+            }
             if json::get(message, "role").and_then(json::text) == Some("bashExecution") {
                 return bash_context(message);
             }
@@ -441,9 +478,12 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
         }).collect();
         if let Some(loadout) = control.tool_loadout.as_ref() {
             let tools = json::get(loadout, "tools").cloned().unwrap_or(Value::Array(Vec::new()));
-            let prompt = json::get(loadout, "systemPrompt").cloned().unwrap_or(text(""));
+            let prompt = control.run_system_prompt.as_ref().map(|prompt| text(prompt.as_str()))
+                .or_else(|| json::get(loadout, "systemPrompt").cloned()).unwrap_or(text(""));
             messages.insert(0, object([("role", text("system")), ("content", prompt),
                 ("timestamp", number(0)), ("toolsAdded", tools)]));
+        } else if let Some(prompt) = control.run_system_prompt.as_ref() {
+            messages.insert(0, object([("role", text("system")), ("content", text(prompt.as_str())), ("timestamp", number(0))]));
         }
         assistant = run_callback(callback, model, messages, control.faux.calls(), control)?;
     }
@@ -676,6 +716,7 @@ struct Control<'a> {
     compaction_hooks: &'a Value,
     message_end_hook: &'a Value,
     tool_loadout: &'a mut Option<Value>,
+    run_system_prompt: Option<String>,
     compacting: bool,
     compaction_only: bool,
     compaction_aborted: bool,
@@ -686,7 +727,7 @@ impl<'a> Control<'a> {
  fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
         compaction_hooks: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
     Self { deferred, faux, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
-        compaction_hooks, message_end_hook, tool_loadout, compacting: false, compaction_only: false, compaction_aborted: false, tool_replies: Vec::new() }
+        compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, compacting: false, compaction_only: false, compaction_aborted: false, tool_replies: Vec::new() }
  }
 
  fn compaction_cancelled(&self) -> bool {

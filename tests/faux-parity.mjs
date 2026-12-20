@@ -148,6 +148,23 @@ for (const options of [{}, {
         const replaced = await native.request("session.prompt", ["replace assistant"]);
         assert.deepEqual(replaced.messages.at(-1).content, []);
         assert.deepEqual(toolEvents.filter(({ type }) => type === "message_end").at(-1).message.content, []);
+        await native.request("extension.setMessageEndHook", null);
+        native.callbacks.set(23, ({ type, prompt }) => {
+            assert.equal(type, "before_agent_start");
+            assert.equal(prompt, "start hook");
+            return { systemPrompt: "run override", messages: [{ customType: "fixture", content: "injected", display: true }] };
+        });
+        await native.request("extension.setBeforeStartHook", 23);
+        native.callbacks.set(24, ({ messages }) => {
+            assert.equal(messages[0].content, "run override");
+            assert.deepEqual(messages.at(-1).content, [{ type: "text", text: "injected" }]);
+            assert.equal(messages.at(-1).role, "user");
+            return third;
+        });
+        await native.request("faux.setResponses", [{ callback: 24 }]);
+        const started = await native.request("session.prompt", ["start hook"]);
+        assert.equal(started.messages.at(-2).customType, "fixture");
+        assert.equal(started.messages.at(-2).role, "custom");
     } finally {
         await native.close();
     }
