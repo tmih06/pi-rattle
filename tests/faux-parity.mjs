@@ -530,6 +530,22 @@ try {
     ]);
     await oauthSessions[1].request("credentials.delete", { provider: "new" });
     assert.equal(await oauthSessions[0].request("credentials.read", { provider: "new" }), null);
+    let markStarted;
+    let finish;
+    const started = new Promise((resolve) => { markStarted = resolve; });
+    const ready = new Promise((resolve) => { finish = resolve; });
+    oauthSessions[0].callbacks.set(9205, async () => {
+        markStarted();
+        await ready;
+        return stored;
+    });
+    const modifying = oauthSessions[0].request("credentials.modify", { provider: "new", callback: 9205 });
+    await started;
+    const reading = oauthSessions[0].request("credentials.read", { provider: "new" });
+    finish();
+    assert.deepEqual(await modifying, stored);
+    assert.deepEqual(await reading, { ...stored, key: "fixture-key" });
+    await oauthSessions[0].request("credentials.delete", { provider: "new" });
     oauthSessions[0].callbacks.set(9202, () => credentials);
     await assert.rejects(oauthSessions[0].request("models.getAuth", { provider: "oauth", minOAuthValidityMs: 1_800_000 }),
         /token that expires too soon/);

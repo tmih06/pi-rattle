@@ -104,7 +104,7 @@ fn main() -> u8 {
                 Value::Array(messages) => Ok(Value::Array(messages.iter().filter_map(agent::llm_message).collect())),
                 _ => Err(("PARAMS", "expected messages")),
             },
-            "extensions.loadInline" => load_inline_extensions(&params).map_err(|message| ("EXTENSION", message)),
+            "extensions.loadInline" => load_inline_extensions(&params, &mut deferred).map_err(|message| ("EXTENSION", message)),
             "prompt.expand" => prompt_resources::expand(&params).map_err(|message| ("PARAMS", message)),
             "text.splitBom" => json::text(&params).map(|content| {
                 let (bom, content) = prompt_resources::split_bom(content);
@@ -175,20 +175,20 @@ fn main() -> u8 {
                 let registry = registry.as_ref().unwrap();
                 if method == "credentials.read" { return registry.credential(provider); }
                 registry.edit_credential(provider, method == "credentials.delete", |current| {
-                    fixture_callback(&params, "callback", vec![current])
+                    fixture_callback(&params, "callback", vec![current], &mut deferred)
                 })
             })().map_err(|message| ("AUTH", message)),
             "models.registerProvider" => registry.as_mut().unwrap().register_provider(&params).map_err(|message| ("PROVIDER", message)),
             "models.unregisterProvider" => json::text(&params).map(|name| registry.as_mut().unwrap().unregister_provider(name))
                 .ok_or(("PARAMS", "expected provider ID")),
             "models.getAuth" => match field(&params, "provider") {
-                Some(provider) => resolve_model_auth(registry.as_ref().unwrap(), provider, &params).map_err(|message| ("AUTH", message)),
+                Some(provider) => resolve_model_auth(registry.as_ref().unwrap(), provider, &params, &mut deferred).map_err(|message| ("AUTH", message)),
                 None => Err(("PARAMS", "expected provider ID")),
             },
             "models.streamFixture" => {
                 let registry = registry.as_ref().unwrap();
-                registry.stream_fixture(&params, |provider, request| resolve_model_auth(registry, provider, request))
-                    .and_then(|(callback, args)| fixture_callback(&callback, "callback", args))
+                registry.stream_fixture(&params, |provider, request| resolve_model_auth(registry, provider, request, &mut deferred))
+                    .and_then(|(callback, args)| fixture_callback(&callback, "callback", args, &mut deferred))
                     .map_err(|message| ("PROVIDER", message))
             }
             "models.registerVirtual" => registry.as_mut().unwrap().register_virtual(&params)
@@ -336,7 +336,7 @@ fn main() -> u8 {
                         let provider = field(model, "provider").unwrap_or("");
                         let auth = if field(model, "api") == Some("pi-virtual") { Ok(Value::Bool(true)) } else {
                             let auth_request = Value::Object(vec![(String::from("model"), model.clone())]);
-                            resolve_model_auth(registry, provider, &auth_request)
+                            resolve_model_auth(registry, provider, &auth_request, &mut deferred)
                         };
                         match auth {
                             Err(message) => Err(("AUTH", message)),
@@ -440,7 +440,7 @@ fn main() -> u8 {
                 Some(model) => {
                     let custom = matches!(json::get(&params, "callback"), Some(Value::Number(_)));
                     let provider = field(model, "provider").unwrap_or("");
-                    let resolved = resolve_model_auth(registry.as_ref().unwrap(), provider, &Value::Null);
+                    let resolved = resolve_model_auth(registry.as_ref().unwrap(), provider, &Value::Null, &mut deferred);
                     match resolved {
                         Err(message) if !custom => Err(("AUTH", message)),
                         result => {
@@ -499,7 +499,7 @@ fn main() -> u8 {
                         let provider = field(model, "provider").unwrap_or("");
                         let custom = matches!(json::get(&params, "callback"), Some(Value::Number(_)));
                         let registry = registry.as_ref().unwrap();
-                        match resolve_model_auth(registry, provider, &Value::Null) {
+                        match resolve_model_auth(registry, provider, &Value::Null, &mut deferred) {
                             Err(message) => Err(("AUTH", message)),
                             Ok(resolution) => {
                                 let mut auth = json::get(&resolution, "auth").cloned().filter(|auth| json::get(auth, "headers").is_some() ||
@@ -584,7 +584,7 @@ fn main() -> u8 {
                 }
             }
             "find.customResult" => {
-                custom_find(&params).map_err(|message| ("TOOL", message))
+                custom_find(&params, &mut deferred).map_err(|message| ("TOOL", message))
             }
             "bash.custom" => custom_bash(&params).map_err(|message| ("TOOL", message)),
             _ => Err(("UNSUPPORTED", method)),
@@ -655,7 +655,7 @@ fn custom_bash(params: &Value) -> Result<Value, &'static str> {
     }
 }
 
-fn custom_find(params: &Value) -> Result<Value, &'static str> {
+fn custom_find(params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
     let arguments = json::get(params, "arguments").ok_or("expected find arguments")?;
     let requested = field(arguments, "path").filter(|path| !path.is_empty()).unwrap_or(".");
     let cwd = std::env::current_dir().map_err(|_| "could not read working directory")?;
@@ -667,29 +667,29 @@ fn custom_find(params: &Value) -> Result<Value, &'static str> {
             .map(|value| value as usize).unwrap_or(1000).max(1),
         _ => 1000,
     };
-    if !matches!(fixture_callback(params, "exists", vec![simulation_text(root.as_str())])?, Value::Bool(true)) {
+    if !matches!(fixture_callback(params, "exists", vec![simulation_text(root.as_str())], deferred)?, Value::Bool(true)) {
         return Err("find path not found");
     }
     let options = Value::Object(vec![
         (String::from("ignore"), Value::Array(vec![simulation_text("**/node_modules/**"), simulation_text("**/.git/**")])),
         (String::from("limit"), Value::Number(limit.saturating_add(1).to_string())),
     ]);
-    let matches = fixture_callback(params, "glob", vec![simulation_text(pattern), simulation_text(root.as_str()), options])?;
+    let matches = fixture_callback(params, "glob", vec![simulation_text(pattern), simulation_text(root.as_str()), options], deferred)?;
     tools::custom_find_result(root.as_str(), &matches, limit)
 }
 
-fn resolve_model_auth(registry: &models::Registry, provider: &str, params: &Value) -> Result<Value, &'static str> {
-    if let Some(auth) = registry.oauth_auth(provider, params, fixture_callback)? {
+fn resolve_model_auth(registry: &models::Registry, provider: &str, params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+    if let Some(auth) = registry.oauth_auth(provider, params, |config, key, args| fixture_callback(config, key, args, deferred))? {
         return Ok(auth);
     }
     if let Some(callback) = registry.auth_callback(provider) {
         let credential = registry.fixture_credential(provider, params)?;
         let env = json::get(params, "env").cloned().unwrap_or(Value::Null);
-        fixture_callback(callback, "authCallback", vec![credential, env])
+        fixture_callback(callback, "authCallback", vec![credential, env], deferred)
     } else { registry.resolve_auth(provider, params) }
 }
 
-fn fixture_callback(params: &Value, key: &str, args: Vec<Value>) -> Result<Value, &'static str> {
+fn fixture_callback(params: &Value, key: &str, args: Vec<Value>, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
     let Some(callback @ Value::Number(expected)) = json::get(params, key) else { return Err("expected fixture callback"); };
     let request = Value::Object(vec![
         (String::from("kind"), simulation_text("callback")),
@@ -698,24 +698,28 @@ fn fixture_callback(params: &Value, key: &str, args: Vec<Value>) -> Result<Value
     ]);
     io::write_all(1, json::stringify_record(&request).as_bytes()).map_err(|_| "could not request fixture callback")?;
     let mut line = String::new();
-    if io::stdin().read_line(&mut line).map_err(|_| "could not read fixture callback result")? == 0 {
-        return Err("missing fixture callback result");
+    loop {
+        line.clear();
+        if io::stdin().read_line(&mut line).map_err(|_| "could not read fixture callback result")? == 0 {
+            return Err("missing fixture callback result");
+        }
+        let reply = json::parse_record(line.as_str()).map_err(|_| "invalid fixture callback result")?;
+        if matches!(json::get(&reply, "callback"), Some(Value::Number(actual)) if actual == expected) {
+            return json::get(&reply, "result").cloned().ok_or("fixture callback failed");
+        }
+        if json::get(&reply, "method").is_some() { deferred.push_back(reply); }
+        else { return Err("unexpected fixture callback result"); }
     }
-    let reply = json::parse_record(line.as_str()).map_err(|_| "invalid fixture callback result")?;
-    if !matches!(json::get(&reply, "callback"), Some(Value::Number(actual)) if actual == expected) {
-        return Err("unexpected fixture callback result");
-    }
-    json::get(&reply, "result").cloned().ok_or("fixture callback failed")
 }
 
-fn load_inline_extensions(params: &Value) -> Result<Value, &'static str> {
+fn load_inline_extensions(params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
     let Value::Array(factories) = params else { return Err("expected inline extension factories"); };
     let mut extensions = Vec::new();
     let mut errors = Vec::new();
     for (index, factory) in factories.iter().enumerate() {
         let name = field(factory, "name").map(String::from).unwrap_or_else(|| (index + 1).to_string());
         let path = Value::Text(format!("<inline:{}>", name));
-        if fixture_callback(factory, "callback", Vec::new()).is_ok() {
+        if fixture_callback(factory, "callback", Vec::new(), deferred).is_ok() {
             extensions.push(Value::Object(vec![
                 (String::from("path"), path),
                 (String::from("hidden"), Value::Bool(is_true(factory, "hidden"))),
