@@ -34,6 +34,11 @@ certify("agent-session-prompt.test.ts", "session.prompt", [
     "throws when prompting without a model",
     "throws when prompting without configured auth",
 ]);
+certify("agent-session-model-extension.test.ts", "session.setModel", [
+    "setModel saves the model to the session and emits model_select",
+    "falls back to current session thinking level when no per-model or global default is configured",
+    "per-model override takes priority over global default during model switch",
+]);
 certify("agent-session-retry-events.test.ts", "session.prompt", [
     "retries after a transient error and succeeds",
     "retries multiple transient failures and succeeds on the final attempt",
@@ -66,6 +71,12 @@ certify("8989-fork-compaction-label-boundary.test.ts", "session.fork");
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-model-extension.test.ts" && [
+        "cycles through scoped models and preserves the scoped thinking preference",
+        "cycles to the only scoped model and to the first scoped model from outside the scope",
+    ].includes(title)) {
+        return "session.cycleModel";
+    }
     if (file === "agent-session-prompt.test.ts" && [
         "expands skill commands before sending the prompt",
         "expands prompt templates before sending the prompt",

@@ -29,6 +29,7 @@ fn main() -> u8 {
     let mut registry = None;
     let mut selected_model = None;
     let mut model_scope = Vec::new();
+    let mut model_select_hooks = Vec::new();
     let mut model_settings = Value::Object(Vec::new());
     let mut memory_settings = None;
     let mut thinking_level = "off";
@@ -142,6 +143,13 @@ fn main() -> u8 {
                 session.set_before_start_hook(params);
                 Ok(Value::Null)
             }
+            "extension.setModelSelectHooks" => match params {
+                Value::Array(ids) if ids.iter().all(|id| matches!(id, Value::Number(_))) => {
+                    model_select_hooks = ids;
+                    Ok(Value::Null)
+                }
+                _ => Err(("PARAMS", "expected model-select callback IDs")),
+            },
             "session.applySettings" => {
                 session.apply_settings(&params);
                 Ok(Value::Null)
@@ -196,7 +204,10 @@ fn main() -> u8 {
                     None => Err(("SESSION", "unknown model")),
                     Some(_) if !configured_auth => Err(("AUTH", "No API key for selected model")),
                     Some(model) => change_model(journal.as_mut(), model, None, &params, &mut model_settings, &mut thinking_level)
-                        .map(|state| { selected_model = Some(model.clone()); state }).map_err(|message| ("SESSION", message)),
+                        .map(|state| {
+                            let previous = selected_model.replace(model.clone());
+                            model_change_reply(state, model, previous, thinking_level, &model_settings, "set", false, &model_select_hooks)
+                        }).map_err(|message| ("SESSION", message)),
                 }
             }
             "session.cycleModel" => {
@@ -207,11 +218,8 @@ fn main() -> u8 {
                 match candidate {
                     Some((model, preferred)) => change_model(journal.as_mut(), model, preferred, &params, &mut model_settings, &mut thinking_level)
                         .map(|state| {
-                            selected_model = Some(model.clone());
-                            Value::Object(vec![(String::from("session"), state),
-                                (String::from("model"), model.clone()),
-                                (String::from("thinkingLevel"), simulation_text(thinking_level)),
-                                (String::from("isScoped"), Value::Bool(!scope.is_empty()))])
+                            let previous = selected_model.replace(model.clone());
+                            model_change_reply(state, model, previous, thinking_level, &model_settings, "cycle", !scope.is_empty(), &model_select_hooks)
                         }).map_err(|message| ("SESSION", message)),
                     None => Ok(Value::Null),
                 }
@@ -553,6 +561,34 @@ fn model_state(model: Option<&Value>, thinking_level: &str, settings: &Value) ->
     Value::Object(vec![(String::from("model"), model.cloned().unwrap_or(Value::Null)),
         (String::from("thinkingLevel"), simulation_text(thinking_level)),
         (String::from("settings"), settings.clone())])
+}
+
+fn model_change_reply(session: Value, model: &Value, previous: Option<Value>, thinking_level: &str,
+                      settings: &Value, source: &str, is_scoped: bool, hooks: &[Value]) -> Value {
+    let changed = !previous.as_ref().is_some_and(|old| {
+        field(old, "id") == field(model, "id") && field(old, "provider") == field(model, "provider")
+            && (field(old, "api") == Some("pi-virtual")) == (field(model, "api") == Some("pi-virtual"))
+    });
+    let notifications = if changed && !hooks.is_empty() {
+        let mut event = vec![
+            (String::from("type"), simulation_text("model_select")),
+            (String::from("model"), model.clone()),
+            (String::from("source"), simulation_text(source)),
+        ];
+        if let Some(previous) = previous { event.push((String::from("previousModel"), previous)); }
+        Value::Object(vec![
+            (String::from("callbacks"), Value::Array(hooks.to_vec())),
+            (String::from("event"), Value::Object(event)),
+        ])
+    } else { Value::Null };
+    Value::Object(vec![
+        (String::from("session"), session),
+        (String::from("model"), model.clone()),
+        (String::from("thinkingLevel"), simulation_text(thinking_level)),
+        (String::from("settings"), settings.clone()),
+        (String::from("isScoped"), Value::Bool(is_scoped)),
+        (String::from("notifications"), notifications),
+    ])
 }
 
 fn record_thinking(journal: Option<&mut session_file::Journal>, thinking_level: &mut &'static str, next: &'static str) -> Result<(), &'static str> {

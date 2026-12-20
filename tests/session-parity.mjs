@@ -133,7 +133,7 @@ try {
         assert.deepEqual(opened, original.second);
         const branched = await native.request("session.branch", { entryId: original.first.leafId });
         assert.deepEqual(branched.messages, original.first.messages);
-        const changed = await native.request("session.setModel", { provider: "faux", id: "second" });
+        const { session: changed } = await native.request("session.setModel", { provider: "faux", id: "second" });
         assert.equal(changed.entries.at(-1).type, "model_change");
         assert.equal(changed.entries.at(-1).parentId, original.first.leafId);
         const second = await addTurn(native, "alternate question", "alternate answer");

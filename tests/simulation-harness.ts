@@ -14,7 +14,7 @@ import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, 
 import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventResult, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
 import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult, SessionTreeEvent } from "../../src/core/extensions/types.ts";
 import type { AgentBeforeSettleEvent, AgentEndEvent, AgentStartEvent, CustomMessageEntryDraft, SessionBoundaryDraft, TurnEndEvent, TurnEndEventResult } from "../../src/core/extensions/types.ts";
-import type { ContextEvent, ContextEventResult, ContextWithSystemEvent, UserBashEvent, UserBashEventResult } from "../../src/core/extensions/types.ts";
+import type { ContextEvent, ContextEventResult, ContextWithSystemEvent, ModelSelectEvent, UserBashEvent, UserBashEventResult } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { buildSessionProjection } from "../../src/core/session-manager.ts";
 import { NestedToolCallRunner } from "../../src/core/nested-tool-calls.ts";
@@ -130,6 +130,22 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let model: Model | undefined = (journal.model && findModel(journal.model.provider, journal.model.modelId)) || models[0];
     let thinkingLevel: ThinkingLevel = journal.thinkingLevel;
     let modelSettings = { ...options.settings };
+    async function applyModelChange(snapshot: {
+        session: typeof journal;
+        model: Model;
+        thinkingLevel: ThinkingLevel;
+        settings: typeof modelSettings;
+        notifications: { callbacks: number[]; event: ModelSelectEvent } | null;
+    }) {
+        journal = snapshot.session;
+        model = findModel(snapshot.model.provider, snapshot.model.id) ?? snapshot.model;
+        thinkingLevel = snapshot.thinkingLevel;
+        modelSettings = snapshot.settings;
+        const notice = snapshot.notifications;
+        if (notice) {
+            for (const id of notice.callbacks) await native.callbacks.get(id)?.(notice.event);
+        }
+    }
     const thinkingOptions: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
     const getAvailableThinkingLevels = () => model ? getSupportedThinkingLevels(model) : [...thinkingOptions];
     function setThinkingLevel(level: ThinkingLevel, options?: { persist?: boolean }) {
@@ -517,6 +533,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const settledHandlers = new Set<Handler<AgentSettledEvent, void>>();
         const sessionStarts = new Set<Handler<SessionStartEvent, void>>();
         const sessionShutdowns = new Set<Handler<SessionShutdownEvent, void>>();
+        const modelSelectHooks = new Set<number>();
+        const syncModelSelectHooks = () => {
+            const callbacks = [...modelSelectHooks];
+            write = write.then(() => native.request("extension.setModelSelectHooks", callbacks));
+            void write.catch(() => {});
+        };
         const userBashHandlers = new Set<{ path: string; handler: Handler<UserBashEvent, UserBashEventResult> }>();
         hasLifecycleHandlers = (type) => type === "session_start" ? sessionStarts.size !== 0 :
             type === "session_shutdown" ? sessionShutdowns.size !== 0 : false;
@@ -673,7 +695,21 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 void entry.ready.then(finish, finish);
             },
             getPendingNamespaces: () => [...pendingNamespaces.values()],
-            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void> | Handler<InputEvent, InputEventResult> | Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult> | Handler<SessionTreeEvent, void> | Handler<AgentSettledEvent, void>) {
+            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void> | Handler<InputEvent, InputEventResult> | Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult> | Handler<SessionTreeEvent, void> | Handler<AgentSettledEvent, void> | Handler<ModelSelectEvent, void>) {
+                if (event === "model_select") {
+                    const id = ++nextCallback;
+                    const callback = handler as Handler<ModelSelectEvent, void>;
+                    native.callbacks.set(id, async (notice: ModelSelectEvent) => {
+                        try { await callback(notice, hookContext); }
+                        catch (error) { reportExtensionError(notice.type, error); }
+                    });
+                    modelSelectHooks.add(id);
+                    if (extensionsInstalled) syncModelSelectHooks();
+                    return () => {
+                        modelSelectHooks.delete(id);
+                        if (extensionsInstalled) syncModelSelectHooks();
+                    };
+                }
                 if (event === "session_start") {
                     const registered = handler as Handler<SessionStartEvent, void>;
                     sessionStarts.add(registered);
@@ -814,6 +850,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             await (typeof input === "function" ? input : input.factory)(api);
         }
         extensionsInstalled = true;
+        if (modelSelectHooks.size || reloading) syncModelSelectHooks();
         async function emit<Event extends { type: string }>(handlers: Set<Handler<Event, void>>, event: Event) {
             for (const handler of [...handlers]) {
                 try { await handler(event, hookContext); }
@@ -1569,25 +1606,18 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 await write;
                 const snapshot = await native.request("session.cycleModel", { direction, persist: options?.persist });
                 if (snapshot === null) return undefined;
-                journal = snapshot.session;
-                model = getModel(snapshot.model.id) ?? snapshot.model;
-                thinkingLevel = snapshot.thinkingLevel;
-                const state = await native.request("session.getModelState");
-                modelSettings = state.settings;
+                await applyModelChange(snapshot);
                 return { model, thinkingLevel, isScoped: snapshot.isScoped };
             };
             if (key === "compact") return (instructions?: string) => compactSession(instructions);
             if (key === "setModel") return async (requested: Model, options?: { persist?: boolean }) => {
                 await write;
                 try {
-                    journal = await native.request("session.setModel", {
+                    const snapshot = await native.request("session.setModel", {
                         provider: requested.provider, id: requested.id, persist: options?.persist,
                         thinkingLevelMap: requested.thinkingLevelMap,
                     });
-                    const snapshot = await native.request("session.getModelState");
-                    model = requested;
-                    thinkingLevel = snapshot.thinkingLevel;
-                    modelSettings = snapshot.settings;
+                    await applyModelChange(snapshot);
                 } catch (error) {
                     if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
                         throw new Error(`No API key for ${requested.provider}/${requested.id}`);
