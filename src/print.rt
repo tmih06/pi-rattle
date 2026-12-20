@@ -5,14 +5,19 @@ use crate::cli::Args;
 use crate::credentials::resolve_key;
 use crate::json::{self, Value};
 use crate::{provider, session_file, storage, tools};
-use std::{env, fs};
+use std::{env, fs, io};
 use std::path::PathBuf;
 use std::string::String;
 use std::vec::Vec;
 
 pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, &'static str> {
-    if args.messages.is_empty() && args.files.is_empty() { return Ok(0); }
-    let [prompt] = args.messages.as_slice() else { return Err("Only one prompt is supported in text mode"); };
+    let rpc = args.value("--mode") == Some("rpc");
+    if !rpc && args.messages.is_empty() && args.files.is_empty() { return Ok(0); }
+    let prompt = match args.messages.as_slice() {
+        [] if rpc => "",
+        [prompt] => *prompt,
+        _ => return Err("Only one prompt is supported in text mode"),
+    };
     if !args.files.is_empty() || args.value("--session").is_some() || args.has("--resume") || args.has("--continue") {
         return Err("Attachments and saved sessions are not implemented in text mode");
     }
@@ -45,7 +50,7 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
         .or_else(|| spec.and_then(|spec| field(spec, "apiKey")).and_then(resolve_key))
         .filter(|value| !value.is_empty()).ok_or("No API key found for the selected provider")?;
     let mut fields = [
-        ("api", api), ("baseUrl", url), ("model", id), ("prompt", *prompt), ("apiKey", key.as_str()),
+        ("api", api), ("baseUrl", url), ("model", id), ("prompt", prompt), ("apiKey", key.as_str()),
     ].into_iter().map(|(name, value)| (String::from(name), Value::Text(String::from(value)))).collect::<Vec<_>>();
     if matches!(name, "opencode" | "opencode-go") {
         let id = match args.value("--session-id") {
@@ -66,8 +71,13 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value) -> Result<u8, 
     let json_output = args.value("--mode") == Some("json");
     let agent_api = matches!(api, "openai-completions" | "anthropic-messages");
     if json_output && !agent_api { return Err("JSON print is not supported for this provider API"); }
+    if rpc {
+        if !agent_api { return Err("RPC is not supported for this provider API"); }
+        let (mut session, model, sections, mut transport) = open_agent(args, params, &settings, true)?;
+        return run_rpc(&mut session, &model, &sections, &mut transport);
+    }
     let answer = if agent_api {
-        run_agent(args, params, &settings, *prompt, json_output)?
+        run_agent(args, params, &settings, prompt, json_output)?
     } else {
         provider::text_completion(&params, &mut |_| true)?
     };
@@ -97,7 +107,8 @@ fn write_json(value: &Value) -> Result<(), &'static str> {
     if crate::write(1, json::stringify_record(value).as_str()) { Ok(()) } else { Err("Could not write JSON output") }
 }
 
-fn run_agent(args: &Args<'_>, params: Value, settings: &Value, prompt: &str, json_output: bool) -> Result<Value, &'static str> {
+fn open_agent(args: &Args<'_>, params: Value, settings: &Value, json_output: bool)
+    -> Result<(Session, Value, Value, PrintTransport), &'static str> {
     let enabled = !args.has("--no-tools") && !args.has("--no-builtin-tools");
     let names = if enabled { args.value("--tools").unwrap_or("read,bash,edit,write") } else { "" };
     let excluded = args.value("--exclude-tools").unwrap_or("");
@@ -122,6 +133,11 @@ fn run_agent(args: &Args<'_>, params: Value, settings: &Value, prompt: &str, jso
     session.configure(&object([("initialActiveToolNames", Value::Array(active)), ("settings", settings.clone())]));
     let model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text(api)),
         ("provider", text(field(&params, "provider").ok_or("No provider configured")?))]);
+    Ok((session, model, sections, PrintTransport { params, tools: definitions, json_output }))
+}
+
+fn run_agent(args: &Args<'_>, params: Value, settings: &Value, prompt: &str, json_output: bool) -> Result<Value, &'static str> {
+    let (mut session, model, sections, mut transport) = open_agent(args, params, settings, json_output)?;
     if json_output {
         let uuid = match args.value("--session-id") {
             Some(id) => String::from(id),
@@ -129,7 +145,6 @@ fn run_agent(args: &Args<'_>, params: Value, settings: &Value, prompt: &str, jso
         };
         write_json(&session_file::ephemeral_header(uuid.trim())?)?;
     }
-    let mut transport = PrintTransport { params, tools: definitions, json_output };
     let state = session.live_prompt(&Value::Array(vec![text(prompt), object([
         ("textBlock", Value::Bool(true)), ("systemSections", sections)])]), &model, &mut transport)?;
     if let Some(Value::Array(messages)) = json::get(&state, "messages") {
@@ -138,6 +153,59 @@ fn run_agent(args: &Args<'_>, params: Value, settings: &Value, prompt: &str, jso
         }
     }
     Ok(json::get(&state, "lastAssistantText").cloned().filter(|value| json::text(value).is_some()).unwrap_or_else(|| text("")))
+}
+
+fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>, &str>) -> Result<(), &'static str> {
+    let mut fields = Vec::new();
+    if let Some(id) = id { fields.push((String::from("id"), id.clone())); }
+    fields.push((String::from("type"), text("response")));
+    fields.push((String::from("command"), text(command)));
+    fields.push((String::from("success"), Value::Bool(result.is_ok())));
+    match result {
+        Ok(Some(data)) => fields.push((String::from("data"), data)),
+        Err(message) => fields.push((String::from("error"), text(message))),
+        Ok(None) => (),
+    }
+    write_json(&Value::Object(fields))
+}
+
+fn run_rpc(session: &mut Session, model: &Value, sections: &Value, transport: &mut PrintTransport) -> Result<u8, &'static str> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if io::stdin().read_line(&mut line).map_err(|_| "Could not read RPC input")? == 0 { return Ok(0); }
+        if line.trim().is_empty() { continue; }
+        let Ok(request) = json::parse_record(line.as_str()) else {
+            rpc_response(None, "parse", Err("Failed to parse command"))?;
+            continue;
+        };
+        let id = json::get(&request, "id");
+        let command = field(&request, "type").unwrap_or("undefined");
+        match command {
+            "prompt" => {
+                let Some(prompt) = field(&request, "message") else {
+                    rpc_response(id, command, Err("Expected a prompt message"))?;
+                    continue;
+                };
+                if matches!(json::get(&request, "images"), Some(Value::Array(images)) if !images.is_empty()) {
+                    rpc_response(id, command, Err("RPC images are not supported"))?;
+                    continue;
+                }
+                rpc_response(id, command, Ok(Some(object([("disposition", text("started"))]))))?;
+                session.live_prompt(&Value::Array(vec![text(prompt), object([
+                    ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]), model, transport)?;
+            }
+            "get_messages" => rpc_response(id, command, Ok(Some(object([("messages", Value::Array(session.messages().to_vec()))]))))?,
+            "get_last_assistant_text" => {
+                let answer = Session::last_assistant_text(session.messages());
+                let data = if matches!(answer, Value::Null) { Value::Object(Vec::new()) } else { object([("text", answer)]) };
+                rpc_response(id, command, Ok(Some(data)))?;
+            }
+            "abort" => rpc_response(id, command, Ok(None))?,
+            "extension_ui_response" => (),
+            _ => rpc_response(id, command, Err(format!("Unknown command: {}", command).as_str()))?,
+        }
+    }
 }
 
 fn system_sections(args: &Args<'_>, params: &Value, active: &[Value]) -> Result<Value, &'static str> {

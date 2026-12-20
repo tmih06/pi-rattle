@@ -4,14 +4,15 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 
 | Area | Current state |
 | --- | --- |
-| CLI | Argument parsing, help, version, and selected input diagnostics. Single-prompt text print supports native built-in tool turns with OpenAI Chat Completions and Anthropic Messages; other provider paths are text-only. Both chat APIs support JSON print with a session header and agent events; the differential covers tool-free text turns with normalized IDs and timing. RPC and release session persistence are not implemented. |
+| CLI | Argument parsing, help, version, and selected input diagnostics. Single-prompt text print supports native built-in tool turns with OpenAI Chat Completions and Anthropic Messages; other provider paths are text-only. Both chat APIs support JSON print with a session header and agent events; the differential covers tool-free text turns with normalized IDs and timing. Release session persistence is not implemented. |
 | Data and settings | JSON/JSONL codec, scoped settings reads and writes with Pi-compatible lock directories, selected legacy migrations, and persisted project trust with ancestor lookup. CLI approval flags remain session-only; interactive trust prompts are not implemented. |
 | Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 183/569 credited, 184 uncredited Vitest passes, 201 failed, 1 upstream skip (119 files). |
 | Providers | Faux model registry, literal and callback-based response FIFO, and libcurl HTTP/TLS transport. Native text streaming covers OpenAI Chat Completions and Responses, Anthropic Messages, and Google Gemini SSE. Text print reads selected models and API keys from CLI flags, environment, or local configuration; full catalog and OAuth parity are not implemented. |
 | Agent | Live faux text, thinking, and tool-call deltas, steer/follow-up queueing, abortable faux streams and retries, and tool dispatch with results and subsequent agent turns. |
 | Built-in tools | Initial native text read/write/edit, directory listing, ripgrep search, fd find, and bash execution. Release print exposes these tools with OpenAI Chat Completions and Anthropic Messages; output/UI parity, image reads and interactive subprocess cancellation are incomplete. |
 | Sessions | Version 3 JSONL journals, resume, branch selection and fork, model selection, shell transcript entries, model-generated manual and usage-threshold compaction, and one compact-and-retry attempt for recognized explicit context overflow errors in the simulation binary. Full compaction parity and release CLI integration remain incomplete. |
-| RPC, TUI, MCP, codemode | Not implemented. |
+| RPC | OpenAI Chat Completions and Anthropic Messages support sequential prompts and message queries in a native in-memory session. The differential covers two consecutive tool-free prompts and message history against pinned Pi. Concurrent commands, active abort, and the rest of the RPC surface remain incomplete. |
+| TUI, MCP, codemode | Not implemented. |
 
 ## Build
 

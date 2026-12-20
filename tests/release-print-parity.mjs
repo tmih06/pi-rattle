@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -11,6 +12,29 @@ function execute(file, args, options) {
     const result = exec(file, args, options);
     result.child.stdin.end();
     return result;
+}
+async function rpcExchange(file, args, options) {
+    const child = spawn(file, args, options);
+    let stdout = "", stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    const lines = createInterface({ input: child.stdout });
+    const done = new Promise((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", (code) => code === 0 ? resolve() : reject(new Error(`RPC exited ${code}: ${stderr}`)));
+    });
+    const send = (data) => child.stdin.write(JSON.stringify(data) + "\n");
+    let settled = 0;
+    lines.on("line", (line) => {
+        stdout += line + "\n";
+        const event = JSON.parse(line);
+        if (event.type === "agent_settled" && ++settled === 1) send({ id: "second", type: "prompt", message: "hello again" });
+        else if (event.type === "agent_settled") send({ id: "messages", type: "get_messages" });
+        if (event.type === "response" && event.id === "messages") child.stdin.end();
+    });
+    send({ id: "first", type: "prompt", message: "hello" });
+    const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+    try { await done; } finally { clearTimeout(timer); }
+    return { stdout, stderr };
 }
 const upstream = resolve(process.env.PI_ROOT ?? "../pi", "packages/coding-agent/dist/cli.js");
 const candidate = resolve(process.env.PI_CANDIDATE ?? "build/pi");
@@ -153,6 +177,10 @@ try {
         const expectedJson = await execute(process.execPath, [upstream, ...jsonArgs], options);
         const actualJson = await execute(candidate, jsonArgs, options);
         assert.deepEqual(normalize(actualJson), normalize(expectedJson), provider);
+        const rpcArgs = ["--model", `${provider}/demo`, "--no-session", "--no-tools", "--thinking", "off", "--mode", "rpc"];
+        const expectedRpc = await rpcExchange(process.execPath, [upstream, ...rpcArgs], options);
+        const actualRpc = await rpcExchange(candidate, rpcArgs, options);
+        assert.deepEqual(normalize(actualRpc), normalize(expectedRpc), `${provider} RPC`);
     }
     requests.length = 0;
     const result = await execute(candidate, ["--model", "opencode-go/demo", "--no-session", "--no-tools", "-p", "hello"], options);
@@ -165,7 +193,7 @@ try {
     assert.deepEqual(requests[0].body, {
         model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
     });
-    console.log("Release print parity: OpenAI-compatible and Anthropic text, JSONL events, and native read tool round trips; Responses SSE fixture passed");
+    console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, sequential RPC, and native read tool round trips; Responses SSE fixture passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });
