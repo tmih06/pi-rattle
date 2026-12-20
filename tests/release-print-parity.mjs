@@ -216,8 +216,8 @@ try {
     }
     requests.length = 0;
     const normalize = ({ stdout, stderr }) => ({
-        stdout: stdout.trimEnd().split("\n").map((line) => JSON.parse(line, (key, value) =>
-            ["id", "responseId", "sessionId", "timestamp", "durationMs"].includes(key) ? "<normalized>" : value)),
+        stdout: stdout.replace(/("(?:id|responseId|sessionId|timestamp|durationMs)":)("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?)/g,
+            '$1"<normalized>"'),
         stderr,
     });
     for (const provider of ["mock-openai", "mock-anthropic"]) {
