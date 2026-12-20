@@ -32,7 +32,9 @@ async function rpcExchange(file, args, options) {
         if (event.type !== "response") return;
         if (event.id === "before") send({ id: "steer-mode", type: "set_steering_mode", mode: "all" });
         if (event.id === "steer-mode") send({ id: "follow-up-mode", type: "set_follow_up_mode", mode: "all" });
-        if (event.id === "follow-up-mode") send({ id: "bad-name", type: "set_session_name", name: " \r\n " });
+        if (event.id === "follow-up-mode") send({ id: "compaction", type: "set_auto_compaction", enabled: false });
+        if (event.id === "compaction") send({ id: "retry", type: "set_auto_retry", enabled: false });
+        if (event.id === "retry") send({ id: "bad-name", type: "set_session_name", name: " \r\n " });
         if (event.id === "bad-name") send({ id: "set-name", type: "set_session_name", name: " fixture\r\nname " });
         if (event.id === "set-name") send({ id: "first", type: "prompt", message: "hello" });
         if (event.id === "messages") send({ id: "after", type: "get_state" });
@@ -240,6 +242,8 @@ try {
         await rm(settingsFile, { force: true });
         const expectedRpc = await rpcExchange(process.execPath, [upstream, ...rpcArgs], options);
         const expectedSettings = JSON.parse(await readFile(settingsFile, "utf8"));
+        assert.equal(expectedSettings.compaction.enabled, false);
+        assert.equal(expectedSettings.retry.enabled, false);
         await rm(settingsFile, { force: true });
         const actualRpc = await rpcExchange(candidate, rpcArgs, options);
         assert.deepEqual(normalize(actualRpc), normalize(expectedRpc), `${provider} RPC`);
