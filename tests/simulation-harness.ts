@@ -1267,8 +1267,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     function prompt(input: string, options?: PromptOptions, directQueue = false, customMessage?: CustomMessageEntryDraft) {
         const result = nextTurn().then(async () => {
             await write;
-            if ((directQueue || options?.expandPromptTemplates !== false) && commands.length) {
-                const command = await native.request("session.resolveCommand", { text: input, commands, queue: directQueue });
+            if (commands.length && input.startsWith("/")) {
+                const command = await native.request("session.resolveCommand", {
+                    text: input, commands, queue: directQueue, expandPromptTemplates: options?.expandPromptTemplates,
+                });
                 if (command?.error) throw new Error(command.error);
                 if (command) {
                     await native.callbacks.get(command.callback)?.(command.args);

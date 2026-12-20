@@ -129,6 +129,9 @@ export function nativeEvidence(file, title) {
         title === "aborts a run when abort is requested while before_agent_start runs") return ["session.abort", "session.prompt"];
     if (file === "agent-session-prompt.test.ts" &&
         title === "dispatches extension commands without consuming a provider response") return ["session.resolveCommand", "faux.pending"];
+    if (file === "agent-session-prompt.test.ts" &&
+        title === "extension sendUserMessage can opt into extension command dispatch") return "session.resolveCommand";
+    if (file === "2023-queued-slash-command-followup.test.ts") return ["session.resolveCommand", "session.prompt"];
     if (file === "agent-session-prompt.test.ts" && [
         "does not report streamingBehavior to input handlers while idle",
         "reports streamingBehavior to input handlers while streaming",
