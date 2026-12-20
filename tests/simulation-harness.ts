@@ -2,7 +2,7 @@ import { clampThinkingLevel, getCurrentSystemMessage, getSupportedThinkingLevels
 import type { AgentToolCall, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -70,16 +70,26 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     });
     const resources = options.resourceLoader;
     const fixtureExtensions = resources?.getExtensions();
-    if (fixtureExtensions?.extensions.length || fixtureExtensions?.errors.length || options.sessionManager || options.modelsJson) {
+    if (fixtureExtensions?.extensions.length || fixtureExtensions?.errors.length || options.modelsJson) {
         const kinds = ["resourceLoader", "sessionManager", "modelsJson"] as const;
         throw new Error(`Unsupported native simulation: custom harness fixtures (${kinds.filter((kind) => options[kind] !== undefined).join(", ")})`);
     }
-    let journal = await native.request("session.open", { path: join(tempDir, "session.jsonl") });
+    const sessionPath = join(tempDir, "session.jsonl");
+    const fixture = options.sessionManager;
+    if (fixture) {
+        writeFileSync(sessionPath, [fixture.getHeader(), ...fixture.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+            { mode: 0o600 });
+    }
+    let journal = await native.request("session.open", { path: sessionPath, ...(fixture && { leafId: fixture.getLeafId() }) });
     type SessionEntry = ReturnType<Harness["sessionManager"]["getEntries"]>[number];
     const pendingEntries = new Map<string, SessionEntry>();
     let pendingLeaf: { id: string | null } | undefined;
     const entries = () => [...journal.entries, ...pendingEntries.values()];
     const leafId = () => pendingLeaf ? pendingLeaf.id : journal.leafId;
+    const getSessionName = () => {
+        const entry = entries().findLast((entry) => entry.type === "session_info");
+        return entry?.type === "session_info" ? entry.name?.trim() || undefined : undefined;
+    };
     function getBranch(fromId?: string) {
         const byId = new Map<string, SessionEntry>(entries().map((entry: SessionEntry) => [entry.id, entry]));
         const branch: SessionEntry[] = [];
@@ -116,8 +126,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             return { aborted: options?.signal?.aborted ?? false, errors: new Map() };
         },
     };
-    let model: Model | undefined = models[0];
-    let thinkingLevel: ThinkingLevel = "off";
+    let model: Model | undefined = (journal.model && findModel(journal.model.provider, journal.model.modelId)) || models[0];
+    let thinkingLevel: ThinkingLevel = journal.thinkingLevel;
     let modelSettings = { ...options.settings };
     const thinkingOptions: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
     const getAvailableThinkingLevels = () => model ? getSupportedThinkingLevels(model) : [...thinkingOptions];
@@ -324,7 +334,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     };
     const events: Harness["events"] = [];
     const listeners = new Set<(event: Harness["events"][number]) => void>();
-    let messages: Harness["session"]["messages"] = [];
+    let messages: Harness["session"]["messages"] = journal.messages;
+    function setSessionName(rawName: string) {
+        const name = rawName.replace(/[\r\n]+/g, " ").trim();
+        appendEntry("session.appendInfo", (base) => ({ ...base, type: "session_info", name }), { name });
+        const event = { type: "session_info_changed", name: name || undefined } as const;
+        events.push(event);
+        for (const listener of listeners) listener(event);
+    }
     const agent = {
         streamFunction: undefined as Harness["session"]["agent"]["streamFunction"] | undefined,
         subscribe(listener: (event: Harness["events"][number]) => void) {
@@ -538,6 +555,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             return true;
         };
         const fixtureAPI = new Proxy({
+            setSessionName,
+            getSessionName,
             registerTool(tool: Parameters<ExtensionAPI["registerTool"]>[0]) {
                 bridgedTools = true;
                 const previous = extensionTools.get(tool.name);
@@ -1341,6 +1360,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const session = new Proxy({
         get model() { return model; },
         get sessionManager() { return supported.sessionManager; },
+        setSessionName,
         waitForIdle: agent.waitForIdle,
         executeBash,
         recordBashResult,
@@ -1576,6 +1596,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getSessionId: () => journal.header.id,
             getSessionFile: () => undefined,
             getHeader: () => journal.header,
+            getSessionName,
             getLeafId: leafId,
             getLeafEntry: () => entries().find((entry: { id: string }) => entry.id === leafId()),
             getEntry: (id: string) => entries().find((entry: { id: string }) => entry.id === id),

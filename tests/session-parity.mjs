@@ -16,7 +16,7 @@ async function useSession(check, options = {}) {
     try {
         await native.hello();
         await native.request("init", { models: [{ id: "first" }, { id: "second" }], ...options });
-        return await check(native, await native.request("session.open", { path: options.path ?? path }));
+        return await check(native, await native.request("session.open", { path: options.path ?? path, leafId: options.leafId }));
     } finally {
         await native.close();
     }
@@ -52,6 +52,13 @@ try {
         return prompted.session;
     }, { path: seededPath });
     await useSession((_native, opened) => assert.deepEqual(opened, seeded), { path: seededPath });
+    await useSession(async (native, opened) => {
+        assert.equal(opened.leafId, "10000001");
+        assert.equal(opened.messages.length, 1);
+        const named = await native.request("session.appendInfo", { entryId: "named", name: "Seeded branch" });
+        assert.equal(named.entries.at(-1).parentId, "10000001");
+        assert.equal(SessionManager.open(seededPath).getSessionName(), "Seeded branch");
+    }, { path: seededPath, leafId: "10000001" });
     const metadataPath = join(directory, "metadata.jsonl");
     const metadata = await useSession(async (native) => {
         const add = (entryId, message) => native.request("session.appendMessage", { entryId, message });
