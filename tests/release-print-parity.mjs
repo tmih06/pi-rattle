@@ -154,6 +154,18 @@ try {
             })).filter(({ role }) => role === "user"), [{ role: "user", content: "hello" }]);
         }
     }
+    const authPath = join(agent, "auth.json");
+    await writeFile(authPath, JSON.stringify({
+        "mock-openai": { type: "api_key", key: "$FIXTURE_KEY", env: { FIXTURE_KEY: "stored-fixture" } },
+    }), { mode: 0o600 });
+    for (const key of [undefined, "explicit-fixture"]) {
+        const args = ["--model", "mock-openai/demo", "--no-session", "--no-tools", "--thinking", "off", "-p", "hello"];
+        if (key) args.push("--api-key", key);
+        assert.deepEqual(await execute(candidate, args, options), await execute(process.execPath, [upstream, ...args], options));
+        assert.deepEqual(requests.splice(0).map(({ headers }) => headers.authorization),
+            Array(2).fill(`Bearer ${key ?? "stored-fixture"}`));
+    }
+    await rm(authPath);
     await writeFile(join(work, "fixture.txt"), "release tool fixture");
     const toolArgs = ["--model", "mock-openai/demo", "--no-session", "--tools", "read", "--thinking", "off", "-p", "read fixture"];
     const expectedTool = await execute(process.execPath, [upstream, ...toolArgs], options);
