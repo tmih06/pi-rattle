@@ -99,8 +99,7 @@ impl Session {
             .ok_or("Nothing to compact (session too small)")?;
         let tokens = self.messages.iter().map(session_file::estimate).sum();
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all);
-        let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "manual", instructions, &self.retry, &mut control)?
-            .ok_or(if control.aborted { "Compaction cancelled" } else { "Compaction failed: summarization failed" })?;
+        let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "manual", instructions, &self.retry, &mut control)??;
         self.messages = journal.messages();
         Ok(object([("result", result), ("session", journal.state()),
             ("calls", number(control.faux.calls() as u64)), ("pending", number(control.faux.pending() as u64))]))
@@ -175,7 +174,7 @@ impl Session {
                         let retry = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "overflow", None, &self.retry, &mut control)?;
                         self.messages = journal.messages();
                         previous = self.messages.len();
-                        if retry.is_some() && !control.aborted {
+                        if retry.is_ok() && !control.aborted {
                             recovered = true;
                             current = Vec::new();
                             run_start = previous;
@@ -216,7 +215,7 @@ impl Session {
             if self.compact_enabled && !control.aborted {
                 if let Some(tokens) = threshold_tokens(&self.messages, model, self.compact_reserve) {
                     if let Some((keep_from, history)) = journal.prepare_compaction(self.compact_keep) {
-                        if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry, &mut control)?.is_some() {
+                        if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry, &mut control)?.is_ok() {
                             self.messages = journal.messages();
                         }
                     }
@@ -250,7 +249,7 @@ fn threshold_tokens(messages: &[Value], model: &Value, reserve: u64) -> Option<u
 }
 
 fn generate_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
-                       reason: &str, instructions: Option<&str>, retry: &Retry, control: &mut Control<'_>) -> Result<Option<Value>, &'static str> {
+                       reason: &str, instructions: Option<&str>, retry: &Retry, control: &mut Control<'_>) -> Result<Result<Value, &'static str>, &'static str> {
     control.emit(object([("type", text("compaction_start")), ("reason", text(reason))]))?;
     let mut conversation = String::from("<conversation>\n");
     for message in history {
@@ -292,28 +291,29 @@ fn generate_compaction(journal: &mut Journal, model: &Value, keep_from: &str, hi
         delay = delay.saturating_mul(2).min(retry.max_delay);
     };
     if attempt > 0 { control.emit(object([("type", text("summarization_retry_finished"))]))?; }
+    let stop = response.as_ref().ok().and_then(|message| json::get(message, "stopReason")).and_then(json::text);
+    let cancelled = control.aborted || stop == Some("aborted");
     let mut fields = vec![(String::from("type"), text("compaction_end")), (String::from("reason"), text(reason)),
-        (String::from("aborted"), Value::Bool(control.aborted))];
+        (String::from("aborted"), Value::Bool(cancelled))];
     let completed = match response {
-        Ok(response) if !control.aborted
-            && json::get(&response, "stopReason").and_then(json::text) == Some("stop") => {
+        _ if cancelled => Err("Compaction cancelled"),
+        Ok(response) if stop == Some("stop") => {
             let summary = message_text(&response);
             if summary.is_empty() {
-                fields.push((String::from("errorMessage"), text("Compaction failed: summary is empty")));
-                None
+                Err("Compaction failed: summary is empty")
             } else {
-                let result = journal.append_generated_compaction(summary.as_str(), keep_from, tokens)?;
-                fields.push((String::from("result"), result.clone()));
-                Some(result)
+                Ok(journal.append_generated_compaction(summary.as_str(), keep_from, tokens)?)
             }
         }
-        _ if control.aborted => None,
-        _ => {
-            fields.push((String::from("errorMessage"), text("Compaction failed: summarization failed")));
-            None
-        }
+        _ if stop == Some("length") => Err("Compaction failed: generation hit the token cap and the summary is incomplete"),
+        _ => Err("Compaction failed: summarization failed"),
     };
-    fields.push((String::from("willRetry"), Value::Bool(completed.is_some() && reason == "overflow")));
+    match &completed {
+        Ok(result) => fields.push((String::from("result"), result.clone())),
+        Err(error) if !cancelled => fields.push((String::from("errorMessage"), text(error))),
+        Err(_) => (),
+    }
+    fields.push((String::from("willRetry"), Value::Bool(completed.is_ok() && reason == "overflow")));
     control.emit(Value::Object(fields))?;
     Ok(completed)
 }

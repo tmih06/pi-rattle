@@ -166,6 +166,13 @@ try {
         assert.deepEqual(events[1], {
             type: "summarization_retry_scheduled", attempt: 1, maxAttempts: 1, delayMs: 200, errorMessage: "terminated",
         });
+        await addTurn(native, "another request", "another answer");
+        const before = await native.request("session.state");
+        events.length = 0;
+        await native.request("faux.setResponses", [fauxAssistantMessage("partial", { stopReason: "length" })]);
+        await assert.rejects(native.request("session.summarize"), /generation hit the token cap/);
+        assert.match(events.at(-1).errorMessage, /generation hit the token cap/);
+        assert.deepEqual(await native.request("session.state"), before);
     }, { path: join(directory, "manual.jsonl") });
     await useSession(async (native) => {
         await addTurn(native, "old request", "old answer");
