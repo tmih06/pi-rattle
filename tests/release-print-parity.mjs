@@ -226,6 +226,18 @@ try {
             })).filter(({ role }) => role === "user"), [{ role: "user", content: "hello" }]);
         }
     }
+    const multiArgs = ["--model", "mock-openai/demo", "--no-session", "--no-tools", "--thinking", "off",
+        "-p", "first prompt", "second prompt"];
+    const expectedMulti = await execute(process.execPath, [upstream, ...multiArgs], options);
+    assert.deepEqual(await execute(candidate, multiArgs, options), expectedMulti);
+    assert.equal(expectedMulti.stdout, "héllo\n");
+    assert.equal(requests.length, 4);
+    for (const { body } of [requests[1], requests[3]]) {
+        assert.deepEqual(body.messages.filter(({ role }) => role === "user").map(({ content }) =>
+            typeof content === "string" ? content : content.map(({ text }) => text).join("")),
+        ["first prompt", "second prompt"]);
+    }
+    requests.length = 0;
     const authPath = join(agent, "auth.json");
     await writeFile(authPath, JSON.stringify({
         "mock-openai": { type: "api_key", key: "$FIXTURE_KEY", env: { FIXTURE_KEY: "stored-fixture" } },

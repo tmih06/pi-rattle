@@ -18,11 +18,8 @@ use std::vec::Vec;
 pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut trusted: bool) -> Result<u8, &'static str> {
     let rpc = args.value("--mode") == Some("rpc");
     if !rpc && args.messages.is_empty() && args.files.is_empty() { return Ok(0); }
-    let prompt = match args.messages.as_slice() {
-        [] if rpc => "",
-        [prompt] => *prompt,
-        _ => return Err("Only one prompt is supported in text mode"),
-    };
+    if rpc && args.messages.len() > 1 { return Err("Only one initial RPC prompt is supported"); }
+    let prompt = args.messages.first().copied().unwrap_or("");
     if !args.files.is_empty() || args.has("--resume") {
         return Err("Attachments and session selection are not supported in this mode");
     }
@@ -56,12 +53,6 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
     let rpc_id = if let Some((_, journal)) = saved.as_ref() {
         Some(String::from(field(journal.header(), "id").ok_or("Invalid session ID")?))
     } else if rpc { Some(session_id(args)?) } else { None };
-    let expanded;
-    let prompt = if !rpc && prompt.starts_with('/') {
-        let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
-        expanded = PromptResources::discover(args, agent_dir, &cwd, trusted)?.expand(prompt)?;
-        expanded.as_str()
-    } else { prompt };
     let (mut params, rpc_model) = model_parameters(args, agent_dir, &settings, saved.as_ref().map(|(_, journal)| journal),
         prompt, rpc_id.as_deref().map(str::trim))?;
     let thinking = initial_thinking(args, &settings, &rpc_model, saved.as_ref().map(|(_, journal)| journal));
@@ -100,8 +91,14 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
             path, &mut journal, settings, trusted);
     }
     let answer = if agent_api {
-        run_agent(args, agent_dir, params, &settings, prompt, json_output, saved.as_mut().map(|(_, journal)| journal), trusted)?
+        run_agent(args, agent_dir, params, &settings, json_output, saved.as_mut().map(|(_, journal)| journal), trusted)?
     } else {
+        if args.messages.len() != 1 { return Err("Only one prompt is supported for this provider API"); }
+        if prompt.starts_with('/') {
+            let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+            let expanded = PromptResources::discover(args, agent_dir, &cwd, trusted)?.expand(prompt)?;
+            set_param(&mut params, "prompt", Value::Text(expanded));
+        }
         provider::text_completion(&params, &mut |_| true)?
     };
     let answer = json::text(&answer).ok_or("Provider did not return text")?;
@@ -665,7 +662,7 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
     system_sections(args, agent_dir, &transport.params, &transport.active_tools, &extensions)
 }
 
-fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompt: &str, json_output: bool,
+fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, json_output: bool,
              journal: Option<&mut Journal>, trusted: bool) -> Result<Value, &'static str> {
     let (mut session, model, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted)?;
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
@@ -684,10 +681,22 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     let sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
     session.restore(journal.messages());
     let thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
-    let state = session.live_prompt(&Value::Array(vec![text(prompt), object([
-        ("textBlock", Value::Bool(true)), ("systemSections", sections)])]), &model, thinking.as_str(), &mut transport, Some(journal));
+    let state = (|| {
+        let mut resources = None;
+        let mut state = Value::Null;
+        for &prompt in &args.messages {
+            let prompt = if prompt.starts_with('/') {
+                if resources.is_none() { resources = Some(PromptResources::discover(args, agent_dir, &cwd, trusted)?); }
+                resources.as_ref().unwrap().expand(prompt)?
+            } else { String::from(prompt) };
+            state = session.live_prompt(&Value::Array(vec![Value::Text(prompt), object([
+                ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]),
+                &model, thinking.as_str(), &mut transport, Some(&mut *journal))?;
+        }
+        Ok(state)
+    })();
     let shutdown = extension_session_event(&transport.extensions, journal, "session_shutdown", "quit", None, json_output);
-    let state = state?;
+    let state: Value = state?;
     shutdown?;
     if let Some(Value::Array(messages)) = json::get(&state, "messages") {
         if let Some(last) = messages.last().filter(|message| field(message, "role") == Some("assistant")) {
