@@ -1184,16 +1184,19 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             await native.request("extension.setCompactionHooks", compactionHooks);
         }
         if (messageHandlers.size > 0) {
-            const id = ++nextCallback;
-            native.callbacks.set(id, async (event: MessageEndEvent) => {
-                let message = event.message;
-                for (const handler of [...messageHandlers]) {
-                    const result = await handler({ ...event, message }, hookContext);
-                    if (result?.message?.role === message.role) message = result.message;
-                }
-                return message === event.message ? null : { message };
+            const ids = [...messageHandlers].map((handler) => {
+                const id = ++nextCallback;
+                native.callbacks.set(id, async (event: MessageEndEvent) => {
+                    try {
+                        return await handler(event, hookContext) ?? null;
+                    } catch (error) {
+                        reportExtensionError(event.type, error);
+                        return null;
+                    }
+                });
+                return id;
             });
-            await native.request("extension.setMessageEndHook", id);
+            await native.request("extension.setMessageEndHook", ids);
         } else if (reloading) {
             await native.request("extension.setMessageEndHook", null);
         }

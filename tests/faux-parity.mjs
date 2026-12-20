@@ -148,11 +148,20 @@ for (const options of [{}, {
             assert.equal(type, "message_end");
             return message.role === "assistant" ? { message: { ...message, content: null } } : null;
         });
-        await native.request("extension.setMessageEndHook", 22);
+        await native.request("extension.setMessageEndHook", [22, 32, 33]);
+        native.callbacks.set(32, ({ message }) => message.role === "assistant"
+            ? { message: { ...message, role: "user" } } : null);
+        native.callbacks.set(33, ({ message }) => {
+            if (message.role !== "assistant") return null;
+            assert.equal(message.content, null);
+            return { message };
+        });
         await native.request("faux.setResponses", [third]);
         const replaced = await native.request("session.prompt", ["replace assistant"]);
         assert.deepEqual(replaced.messages.at(-1).content, []);
         assert.deepEqual(toolEvents.filter(({ type }) => type === "message_end").at(-1).message.content, []);
+        assert.equal(toolEvents.findLast(({ type }) => type === "extension_error").error,
+            "message_end handlers must return a message with the same role");
         await native.request("extension.setMessageEndHook", null);
         native.callbacks.set(23, ({ type, prompt }) => {
             assert.equal(type, "before_agent_start");

@@ -1415,20 +1415,27 @@ impl<'a> Control<'a> {
  }
 
  fn close_message(&mut self, message: &mut Value) -> Result<(), &'static str> {
-    let role = json::get(message, "role").and_then(json::text);
-    if !self.aborted && role != Some("system") {
-        if let callback @ Value::Number(_) = self.message_end_hook.clone() {
-            let result = self.extension_hook(callback, object([("type", text("message_end")), ("message", message.clone())]))?;
-            if let Some(mut replacement @ Value::Object(_)) = json::get(&result, "message").cloned() {
-                if json::get(&replacement, "role").and_then(json::text) == role {
-                    if matches!(json::get(&replacement, "content"), None | Some(Value::Null)) {
-                        if let Value::Object(fields) = &mut replacement {
-                            json::set_entry(fields, String::from("content"), Value::Array(Vec::new()));
-                        }
+    let mut replaced = false;
+    if !self.aborted && !is_system(message) {
+        if let Value::Array(callbacks) = self.message_end_hook.clone() {
+            for callback in callbacks {
+                let result = self.extension_hook(callback, object([("type", text("message_end")), ("message", message.clone())]))?;
+                if let Some(replacement @ Value::Object(_)) = json::get(&result, "message") {
+                    if json::get(replacement, "role").and_then(json::text) == json::get(message, "role").and_then(json::text) {
+                        *message = replacement.clone();
+                        replaced = true;
+                    } else {
+                        self.emit(object([("type", text("extension_error")), ("event", text("message_end")),
+                            ("error", text("message_end handlers must return a message with the same role"))]))?;
                     }
-                    *message = replacement;
                 }
+                if self.aborted { break; }
             }
+        }
+    }
+    if replaced && matches!(json::get(message, "content"), None | Some(Value::Null)) {
+        if let Value::Object(fields) = message {
+            json::set_entry(fields, String::from("content"), Value::Array(Vec::new()));
         }
     }
     self.emit_message("message_end", message)
