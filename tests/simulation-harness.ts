@@ -68,6 +68,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const events: Harness["events"] = [];
     const listeners = new Set<(event: Harness["events"][number]) => void>();
     let messages: Harness["session"]["messages"] = [];
+    let lastAssistantText: string | undefined;
     let pending = 0;
     let isIdle = true;
     let isRetrying = false;
@@ -141,6 +142,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             journal = snapshot.session;
             pending = snapshot.pending;
             faux.state.callCount = snapshot.calls;
+            lastAssistantText = snapshot.lastAssistantText ?? undefined;
         });
         void result.catch(() => {});
         return result;
@@ -170,6 +172,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 }
             };
             if (key === "messages") return messages;
+            if (key === "getLastAssistantText") return () => lastAssistantText;
             if (key === "model") return model;
             if (key === "compact") return async (instructions?: string) => {
                 await write;
@@ -180,6 +183,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     messages = journal.messages;
                     pending = snapshot.pending;
                     faux.state.callCount = snapshot.calls;
+                    lastAssistantText = snapshot.lastAssistantText ?? undefined;
                     return snapshot.result;
                 } catch (error) {
                     if (error instanceof Error && error.message.startsWith("Native AUTH:")) {

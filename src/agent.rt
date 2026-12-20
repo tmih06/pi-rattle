@@ -93,6 +93,24 @@ impl Session {
         Value::Array(self.messages.clone())
     }
 
+    fn last_assistant_text(messages: &[Value]) -> Value {
+        for message in messages.iter().rev() {
+            if json::get(message, "role").and_then(json::text) != Some("assistant") { continue; }
+            let mut content = String::new();
+            if let Some(Value::Array(blocks)) = json::get(message, "content") {
+                for block in blocks {
+                    if json::get(block, "type").and_then(json::text) == Some("text") {
+                        content.push_str(json::get(block, "text").and_then(json::text).unwrap_or(""));
+                    }
+                }
+            }
+            let content = content.as_str().trim();
+            if !content.is_empty() { return text(content); }
+            if json::get(message, "stopReason").and_then(json::text) == Some("stop") { break; }
+        }
+        Value::Null
+    }
+
     pub fn summarize(&mut self, journal: &mut Journal, model: &Value, faux: &mut Provider,
                      deferred: &mut VecDeque<Value>, instructions: Option<&str>) -> Result<Value, &'static str> {
         let (keep_from, history) = journal.prepare_compaction(self.compact_keep)
@@ -101,7 +119,7 @@ impl Session {
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all);
         let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "manual", instructions, &self.retry, &mut control)??;
         self.messages = journal.messages();
-        Ok(object([("result", result), ("session", journal.state()),
+        Ok(object([("result", result), ("session", journal.state()), ("lastAssistantText", Self::last_assistant_text(&self.messages)),
             ("calls", number(control.faux.calls() as u64)), ("pending", number(control.faux.pending() as u64))]))
     }
 
@@ -227,6 +245,7 @@ impl Session {
             ("aborted", Value::Bool(control.aborted))]))]))?;
         Ok(object([
             ("messages", Value::Array(self.messages.clone())),
+            ("lastAssistantText", Self::last_assistant_text(&self.messages)),
             ("pending", Value::Number(control.faux.pending().to_string())),
             ("calls", Value::Number(control.faux.calls().to_string())),
             ("session", journal_snapshot),
