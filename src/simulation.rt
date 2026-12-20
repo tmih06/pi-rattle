@@ -190,13 +190,24 @@ fn main() -> u8 {
                 set_field(&mut model_settings, "modelThinkingLevels", Value::Object(levels));
                 Ok(Value::Null)
             }
-            "session.setThinkingLevel" => {
-                let level = field(&params, "level").unwrap_or("off");
-                let next = models::thinking_level(selected_model.as_ref(), json::get(&params, "thinkingLevelMap"), level);
-                record_thinking(journal.as_mut(), &mut thinking_level, next).map(|_| {
-                    if is_true(&params, "persist") { set_field(&mut model_settings, "defaultThinkingLevel", simulation_text(level)); }
-                    model_state(selected_model.as_ref(), thinking_level, &model_settings)
-                }).map_err(|message| ("SESSION", message))
+            "session.getAvailableThinkingLevels" => Ok(Value::Array(
+                models::available_thinking_levels(selected_model.as_ref(), json::get(&params, "thinkingLevelMap"))
+                    .into_iter().map(simulation_text).collect())),
+            "session.setThinkingLevel" | "session.cycleThinkingLevel" => {
+                let overrides = json::get(&params, "thinkingLevelMap");
+                let model = selected_model.as_ref();
+                let requested = if method == "session.cycleThinkingLevel" {
+                    models::next_thinking_level(model, overrides, thinking_level)
+                } else { Some(field(&params, "level").unwrap_or("off")) };
+                if let Some(level) = requested {
+                    let next = models::thinking_level(model, overrides, level);
+                    record_thinking(journal.as_mut(), &mut thinking_level, next).map(|_| {
+                        if is_true(&params, "persist") { set_field(&mut model_settings, "defaultThinkingLevel", simulation_text(level)); }
+                        let mut state = model_state(model, thinking_level, &model_settings);
+                        set_field(&mut state, "session", journal.as_ref().map(session_file::Journal::state).unwrap_or(Value::Null));
+                        state
+                    }).map_err(|message| ("SESSION", message))
+                } else { Ok(Value::Null) }
             }
             "session.setModel" => {
                 let registry = registry.as_ref().unwrap();

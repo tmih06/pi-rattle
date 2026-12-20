@@ -60,6 +60,8 @@ sed -i -e 's|import { type CompactionEntry, SessionManager } from "../../../src/
     "$suite/regressions/8989-fork-compaction-label-boundary.test.ts"
 sed -i 's|from "../../../src/core/resource-loader.ts"|from "../simulation-inline-extensions.ts"|' \
     "$suite/regressions/6260-inline-extension-naming.test.ts"
+sed -i -E 's/^(\s*)((harness\.)?session\.setThinkingLevel\()/\1await \2/; s/expect\(harness\.session\.(cycleThinkingLevel|getAvailableThinkingLevels)\(/expect(await harness.session.\1(/' \
+    "$suite/"{agent-session-model-extension,virtual-models,regressions/11451-thinking-level-after-tree-navigation}.test.ts
 sed -i '/globals: true,/a\            setupFiles: [fileURLToPath(new URL("./test/suite/simulation-setup.ts", import.meta.url))],' \
     "$copy/packages/coding-agent/vitest.config.ts"
 cd "$copy"

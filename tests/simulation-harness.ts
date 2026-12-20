@@ -1,4 +1,4 @@
-import { clampThinkingLevel, getCurrentSystemMessage, getSupportedThinkingLevels, validateToolArguments } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, validateToolArguments } from "@earendil-works/pi-ai";
 import { runToolCall } from "@earendil-works/pi-agent-core";
 import type { AgentToolCall, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
@@ -146,19 +146,19 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             for (const id of notice.callbacks) await native.callbacks.get(id)?.(notice.event);
         }
     }
-    const thinkingOptions: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-    const getAvailableThinkingLevels = () => model ? getSupportedThinkingLevels(model) : [...thinkingOptions];
-    function setThinkingLevel(level: ThinkingLevel, options?: { persist?: boolean }) {
-        const expected = model ? clampThinkingLevel(model, level) : level;
-        thinkingLevel = expected;
-        if (options?.persist) modelSettings.defaultThinkingLevel = level;
-        const params = { level, persist: options?.persist, thinkingLevelMap: model?.thinkingLevelMap };
-        write = write.then(async () => {
-            const snapshot = await native.request("session.setThinkingLevel", params);
-            if (snapshot.thinkingLevel !== expected) throw new Error("Native thinking level did not match the harness mirror");
-            journal = await native.request("session.state");
+    function mutateThinkingLevel(method: "session.setThinkingLevel" | "session.cycleThinkingLevel",
+        level: ThinkingLevel | undefined, options?: { persist?: boolean }) {
+        const result = write.then(async () => {
+            const snapshot = await native.request(method, { level, persist: options?.persist, thinkingLevelMap: model?.thinkingLevelMap });
+            if (!snapshot) return undefined;
+            thinkingLevel = snapshot.thinkingLevel;
+            modelSettings = snapshot.settings;
+            journal = snapshot.session;
+            return thinkingLevel;
         });
-        void write.catch(() => {});
+        write = result;
+        void result.catch(() => {});
+        return result;
     }
     const tools = new Map(options.tools?.map((tool) => [tool.name, tool]));
     const extensionTools = new Map<string, Parameters<ExtensionAPI["registerTool"]>[0]>();
@@ -1587,16 +1587,15 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 void write.catch(() => {});
             };
             if (key === "thinkingLevel") return thinkingLevel;
-            if (key === "getAvailableThinkingLevels") return getAvailableThinkingLevels;
-            if (key === "supportsThinking") return () => !!model?.reasoning;
-            if (key === "setThinkingLevel") return setThinkingLevel;
-            if (key === "cycleThinkingLevel") return (options?: { persist?: boolean }) => {
-                if (!model?.reasoning) return undefined;
-                const levels = getAvailableThinkingLevels();
-                const next = levels[(levels.indexOf(thinkingLevel) + 1) % levels.length];
-                setThinkingLevel(next, options);
-                return next;
+            if (key === "getAvailableThinkingLevels") return async () => {
+                await write;
+                return native.request("session.getAvailableThinkingLevels", { thinkingLevelMap: model?.thinkingLevelMap });
             };
+            if (key === "supportsThinking") return () => !!model?.reasoning;
+            if (key === "setThinkingLevel") return (level: ThinkingLevel, options?: { persist?: boolean }) =>
+                mutateThinkingLevel("session.setThinkingLevel", level, options);
+            if (key === "cycleThinkingLevel") return (options?: { persist?: boolean }) =>
+                mutateThinkingLevel("session.cycleThinkingLevel", undefined, options);
             if (key === "setScopedModels") return (scope: Parameters<Harness["session"]["setScopedModels"]>[0]) => {
                 const references = scope.map(({ model, thinkingLevel }) => ({ model: { provider: model.provider, id: model.id }, thinkingLevel }));
                 write = write.then(() => native.request("session.setScopedModels", references));

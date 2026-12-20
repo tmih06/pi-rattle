@@ -36,6 +36,8 @@ certify("agent-session-prompt.test.ts", "session.prompt", [
 ]);
 certify("agent-session-model-extension.test.ts", "session.setModel", [
     "setModel saves the model to the session and emits model_select",
+    "only persists model and thinking defaults when requested",
+    "applies per-model thinking level override on model switch",
     "falls back to current session thinking level when no per-model or global default is configured",
     "per-model override takes priority over global default during model switch",
 ]);
@@ -71,6 +73,16 @@ certify("8989-fork-compaction-label-boundary.test.ts", "session.fork");
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-model-extension.test.ts") {
+        if (title === "persists the requested default thinking level even when the current model clamps it") {
+            return "session.setThinkingLevel";
+        }
+        if ([
+            "cycleModel and cycleThinkingLevel are session-only by default",
+            "clamps thinking levels to model capabilities and cycles available levels",
+            "cycles xhigh before max when both are supported",
+        ].includes(title)) return "session.cycleThinkingLevel";
+    }
     if (file === "agent-session-model-extension.test.ts" && [
         "cycles through scoped models and preserves the scoped thinking preference",
         "cycles to the only scoped model and to the first scoped model from outside the scope",
