@@ -247,6 +247,25 @@ try {
             assert.equal(body.messages.at(-1).content.map(({ text }) => text).join(""), "piped héllo" + (prompt[0] ?? ""));
         }
     }
+    const attachmentText = join(work, "attachment.txt");
+    const attachmentEmpty = join(work, "empty.txt");
+    const attachmentImage = join(work, "attachment.png");
+    const attachmentData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==";
+    await writeFile(attachmentText, "\ufeffattached héllo");
+    await writeFile(attachmentEmpty, "");
+    await writeFile(attachmentImage, Buffer.from(attachmentData, "base64"));
+    const attachmentArgs = ["--model", "mock-openai/vision", "--no-session", "--no-tools", "--thinking", "off",
+        "-p", "@./attachment.txt", "@empty.txt", "@attachment.png", "first", "second"];
+    assert.deepEqual(await execute(candidate, attachmentArgs, options, " input\n"),
+        await execute(process.execPath, [upstream, ...attachmentArgs], options, " input\n"));
+    assert.equal(requests.length, 4);
+    const firstAttachment = [
+        { type: "text", text: `input<file name="${attachmentText}">\nattached héllo\n</file>\n<file name="${attachmentImage}"></file>\nfirst` },
+        { type: "image_url", image_url: { url: `data:image/png;base64,${attachmentData}` } },
+    ];
+    for (const { body } of [requests[0], requests[2]]) assert.deepEqual(body.messages.at(-1).content, firstAttachment);
+    for (const { body } of [requests[1], requests[3]]) assert.deepEqual(body.messages.at(-1).content, [{ type: "text", text: "second" }]);
+    requests.length = 0;
     const authPath = join(agent, "auth.json");
     await writeFile(authPath, JSON.stringify({
         "mock-openai": { type: "api_key", key: "$FIXTURE_KEY", env: { FIXTURE_KEY: "stored-fixture" } },

@@ -1,0 +1,71 @@
+#![dialect(Rust)]
+
+use crate::json::Value;
+use std::{env, fs};
+use std::string::String;
+use std::vec::Vec;
+
+pub fn load(files: &[&str], prompt: &mut String) -> Result<Vec<Value>, String> {
+    let cwd = env::current_dir().map_err(|_| String::from("Could not read working directory"))?;
+    let mut images = Vec::new();
+    for &file in files {
+        let path = if file == "~" {
+            env::home_dir().unwrap_or_else(|| cwd.join(file))
+        } else if let Some(relative) = file.strip_prefix("~/") {
+            env::home_dir().map_or_else(|| cwd.join(file), |home| home.join(relative))
+        } else { cwd.join(file) };
+        let name = crate::tools::normalize_absolute_find_root(path.as_path().to_str().ok_or("File path is not valid UTF-8")?);
+        let bytes = fs::read(name.as_str()).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!("File not found: {}", name)
+            } else { format!("Could not read file {}: {}", name, error) }
+        })?;
+        if bytes.is_empty() { continue; }
+        prompt.push_str(format!("<file name=\"{}\">", name).as_str());
+        if let Some(mime) = image_mime(&bytes[..bytes.len().min(4100)]) {
+            images.push(Value::Object(vec![
+                (String::from("type"), Value::Text(String::from("image"))),
+                (String::from("mimeType"), Value::Text(String::from(mime))),
+                (String::from("data"), Value::Text(base64(&bytes))),
+            ]));
+        } else {
+            let content = String::from_utf8_lossy(&bytes);
+            prompt.push('\n');
+            prompt.push_str(content.strip_prefix('\u{feff}').unwrap_or(&content));
+            prompt.push('\n');
+        }
+        prompt.push_str("</file>\n");
+    }
+    Ok(images)
+}
+
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\xff\xd8\xff") && bytes.get(3) != Some(&0xf7) { return Some("image/jpeg"); }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return Some("image/gif"); }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { return Some("image/webp"); }
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR") { return None; }
+    let mut offset = 8;
+    while offset + 8 <= bytes.len() {
+        let chunk = &bytes[offset + 4..offset + 8];
+        if chunk == b"acTL" { return None; }
+        if chunk == b"IDAT" { break; }
+        let len = u32::from_be_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]);
+        offset += 12 + len as usize;
+    }
+    Some("image/png")
+}
+
+fn base64(bytes: &[u8]) -> String {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::new();
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        output.push(alphabet[(a >> 2) as usize] as char);
+        output.push(alphabet[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+        output.push(if chunk.len() > 1 { alphabet[(((b & 15) << 2) | (c >> 6)) as usize] as char } else { '=' });
+        output.push(if chunk.len() > 2 { alphabet[(c & 63) as usize] as char } else { '=' });
+    }
+    output
+}
