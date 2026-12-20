@@ -14,6 +14,8 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 | RPC | The release supports sequential prompts, message queries, journal entries, tree, fork messages, session statistics, session naming, creating, forking, and cloning saved and in-memory sessions, switching to a saved session across projects, persisted queue modes, and idle steering, follow-up, and queue clearing. It also handles state reads, abort, steering, follow-up, concurrent prompt queueing, and queue clearing during active HTTP provider requests, and retry backoff cancellation. A Bash command started while idle streams output, records its result in session history, and can be cancelled with `abort_bash`. It can list and select configured authenticated models, cycle the unscoped catalog, and list, set, and cycle model-dependent thinking levels. `get_commands` lists native prompt templates and skills with source metadata; extension commands are not yet supported. The OpenAI-style Chat Completions path sends the mapped reasoning effort. Full built-in model catalogs, scoped cycling, provider-specific thinking parameters, and other RPC commands are incomplete. |
 | TUI, MCP, codemode | Not implemented. |
 
+Native prompt templates and skill commands can be invoked in print and RPC modes. Discovery respects project trust and explicit resource flags.
+
 ## Build
 
 Use Bash, a C compiler and archiver, and a Rattle checkout at revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`. The default checkout location is `../rattle`, relative to this repository:

@@ -761,7 +761,7 @@ try {
     const userSkills = join(agent, "skills", "fixture-skill");
     await mkdir(projectPrompts, { recursive: true });
     await mkdir(userSkills, { recursive: true });
-    await writeFile(join(projectPrompts, "fixture-prompt.md"), "---\ndescription: Project fixture\n---\nProject body\n");
+    await writeFile(join(projectPrompts, "fixture-prompt.md"), "---\ndescription: Project fixture\n---\nProject body $1\n");
     await writeFile(join(userSkills, "SKILL.md"), "---\nname: fixture-skill\ndescription: User fixture\n---\nUser body\n");
     const extraPrompt = join(commandsProject, "extra.md");
     await writeFile(extraPrompt, "---\ndescription: Explicit fixture\n---\nExtra body\n");
@@ -781,6 +781,34 @@ try {
         const expected = await commandList(process.execPath, [upstream], flags);
         assert.deepEqual(expected.map(({ name }) => name), names);
         assert.deepEqual(await commandList(candidate, [], flags), expected);
+    }
+    const resourceInvocation = async (file, prefix, mode, flags, message, expanded) => {
+        requests.length = 0;
+        const rpc = mode === "rpc";
+        const args = [...prefix, ...modelArgs, "--no-session", "--no-extensions", ...flags,
+            ...(rpc ? ["--mode", "rpc"] : ["-p", message])];
+        const result = rpc ? await new Promise((resolve, reject) => {
+            const pending = exec(file, args, { ...options, cwd: commandsProject });
+            createInterface({ input: pending.child.stdout }).on("line", (line) => {
+                const record = JSON.parse(line);
+                if (record.type === "agent_settled" || record.success === false) pending.child.stdin.end();
+            });
+            pending.child.stdin.write(JSON.stringify({ id: "invoke", type: "prompt", message }) + "\n");
+            pending.then(resolve, reject);
+        }) : await execute(file, args, { ...options, cwd: commandsProject });
+        assert.equal(requests.length, 1, `${mode}: ${message}\n${result.stdout}${result.stderr}`);
+        assert.equal(requests[0].body.messages.at(-1).content[0].text, expanded);
+        return normalize(result);
+    };
+    for (const [mode, flags, message, expanded] of [
+        ["rpc", ["--approve"], "/fixture-prompt \"two words\"", "Project body two words"],
+        ["rpc", ["--no-approve"], "/fixture-prompt untouched", "/fixture-prompt untouched"],
+        ["print", ["--approve"], "/skill:fixture-skill detail",
+            `<skill name="fixture-skill" location="${join(userSkills, "SKILL.md")}">\nReferences are relative to ${userSkills}.\n\nUser body\n</skill>\n\ndetail`],
+        ["print", ["--no-prompt-templates", "--prompt-template", extraPrompt], "/extra", "Extra body"],
+    ]) {
+        const expected = await resourceInvocation(process.execPath, [upstream], mode, flags, message, expanded);
+        assert.deepEqual(await resourceInvocation(candidate, [], mode, flags, message, expanded), expected);
     }
     await rm(join(agent, "skills"), { recursive: true, force: true });
     const journalReplay = async (file, prefix, directory, flags) => {

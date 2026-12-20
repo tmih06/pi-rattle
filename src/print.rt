@@ -55,6 +55,12 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
     let rpc_id = if let Some((_, journal)) = saved.as_ref() {
         Some(String::from(field(journal.header(), "id").ok_or("Invalid session ID")?))
     } else if rpc { Some(session_id(args)?) } else { None };
+    let expanded;
+    let prompt = if !rpc && prompt.starts_with('/') {
+        let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+        expanded = PromptResources::discover(args, agent_dir, &cwd, trusted)?.expand(prompt)?;
+        expanded.as_str()
+    } else { prompt };
     let (mut params, rpc_model) = model_parameters(args, agent_dir, &settings, saved.as_ref().map(|(_, journal)| journal),
         prompt, rpc_id.as_deref().map(str::trim))?;
     let thinking = initial_thinking(args, &settings, &rpc_model, saved.as_ref().map(|(_, journal)| journal));
@@ -350,10 +356,11 @@ struct RpcInput {
     aborts: Vec<Option<Value>>,
     steer: VecDeque<Value>,
     follow_up: VecDeque<Value>,
+    resources: PromptResources,
 }
 
 impl RpcInput {
-    fn new() -> Self {
+    fn new(resources: PromptResources) -> Self {
         let (sender, lines) = mpsc::sync_channel(64);
         std::thread::spawn(move || loop {
             let mut line = String::new();
@@ -367,7 +374,7 @@ impl RpcInput {
             }
         });
         Self { lines, deferred: VecDeque::new(), state: None, aborts: Vec::new(),
-            steer: VecDeque::new(), follow_up: VecDeque::new() }
+            steer: VecDeque::new(), follow_up: VecDeque::new(), resources }
     }
 
     fn next(&mut self) -> Result<Option<String>, &'static str> {
@@ -436,7 +443,8 @@ impl RpcInput {
                             continue;
                         }
                     };
-                    queue.push_back(crate::agent::user_message(prompt, Some(&object([("textBlock", Value::Bool(true))]))));
+                    let prompt = self.resources.expand(prompt)?;
+                    queue.push_back(crate::agent::user_message(prompt.as_str(), Some(&object([("textBlock", Value::Bool(true))]))));
                     self.queue_changed(steer, follow_up)?;
                     rpc_response(id, command, Ok(Some(object([("disposition", text("queued"))]))))?;
                 }
@@ -612,7 +620,13 @@ fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>,
     write_json(&Value::Object(fields))
 }
 
-fn rpc_commands(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, trusted: bool) -> Result<Value, &'static str> {
+struct PromptResources {
+    prompts: Value,
+    skills: Value,
+}
+
+impl PromptResources {
+fn discover(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, trusted: bool) -> Result<Self, &'static str> {
     let paths = |name| Value::Array(args.flags.iter().filter(|flag| flag.0 == name)
         .filter_map(|flag| flag.1).map(text).collect());
     let params = object([("agentDir", text(agent_dir.as_path().to_str().ok_or("Invalid agent directory")?)),
@@ -621,11 +635,23 @@ fn rpc_commands(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, trusted: bo
         ("noSkills", Value::Bool(args.has("--no-skills"))),
         ("promptPaths", paths("--prompt-template")), ("skillPaths", paths("--skill"))]);
     let (global, project) = config::resource_settings(agent_dir, cwd, trusted);
-    let prompts = skill_resources::discover_prompts(&params, trusted, &global, &project)?;
-    let skills = skill_resources::discover(&params, trusted, &global, &project)?;
+    let prompts = json::get(&skill_resources::discover_prompts(&params, trusted, &global, &project)?, "prompts")
+        .cloned().unwrap_or(Value::Null);
+    let skills = json::get(&skill_resources::discover(&params, trusted, &global, &project)?, "skills")
+        .cloned().unwrap_or(Value::Null);
+    Ok(Self { prompts, skills })
+}
+
+fn expand(&self, prompt: &str) -> Result<String, &'static str> {
+    if !prompt.starts_with('/') { return Ok(String::from(prompt)); }
+    let result = crate::prompt_resources::expand_input(prompt, &self.prompts, &self.skills)?;
+    Ok(String::from(field(&result, "text").unwrap_or(prompt)))
+}
+
+fn commands(&self) -> Value {
     let mut commands = Vec::new();
-    for (key, resources, source) in [("prompts", &prompts, "prompt"), ("skills", &skills, "skill")] {
-        let Some(Value::Array(resources)) = json::get(resources, key) else { continue; };
+    for (resources, source) in [(&self.prompts, "prompt"), (&self.skills, "skill")] {
+        let Value::Array(resources) = resources else { continue; };
         for resource in resources {
             let Some(name) = field(resource, "name") else { continue; };
             let name = if source == "skill" { Value::Text(format!("skill:{}", name)) } else { text(name) };
@@ -633,15 +659,16 @@ fn rpc_commands(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, trusted: bo
                 ("source", text(source)), ("sourceInfo", json::get(resource, "sourceInfo").cloned().unwrap_or(Value::Null))]));
         }
     }
-    Ok(object([("commands", Value::Array(commands))]))
+    object([("commands", Value::Array(commands))])
+}
 }
 
 fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut sections: Value, transport: &mut PrintTransport,
            initial_id: &str, agent_dir: &PathBuf, mut path: Option<String>, journal: &mut Journal,
-           mut settings: Value, mut trusted: bool) -> Result<u8, &'static str> {
+           mut settings: Value, trusted: bool) -> Result<u8, &'static str> {
     let mut cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     let mut active_id = String::from(initial_id);
-    transport.rpc = Some(RpcInput::new());
+    transport.rpc = Some(RpcInput::new(PromptResources::discover(args, agent_dir, &cwd, trusted)?));
     loop {
         let Some(line) = transport.rpc.as_mut().unwrap().next()? else { return Ok(0); };
         if line.trim().is_empty() { continue; }
@@ -656,7 +683,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
             rpc.steer.len() + rpc.follow_up.len()
         };
         match command {
-            "get_commands" => rpc_response(id, command, rpc_commands(args, agent_dir, &cwd, trusted).map(Some))?,
+            "get_commands" => rpc_response(id, command, Ok(Some(transport.rpc.as_ref().unwrap().resources.commands())))?,
             "prompt" => {
                 let Some(prompt) = field(&request, "message") else {
                     rpc_response(id, command, Err("Expected a prompt message"))?;
@@ -666,10 +693,11 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     rpc_response(id, command, Err("RPC images are not supported"))?;
                     continue;
                 }
+                let prompt = transport.rpc.as_ref().unwrap().resources.expand(prompt)?;
                 rpc_response(id, command, Ok(Some(object([("disposition", text("started"))]))))?;
                 transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, &model, active_id.as_str(), path.as_deref(),
                     journal, true, pending));
-                session.live_prompt(&Value::Array(vec![text(prompt), object([
+                session.live_prompt(&Value::Array(vec![Value::Text(prompt), object([
                     ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]), &model,
                     &String::from(journal.thinking_level().unwrap_or("off")), transport,
                     Some(journal))?;
@@ -755,6 +783,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     let override_trust = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
                         .map(|flag| flag.0 == "--approve");
                     let loaded = config::load(agent_dir, &target, override_trust);
+                    let resources = PromptResources::discover(args, agent_dir, &target, loaded.trusted)?;
                     let next_settings = Value::Object(loaded.values);
                     let (mut params, next_model) = model_parameters(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()))?;
                     if !field(&params, "api").is_some_and(supports_agent) { return Err(String::from("RPC is not supported for this provider API")); }
@@ -776,6 +805,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     next_session.restore(next.messages());
                     next_transport.rpc = transport.rpc.take();
                     if let Some(input) = next_transport.rpc.as_mut() {
+                        input.resources = resources;
                         input.steer.clear();
                         input.follow_up.clear();
                     }
@@ -786,7 +816,6 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     model = next_model;
                     sections = next_sections;
                     settings = next_settings;
-                    trusted = loaded.trusted;
                     cwd = target;
                     active_id = next_id;
                     path = Some(String::from(target_path));
@@ -853,8 +882,9 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     continue;
                 }
                 let rpc = transport.rpc.as_mut().unwrap();
+                let prompt = rpc.resources.expand(prompt)?;
                 let queue = if command == "steer" { &mut rpc.steer } else { &mut rpc.follow_up };
-                queue.push_back(crate::agent::user_message(prompt, Some(&object([("textBlock", Value::Bool(true))]))));
+                queue.push_back(crate::agent::user_message(prompt.as_str(), Some(&object([("textBlock", Value::Bool(true))]))));
                 write_json(&crate::agent::queue_event(&rpc.steer, &rpc.follow_up))?;
                 rpc_response(id, command, Ok(Some(object([("disposition", text("queued"))]))))?;
             }
