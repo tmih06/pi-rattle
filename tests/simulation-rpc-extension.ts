@@ -8,13 +8,13 @@ import { expect } from "vitest";
 
 type Record = { id?: string; type: string; success?: boolean; error?: string; entry?: Entry;
     data?: { entries?: Entry[]; sessionFile?: string; path?: string; value?: unknown; isError?: boolean; error?: string;
-        messages?: unknown[] } };
+        messages?: unknown[]; output?: string; model?: { id?: string }; thinkingLevel?: string } };
 type Entry = { id: string; type: string; customType?: string; data?: unknown; message?: { role: string } };
 type Command = { type: string; message?: string; sessionPath?: string; entryId?: string; outputPath?: string; code?: string;
-    position?: "at" };
+    position?: "at"; command?: string };
 
 export async function startRpc(options: { extension?: boolean | ((root: string) => Promise<string>); settings?: object;
-    response?: string; session?: "memory" | "custom" } = {}) {
+    response?: string; session?: "memory" | "custom"; defaultModel?: boolean } = {}) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     const binary = process.env.PI_RATTLE_RELEASE;
     if (!state || !binary) throw new Error("Native release RPC fixture unavailable");
@@ -47,9 +47,11 @@ export async function startRpc(options: { extension?: boolean | ((root: string) 
     await mkdir(agent);
     await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { fixture: {
         api: "openai-completions", baseUrl: `http://127.0.0.1:${address.port}/v1`,
-        apiKey: "offline-test", models: [{ id: "demo" }],
+        apiKey: "offline-test", models: [{ id: "demo" }, { id: "other", reasoning: true }],
     } } }));
-    if (options.settings) await writeFile(join(agent, "settings.json"), JSON.stringify(options.settings));
+    if (options.settings || options.defaultModel) await writeFile(join(agent, "settings.json"), JSON.stringify({
+        ...(options.defaultModel ? { defaultProvider: "fixture", defaultModel: "demo" } : {}), ...options.settings,
+    }));
     const entryPath = typeof options.extension === "function" ? await options.extension(root) : extension;
     if (options.extension !== false && typeof options.extension !== "function") await writeFile(extension, `
 let starts: number = 0;
@@ -61,7 +63,7 @@ export default function (pi: { on: Function; appendEntry: Function }) {
     });
 }
 `);
-    const child = spawn(binary, ["--agent-dir", agent, "--model", "fixture/demo", "--no-tools",
+    const child = spawn(binary, ["--agent-dir", agent, ...(options.defaultModel ? [] : ["--model", "fixture/demo"]), "--no-tools",
         ...(options.session === "memory" ? ["--no-session"] :
             options.session === "custom" ? ["--session-dir", join(root, "custom-sessions")] : []),
         ...(options.extension === false ? [] : ["--extension", entryPath]), "--mode", "rpc"], { cwd: root });

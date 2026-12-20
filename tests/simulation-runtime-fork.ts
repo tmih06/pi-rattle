@@ -1,7 +1,23 @@
 import { existsSync } from "node:fs";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
 import { startRpc } from "./simulation-rpc-extension.ts";
+
+async function writeTarget(root: string, model = "demo") {
+    const cwd = join(root, "other");
+    await mkdir(cwd);
+    const path = join(cwd, "target.jsonl");
+    const timestamp = new Date().toISOString();
+    await writeFile(path, [
+        { type: "session", version: 3, id: "target", timestamp, cwd },
+        { type: "model_change", id: "model", parentId: null, timestamp, provider: "fixture", modelId: model },
+        { type: "thinking_level_change", id: "thinking", parentId: "model", timestamp, thinkingLevel: "off" },
+        { type: "message", id: "user", parentId: "thinking", timestamp,
+            message: { role: "user", content: "other", timestamp: Date.now() } },
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    return { cwd, path };
+}
 
 export function forkCases() {
     it("keeps a custom session directory across resume, new session and fork", async () => {
@@ -62,5 +78,26 @@ export function forkCases() {
         const rpc = await startRpc({ extension: false });
         const result = await rpc.send({ type: "fork", entryId: "missing-entry" }, false);
         expect(result.error).toBe("Invalid entry ID for forking");
+    });
+
+    it("updates the runtime session cwd on cross-cwd session replacement", async () => {
+        const rpc = await startRpc({ extension: false });
+        const { cwd, path } = await writeTarget(rpc.root);
+        await rpc.send({ type: "switch_session", sessionPath: path });
+        const bash = await rpc.send({ type: "bash", command: "pwd -P" });
+        expect(bash.data?.output?.trim()).toBe(await realpath(cwd));
+        await rpc.send({ type: "fork", position: "at", entryId: (await rpc.entries()).at(-1)?.id });
+        const fork = (await rpc.send({ type: "get_state" })).data?.sessionFile;
+        expect(dirname(fork!)).not.toBe(dirname(path));
+        expect(JSON.parse((await readFile(fork!, "utf8")).split("\n")[0]).cwd).toBe(await realpath(cwd));
+    });
+
+    it("restores model and thinking state from the destination session", async () => {
+        const rpc = await startRpc({ extension: false, defaultModel: true });
+        const { path } = await writeTarget(rpc.root, "other");
+        await rpc.send({ type: "switch_session", sessionPath: path });
+        const state = (await rpc.send({ type: "get_state" })).data;
+        expect(state?.model?.id).toBe("other");
+        expect(state?.thinkingLevel).toBe("off");
     });
 }

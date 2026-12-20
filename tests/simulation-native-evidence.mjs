@@ -25,6 +25,8 @@ certify("agent-session-runtime.test.ts", ["rpc.fork", "rpc.get_entries"], [
 const runtimeFork = new Map([
     ["keeps a custom session directory across resume, new session and fork", ["rpc.new_session", "rpc.switch_session", "rpc.fork"]],
     ["throws when forking with an invalid entry id", "rpc.fork"],
+    ["updates the runtime session cwd on cross-cwd session replacement", ["rpc.switch_session", "rpc.bash", "rpc.fork"]],
+    ["restores model and thinking state from the destination session", ["rpc.switch_session", "rpc.get_state"]],
 ]);
 certify("agent-session-codemode.test.ts", ["rpc.codemode", "rpc.get_entries"], [
     "persists store() writes as custom entries for later calls",
