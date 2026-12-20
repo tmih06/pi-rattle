@@ -7,6 +7,7 @@ mod json;
 mod models;
 mod process;
 mod provider;
+mod session_file;
 mod sse;
 mod tools;
 
@@ -23,6 +24,7 @@ fn main() -> u8 {
     let mut sse_decoder = sse::Decoder::new();
     let mut faux = faux::Provider::new();
     let mut session = agent::Session::new();
+    let mut journal: Option<session_file::Journal> = None;
     let mut deferred = VecDeque::new();
     let mut line = String::new();
     loop {
@@ -82,8 +84,33 @@ fn main() -> u8 {
             "session.abort" | "session.abortRetry" => Ok(Value::Null),
             "session.setSteeringMode" | "session.setFollowUpMode" => session.queue_mode(method, &params)
                 .map_err(|message| ("PARAMS", message)),
-            "session.prompt" => session.prompt(&params, &mut faux, registry.as_ref().unwrap().first(), &mut deferred)
-                .map_err(|message| ("SESSION", message)),
+            "session.open" => json::get(&params, "path").and_then(json::text).ok_or("expected session file path")
+                .and_then(session_file::Journal::open)
+                .map(|opened| {
+                    session.restore(opened.messages());
+                    let state = opened.state();
+                    journal = Some(opened);
+                    state
+                }).map_err(|message| ("SESSION", message)),
+            "session.state" => journal.as_ref().map(session_file::Journal::state)
+                .ok_or(("SESSION", "no open session file")),
+            "session.branch" | "session.compact" => {
+                edit_session(method, &params, journal.as_mut(), &mut session)
+                    .map_err(|message| ("SESSION", message))
+            }
+            "session.prompt" => {
+                let previous = session.messages().len();
+                session.prompt(&params, &mut faux, registry.as_ref().unwrap().first(), &mut deferred)
+                    .and_then(|mut result| {
+                        if let (Some(journal), Value::Object(fields)) = (journal.as_mut(), &mut result) {
+                            if !fields.iter().any(|(key, _)| key.as_str() == "queued") {
+                                journal.append(&session.messages()[previous..])?;
+                                fields.push((String::from("session"), journal.state()));
+                            }
+                        }
+                        Ok(result)
+                    }).map_err(|message| ("SESSION", message))
+            }
             "sse.push" => decode_sse_chunk(&mut sse_decoder, params).map_err(|message| ("PARAMS", message)),
             "sse.end" => Ok(sse_events(sse_decoder.end())),
             "http.postSse" => post_sse(&params),
@@ -122,6 +149,24 @@ fn main() -> u8 {
         }
         if method == "close" && greeted { return 0; }
     }
+}
+
+fn edit_session(method: &str, params: &Value, journal: Option<&mut session_file::Journal>, session: &mut agent::Session) -> Result<Value, &'static str> {
+    let journal = journal.ok_or("no open session file")?;
+    if method == "session.branch" {
+        let target = json::get(params, "entryId").and_then(json::text).ok_or("expected session entry ID")?;
+        journal.branch(target)?;
+    } else {
+        let summary = json::get(params, "summary").and_then(json::text).ok_or("expected compaction summary")?;
+        let quantity = |key| match json::get(params, key) {
+            None => Ok(0),
+            Some(Value::Number(value)) => value.as_str().parse::<u64>().map_err(|_| "expected unsigned compaction quantity"),
+            _ => Err("expected unsigned compaction quantity"),
+        };
+        journal.compact(summary, quantity("keep")? as usize, quantity("tokensBefore")?)?;
+    }
+    session.restore(journal.messages());
+    Ok(journal.state())
 }
 
 fn post_sse(params: &Value) -> Result<Value, (&'static str, &'static str)> {

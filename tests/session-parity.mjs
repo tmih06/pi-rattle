@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { NativeSimulation } from "./simulation-client.mjs";
+
+const pi = process.env.PI_ROOT ?? "../pi";
+const { fauxAssistantMessage } = await import(pathToFileURL(resolve(pi, "packages/ai/src/providers/faux.ts")));
+const { SessionManager } = await import(pathToFileURL(resolve(pi, "packages/coding-agent/src/core/session-manager.ts")));
+const directory = mkdtempSync(join(tmpdir(), "pi-rattle-session-"));
+const binary = realpathSync(process.env.PI_SIMULATION_BINARY ?? "build/pi-simulation");
+const path = join(directory, "session.jsonl");
+async function useSession(check) {
+    const native = new NativeSimulation(binary, directory);
+    try {
+        await native.hello();
+        await native.request("init", {});
+        return await check(native, await native.request("session.open", { path }));
+    } finally {
+        await native.close();
+    }
+}
+async function addTurn(native, user, assistant) {
+    await native.request("faux.setResponses", [fauxAssistantMessage(assistant)]);
+    await native.request("session.prompt", [user]);
+    return native.request("session.state");
+}
+try {
+    const original = await useSession(async (native, opened) => {
+        assert.equal(opened.header.version, 3);
+        assert.equal(opened.header.type, "session");
+        assert.equal(opened.leafId, null);
+        assert.deepEqual(opened.entries, []);
+        const first = await addTurn(native, "first question", "first answer");
+        const second = await addTurn(native, "discard this branch", "old branch");
+        assert.equal(second.entries[3].parentId, first.leafId);
+        return { first, second };
+    });
+    const compacted = await useSession(async (native, opened) => {
+        assert.deepEqual(opened, original.second);
+        const branched = await native.request("session.branch", { entryId: original.first.leafId });
+        assert.deepEqual(branched.messages, original.first.messages);
+        const second = await addTurn(native, "alternate question", "alternate answer");
+        assert.equal(second.entries[5].parentId, original.first.leafId);
+        const compacted = await native.request("session.compact", { summary: "first turn summarized", keep: 2, tokensBefore: 100 });
+        assert.equal(compacted.entries.at(-1).type, "compaction");
+        assert.equal(compacted.entries.at(-1).firstKeptEntryId, second.entries[5].id);
+        assert.deepEqual(compacted.messages.map(({ role }) => role), ["system", "compactionSummary", "user", "assistant"]);
+        assert.equal(compacted.messages[1].summary, "first turn summarized");
+        return compacted;
+    });
+    await useSession((_native, opened) => assert.deepEqual(opened, compacted));
+    const records = readFileSync(path, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(records, [compacted.header, ...compacted.entries]);
+    const upstream = SessionManager.open(path).buildSessionProjection().messages;
+    assert.deepEqual(upstream.map(({ role }) => role), compacted.messages.map(({ role }) => role));
+    assert.equal(upstream[1].summary, compacted.messages[1].summary);
+    assert.equal(upstream[1].timestamp, compacted.messages[1].timestamp);
+    await useSession(async (native) => {
+        let projected;
+        native.callbacks.set(1, ({ messages }) => {
+            projected = messages[1];
+            return fauxAssistantMessage("continued");
+        });
+        await native.request("faux.setResponses", [{ callback: 1 }]);
+        const result = await native.request("session.prompt", ["continue"]);
+        assert.deepEqual(projected, {
+            role: "user",
+            content: [{
+                type: "text",
+                text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\nfirst turn summarized\n</summary>",
+            }],
+            timestamp: upstream[1].timestamp,
+        });
+        assert.equal(result.session.messages.at(-1).content[0].text, "continued");
+    });
+} finally {
+    rmSync(directory, { recursive: true, force: true });
+}
+console.log("Native sessions: JSONL resume, branch persistence, and compaction projection matched pinned Pi");

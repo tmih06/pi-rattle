@@ -24,7 +24,7 @@ link_simulation() {
     read -r -a curl_cflags <<<"${CURL_CFLAGS:-}"
     read -r -a curl_libs <<<"${CURL_LIBS:--lcurl}"
     "${CC:-cc}" -std=c11 -O3 -Wall -Wextra -Werror "${curl_cflags[@]}" \
-        "$work/imports.o" native/http.c native/process.c "${curl_libs[@]}" -o "$work/image"
+        "$work/imports.o" native/http.c native/process.c native/session.c "${curl_libs[@]}" -o "$work/image"
     "$compiler" link --unproved --crate-name pi --library-crates "$library_crates" \
         --image "$work/image" --output "$work/pi" "$@"
 }

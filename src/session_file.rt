@@ -1,0 +1,203 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::str;
+use std::string::{String, ToString};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::vec::Vec;
+
+unsafe extern "C" {
+    fn pi_session_timestamp(millis: u64, buffer: *mut u8, capacity: usize) -> usize;
+}
+
+pub struct Journal {
+    file: fs::File,
+    header: Value,
+    entries: Vec<Value>,
+    by_id: HashMap<String, usize>,
+    leaf: Option<usize>,
+    serial: usize,
+}
+
+impl Journal {
+    pub fn open(path: &str) -> Result<Journal, &'static str> {
+        let path = PathBuf::from(path);
+        let mut options = fs::OpenOptions::new();
+        options.append(true).mode(0o600);
+        match fs::metadata(&path) {
+            Ok(stat) => {
+                if !stat.is_file() || stat.len() > 64 * 1024 * 1024 { return Err("invalid session file"); }
+                let input = fs::read_to_string(&path).map_err(|_| "could not read session file")?;
+                let mut lines = input.as_str().lines();
+                let header = json::parse_record(lines.next().ok_or("missing session header")?).map_err(|_| "invalid session header")?;
+                if field(&header, "type") != Some("session") || field(&header, "id").is_none()
+                    || !matches!(json::get(&header, "version"), Some(Value::Number(version)) if version.as_str() == "3") {
+                    return Err("expected a version 3 session file");
+                }
+                if !input.as_str().ends_with('\n') { return Err("incomplete session file"); }
+                let file = options.open(&path).map_err(|_| "could not open session file")?;
+                let mut journal = Journal::new(file, header);
+                for line in lines {
+                    let entry = json::parse_record(line).map_err(|_| "invalid session entry")?;
+                    journal.index(entry)?;
+                }
+                Ok(journal)
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound) => {
+                let cwd = env::current_dir().map_err(|_| "could not read working directory")?;
+                let millis = now();
+                let header = object([
+                    ("type", text("session")), ("version", number(3)),
+                    ("id", Value::Text(format!("{}-{}", millis, std::process::id()))),
+                    ("timestamp", timestamp(millis)?), ("cwd", text(cwd.as_path().to_str().ok_or("invalid working directory")?)),
+                ]);
+                let mut file = options.create_new(true).open(&path).map_err(|_| "could not create session file")?;
+                file.write_all(json::stringify_record(&header).as_bytes()).map_err(|_| "could not write session header")?;
+                Ok(Journal::new(file, header))
+            }
+            Err(_) => Err("could not inspect session file"),
+        }
+    }
+
+    fn new(file: fs::File, header: Value) -> Journal {
+        Journal { file, header, entries: Vec::new(), by_id: HashMap::new(), leaf: None, serial: 0 }
+    }
+
+    fn index(&mut self, entry: Value) -> Result<(), &'static str> {
+        let id = field(&entry, "id").ok_or("missing session entry ID")?;
+        if self.by_id.contains_key(id) { return Err("duplicate session entry ID"); }
+        match json::get(&entry, "parentId") {
+            Some(Value::Null) => (),
+            Some(Value::Text(parent)) if self.by_id.contains_key(parent.as_str()) => (),
+            _ => return Err("invalid session parent ID"),
+        }
+        self.by_id.insert(String::from(id), self.entries.len());
+        self.leaf = Some(self.entries.len());
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub fn append(&mut self, messages: &[Value]) -> Result<(), &'static str> {
+        for message in messages {
+            let fields = vec![(String::from("message"), message.clone())];
+            self.append_entry("message", fields, now())?;
+        }
+        Ok(())
+    }
+
+    fn append_entry(&mut self, kind: &str, mut fields: Vec<(String, Value)>, millis: u64) -> Result<(), &'static str> {
+        let id = loop {
+            self.serial += 1;
+            let id = format!("{:08x}", self.serial);
+        if !self.by_id.contains_key(id.as_str()) { break id; }
+        };
+        if kind == "compaction" && !fields.iter().any(|(key, _)| key.as_str() == "firstKeptEntryId") {
+            fields.push((String::from("firstKeptEntryId"), text(id.as_str())));
+        }
+        fields.push((String::from("type"), text(kind)));
+        fields.push((String::from("id"), Value::Text(id)));
+        fields.push((String::from("parentId"), self.leaf_id()));
+        fields.push((String::from("timestamp"), timestamp(millis)?));
+        let entry = Value::Object(fields);
+        self.file.write_all(json::stringify_record(&entry).as_bytes()).map_err(|_| "could not append session entry")?;
+        self.index(entry)
+    }
+
+    pub fn branch(&mut self, target: &str) -> Result<(), &'static str> {
+        self.leaf = Some(*self.by_id.get(target).ok_or("session entry not found")?);
+        Ok(())
+    }
+
+    pub fn state(&self) -> Value {
+        object([("header", self.header.clone()), ("entries", Value::Array(self.entries.clone())),
+            ("leafId", self.leaf_id()), ("messages", Value::Array(self.messages()))])
+    }
+
+    pub fn messages(&self) -> Vec<Value> {
+        let branch = self.branch_entries();
+        let mut messages = Vec::new();
+        let compacted = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"));
+        let first_kept = compacted.and_then(|index| field(branch[index], "firstKeptEntryId"))
+            .and_then(|id| branch.iter().position(|entry| field(entry, "id") == Some(id)))
+            .or(compacted).unwrap_or(0);
+        if let Some(index) = compacted {
+            let entry = branch[index];
+            if let Some(system) = json::get(entry, "systemMessage") { messages.push(system.clone()); }
+            messages.push(object([("role", text("compactionSummary")),
+                ("summary", json::get(entry, "summary").cloned().unwrap_or(text(""))),
+                ("tokensBefore", json::get(entry, "tokensBefore").cloned().unwrap_or(number(0))),
+                ("timestamp", json::get(entry, "createdAtMs").cloned().unwrap_or(number(0)))]));
+        }
+        for (index, entry) in branch.iter().enumerate().skip(first_kept) {
+            if let Some(message) = json::get(entry, "message") {
+                if compacted.is_some_and(|compact| index < compact) && field(message, "role") == Some("system") { continue; }
+                messages.push(message.clone());
+            }
+        }
+        messages
+    }
+
+    pub fn compact(&mut self, summary: &str, keep: usize, tokens_before: u64) -> Result<(), &'static str> {
+        let branch = self.branch_entries();
+        let first_kept = if keep > 0 {
+            branch.iter().rev().filter(|entry| field(entry, "type") == Some("message")).take(keep).last()
+                .and_then(|entry| field(entry, "id")).map(text)
+        } else { None };
+        let system = self.messages().into_iter().rev().find(|message| field(message, "role") == Some("system"));
+        let millis = now();
+        let mut fields = vec![(String::from("summary"), text(summary)), (String::from("tokensBefore"), number(tokens_before)),
+            (String::from("createdAtMs"), number(millis))];
+        if let Some(first_kept) = first_kept { fields.push((String::from("firstKeptEntryId"), first_kept)); }
+        if let Some(system) = system { fields.push((String::from("systemMessage"), system)); }
+        self.append_entry("compaction", fields, millis)
+    }
+
+    fn leaf_id(&self) -> Value {
+        self.leaf.and_then(|index| json::get(&self.entries[index], "id")).cloned().unwrap_or(Value::Null)
+    }
+
+    fn branch_entries(&self) -> Vec<&Value> {
+        let mut branch = Vec::new();
+        let mut target = self.leaf;
+        while let Some(index) = target {
+            let entry = &self.entries[index];
+            branch.push(entry);
+            target = field(entry, "parentId").and_then(|id| self.by_id.get(id)).copied();
+        }
+        branch.reverse();
+        branch
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis() as u64).unwrap_or(0)
+}
+
+fn timestamp(millis: u64) -> Result<Value, &'static str> {
+    let mut bytes = [0u8; 25];
+    let len = unsafe { pi_session_timestamp(millis, bytes.as_mut_ptr(), bytes.len()) };
+    if len != 24 { return Err("could not format session timestamp"); }
+    Ok(text(str::from_utf8(&bytes[..len]).map_err(|_| "invalid session timestamp")?))
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    json::get(value, key).and_then(json::text)
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(String::from(value))
+}
+
+fn number(value: u64) -> Value {
+    Value::Number(value.to_string())
+}
+
+fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    Value::Object(entries.into_iter().map(|(key, value)| (String::from(key), value)).collect())
+}

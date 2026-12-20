@@ -65,6 +65,14 @@ impl Session {
         set_queue_mode(mode, args)
     }
 
+    pub fn messages(&self) -> &[Value] {
+        &self.messages
+    }
+
+    pub fn restore(&mut self, messages: Vec<Value>) {
+        self.messages = messages;
+    }
+
     pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
         let Value::Array(args) = args else { return Err("expected prompt arguments"); };
         if args.len() > 2 {
@@ -163,7 +171,13 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
             ("stopReason", text("error")), ("errorMessage", text(error))]),
     };
     if let Some(Value::Number(callback)) = json::get(&assistant, "callback") {
-        let messages = prior.iter().chain(current.iter()).cloned().collect();
+        let messages = prior.iter().chain(current.iter()).map(|message| {
+            if json::get(message, "role").and_then(json::text) != Some("compactionSummary") { return message.clone(); }
+            let summary = json::get(message, "summary").and_then(json::text).unwrap_or("");
+            let content = format!("The conversation history before this point was compacted into the following summary:\n\n<summary>\n{}\n</summary>", summary);
+            object([("role", text("user")), ("content", Value::Array(vec![object([("type", text("text")),
+                ("text", Value::Text(content))])])), ("timestamp", json::get(message, "timestamp").cloned().unwrap_or(Value::Null))])
+        }).collect();
         assistant = run_callback(callback, model, messages, control.faux.calls(), control)?;
     }
     let Some(Value::Array(blocks)) = json::get(&assistant, "content") else { return Err("expected assistant content"); };

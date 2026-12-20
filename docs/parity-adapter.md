@@ -4,6 +4,8 @@ Scope: Pi's AI, agent, coding-agent, TUI, MCP, codemode, and schema packages on 
 
 `./build.sh --simulation` builds a test-only binary with version negotiation, initialization, and shutdown over JSONL. `./tests/simulation-parity.sh` runs all 119 pinned files in a disposable checkout and writes individual results to `build/simulation-results.json`. Each active case probes the native binary. Files without a replaceable harness fail explicitly rather than running against Pi and inflating the native count. The replacement harness supports literal and callback-generated faux responses, image attachments, live lifecycle events and deltas, queued prompts, cancellation, and custom tool callbacks. The fixture driver acknowledges live events so subscribers can send control requests before the native loop continues; the driver also supplies the retry delay at these checkpoints. Stream options, deferred responses, and custom extension, resource and session fixtures are not implemented yet. The rest of this document describes the target adapter contract.
 
+Native simulation fixtures can also open a version 3 JSONL journal, resume its last recorded branch, select a branch point, and insert a supplied compaction summary. The harness exposes read-only journal snapshots after prompt completion. `node tests/session-parity.mjs` checks native resume and reads the resulting journal with pinned Pi.
+
 ## Baseline and case inventory
 
 Pin Pi to `0d3807b86c1c1a1f2fd97c91e79192ce8fe3a327`. Run its `./test.sh` wrapper with this Vitest command to retain the isolated home and lack of real credentials (use `fd` 10.5.1 on PATH):

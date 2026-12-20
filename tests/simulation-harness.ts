@@ -50,6 +50,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     if (options.extensionFactories || options.resourceLoader || options.sessionManager || options.modelsJson) {
         throw new Error("Unsupported native simulation: custom harness fixtures");
     }
+    let journal = await native.request("session.open", { path: join(tempDir, "session.jsonl") });
     const tools = new Map(options.tools?.map((tool) => [tool.name, tool]));
     native.onTool = (call: AgentToolCall, signal: AbortSignal, onUpdate: AgentToolUpdateCallback) => {
         const tool = tools.get(call.name);
@@ -131,6 +132,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return "queued";
             }
             messages = snapshot.messages;
+            journal = snapshot.session;
             pending = snapshot.pending;
             faux.state.callCount = snapshot.calls;
         });
@@ -169,6 +171,21 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     });
     const supported = {
         session, tempDir, faux,
+        sessionManager: new Proxy({
+            getSessionId: () => journal.header.id,
+            getSessionFile: () => undefined,
+            getHeader: () => journal.header,
+            getLeafId: () => journal.leafId,
+            getLeafEntry: () => journal.entries.find((entry: { id: string }) => entry.id === journal.leafId),
+            getEntry: (id: string) => journal.entries.find((entry: { id: string }) => entry.id === id),
+            getEntries: () => [...journal.entries],
+            getEntryCount: () => journal.entries.length,
+        }, {
+            get(target, key) {
+                if (key in target) return Reflect.get(target, key);
+                throw new Error(`Unsupported native simulation: sessionManager.${String(key)}`);
+            },
+        }),
         events,
         eventsOfType: (type: string) => events.filter((event) => event.type === type),
         getPendingResponseCount: () => pending,
