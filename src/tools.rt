@@ -101,8 +101,8 @@ fn bash_result(code: i32, output: String, truncated: bool, started: Instant) -> 
     Value::Object(fields)
 }
 
-pub fn run_session_bash<'a>(command: &str, settings: &Value, on_chunk: Option<&'a mut dyn FnMut(&[u8])>,
-                            should_cancel: Option<&'a mut dyn FnMut() -> bool>) -> Result<Value, String> {
+pub fn run_session_bash(command: &str, settings: &Value, mut on_chunk: Option<&mut dyn FnMut(&str)>,
+                        mut should_cancel: Option<&mut dyn FnMut() -> bool>) -> Result<Value, String> {
     let path = crate::settings::shell_path(settings).map_err(String::from)?;
     let path = path.as_ref().map(|path| path.as_str()).filter(|path| !path.is_empty());
     let shell = match path {
@@ -125,12 +125,33 @@ pub fn run_session_bash<'a>(command: &str, settings: &Value, on_chunk: Option<&'
         _ => String::from(command),
     };
     let shell = shell.to_str().ok_or_else(|| String::from("shell path is not UTF-8"))?;
-    let (code, output, truncated) = match process::run_controlled(&[shell, "-c", command.as_str()], 0, on_chunk, should_cancel)
-        .map_err(String::from)? {
-        process::Completion::Exited(code, output, truncated) => (Some(code), output, truncated),
-        process::Completion::Cancelled(output, truncated) => (None, output, truncated),
-        process::Completion::TimedOut(..) => return Err(String::from("command timed out")),
+    let mut decoder = crate::bash_output::Decoder::default();
+    let mut output = String::new();
+    let code = {
+        let mut receive = |bytes: &[u8]| {
+            let text = decoder.push(bytes);
+            if !text.is_empty() {
+                if let Some(callback) = on_chunk.as_deref_mut() { callback(text.as_str()); }
+                if output.len() <= 1024 * 1024 { output.push_str(text.as_str()); }
+            }
+        };
+        let mut cancel = || match should_cancel.as_deref_mut() {
+            Some(callback) => callback(),
+            None => false,
+        };
+        match process::run_controlled(&[shell, "-c", command.as_str()], 0, Some(&mut receive), Some(&mut cancel))
+            .map_err(String::from)? {
+            process::Completion::Exited(code, _, _) => Some(code),
+            process::Completion::Cancelled(..) => None,
+            process::Completion::TimedOut(..) => return Err(String::from("command timed out")),
+        }
     };
+    let rest = decoder.finish();
+    if !rest.is_empty() {
+        if let Some(callback) = on_chunk { callback(rest.as_str()); }
+        if output.len() <= 1024 * 1024 { output.push_str(rest.as_str()); }
+    }
+    let truncated = output.len() > 1024 * 1024;
     let tail = bash_tail(output.as_str());
     let mut result = vec![
         (String::from("output"), Value::Text(String::from(tail))),

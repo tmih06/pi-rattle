@@ -88,13 +88,13 @@ try {
     await native.request("session.open", { path: join(directory, "session.jsonl") });
     const output = [];
     native.onEvent = (event) => {
-        if (event.type === "bash_output_bytes") {
+        if (event.type === "bash_output") {
             assert.equal(event.streamToken, 7);
-            output.push(...event.data);
+            output.push(event.delta);
         }
     };
     const execution = await native.request("session.executeBash", { command: "printf hello", stream: true, streamToken: 7 });
-    assert.equal(Buffer.from(output).toString("utf8"), "hello");
+    assert.equal(output.join(""), "hello");
     assert.deepEqual(execution.result, { output: "hello", exitCode: 0, cancelled: false, truncated: false });
     assert.equal(execution.messages.at(-1).role, "bashExecution");
     assert.deepEqual(execution.session.entries.at(-1).message, execution.messages.at(-1));
@@ -107,6 +107,14 @@ try {
     await native.request("faux.setResponses", [{ callback: 1 }]);
     const prompted = await native.request("session.prompt", ["continue"]);
     assert.equal(prompted.messages.at(-1).content[0].text, "ok");
+    output.length = 0;
+    const colored = await native.request("session.executeBash", {
+        command: "printf 'hel\\033['; sleep 0.1; printf '31mlo\\033[0m\\r'",
+        stream: true, streamToken: 7,
+    });
+    assert.equal(output.join(""), "hello");
+    assert.equal(colored.result.output, "hello");
+    assert.equal(colored.messages.at(-1).output, "hello");
 } finally {
     try { await native.close(); } finally { rmSync(directory, { recursive: true, force: true }); }
 }

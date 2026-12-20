@@ -19,8 +19,6 @@ import { convertToLlm } from "../../src/core/messages.ts";
 import { buildSessionProjection } from "../../src/core/session-manager.ts";
 import { NestedToolCallRunner } from "../../src/core/nested-tool-calls.ts";
 import { combineUsage } from "../../src/core/usage-totals.ts";
-import { splitIncompleteAnsiSuffix, stripAnsi } from "../../src/utils/ansi.ts";
-import { sanitizeBinaryOutput } from "../../src/utils/shell.ts";
 import { createVirtualModel, getVirtualModelState, type ModelRouteRequest } from "../../src/core/virtual-models.ts";
 import { createToolNameMatcher, isMcpToolName, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
 import { buildSystemPrompt, buildSystemPromptSections, diffSystemPromptSections, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
@@ -606,7 +604,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let isStreaming = false;
     const pendingPrompts = new Set<Promise<unknown>>();
     const activeBash = new Set<AbortController>();
-    const bashStreams = new Map<number, (bytes: number[]) => void>();
+    const bashStreams = new Map<number, (delta: string) => void>();
     let hasPendingBashMessages = false;
     let promptSignal: AbortController | undefined;
     let isCompacting = false;
@@ -621,7 +619,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let onStarted: (() => void) | undefined;
     const faux = { state: { callCount: 0 } };
     let onSessionName: (event: { type: "session_info_changed"; name: string | undefined }) => void = () => {};
-    native.onEvent = (event: Harness["events"][number] | { type: "bash_output_bytes"; streamToken: number; data: number[] } |
+    native.onEvent = (event: Harness["events"][number] | { type: "bash_output"; streamToken: number; delta: string } |
         { type: "journal_delta"; delta: { entries: SessionEntry[]; leafId: string | null } } |
         { type: "session_info_changed"; name: string | null; session: typeof journal } |
         { type: "message_start" | "message_end"; message: Harness["session"]["messages"][number]; session: typeof journal } |
@@ -630,8 +628,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             reportExtensionError(event.event, event.error);
             return;
         }
-        if (event.type === "bash_output_bytes") {
-            bashStreams.get(event.streamToken)?.(event.data);
+        if (event.type === "bash_output") {
+            bashStreams.get(event.streamToken)?.(event.delta);
             return;
         }
         if (event.type === "journal_delta") {
@@ -1587,21 +1585,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
         await write;
         const token = ++nextCallback;
-        const decoder = new TextDecoder();
-        let pendingAnsi = "";
-        const emitSanitized = (raw: string) => {
-            const delta = sanitizeBinaryOutput(stripAnsi(raw)).replace(/\r/g, "");
-            if (delta) emitChunk(delta);
-        };
-        bashStreams.set(token, (data) => {
-            const { complete, pending } = splitIncompleteAnsiSuffix(pendingAnsi + decoder.decode(Uint8Array.from(data), { stream: true }));
-            pendingAnsi = pending;
-            emitSanitized(complete);
-        });
+        bashStreams.set(token, emitChunk);
         try {
             const snapshot = await native.request("session.executeBash", { command, excludeFromContext: options?.excludeFromContext,
                 stream: true, streamToken: token });
-            emitSanitized(pendingAnsi + decoder.decode());
             journal = snapshot.session;
             messages = snapshot.messages;
             return snapshot.result;
