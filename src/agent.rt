@@ -2,6 +2,7 @@
 
 use crate::faux::Provider;
 use crate::json::{self, Value};
+use crate::models::field as value_field;
 use crate::session_file::{self, Journal};
 use crate::tools;
 use std::collections::VecDeque;
@@ -29,6 +30,7 @@ pub struct Session {
     message_end_hook: Value,
     before_start_hook: Value,
     next_turn_custom: Vec<Value>,
+    routing_models: Vec<Value>,
 }
 
 pub trait LiveTransport {
@@ -57,7 +59,11 @@ impl Session {
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
             tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, overflow_recovery_attempted: false,
             compact_overrides: Vec::new(), compaction_hooks: Value::Null, message_end_hook: Value::Null,
-            before_start_hook: Value::Null, next_turn_custom: Vec::new() }
+            before_start_hook: Value::Null, next_turn_custom: Vec::new(), routing_models: Vec::new() }
+    }
+
+    pub fn set_routing_models(&mut self, catalog: Value) {
+        if let Value::Array(models) = catalog { self.routing_models = models; }
     }
 
     pub fn set_tool_loadout(&mut self, params: &Value) -> Result<Value, &'static str> {
@@ -267,6 +273,7 @@ impl Session {
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
         control.compaction_only = true;
+        control.routing_models = &self.routing_models;
         control.summary_callback = json::get(params, "callback").cloned();
         control.summary_auth = auth.cloned();
         control.stream_fixture = Some(stream_fixture);
@@ -423,6 +430,7 @@ impl Session {
         let mut next_turn_position = current.len();
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
+        control.routing_models = &self.routing_models;
         control.transport = transport;
         if let Some(transport) = control.transport.as_mut() {
             (control.steer, control.follow_up) = transport.take_pending();
@@ -531,8 +539,7 @@ impl Session {
             if !control.aborted && json::get(model, "api").and_then(json::text) == Some("pi-virtual") {
                 let mut transcript = self.messages.clone();
                 transcript.extend(current.iter().cloned());
-                let branch = journal.as_deref().map(Journal::branch_values).unwrap_or(Value::Null);
-                let route = control.route_model(model, thinking, route_reason, Value::Array(transcript), failed_route.clone(), branch)?;
+                let route = control.route_model(model, thinking, route_reason, &transcript, &failed_route, journal.as_deref())?;
                 if let Some(physical) = json::get(&route, "model") {
                     routed = physical.clone();
                     route_level = json::get(&route, "thinkingLevel").cloned();
@@ -1062,7 +1069,7 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
     let routed_model;
     let model = if json::get(model, "api").and_then(json::text) == Some("pi-virtual") && !control.compaction_cancelled() {
         let route = control.route_model(model, journal.thinking_level().unwrap_or("off"), "direct",
-            Value::Array(prompt.to_vec()), Value::Null, Value::Null)?;
+            &prompt, &Value::Null, None)?;
         if control.compaction_cancelled() { return Ok((Err(String::from("Compaction cancelled")), true)); }
         let Some(physical) = json::get(&route, "model") else { return Ok((Err(String::from("Virtual model summarization routing failed")), false)); };
         routed_model = physical.clone();
@@ -1721,6 +1728,7 @@ struct Control<'a> {
     pending_bash: Vec<Value>,
     passive_custom: Vec<Value>,
     tool_replies: Vec<Value>,
+    routing_models: &'a [Value],
 }
 
 impl<'a> Control<'a> {
@@ -1729,7 +1737,7 @@ impl<'a> Control<'a> {
     Self { deferred, faux, transport: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
         compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, summary_auth: None, stream_fixture: None, compacting: false, compaction_only: false, compaction_aborted: false,
         keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(),
-        passive_custom: Vec::new(), tool_replies: Vec::new() }
+        passive_custom: Vec::new(), tool_replies: Vec::new(), routing_models: &[] }
  }
 
  fn loadout_hook(&self, kind: &str) -> Option<Value> {
@@ -1763,10 +1771,52 @@ impl<'a> Control<'a> {
     Ok(result)
  }
 
- fn route_model(&mut self, model: &Value, thinking: &str, reason: &str, messages: Value, failed: Value, branch: Value) -> Result<Value, &'static str> {
+ fn route_model(&mut self, model: &Value, thinking: &str, reason: &str, messages: &[Value], failed: &Value,
+                journal: Option<&Journal>) -> Result<Value, &'static str> {
     let Some(callback) = self.loadout_hook("routeModel") else { return Ok(Value::Null); };
-    self.extension_hook(callback, object([("model", model.clone()), ("thinkingLevel", text(thinking)),
-        ("reason", text(reason)), ("messages", messages), ("failedMessage", failed), ("branch", branch)]))
+    let mut request = vec![(String::from("model"), model.clone()), (String::from("thinkingLevel"), text(thinking)),
+        (String::from("reason"), text(reason)), (String::from("messages"), Value::Array(messages.iter().filter_map(llm_message).collect()))];
+    if let Some(previous) = messages.iter().rev().find(|message| {
+        value_field(message, "role") == Some("assistant") && !matches!(value_field(message, "stopReason"), Some("error" | "aborted"))
+    }).and_then(|message| self.route_reference(message, false)) {
+        request.push((String::from("previous"), previous));
+    }
+    if let Some(failed) = self.route_reference(failed, true) {
+        request.push((String::from("failed"), failed));
+    }
+    if reason != "direct" {
+        if let (Some(journal), Some(provider), Some(id)) = (journal, value_field(model, "provider"), value_field(model, "id")) {
+            if let Some(state) = journal.virtual_model_state(provider, id) { request.push((String::from("state"), state)); }
+        }
+    }
+    let mut reply = self.extension_hook(callback, Value::Object(request))?;
+    let Some(candidate) = json::get(&reply, "model") else { return Ok(reply); };
+    let resolved = self.physical_model(value_field(candidate, "provider"), value_field(candidate, "id"));
+    let Some(resolved) = resolved else {
+        return Ok(object([("error", text("Virtual model must route to a registered physical model"))]));
+    };
+    if let Value::Object(fields) = &mut reply {
+        json::set_entry(fields, String::from("model"), resolved.clone());
+        if reason == "direct" { fields.retain(|(key, _)| key.as_str() != "state"); }
+    }
+    Ok(reply)
+ }
+
+ fn route_reference(&self, message: &Value, include_message: bool) -> Option<Value> {
+    let physical = self.physical_model(value_field(message, "provider"), value_field(message, "model"))?;
+    let mut fields = vec![(String::from("model"), physical.clone())];
+    if let Some(level) = json::get(message, "thinkingLevel") { fields.push((String::from("thinkingLevel"), level.clone())); }
+    if include_message { fields.push((String::from("message"), message.clone())); }
+    Some(Value::Object(fields))
+ }
+
+ fn physical_model(&self, provider: Option<&str>, id: Option<&str>) -> Option<&Value> {
+    let provider = provider?;
+    let id = id?;
+    self.routing_models.iter().find(|model| {
+        value_field(model, "provider") == Some(provider) && value_field(model, "id") == Some(id) &&
+            value_field(model, "api") != Some("pi-virtual")
+    })
  }
 
  fn extension_hook(&mut self, callback: Value, event: Value) -> Result<Value, &'static str> {

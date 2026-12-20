@@ -177,6 +177,14 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "virtual-models.test.ts" && title !== "projects the session once per request under a virtual selection") {
+        const route = ["models.registerVirtual", "session.setModel", "session.prompt"];
+        if (title === "checks compaction against the physical model that produced the response") return route;
+        if (title === "ends the run with an error response when routing fails and keeps the last physical limits") return [...route, "session.getContextUsage"];
+        if (["stores router state on the branch and passes it to later requests", "does not route compactions that an extension supplies",
+            "routes compaction summaries to the resolved model"].includes(title)) return [...route, "session.summarize"];
+        return route;
+    }
     if (file === "12576-tree-summary-selected-user-message.test.ts") {
         if (title === "keeps selecting an assistant message at the leaf a no-op") return "session.prepareTreeNavigation";
         return ["session.prepareTreeNavigation", "session.summarizeBranch", "session.branch"];

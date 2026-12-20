@@ -15,10 +15,9 @@ import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventRes
 import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult, SessionTreeEvent } from "../../src/core/extensions/types.ts";
 import type { AgentBeforeSettleEvent, AgentEndEvent, AgentStartEvent, CustomMessageEntryDraft, SessionBoundaryDraft, TurnEndEvent, TurnEndEventResult } from "../../src/core/extensions/types.ts";
 import type { ContextEvent, ContextEventResult, ContextWithSystemEvent, ModelSelectEvent, UserBashEvent, UserBashEventResult } from "../../src/core/extensions/types.ts";
-import { convertToLlm } from "../../src/core/messages.ts";
 import { NestedToolCallRunner } from "../../src/core/nested-tool-calls.ts";
 import { combineUsage } from "../../src/core/usage-totals.ts";
-import { createVirtualModel, getVirtualModelState, type ModelRouteRequest } from "../../src/core/virtual-models.ts";
+import type { ModelRouteRequest } from "../../src/core/virtual-models.ts";
 import { createToolNameMatcher, isMcpToolName, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
 import { buildSystemPrompt, buildSystemPromptSections, diffSystemPromptSections, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
@@ -122,7 +121,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let catalog: CatalogSnapshot = await native.request("models.snapshot");
     const models = catalog.models;
     const getModel = (id?: string) => id === undefined ? models[0] : models.find((model) => model.id === id);
-    const virtualModels = new Map<string, { model: Model; route: Parameters<ExtensionAPI["registerVirtualModel"]>[0]["route"] }>();
+    const virtualModels = new Map<string, Parameters<ExtensionAPI["registerVirtualModel"]>[0]["route"]>();
     const findModel = (provider: string, id: string) =>
         catalog.models.find((candidate) => candidate.provider === provider && candidate.id === id &&
             (!("type" in candidate) || candidate.type === "chat"));
@@ -871,13 +870,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             },
             registerVirtualModel(definition: Parameters<ExtensionAPI["registerVirtualModel"]>[0]) {
                 const { route, ...fields } = definition;
-                const virtual = createVirtualModel(fields);
-                if (findModel(virtual.provider, virtual.id) || virtualModels.has(`${virtual.provider}/${virtual.id}`)) {
-                    throw new Error(`Duplicate virtual model ${virtual.provider}/${virtual.id}`);
-                }
-                virtualModels.set(`${virtual.provider}/${virtual.id}`, { model: virtual, route });
+                virtualModels.set(`${fields.provider}/${fields.id}`, route);
                 write = write.then(async () => {
-                    await native.request("models.registerVirtual", virtual);
+                    await native.request("models.registerVirtual", fields);
                     catalog = await native.request("models.snapshot");
                 });
                 void write.catch(() => {});
@@ -1128,27 +1123,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             turnStartCallback !== undefined || turnEndCallback !== undefined || beforeSettleCallback !== undefined ||
             agentStartCallback !== undefined || agentEndCallback !== undefined || contextCallbacks !== undefined || routeModelCallback !== undefined;
         routeModelCallback = virtualModels.size ? ++nextCallback : undefined;
-        if (routeModelCallback !== undefined) native.callbacks.set(routeModelCallback, async ({ branch, failedMessage, ...request }) => {
-            const { model: virtual, reason } = request as ModelRouteRequest;
-            const route = virtualModels.get(`${virtual.provider}/${virtual.id}`)?.route;
-            const resolve = (message: ModelRouteRequest["failed"]["message"] | undefined) => {
-                if (!message) return undefined;
-                const physical = findModel(message.provider, message.model);
-                return physical && physical.api !== "pi-virtual" ? { model: physical, thinkingLevel: message.thinkingLevel } : undefined;
-            };
-            const messages = request.messages as Harness["session"]["messages"];
-            const previous = resolve(messages.findLast((message) =>
-                message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted"));
-            const failed = resolve(failedMessage);
-            const state = reason === "direct" ? undefined : getVirtualModelState(branch ?? [], virtual.provider, virtual.id);
+        if (routeModelCallback !== undefined) native.callbacks.set(routeModelCallback, async (request: ModelRouteRequest) => {
+            const { model: virtual, state } = request;
+            const route = virtualModels.get(`${virtual.provider}/${virtual.id}`);
             try {
                 if (!route) throw new Error("Virtual model router unavailable");
-                const result = await route({ ...request, messages: convertToLlm(messages), previous, state,
-                    failed: failed && { ...failed, message: failedMessage }, signal: promptSignal?.signal }, hookContext);
-                const physical = findModel(result.model.provider, result.model.id);
-                if (!physical || physical.api === "pi-virtual") throw new Error("Virtual model must route to a registered physical model");
-                return { model: physical, thinkingLevel: result.thinkingLevel,
-                    state: reason !== "direct" && result.state !== state ? result.state : undefined };
+                const result = await route({ ...request, signal: promptSignal?.signal }, hookContext);
+                return { model: { provider: result.model.provider, id: result.model.id }, thinkingLevel: result.thinkingLevel,
+                    state: result.state !== state ? result.state : undefined };
             } catch (error) {
                 return { error: error instanceof Error ? error.message : String(error) };
             }
