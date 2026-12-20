@@ -14,7 +14,7 @@ const second = fauxAssistantMessage("second", { timestamp: 2 });
 const third = fauxAssistantMessage("third", { timestamp: 3 });
 
 for (const options of [{}, {
-    provider: "fixture",
+    provider: "fixture", settings: { images: { autoResize: false } },
     models: [{ id: "first", reasoning: true, contextWindow: 4096 }, { id: "second", name: "Second", input: ["text"] }],
 }]) {
     const native = new NativeSimulation(binary, process.cwd());
@@ -23,6 +23,7 @@ for (const options of [{}, {
         await native.hello();
         await native.request("init", options);
         assert.equal(await native.request("settings.getTransport"), "auto");
+        assert.equal(await native.request("settings.getImageAutoResize"), options.settings === undefined);
         assert.equal(await native.request("settings.setTransport", "sse"), "sse");
         await assert.rejects(native.request("settings.setTransport", "invalid"), /invalid transport/);
         assert.equal(await native.request("settings.getTransport"), "sse");

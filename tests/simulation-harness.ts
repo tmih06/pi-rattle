@@ -191,6 +191,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const queueModes: { steeringMode: "all" | "one-at-a-time"; followUpMode: "all" | "one-at-a-time" } =
         await native.request("settings.getQueueModes");
     let transport: ReturnType<Harness["settingsManager"]["getTransport"]> = await native.request("settings.getTransport");
+    const imageAutoResize: boolean = await native.request("settings.getImageAutoResize");
     let projectTrusted: boolean = await native.request("settings.getProjectTrusted");
     const thinkingBudgets = await native.request("settings.getThinkingBudgets");
     const providerRetrySettings = await native.request("settings.getProviderRetrySettings");
@@ -1819,6 +1820,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getSteeringMode: () => queueModes.steeringMode,
             getFollowUpMode: () => queueModes.followUpMode,
             getTransport: () => transport,
+            getImageAutoResize: () => imageAutoResize,
             getThinkingBudgets: () => thinkingBudgets ?? undefined,
             getProviderRetrySettings: () => providerRetrySettings,
             getCompactionEnabled: () => compactionSettings.enabled,
