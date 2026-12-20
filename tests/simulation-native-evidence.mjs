@@ -59,6 +59,7 @@ certify("agent-session-retry-events.test.ts", "session.prompt", [
     "retries multiple transient failures and succeeds on the final attempt",
     "finalizes retry state when abort is requested after a retry attempt fails",
     "exhausts max retries and emits a failure event",
+    "prompt waits for retry completion even when assistant message_end handling is delayed",
     "does not retry when retry is disabled",
     "does not retry non-retryable errors",
     "waits for the full loop when retry recovery produces tool calls",
@@ -157,6 +158,12 @@ export function nativeEvidence(file, title) {
         "throws when queueing an extension command with steer",
         "throws when queueing an extension command with followUp",
     ].includes(title)) return "session.resolveCommand";
+    if (file === "agent-session-queue.test.ts" && title === "injects nextTurn custom messages into the next prompt") {
+        return ["session.addCustom", "session.prompt"];
+    }
+    if (file === "agent-session-queue.test.ts" && title === "delivers follow-ups queued during agent_end") {
+        return ["session.setToolLoadout", "session.prompt"];
+    }
     if (file === "8337-utf8-bom-parsing.test.ts") {
         return ["text.splitBom", "resources.parseFrontmatter", "settings.disk.load", "settings.disk.update"];
     }
