@@ -18,6 +18,7 @@ pub struct Session {
     steering_all: bool,
     follow_up_all: bool,
     native_tools: Vec<Value>,
+    tool_loadout: Option<Value>,
     compact_enabled: bool,
     compact_reserve: u64,
     compact_keep: u64,
@@ -36,7 +37,11 @@ impl Session {
         Self { messages: Vec::new(), retry: Retry { enabled: true, attempts: 3, delay: 2000, max_delay: 60000 }, tool_serial: 0,
             sequential_tools: Vec::new(), steering_all: false, follow_up_all: false,
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
-            compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, compaction_hooks: Value::Null }
+            tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, compaction_hooks: Value::Null }
+    }
+
+    pub fn set_tool_loadout(&mut self, params: &Value) -> Result<Value, &'static str> {
+        set_tool_loadout(&mut self.tool_loadout, params)
     }
 
     pub fn configure(&mut self, params: &Value) {
@@ -121,7 +126,7 @@ impl Session {
         let (keep_from, history, split) = journal.prepare_compaction(self.compact_keep)
             .ok_or("Nothing to compact (session too small)")?;
         let tokens = self.messages.iter().map(session_file::estimate).sum();
-        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks);
+        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks, &mut self.tool_loadout);
         control.compaction_only = true;
         let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "manual", instructions, &self.retry,
             (split, self.compact_enabled, self.compact_reserve, self.compact_keep), &mut control)??;
@@ -143,7 +148,7 @@ impl Session {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
         current.push(user_message(prompt, args.get(1)));
-        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks);
+        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks, &mut self.tool_loadout);
         let mut attempt = 0u64;
         let mut delay = self.retry.delay.min(self.retry.max_delay);
         let mut additions = Vec::new();
@@ -417,7 +422,7 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
             ("stopReason", text("error")), ("errorMessage", text(error))]),
     };
     if let Some(Value::Number(callback)) = json::get(&assistant, "callback") {
-        let messages = prior.iter().chain(current.iter()).filter_map(|message| {
+        let mut messages: Vec<Value> = prior.iter().chain(current.iter()).filter_map(|message| {
             if json::get(message, "role").and_then(json::text) == Some("bashExecution") {
                 return bash_context(message);
             }
@@ -426,6 +431,12 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
             let content = format!("The conversation history before this point was compacted into the following summary:\n\n<summary>\n{}\n</summary>", summary);
             Some(context_text(message, content))
         }).collect();
+        if let Some(loadout) = control.tool_loadout.as_ref() {
+            let tools = json::get(loadout, "tools").cloned().unwrap_or(Value::Array(Vec::new()));
+            let prompt = json::get(loadout, "systemPrompt").cloned().unwrap_or(text(""));
+            messages.insert(0, object([("role", text("system")), ("content", prompt),
+                ("timestamp", number(0)), ("toolsAdded", tools)]));
+        }
         assistant = run_callback(callback, model, messages, control.faux.calls(), control)?;
     }
     let Some(Value::Array(blocks)) = json::get(&assistant, "content") else { return Err("expected assistant content"); };
@@ -469,9 +480,15 @@ fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], nati
     let mut messages = Vec::new();
     let mut terminate = true;
     let calls: Vec<&Value> = blocks.iter().filter(|block| json::get(block, "type").and_then(json::text) == Some("toolCall")).collect();
+    let loadout = control.tool_loadout.clone();
+    let declared = |name: &str| -> Option<&Value> {
+        let Some(Value::Array(tools)) = loadout.as_ref().and_then(|loadout| json::get(loadout, "tools")) else { return None; };
+        tools.iter().find(|tool| json::get(tool, "name").and_then(json::text) == Some(name))
+    };
     let sequential = calls.iter().any(|call| {
         let name = json::get(call, "name").and_then(json::text);
-        sequential.iter().any(|tool| name == json::text(tool))
+        sequential.iter().any(|tool| name == json::text(tool)) ||
+            name.and_then(declared).and_then(|tool| json::get(tool, "executionMode")).and_then(json::text) == Some("sequential")
     });
     let mut pending = VecDeque::new();
     for block in calls {
@@ -482,8 +499,13 @@ fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], nati
             ("toolName", text(name)), ("args", args.clone())]))?;
         *serial += 1;
         let callback = Value::Text(serial.to_string());
-        let local = if !control.aborted && native.iter().any(|tool| json::text(tool) == Some(name)) {
+        let tool = declared(name);
+        let builtin = if loadout.is_some() { matches!(tool.and_then(|tool| json::get(tool, "builtin")), Some(Value::Bool(true))) }
+            else { native.iter().any(|tool| json::text(tool) == Some(name)) };
+        let local = if !control.aborted && builtin {
             tools::run(name, &args)
+        } else if loadout.is_some() && tool.is_none() {
+            Some(Err(format!("Tool {} not found", name)))
         } else { None };
         if !control.aborted && local.is_none() {
             write_frame(object([("kind", text("tool")), ("callback", callback.clone()), ("toolCall", block.clone())]))?;
@@ -529,7 +551,10 @@ fn finish_tool(name: &str, id: &str, callback: &Value, local: Option<Result<Valu
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis()).unwrap_or(0);
         let Value::Object(mut fields) = object([("role", text("toolResult")), ("toolCallId", text(id)),
             ("toolName", text(name)), ("isError", Value::Bool(is_error)), ("timestamp", Value::Number(now.to_string())),
-            ("content", json::get(&result, "content").cloned().unwrap_or(Value::Array(Vec::new())))]) else { return Err("expected tool result object"); };
+            ("content", match json::get(&result, "content") {
+                Some(content @ Value::Array(_)) => content.clone(),
+                _ => Value::Array(Vec::new()),
+            })]) else { return Err("expected tool result object"); };
         for key in ["details", "usage"] {
             if let Some(value) = json::get(&result, key) { fields.push((String::from(key), value.clone())); }
         }
@@ -641,6 +666,7 @@ struct Control<'a> {
     aborted: bool,
     retry_cancelled: bool,
     compaction_hooks: &'a Value,
+    tool_loadout: &'a mut Option<Value>,
     compacting: bool,
     compaction_only: bool,
     compaction_aborted: bool,
@@ -649,9 +675,9 @@ struct Control<'a> {
 
 impl<'a> Control<'a> {
  fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
-        compaction_hooks: &'a Value) -> Self {
+        compaction_hooks: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
     Self { deferred, faux, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
-        compaction_hooks, compacting: false, compaction_only: false, compaction_aborted: false, tool_replies: Vec::new() }
+        compaction_hooks, tool_loadout, compacting: false, compaction_only: false, compaction_aborted: false, tool_replies: Vec::new() }
  }
 
  fn compaction_cancelled(&self) -> bool {
@@ -738,6 +764,10 @@ impl<'a> Control<'a> {
                 let result = set_queue_mode(mode, json::get(&reply, "params").unwrap_or(&Value::Null));
                 respond(id, result)?;
             }
+            Some("session.setToolLoadout") => {
+                let result = set_tool_loadout(self.tool_loadout, json::get(&reply, "params").unwrap_or(&Value::Null));
+                respond(id, result)?;
+            }
             Some("session.abort" | "session.abortRetry") => {
                 if method == Some("session.abort") { self.aborted = true; }
                 self.retry_cancelled = true;
@@ -773,6 +803,15 @@ impl<'a> Control<'a> {
         }
     }
  }
+}
+
+fn set_tool_loadout(loadout: &mut Option<Value>, params: &Value) -> Result<Value, &'static str> {
+    let Some(Value::Array(tools)) = json::get(params, "tools") else { return Err("expected tool declarations"); };
+    if tools.iter().any(|tool| json::get(tool, "name").and_then(json::text).is_none()) {
+        return Err("expected tool name");
+    }
+    *loadout = Some(params.clone());
+    Ok(Value::Null)
 }
 
 fn queued_text(message: &Value) -> Value {

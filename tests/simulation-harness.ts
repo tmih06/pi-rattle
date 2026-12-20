@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { PromptOptions } from "../../src/core/agent-session.ts";
-import type { ExtensionAPI, SessionBeforeCompactEvent, SessionBeforeCompactResult } from "../../src/core/extensions/types.ts";
+import type { ExtensionAPI, ExtensionToolContext, SessionBeforeCompactEvent, SessionBeforeCompactResult } from "../../src/core/extensions/types.ts";
+import { buildSystemPrompt } from "../../src/core/system-prompt.ts";
+import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
 import type { Harness, HarnessOptions } from "./harness-fixtures.ts";
 import { NativeSimulation } from "./simulation-client.mjs";
 
@@ -82,11 +84,61 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         void write.catch(() => {});
     }
     const tools = new Map(options.tools?.map((tool) => [tool.name, tool]));
+    const extensionTools = new Map<string, Parameters<ExtensionAPI["registerTool"]>[0]>();
+    const builtins = new Map([...allToolNames].filter((name) => name !== "powershell")
+        .map((name) => [name as string, createToolDefinition(name, tempDir)]));
+    const enabled = (name: string) =>
+        !options.excludedToolNames?.includes(name) && (!options.allowedToolNames || options.allowedToolNames.includes(name));
+    let activeToolNames = (options.initialActiveToolNames ?? options.settings?.defaultTools ??
+        (options.tools ? options.tools.map((tool) => tool.name) : ["read", "bash", "edit", "write"])).filter(enabled);
+    let systemPrompt = "";
+    let bridgedTools = false;
+    function applyToolLoadout() {
+        const declarations = activeToolNames.flatMap((name) => {
+            const extension = extensionTools.get(name);
+            const custom = tools.get(name);
+            const builtin = options.tools ? undefined : builtins.get(name);
+            const tool = extension ?? custom ?? builtin;
+            return tool ? [{
+                name, description: tool.description, parameters: tool.parameters,
+                builtin: tool === builtin, executionMode: tool.executionMode,
+            }] : [];
+        });
+        systemPrompt = buildSystemPrompt({
+            cwd: tempDir,
+            selectedTools: declarations.map(({ name }) => name),
+            toolSnippets: Object.fromEntries([...builtins, ...extensionTools].flatMap(([name, tool]) =>
+                tool.promptSnippet ? [[name, tool.promptSnippet]] : [])),
+        });
+        const params = { tools: declarations, systemPrompt };
+        write = write.then(() => native.request("session.setToolLoadout", params));
+        void write.catch(() => {});
+    }
+    function setActiveTools(names: string[]) {
+        bridgedTools = true;
+        activeToolNames = [...new Set(names)].filter((name) => enabled(name) &&
+            (extensionTools.has(name) || tools.has(name) || (!options.tools && builtins.has(name))));
+        applyToolLoadout();
+    }
     native.onTool = (call: AgentToolCall, signal: AbortSignal, onUpdate: AgentToolUpdateCallback) => {
+        const extension = extensionTools.get(call.name);
+        if (extension) {
+            const prepared = extension.prepareArguments ? { ...call, arguments: extension.prepareArguments(call.arguments) } : call;
+            const context = new Proxy({
+                cwd: tempDir, model, thinkingLevel, signal, hasUI: false,
+                getSystemPrompt: () => systemPrompt,
+            }, {
+                get(target, key) {
+                    if (key in target) return Reflect.get(target, key);
+                    throw new Error(`Unsupported native simulation: extension tool context ${String(key)}`);
+                },
+            }) as unknown as ExtensionToolContext;
+            return extension.execute(call.id, validateToolArguments(extension, prepared), signal, onUpdate, context);
+        }
         const tool = tools.get(call.name);
         if (!tool || options.excludedToolNames?.includes(call.name) ||
             (options.allowedToolNames && !options.allowedToolNames.includes(call.name)) ||
-            (options.initialActiveToolNames && !options.initialActiveToolNames.includes(call.name))) {
+            (!bridgedTools && options.initialActiveToolNames && !options.initialActiveToolNames.includes(call.name))) {
             throw new Error(`Tool ${call.name} not found`);
         }
         const prepared = tool.prepareArguments ? { ...call, arguments: tool.prepareArguments(call.arguments) } : call;
@@ -162,6 +214,17 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             SessionBeforeCompactResult | undefined | Promise<SessionBeforeCompactResult | undefined>;
         const handlers = new Set<Handler>();
         const fixtureAPI = new Proxy({
+            registerTool(tool: Parameters<ExtensionAPI["registerTool"]>[0]) {
+                if (tool.prepareLoadout || tool.directCallError || tool.namespace ||
+                    (tool.exposure && tool.exposure !== "direct" && tool.exposure !== "model-only")) {
+                    throw new Error("Unsupported native simulation: extension tool orchestration");
+                }
+                if (isStreaming) throw new Error("Unsupported native simulation: dynamic extension tool registration");
+                extensionTools.set(tool.name, tool);
+                if (enabled(tool.name) && tool.defaultActive !== false && !activeToolNames.includes(tool.name)) activeToolNames.push(tool.name);
+            },
+            setActiveTools,
+            getActiveTools: () => [...activeToolNames],
             on(event: string, handler: Handler) {
                 if (event !== "session_before_compact") throw new Error(`Unsupported native simulation: extension hook ${event}`);
                 handlers.add(handler);
@@ -175,6 +238,10 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }) as unknown as ExtensionAPI;
         for (const input of options.extensionFactories) {
             await (typeof input === "function" ? input : input.factory)(fixtureAPI);
+        }
+        if (extensionTools.size > 0) {
+            bridgedTools = true;
+            applyToolLoadout();
         }
         if (handlers.size > 0) {
             const id = ++nextCallback;
@@ -270,6 +337,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             };
             if (key === "messages") return messages;
             if (key === "agent") return agent;
+            if (key === "getActiveToolNames") return () => [...activeToolNames];
+            if (key === "setActiveToolsByName") return setActiveTools;
+            if (key === "systemPrompt" && bridgedTools) return systemPrompt;
             if (key === "getLastAssistantText") return () => lastAssistantText;
             if (key === "refreshContext") return () => {
                 write = write.then(async () => {

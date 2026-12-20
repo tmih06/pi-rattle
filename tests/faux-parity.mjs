@@ -120,6 +120,25 @@ for (const options of [{}, {
             ["first", "second"]);
         assert.equal(toolEvents.filter(({ type }) => type === "tool_execution_update").length, 2);
         assert.deepEqual(tools.messages.at(-1).content, third.content);
+        await native.request("session.setToolLoadout", { tools: [{ name: "echo" }], systemPrompt: "before" });
+        native.onTool = async () => {
+            await native.request("session.setToolLoadout", { tools: [{ name: "next" }], systemPrompt: "after" });
+            return { content: null };
+        };
+        native.callbacks.set(20, ({ messages }) => {
+            assert.equal(messages[0].content, "before");
+            assert.deepEqual(messages[0].toolsAdded, [{ name: "echo" }]);
+            return fauxAssistantMessage(calls.slice(0, 1), { stopReason: "toolUse" });
+        });
+        native.callbacks.set(21, ({ messages }) => {
+            assert.equal(messages[0].content, "after");
+            assert.deepEqual(messages[0].toolsAdded, [{ name: "next" }]);
+            assert.deepEqual(messages.at(-1).content, []);
+            return third;
+        });
+        await native.request("faux.setResponses", [{ callback: 20 }, { callback: 21 }]);
+        const refreshed = await native.request("session.prompt", ["refresh tools"]);
+        assert.deepEqual(refreshed.messages.at(-1).content, third.content);
     } finally {
         await native.close();
     }
