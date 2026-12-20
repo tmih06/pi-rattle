@@ -153,13 +153,12 @@ fn find(args: &Value) -> Result<Value, String> {
     if code != 0 { return Err(output); }
     if output.is_empty() { return Ok(result(String::from("No files found matching pattern"), None)); }
     let mut display = String::new();
-    let prefix = format!("{}/", path.as_ref().strip_suffix('/').unwrap_or(path.as_ref()));
     let mut lines = output.as_str().lines().filter(|line| !line.is_empty());
     let mut byte_limit = false;
     for line in lines.by_ref().take(limit) {
         let line = line.strip_prefix("./").unwrap_or(line);
-        let line = line.strip_prefix(prefix.as_str()).unwrap_or(line);
-        if !byte_limit && !append_line(&mut display, line) { byte_limit = true; }
+        let line = relativize_find_path(line, path.as_ref());
+        if !byte_limit && !append_line(&mut display, line.as_str()) { byte_limit = true; }
     }
     byte_limit = byte_limit || truncated;
     let mut details = None;
@@ -171,6 +170,63 @@ fn find(args: &Value) -> Result<Value, String> {
     } else if byte_limit {
         display.push_str(format!("\n\n[{} limit reached]", format_size(MAX_BYTES)).as_str());
     }
+    Ok(result(display, details))
+}
+
+pub fn relativize_find_path(path: &str, root: &str) -> String {
+    if !path.starts_with('/') { return String::from(path); }
+    let target = path_segments(path);
+    let base = path_segments(root);
+    let common = target.iter().zip(base.iter()).take_while(|(a, b)| a == b).count();
+    let mut relative = String::new();
+    for _ in common..base.len() {
+        if !relative.is_empty() { relative.push('/'); }
+        relative.push_str("..");
+    }
+    for part in &target[common..] {
+        if !relative.is_empty() { relative.push('/'); }
+        relative.push_str(part);
+    }
+    if path.ends_with('/') { relative.push('/'); }
+    relative
+}
+
+fn path_segments(path: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => (),
+            ".." => { parts.pop(); }
+            _ => parts.push(part),
+        }
+    }
+    parts
+}
+
+pub fn custom_find_result(root: &str, matches: &Value, limit: usize) -> Result<Value, &'static str> {
+    let Value::Array(paths) = matches else { return Err("expected find results"); };
+    if paths.is_empty() { return Ok(result(String::from("No files found matching pattern"), None)); }
+    let mut display = String::new();
+    let mut byte_limit = false;
+    for path in paths.iter().take(limit) {
+        let path = json::text(path).ok_or("expected find path")?;
+        let line = relativize_find_path(path, root);
+        if !append_line(&mut display, line.as_str()) {
+            byte_limit = true;
+            break;
+        }
+    }
+    let limited = paths.len() > limit;
+    if limited || byte_limit {
+        display.push_str("\n\n[");
+        if limited { display.push_str(format!("{} results limit reached", limit).as_str()); }
+        if limited && byte_limit { display.push_str(". "); }
+        if byte_limit { display.push_str(format!("{} limit reached", format_size(MAX_BYTES)).as_str()); }
+        display.push(']');
+    }
+    let details = if limited {
+        Some(Value::Object(vec![(String::from("resultLimitReached"), Value::Number(limit.to_string()))]))
+    } else { None };
     Ok(result(display, details))
 }
 
