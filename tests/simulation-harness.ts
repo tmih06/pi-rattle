@@ -172,6 +172,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let agentEndCallback: number | undefined;
     let contextCallback: number | undefined;
     let collectingCustom: CustomMessageEntryDraft[] | undefined;
+    let startingCustom: CustomMessageEntryDraft[] | undefined;
     let settledTriggers: CustomMessageEntryDraft[] | undefined;
     let declaredTools: ToolLoadout["declared"] = [];
     let hiddenDeclarations = new Set<string>();
@@ -876,22 +877,30 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
         if (startHandlers.size > 0) {
             const id = ++nextCallback;
-            native.callbacks.set(id, async (input: Extract<BeforeAgentStartEvent, { messageType: "user" }>) => {
+            native.callbacks.set(id, async (input: BeforeAgentStartEvent) => {
                 const systemPromptOptions = structuredClone(basePromptOptions);
                 const event = {
                     ...input,
-                    images: input.images ?? undefined,
+                    ...(input.messageType === "user" ? { images: input.images ?? undefined } : {}),
                     systemPromptOptions,
                     get systemPrompt() { return buildSystemPrompt(systemPromptOptions); },
                 };
                 const messages: NonNullable<BeforeAgentStartEventResult["message"]>[] = [];
-                for (const handler of [...startHandlers]) {
-                    const result = await handler(event, hookContext);
-                    if (result?.message) messages.push(result.message);
-                    if (result?.systemPrompt !== undefined) systemPromptOptions.forceSystemPrompt = result.systemPrompt;
+                const pendingCustom: CustomMessageEntryDraft[] = [];
+                collectingCustom = pendingCustom;
+                startingCustom = pendingCustom;
+                try {
+                    for (const handler of [...startHandlers]) {
+                        const result = await handler(event, hookContext);
+                        if (result?.message) messages.push(result.message);
+                        if (result?.systemPrompt !== undefined) systemPromptOptions.forceSystemPrompt = result.systemPrompt;
+                    }
+                } finally {
+                    startingCustom = undefined;
+                    collectingCustom = undefined;
                 }
                 runSystemPrompt = event.systemPrompt;
-                return { systemPrompt: runSystemPrompt, messages };
+                return { systemPrompt: runSystemPrompt, messages: [...messages, ...pendingCustom.map(({ type: _type, ...message }) => message)] };
             });
             await native.request("extension.setBeforeStartHook", id);
         } else if (reloading) {
@@ -962,6 +971,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 }
             } finally {
                 preflightCount--;
+            }
+            if (customMessage && isStreaming && !options?.streamingBehavior) {
+                options = { ...options, streamingBehavior: "steer" };
             }
             if (!isStreaming) {
                 isStreaming = true;
@@ -1070,6 +1082,25 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (typeof key !== "string") return undefined;
             if (key === "then") return undefined;
             if (key === "prompt") return prompt;
+            if (key === "sendCustomMessage") return async (
+                message: Parameters<Harness["session"]["sendCustomMessage"]>[0],
+                options?: Parameters<Harness["session"]["sendCustomMessage"]>[1],
+            ) => {
+                const draft: CustomMessageEntryDraft = { ...message, type: "custom_message" };
+                if (options?.deliverAs === "nextTurn" || (!options?.triggerTurn && !isStreaming)) {
+                    throw new Error("Unsupported native simulation: custom message delivery");
+                }
+                if (startingCustom) {
+                    startingCustom.push(draft);
+                    return;
+                }
+                if (options?.triggerTurn === false) {
+                    if (!collectingCustom) throw new Error("Unsupported native simulation: custom message delivery");
+                    collectingCustom.push(draft);
+                    return;
+                }
+                await prompt("", { streamingBehavior: options?.deliverAs }, false, draft);
+            };
             if (key === "navigateTree") return navigateTree;
             if (key === "sendUserMessage") return async (
                 content: Parameters<Harness["session"]["sendUserMessage"]>[0],

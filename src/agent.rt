@@ -164,24 +164,27 @@ impl Session {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis()).unwrap_or(0);
         let timestamp = Value::Number(now.to_string());
         let mut current = Vec::new();
+        let custom = args.get(1).and_then(|opts| json::get(opts, "customMessage")).and_then(custom_message);
         if self.messages.is_empty() {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
-        if let Some(Value::Object(fields)) = args.get(1).and_then(|opts| json::get(opts, "customMessage")) {
-            let mut message = fields.clone();
-            message.retain(|(key, _)| key != "type");
-            json::set_entry(&mut message, String::from("role"), text("custom"));
-            json::set_entry(&mut message, String::from("timestamp"), timestamp.clone());
-            current.push(Value::Object(message));
+        if let Some(message) = custom.as_ref() {
+            current.push(message.clone());
         } else {
             current.push(user_message(prompt, args.get(1)));
         }
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
         if let callback @ Value::Number(_) = self.before_start_hook.clone() {
-            let event = object([("type", text("before_agent_start")), ("messageType", text("user")),
-                ("prompt", text(prompt)), ("images", args.get(1).and_then(|options| json::get(options, "images")).cloned().unwrap_or(Value::Null))]);
+            let event = if let Some(message) = custom {
+                object([("type", text("before_agent_start")), ("messageType", text("custom")), ("message", message)])
+            } else { object([("type", text("before_agent_start")), ("messageType", text("user")),
+                ("prompt", text(prompt)), ("images", args.get(1).and_then(|options| json::get(options, "images")).cloned().unwrap_or(Value::Null))])
+            };
+            control.starting = true;
             let result = control.extension_hook(callback, event)?;
+            control.starting = false;
+            current.append(&mut control.starting_messages);
             control.run_system_prompt = json::get(&result, "systemPrompt").and_then(json::text).map(String::from);
             if let Some(Value::Array(messages)) = json::get(&result, "messages") {
                 for message in messages {
@@ -934,6 +937,8 @@ struct Control<'a> {
     compaction_only: bool,
     compaction_aborted: bool,
     keep_callback_on_abort: bool,
+    starting: bool,
+    starting_messages: Vec<Value>,
     tool_replies: Vec<Value>,
 }
 
@@ -942,7 +947,7 @@ impl<'a> Control<'a> {
         compaction_hooks: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
     Self { deferred, faux, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
         compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, compacting: false, compaction_only: false, compaction_aborted: false,
-        keep_callback_on_abort: false, tool_replies: Vec::new() }
+        keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), tool_replies: Vec::new() }
  }
 
  fn loadout_hook(&self, kind: &str) -> Option<Value> {
@@ -1091,7 +1096,10 @@ impl<'a> Control<'a> {
                     let prompt = args.first().and_then(json::text)?;
                     let mode = args.get(1).and_then(|opts| json::get(opts, "streamingBehavior")).and_then(json::text)?;
                     let pending = match mode { "steer" => &mut self.steer, "followUp" => &mut self.follow_up, _ => return None };
-                    pending.push_back(user_message(prompt, args.get(1)));
+                    if let Some(message) = args.get(1).and_then(|opts| json::get(opts, "customMessage")).and_then(custom_message) {
+                        if self.starting { self.starting_messages.push(message); }
+                        else { pending.push_back(message); }
+                    } else { pending.push_back(user_message(prompt, args.get(1))); }
                     Some(())
                 });
                 if queued.is_some() {
@@ -1155,6 +1163,19 @@ fn same_callback(expected: Option<&Value>, actual: Option<&Value>) -> bool {
         (Some(Value::Text(expected)), Some(Value::Text(actual))) => expected == actual,
         _ => false,
     }
+}
+
+fn custom_message(draft: &Value) -> Option<Value> {
+    let Value::Object(fields) = draft else { return None; };
+    let mut message = fields.clone();
+    message.retain(|(key, _)| key != "type");
+    json::set_entry(&mut message, String::from("role"), text("custom"));
+    let millis = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis()).unwrap_or(0);
+    json::set_entry(&mut message, String::from("timestamp"), Value::Number(millis.to_string()));
+    if matches!(json::get(draft, "content"), None | Some(Value::Null)) {
+        json::set_entry(&mut message, String::from("content"), Value::Array(Vec::new()));
+    }
+    Some(Value::Object(message))
 }
 
 fn user_message(prompt: &str, options: Option<&Value>) -> Value {
