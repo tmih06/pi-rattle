@@ -228,11 +228,46 @@ impl Session {
             } else { (Vec::new(), false) };
             let continue_tools = !tool_results.is_empty() && !terminate;
             for result in &tool_results { additions.push(result.clone()); }
+            let mut continue_boundary = false;
+            let mut persisted_assistant = None;
+            if let Some(callback @ Value::Number(_)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "turnEnd")).cloned() {
+                if let Some(journal) = journal.as_deref_mut() {
+                    self.messages.append(&mut additions);
+                    journal.append(&self.messages[previous..])?;
+                    let ids = journal.last_entry_ids(1 + tool_results.len());
+                    persisted_assistant = Some(ids[0].clone());
+                    let mut pending: Vec<Value> = control.steer.iter().cloned().collect();
+                    pending.extend(control.follow_up.iter().cloned());
+                    let outcome = if control.aborted { "aborted" } else if failed { "error" } else { "completed" };
+                    let reply = control.extension_hook(callback.clone(), object([
+                        ("type", text("turn_end")), ("turnIndex", number(turn)), ("message", assistant.clone()),
+                        ("toolResults", Value::Array(tool_results.clone())), ("messageEntryId", ids[0].clone()),
+                        ("toolResultEntryIds", Value::Array(ids[1..].to_vec())), ("outcome", text(outcome)),
+                        ("session", journal.state()), ("pendingMessages", Value::Array(pending)),
+                    ]))?;
+                    if let Some(Value::Array(drafts)) = json::get(&reply, "entries") {
+                        let appended = journal.append_boundary(drafts)?;
+                        self.messages = journal.messages();
+                        run_start = run_start.min(self.messages.len());
+                        for entry in appended {
+                            control.emit(object([("type", text("entry_appended")), ("entry", entry), ("session", journal.state())]))?;
+                        }
+                    }
+                    previous = self.messages.len();
+                    let requested = matches!(json::get(&reply, "continue"), Some(Value::Bool(true)));
+                    continue_boundary = requested && (!control.steer.is_empty() || !control.follow_up.is_empty() || self.messages.iter().rev()
+                            .find_map(|message| json::get(message, "role").and_then(json::text).filter(|role| *role != "system"))
+                            .is_some_and(|role| role != "assistant"));
+                    if requested && !continue_boundary {
+                        control.extension_hook(callback, object([("invalidContinuation", Value::Bool(true))]))?;
+                    }
+                }
+            }
             control.emit(object([("type", text("turn_end")), ("message", assistant.clone()), ("toolResults", Value::Array(tool_results))]))?;
             turn = turn.saturating_add(1);
             if !failed && !control.aborted {
                 let queued = control.take_queued(continue_tools)?;
-                if continue_tools || !queued.is_empty() {
+                if continue_tools || continue_boundary || !queued.is_empty() {
                     self.messages.append(&mut additions);
                     current = queued;
                     delay = self.retry.delay.min(self.retry.max_delay);
@@ -247,7 +282,8 @@ impl Session {
                     journal.append(&self.messages[previous..])?;
                     previous = self.messages.len();
                     if let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) {
-                        journal.omit_leaf_message()?;
+                        if let Some(id) = persisted_assistant.as_ref() { journal.omit_message(id.clone())?; }
+                        else { journal.omit_leaf_message()?; }
                         let tokens = self.messages.iter().map(session_file::estimate).sum();
                         let retry = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "overflow", None, &self.retry,
                             (split, self.compact_enabled, self.compact_reserve, self.compact_keep), true, &mut control)?;
@@ -281,7 +317,13 @@ impl Session {
                 break;
             }
             delay = delay.saturating_mul(2).min(self.retry.max_delay);
-            additions.pop();
+            if let Some(id) = persisted_assistant {
+                if let Some(journal) = journal.as_deref_mut() {
+                    journal.omit_message(id)?;
+                    self.messages = journal.messages();
+                    previous = self.messages.len();
+                }
+            } else { additions.pop(); }
             self.messages.append(&mut additions);
             run_start = self.messages.len();
             turn = 0;

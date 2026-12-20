@@ -10,6 +10,9 @@ import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-sess
 import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
 import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventResult, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
 import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult, SessionTreeEvent } from "../../src/core/extensions/types.ts";
+import type { SessionBoundaryDraft, TurnEndEvent, TurnEndEventResult } from "../../src/core/extensions/types.ts";
+import { convertToLlm } from "../../src/core/messages.ts";
+import { buildSessionProjection } from "../../src/core/session-manager.ts";
 import { createToolNameMatcher, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
@@ -158,6 +161,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let beforeToolCallback: number | undefined;
     let afterToolCallback: number | undefined;
     let turnStartCallback: number | undefined;
+    let turnEndCallback: number | undefined;
     let declaredTools: ToolLoadout["declared"] = [];
     let hiddenDeclarations = new Set<string>();
     const getExposure = (name: string) => extensionTools.get(name)?.exposure ?? "direct";
@@ -228,7 +232,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         basePromptOptions = buildPromptOptions();
         systemPrompt = buildSystemPrompt({ ...basePromptOptions, selectedTools: declarations.map(({ name }) => name) });
         const params = { tools: declarations, modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
-            systemPrompt, missingTool: missingToolCallback, beforeTool: beforeToolCallback, afterTool: afterToolCallback, turnStart: turnStartCallback };
+            systemPrompt, missingTool: missingToolCallback, beforeTool: beforeToolCallback, afterTool: afterToolCallback,
+            turnStart: turnStartCallback, turnEnd: turnEndCallback };
         write = write.then(() => native.request("session.setToolLoadout", params));
         void write.catch(() => {});
     }
@@ -299,6 +304,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let onStarted: (() => void) | undefined;
     const faux = { state: { callCount: 0 } };
     native.onEvent = (event: Harness["events"][number]) => {
+        if (event.type === "entry_appended" && "session" in event) {
+            journal = event.session;
+            messages = journal.messages;
+            event = { type: event.type, entry: event.entry };
+        }
         if (event.type === "agent_start") {
             isStreaming = true;
             promptSignal = new AbortController();
@@ -349,6 +359,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const toolCalls = new Set<ToolCallHandler>();
         const toolResults = new Set<ToolResultHandler>();
         const turnStarts = new Set<Handler<TurnStartEvent, void>>();
+        const turnEnds = new Set<Handler<TurnEndEvent, TurnEndEventResult>>();
         const mcpChanges = new Set<Handler<McpServersChangeEvent, void>>();
         const inputHandlers = new Set<Handler<InputEvent, InputEventResult>>();
         const treePreflights = new Set<Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult>>();
@@ -363,6 +374,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             get ui() { return extensionBindings?.uiContext ?? noUi; },
             get mode() { return extensionBindings?.mode ?? "print"; },
             get modelRegistry() { return fixtureModelRegistry; },
+            get sessionManager() { return supported.sessionManager; },
             getSystemPrompt: () => runSystemPrompt ?? systemPrompt,
             get signal() { return promptSignal?.signal; },
             abort() {
@@ -492,6 +504,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     turnStarts.add(registered);
                     return () => { turnStarts.delete(registered); };
                 }
+                if (event === "turn_end") {
+                    const registered = handler as Handler<TurnEndEvent, TurnEndEventResult>;
+                    turnEnds.add(registered);
+                    return () => { turnEnds.delete(registered); };
+                }
                 if (event === "mcp_servers_change") {
                     const registered = handler as Handler<McpServersChangeEvent, void>;
                     mcpChanges.add(registered);
@@ -613,7 +630,46 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return null;
             });
         }
-        const hadLoadoutHooks = beforeToolCallback !== undefined || afterToolCallback !== undefined || turnStartCallback !== undefined;
+        const hadLoadoutHooks = beforeToolCallback !== undefined || afterToolCallback !== undefined ||
+            turnStartCallback !== undefined || turnEndCallback !== undefined;
+        turnEndCallback = turnEnds.size > 0 ? ++nextCallback : undefined;
+        if (turnEndCallback !== undefined) {
+            native.callbacks.set(turnEndCallback, async ({ session: snapshot, pendingMessages, ...base }) => {
+                if (base.invalidContinuation) {
+                    reportExtensionError("turn_end", new Error("turn_end requested continuation without runnable model context"));
+                    return null;
+                }
+                journal = snapshot;
+                messages = snapshot.messages;
+                let entries: SessionBoundaryDraft[] = [];
+                let shouldContinue = false;
+                for (const handler of [...turnEnds]) {
+                    try {
+                        let parentId = snapshot.leafId;
+                        const previews = entries.map((entry) => {
+                            const id = randomUUID();
+                            const preview = { ...entry, id, parentId, timestamp: new Date().toISOString() };
+                            parentId = id;
+                            return preview.type === "compaction"
+                                ? { ...preview, firstKeptEntryId: preview.firstKeptEntryId ?? id, tokensBefore: 0, fromExtension: true }
+                                : preview;
+                        });
+                        const projection = buildSessionProjection([...snapshot.entries, ...previews], parentId);
+                        const llmMessages = convertToLlm(projection.messages);
+                        const canContinue = pendingMessages.length > 0 ||
+                            (llmMessages.some((message) => message.role !== "system") && llmMessages.at(-1)?.role !== "assistant");
+                        const result = await handler({ ...base, entries, continue: shouldContinue, context: {
+                            contextEntries: projection.entries, contextMessages: projection.messages, llmMessages, pendingMessages, canContinue,
+                        } }, hookContext);
+                        entries = result?.entries ?? entries;
+                        shouldContinue = result?.continue ?? shouldContinue;
+                    } catch (error) {
+                        reportExtensionError("turn_end", error);
+                    }
+                }
+                return { entries, continue: shouldContinue };
+            });
+        }
         turnStartCallback = turnStarts.size > 0 ? ++nextCallback : undefined;
         if (turnStartCallback !== undefined) {
             native.callbacks.set(turnStartCallback, async (event: TurnStartEvent) => {
@@ -668,7 +724,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             });
         }
         if (extensionTools.size > 0 || beforeToolCallback !== undefined || afterToolCallback !== undefined ||
-            turnStartCallback !== undefined || hadLoadoutHooks) {
+            turnStartCallback !== undefined || turnEndCallback !== undefined || hadLoadoutHooks) {
             bridgedTools = true;
             applyToolLoadout();
         }

@@ -164,17 +164,68 @@ impl Journal {
 
     pub fn omit_leaf_message(&mut self) -> Result<(), &'static str> {
         let leaf = self.leaf_id();
-        self.append_entry("context_edit", vec![(String::from("targetId"), leaf),
+        self.omit_message(leaf)
+    }
+
+    pub fn omit_message(&mut self, id: Value) -> Result<(), &'static str> {
+        self.append_entry("context_edit", vec![(String::from("targetId"), id),
             (String::from("replacement"), Value::Null)], now())
     }
 
     fn append_entry(&mut self, kind: &str, fields: Vec<(String, Value)>, millis: u64) -> Result<(), &'static str> {
+        let id = self.next_id();
+        self.write_entry(kind, fields, millis, id)
+    }
+
+    fn next_id(&mut self) -> String {
         let id = loop {
             self.serial += 1;
             let id = format!("{:08x}", self.serial);
         if !self.by_id.contains_key(id.as_str()) { break id; }
         };
-        self.write_entry(kind, fields, millis, id)
+        id
+    }
+
+    pub fn append_boundary(&mut self, drafts: &[Value]) -> Result<Vec<Value>, &'static str> {
+        let start = self.entries.len();
+        for draft in drafts {
+            let millis = now();
+            match field(draft, "type") {
+                Some("compaction") => {
+                    let summary = field(draft, "summary").ok_or("expected compaction summary")?;
+                    let kept = match json::get(draft, "firstKeptEntryId") {
+                        Some(Value::Null) => None,
+                        Some(id @ Value::Text(_)) => Some(id.clone()),
+                        _ => return Err("expected compaction boundary"),
+                    };
+                    let tokens = self.messages().iter().map(estimate).sum();
+                    self.append_compaction(summary, kept, tokens, json::get(draft, "details"), json::get(draft, "usage"), true, None)?;
+                }
+                Some("context_edit") => {
+                    let id = self.next_id();
+                    let target = field(draft, "targetId").ok_or("expected context edit target")?;
+                    let replacement = json::get(draft, "replacement").ok_or("expected context edit replacement")?;
+                    self.append_context_edit(id.as_str(), target, replacement)?;
+                }
+                Some(kind @ ("custom" | "custom_message")) => {
+                    let custom_type = field(draft, "customType").ok_or("expected custom entry type")?;
+                    let mut fields = vec![(String::from("customType"), text(custom_type))];
+                    let keys = if kind == "custom" { &["data"][..] } else { &["content", "display", "details"][..] };
+                    for &key in keys {
+                        if let Some(value) = json::get(draft, key) { fields.push((String::from(key), value.clone())); }
+                    }
+                    if kind == "custom_message" { fields.push((String::from("createdAtMs"), number(millis))); }
+                    self.append_entry(kind, fields, millis)?;
+                }
+                _ => return Err("unknown boundary draft type"),
+            }
+        }
+        Ok(self.entries[start..].to_vec())
+    }
+
+    pub fn last_entry_ids(&self, count: usize) -> Vec<Value> {
+        self.entries.iter().rev().take(count).rev()
+            .filter_map(|entry| json::get(entry, "id").cloned()).collect()
     }
 
     fn write_entry(&mut self, kind: &str, mut fields: Vec<(String, Value)>, millis: u64, id: String) -> Result<(), &'static str> {
@@ -365,7 +416,15 @@ fn visible_message(entry: &Value, edits: &HashMap<&str, &Value>) -> Option<Value
             ("summary", json::get(entry, "summary")?.clone()), ("fromId", json::get(entry, "fromId")?.clone()),
             ("timestamp", json::get(entry, "createdAtMs").cloned().unwrap_or(number(0)))]));
     }
-    let mut message = json::get(entry, "message")?.clone();
+    let mut message = if field(entry, "type") == Some("custom_message") {
+        let mut value = object([("role", text("custom")), ("customType", json::get(entry, "customType")?.clone()),
+            ("content", json::get(entry, "content")?.clone()), ("display", json::get(entry, "display")?.clone()),
+            ("timestamp", json::get(entry, "createdAtMs").cloned().unwrap_or(number(0)))]);
+        if let (Value::Object(fields), Some(details)) = (&mut value, json::get(entry, "details")) {
+            fields.push((String::from("details"), details.clone()));
+        }
+        value
+    } else { json::get(entry, "message")?.clone() };
     match field(entry, "id").and_then(|id| edits.get(id)).copied() {
         Some(Value::Null) => return None,
         Some(replacement) => {
