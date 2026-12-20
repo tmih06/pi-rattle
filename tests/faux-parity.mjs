@@ -396,7 +396,7 @@ const oauthSessions = [new NativeSimulation(binary, oauthWork), new NativeSimula
 try {
     const credentials = { type: "oauth", access: "fixture-expired", refresh: "fixture-original", expires: 0 };
     const fresh = { ...credentials, access: "fixture-fresh", refresh: "fixture-rotated", expires: Date.now() + 900_000 };
-    const other = { type: "api_key", key: "fixture-unrelated" };
+    const other = { type: "api_key", key: "fixture-stored", env: { FIXTURE_HEADER: "stored", FIXTURE_OTHER: "kept" } };
     await writeFile(authPath, JSON.stringify({ oauth: credentials, other }));
     let refreshes = 0;
     for (const native of oauthSessions) {
@@ -414,6 +414,25 @@ try {
     assert.deepEqual(await Promise.all(oauthSessions.map((native) => native.request("models.getAuth", { provider: "oauth" }))),
         [expected, expected]);
     assert.equal(refreshes, 1);
+    await oauthSessions[0].request("models.registerProvider", { provider: "other", config: {
+        apiKey: "fixture-configured", headers: { "X-Fixture": "$FIXTURE_HEADER" },
+    } });
+    assert.deepEqual(await oauthSessions[0].request("models.getAuth", { provider: "other" }), {
+        auth: { apiKey: other.key, headers: { "X-Fixture": "stored" } }, source: "stored credential", env: other.env,
+    });
+    const env = { FIXTURE_HEADER: "overridden" };
+    assert.deepEqual(await oauthSessions[0].request("models.getAuth", { provider: "other", env }), {
+        auth: { apiKey: other.key, headers: { "X-Fixture": "overridden" } },
+        source: "stored credential", env: { ...other.env, ...env },
+    });
+    assert.deepEqual(await oauthSessions[0].request("models.getAuth", { provider: "other", apiKey: "fixture-override", env }), {
+        auth: { apiKey: "fixture-override", headers: { "X-Fixture": "overridden" } }, source: "stored credential", env,
+    });
+    oauthSessions[0].callbacks.set(9203, (credential, env) => ({ credential, env }));
+    await oauthSessions[0].request("models.registerProvider", { provider: "other", config: { authCallback: 9203 } });
+    assert.deepEqual(await oauthSessions[0].request("models.getAuth", { provider: "other", env }), {
+        credential: { ...other, env: { ...other.env, ...env } }, env,
+    });
     assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), { oauth: fresh, other });
     assert.equal((await stat(authPath)).mode & 0o777, 0o600);
     oauthSessions[0].callbacks.set(9202, () => credentials);

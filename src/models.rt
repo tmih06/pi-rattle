@@ -168,13 +168,13 @@ impl Registry {
 
     pub fn resolve_auth(&self, provider: &str, request: &Value) -> Result<Value, &'static str> {
         let config = self.extension(provider);
-        let stored = provider == self.faux_provider.as_str() && self.faux_auth;
         if config.is_none() && provider != self.faux_provider.as_str() { return Ok(Value::Null); }
-        let explicit = field(request, "apiKey");
-        let env = json::get(request, "env");
-        let (key, source) = if let Some(key) = explicit {
+        let credential = self.fixture_credential(provider, request)?;
+        let credential_env = json::get(&credential, "env");
+        let env = credential_env.or_else(|| json::get(request, "env"));
+        let (key, source) = if let Some(key) = field(&credential, "key") {
             (Some(text(key)), "stored credential")
-        } else if stored { (Some(text("faux-key")), "stored credential") } else {
+        } else {
             (config.and_then(|config| field(config, "apiKey"))
                 .and_then(|value| crate::credentials::resolve_key_with_env(value, env)).map(Value::Text), "configured API key")
         };
@@ -197,22 +197,41 @@ impl Registry {
         }
         if !headers.is_empty() { fields.push((String::from("headers"), Value::Object(headers))); }
         let mut result = vec![(String::from("auth"), Value::Object(fields)), (String::from("source"), text(source))];
-        if explicit.is_some() {
-            if let Some(env) = env { result.push((String::from("env"), env.clone())); }
-        }
+        if let Some(env) = credential_env { result.push((String::from("env"), env.clone())); }
         Ok(Value::Object(result))
     }
 
-    pub fn fixture_credential(&self, provider: &str, request: &Value) -> Value {
+    pub fn fixture_credential(&self, provider: &str, request: &Value) -> Result<Value, &'static str> {
+        let requested_env = json::get(request, "env");
+        if field(request, "apiKey").is_none() {
+            if let Some(path) = self.auth_path.as_ref() {
+                let credentials = Value::Object(storage::read(path, true)?);
+                if let Some(Value::Object(stored)) = json::get(&credentials, provider)
+                    .filter(|credential| field(credential, "type") == Some("api_key")) {
+                    let mut credential = stored.clone();
+                    if let Some(Value::Object(overrides)) = requested_env {
+                        let mut env = match credential.iter().find(|(key, _)| key.as_str() == "env") {
+                            Some((_, Value::Object(env))) => env.clone(),
+                            _ => Vec::new(),
+                        };
+                        for (name, value) in overrides {
+                            json::set_entry(&mut env, name.clone(), value.clone());
+                        }
+                        json::set_entry(&mut credential, String::from("env"), Value::Object(env));
+                    }
+                    return Ok(Value::Object(credential));
+                }
+            }
+        }
         let key = field(request, "apiKey").or_else(|| {
             if provider == self.faux_provider.as_str() && self.faux_auth { Some("faux-key") } else { None }
         });
-        let Some(key) = key else { return Value::Null; };
+        let Some(key) = key else { return Ok(Value::Null); };
         let mut fields = vec![(String::from("type"), text("api_key")), (String::from("key"), text(key))];
-        if let Some(env @ Value::Object(_)) = json::get(request, "env") {
+        if let Some(env @ Value::Object(_)) = requested_env {
             fields.push((String::from("env"), env.clone()));
         }
-        Value::Object(fields)
+        Ok(Value::Object(fields))
     }
 
     pub fn snapshot(&self) -> Value {
