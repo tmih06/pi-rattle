@@ -1733,19 +1733,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "resourceLoader" && resources) return resources;
             if (key === "agent") return agent;
             if (key === "modelRuntime") return modelRuntime;
-            if (key === "getContextUsage") return () => {
-                const response = messages.findLast((message) => message.role === "assistant" &&
-                    message.stopReason !== "error" && message.stopReason !== "aborted");
-                const limits = model?.api === "pi-virtual" && response ? findModel(response.provider, response.model) : model;
-                const contextWindow = limits?.contextWindow ?? 0;
-                if (!contextWindow) return undefined;
-                const cutoff = getBranch().findLast((entry) => entry.type === "compaction");
-                if (cutoff && (!response || response.timestamp <= Date.parse(cutoff.timestamp))) {
-                    return { tokens: null, contextWindow, percent: null };
-                }
-                const usage = response?.usage;
-                const tokens = usage ? usage.input + usage.output + usage.cacheRead + usage.cacheWrite : 0;
-                return { tokens, contextWindow, percent: tokens / contextWindow * 100 };
+            if (key === "getContextUsage") return async () => {
+                await write;
+                return await native.request("session.getContextUsage") ?? undefined;
             };
             if (key === "getActiveToolNames") return () => [...activeToolNames];
             if (key === "getCallableToolNames") return () => getToolLoadout().callable.map(({ name }) => name);

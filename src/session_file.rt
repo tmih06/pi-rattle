@@ -675,6 +675,39 @@ impl Journal {
         self.projected_messages().into_iter().map(|(_, message)| message).collect()
     }
 
+    pub fn context_usage(&self, model: Option<&Value>, registry: &crate::models::Registry) -> Value {
+        let branch = self.branch_entries();
+        let messages = self.projected_messages();
+        let assistant = |message: &Value| field(message, "role") == Some("assistant") &&
+            !matches!(field(message, "stopReason"), Some("error" | "aborted"));
+        let window = if model.and_then(|model| field(model, "api")) == Some("pi-virtual") {
+            messages.iter().rev().filter(|(_, message)| assistant(message))
+                .find_map(|(_, message)| registry.get(field(message, "provider")?, field(message, "model")?))
+                .or(model)
+        } else { model }.map(|model| numeric_field(model, "contextWindow")).unwrap_or(0);
+        if window == 0 { return Value::Null; }
+        let compaction = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"));
+        let invalidating = branch.iter().rposition(|entry| matches!(field(entry, "type"), Some("compaction" | "context_edit")));
+        let usage = messages.iter().enumerate().rev().find_map(|(position, (index, message))| {
+            if !assistant(message) { return None; }
+            let tokens = crate::agent::usage_tokens(message);
+            if tokens == 0 { None } else { Some((position, *index, tokens)) }
+        });
+        let tokens = match usage {
+            _ if compaction.is_some_and(|cutoff| !usage.is_some_and(|(_, index, _)| index > cutoff)) => None,
+            Some((position, index, tokens)) if !invalidating.is_some_and(|cutoff| index <= cutoff) =>
+                Some(messages[position + 1..].iter().fold(tokens, |sum, (_, message)| sum.saturating_add(estimate(message)))),
+            _ => {
+                let system = messages.iter().rev().find(|(_, message)| field(message, "role") == Some("system"))
+                    .map(|(_, message)| estimate(message)).unwrap_or(0);
+                Some(messages.iter().filter(|(_, message)| field(message, "role") != Some("system"))
+                    .fold(system, |sum, (_, message)| sum.saturating_add(estimate(message))))
+            }
+        };
+        object([("tokens", tokens.map(number).unwrap_or(Value::Null)), ("contextWindow", number(window)),
+            ("percent", tokens.map(|tokens| Value::Number(((tokens as f64 / window as f64) * 100.0).to_string())).unwrap_or(Value::Null))])
+    }
+
     fn projected_messages(&self) -> Vec<(usize, Value)> {
         let branch = self.branch_entries();
         let mut messages = Vec::new();

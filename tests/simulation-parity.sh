@@ -90,6 +90,8 @@ sed -i -E 's/^(\s*)((harness\.)?session\.setThinkingLevel\()/\1await \2/; s/expe
     "$suite/"{agent-session-model-extension,virtual-models,regressions/11451-thinking-level-after-tree-navigation}.test.ts
 sed -i -E 's/^(\s*)harness\.session\.recordBashResult\(/\1await harness.session.recordBashResult(/' \
     "$suite/agent-session-bash-persistence.test.ts"
+sed -i -E 's/expect\(harness\.session\.getContextUsage\(\)\?\./expect((await harness.session.getContextUsage())?./' \
+    "$suite/"{agent-session-boundaries,virtual-models}.test.ts
 sed -i '/globals: true,/a\            setupFiles: [fileURLToPath(new URL("./test/suite/simulation-setup.ts", import.meta.url))],' \
     "$copy/packages/coding-agent/vitest.config.ts"
 cd "$copy"

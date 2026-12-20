@@ -154,6 +154,15 @@ export function nativeEvidence(file, title) {
         "finishes retry bookkeeping when a retry receives a nonretryable error",
         "marks the exhausted retry run as final",
     ].includes(title)) return "session.prompt";
+    if (file === "agent-session-boundaries.test.ts") {
+        if (title === "does not treat retained pre-compaction assistant usage as post-compaction usage") {
+            return ["session.refreshContext", "session.getContextUsage"];
+        }
+        if ([
+            "does not compact from usage belonging to a boundary-omitted assistant",
+            "does not trigger successful-response overflow from usage captured before a boundary edit",
+        ].includes(title)) return ["session.prompt", "session.getContextUsage"];
+    }
     if (file === "agent-session-boundaries.test.ts" &&
         title === "commits pre-settlement drafts but suppresses continuation when aborted during the hook") return ["session.abort", "session.prompt"];
     if (file === "9340-9777-auto-compaction-cancellation.test.ts") {
