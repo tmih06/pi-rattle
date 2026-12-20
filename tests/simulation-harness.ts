@@ -247,6 +247,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let basePromptOptions = buildPromptOptions();
     function applyToolLoadout() {
         const loadout = getToolLoadout();
+        activeToolNames = loadout.declared.map(({ name }) => name);
         hiddenDeclarations = new Set();
         const descriptions = new Map<string, string>();
         for (const { name } of loadout.declared) {
@@ -265,7 +266,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         });
         basePromptOptions = buildPromptOptions();
         systemPrompt = buildSystemPrompt({ ...basePromptOptions, selectedTools: declarations.map(({ name }) => name) });
-        const params = { tools: declarations, modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
+        const params = { tools: declarations, persistToolDeclarations: true,
+            modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
             systemPrompt, missingTool: missingToolCallback, beforeTool: beforeToolCallback, afterTool: afterToolCallback,
             turnStart: turnStartCallback, turnEnd: turnEndCallback, beforeSettle: beforeSettleCallback,
             agentStart: agentStartCallback, agentEnd: agentEndCallback, context: contextCallback, routeModel: routeModelCallback };
@@ -307,6 +309,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const listeners = new Set<(event: Harness["events"][number]) => void>();
     let messages: Harness["session"]["messages"] = [];
     const agent = {
+        async waitForIdle() {
+            while (pendingPrompts.size) await Promise.allSettled([...pendingPrompts]);
+        },
         state: {
             get tools() { return declaredTools; },
             get model() { return model; },
@@ -328,6 +333,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let lastAssistantText: string | undefined;
     let pending = 0;
     let isStreaming = false;
+    const pendingPrompts = new Set<Promise<unknown>>();
     const activeBash = new Set<AbortController>();
     const bashStreams = new Map<number, (bytes: number[]) => void>();
     const pendingBash: Extract<Harness["session"]["messages"][number], { role: "bashExecution" }>[] = [];
@@ -642,11 +648,18 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 throw new Error(`Unsupported native simulation: extension API ${String(key)}`);
             },
         }) as unknown as ExtensionAPI;
+        const toolOwners = new Map<string, string>();
         for (const [index, input] of options.extensionFactories.entries()) {
             const extensionPath = typeof input === "function" ? `<inline:${index + 1}>`
                 : "name" in input ? `<inline:${input.name}>` : input.path ?? `<inline:${index + 1}>`;
             const api = new Proxy(fixtureAPI, {
                 get(target, key) {
+                    if (key === "registerTool") return (tool: Parameters<ExtensionAPI["registerTool"]>[0]) => {
+                        const owner = toolOwners.get(tool.name);
+                        if (owner !== undefined && owner !== extensionPath) return;
+                        toolOwners.set(tool.name, extensionPath);
+                        target.registerTool(tool);
+                    };
                     if (key === "registerMcpServer") return (name: string, config: RegisteredMcpServer["config"]) => {
                         const validated = validateMcpServerConfig(name, config);
                         if (typeof validated === "string") throw new Error(`Invalid MCP server registered by extension "${extensionPath}": ${validated}`);
@@ -1094,7 +1107,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 for (const draft of triggers) await prompt("", undefined, false, draft);
             }
         });
-        void result.catch(() => {});
+        pendingPrompts.add(result);
+        const done = () => { pendingPrompts.delete(result); };
+        void result.then(done, done);
         return result;
     }
     async function compactSession(instructions?: string, automatic?: { reason: "threshold" | "overflow"; willRetry: boolean }) {

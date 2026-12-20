@@ -291,6 +291,11 @@ impl Session {
                         ("timestamp", Value::Number(millis.to_string()))]))?;
                 }
             }
+            if let Some(loadout) = control.tool_loadout.as_ref() {
+                if persists_declarations(loadout) {
+                    update_tool_declarations(&self.messages, &mut current, loadout, &timestamp);
+                }
+            }
             for message in &mut current {
                 control.emit_message("message_start", message)?;
                 control.close_message(message)?;
@@ -820,6 +825,7 @@ fn prepare_request_system(messages: &mut Vec<Value>, control: &Control<'_>) {
     if loadout.is_none() && forced.is_none() { return; }
     let tools = loadout.and_then(|loadout| json::get(loadout, "modelTools").or_else(|| json::get(loadout, "tools")))
         .cloned().unwrap_or(Value::Array(Vec::new()));
+    let persisted_tools = loadout.is_some_and(persists_declarations);
     let sections = messages.iter().any(|message| json::get(message, "role").and_then(json::text) == Some("system")
         && json::get(message, "sections").is_some());
     if forced.is_some() {
@@ -832,12 +838,58 @@ fn prepare_request_system(messages: &mut Vec<Value>, control: &Control<'_>) {
         if json::get(head, "role").and_then(json::text) == Some("system") {
             if let Value::Object(fields) = head {
                 if !sections { json::set_entry(fields, String::from("content"), prompt); }
-                json::set_entry(fields, String::from("toolsAdded"), tools);
+                if !persisted_tools { json::set_entry(fields, String::from("toolsAdded"), tools); }
             }
             return;
         }
     }
+    let tools = if forced.is_some() || !persisted_tools { tools } else { Value::Array(Vec::new()) };
     messages.insert(0, object([("role", text("system")), ("content", prompt), ("timestamp", number(0)), ("toolsAdded", tools)]));
+}
+
+fn persists_declarations(loadout: &Value) -> bool {
+    matches!(json::get(loadout, "persistToolDeclarations"), Some(Value::Bool(true)))
+}
+
+fn update_tool_declarations(prior: &[Value], current: &mut Vec<Value>, loadout: &Value, timestamp: &Value) {
+    let Some(Value::Array(desired)) = json::get(loadout, "modelTools").or_else(|| json::get(loadout, "tools")) else { return; };
+    let mut declared: Vec<Value> = Vec::new();
+    for message in prior.iter().chain(current.iter()) {
+        if json::get(message, "role").and_then(json::text) != Some("system") { continue; }
+        if let Some(Value::Array(removed)) = json::get(message, "toolsRemoved") {
+            declared.retain(|tool| !removed.iter().any(|entry| same_tool_name(entry, tool)));
+        }
+        if let Some(Value::Array(added)) = json::get(message, "toolsAdded") {
+            for tool in added {
+                if let Some(index) = declared.iter().position(|entry| same_tool_name(entry, tool)) {
+                    declared[index] = tool.clone();
+                } else { declared.push(tool.clone()); }
+            }
+        }
+    }
+    let added: Vec<Value> = desired.iter().filter(|tool| !declared.iter().any(|entry| {
+        same_tool_name(entry, tool) && json::stringify(entry) == json::stringify(tool)
+    })).cloned().collect();
+    let removed: Vec<Value> = declared.iter().filter(|tool| !desired.iter().any(|entry| same_tool_name(entry, tool)))
+        .filter_map(|tool| json::get(tool, "name").cloned().map(|name| object([("name", name)]))).collect();
+    if added.is_empty() && removed.is_empty() { return; }
+    let mut fields = Vec::new();
+    if !added.is_empty() { fields.push((String::from("toolsAdded"), Value::Array(added))); }
+    if !removed.is_empty() { fields.push((String::from("toolsRemoved"), Value::Array(removed))); }
+    if let Some(Value::Object(head)) = current.first_mut() {
+        if head.iter().any(|(key, value)| key == "role" && json::text(value) == Some("system")) {
+            head.append(&mut fields);
+            return;
+        }
+    }
+    fields.push((String::from("role"), text("system")));
+    fields.push((String::from("content"), text("")));
+    fields.push((String::from("timestamp"), timestamp.clone()));
+    current.insert(0, Value::Object(fields));
+}
+
+fn same_tool_name(left: &Value, right: &Value) -> bool {
+    json::get(left, "name").and_then(json::text) == json::get(right, "name").and_then(json::text)
 }
 
 fn context_text(message: &Value, content: String) -> Value {
