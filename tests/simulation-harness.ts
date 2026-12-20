@@ -70,7 +70,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let messages: Harness["session"]["messages"] = [];
     let lastAssistantText: string | undefined;
     let pending = 0;
-    let isIdle = true;
+    let isStreaming = false;
+    let isCompacting = false;
     let isRetrying = false;
     let retryAttempt = 0;
     let steering: readonly string[] = [];
@@ -79,7 +80,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const faux = { state: { callCount: 0 } };
     native.onEvent = (event: Harness["events"][number]) => {
         if (event.type === "agent_start") {
-            isIdle = false;
+            isStreaming = true;
             onStarted?.();
             onStarted = undefined;
         }
@@ -91,7 +92,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             isRetrying = false;
             retryAttempt = 0;
         }
-        if (event.type === "agent_settled") isIdle = true;
+        if (event.type === "agent_settled") isStreaming = false;
+        if (event.type === "compaction_start") isCompacting = true;
+        if (event.type === "compaction_end") isCompacting = false;
         if (event.type === "queue_update") {
             steering = event.steering;
             followUp = event.followUp;
@@ -120,14 +123,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     function prompt(input: string, options?: PromptOptions) {
         const result = nextTurn().then(async () => {
             await write;
-            if (isIdle) {
-                isIdle = false;
+            if (!isStreaming) {
+                isStreaming = true;
                 onStarted = () => options?.preflightResult?.("started");
             }
             const snapshot = await native.request("session.prompt", [input, options]).catch((error) => {
                 if (onStarted) {
                     onStarted = undefined;
-                    isIdle = true;
+                    isStreaming = false;
                 }
                 if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
                     throw new Error(`No API key found for ${model.provider}.`);
@@ -176,7 +179,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "model") return model;
             if (key === "compact") return async (instructions?: string) => {
                 await write;
-                if (!isIdle) await native.request("session.abort");
+                if (isStreaming) await native.request("session.abort");
                 try {
                     const snapshot = await native.request("session.summarize", { instructions });
                     journal = snapshot.session;
@@ -219,7 +222,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     throw error;
                 }
             };
-            if (key === "isIdle") return isIdle;
+            if (key === "isStreaming") return isStreaming;
+            if (key === "isCompacting") return isCompacting;
+            if (key === "isIdle") return !isStreaming && !isCompacting;
             if (key === "isRetrying") return isRetrying;
             if (key === "retryAttempt") return retryAttempt;
             if (key === "steer" || key === "followUp") return (input: string, images: PromptOptions["images"]) =>
