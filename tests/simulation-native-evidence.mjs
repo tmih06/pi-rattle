@@ -199,6 +199,12 @@ export function nativeEvidence(file, title) {
         return [...navigation, title === "allows navigation from an extension command"
             ? "session.resolveCommand" : "session.beginPromptPreflight"];
     }
+    if (file === "9221-reload-during-tool.test.ts") {
+        if (title.startsWith("rejects command reload")) return ["session.prompt", "session.resolveCommand", "session.checkReload"];
+        if (title.startsWith("rejects direct reload")) return ["session.prompt", "session.checkReload"];
+        if (title === "rejects reload during compaction") return ["session.summarize", "session.checkReload"];
+        if (title === "rejects reload during tree navigation") return ["session.prepareTreeNavigation", "session.checkReload"];
+    }
     if (file === "virtual-models.test.ts" && title !== "projects the session once per request under a virtual selection") {
         const route = ["models.registerVirtual", "session.setModel", "session.prompt"];
         if (title === "checks compaction against the physical model that produced the response") return route;

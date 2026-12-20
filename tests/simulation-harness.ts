@@ -845,6 +845,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                                 if (key === "getSystemPromptOptions") return () => basePromptOptions;
                                 if (key === "waitForIdle") return extensionBindings?.commandContextActions?.waitForIdle ??
                                     (() => native.request("session.waitForIdle"));
+                                if (key === "reload") return extensionBindings?.commandContextActions?.reload ??
+                                    (() => session.reload());
                                 return Reflect.get(target, key);
                             },
                         });
@@ -1757,9 +1759,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 await write;
             };
             if (key === "reload") return async (options?: { beforeSessionStart?: () => void | Promise<void> }) => {
-                if (isStreaming) throw new Error("Wait for the current response to finish before reloading.");
-                if (isCompacting) throw new Error("Wait for compaction to finish before reloading.");
                 await write;
+                await native.request("session.checkReload");
                 await emitLifecycle({ type: "session_shutdown", reason: "reload" });
                 await write;
                 journal = await native.request("session.state");
