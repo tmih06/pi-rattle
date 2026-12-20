@@ -481,6 +481,10 @@ export function nativeEvidence(file, title) {
     if (file === "6104-find-root-relativization.test.ts" && title === "relativizes custom glob results against a root search path") {
         return "find.customResult";
     }
+    if (file === "agent-session-mcp.test.ts" &&
+        (title === "filters MCP tools by the mcp__ entries of --tools" || title === "removes MCP tools matching --exclude-tools patterns")) {
+        return "session.configureMcpTools";
+    }
     const rule = cases.get(file);
     return rule && (!rule.titles || rule.titles.has(title)) ? rule.method : undefined;
 }
