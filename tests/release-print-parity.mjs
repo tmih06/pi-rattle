@@ -1105,6 +1105,20 @@ try {
     await exportTheme("#18181e", "--approve", "--no-themes");
     await exportTheme("#778899", "--approve", "--no-themes", "--theme", "explicit-themes");
     console.log("Native theme export: declared names, trust, explicit paths, and fallback passed");
+    const exportSource = await readFile(sessionPath, "utf8");
+    for (const output of [[], ["explicit-export.html"]]) {
+        const cliExportArgs = ["--export", "resume.jsonl", ...output];
+        const expected = await execute(process.execPath, [upstream, ...cliExportArgs], options);
+        const actual = await execute(candidate, cliExportArgs, options);
+        assert.deepEqual(actual, expected);
+        const html = await readFile(join(work, output[0] ?? "pi-session-resume.html"), "utf8");
+        assert.match(html, /<article><strong>user<\/strong><pre>previous prompt<\/pre>/);
+    }
+    await assert.rejects(execute(candidate, ["--export", "missing.jsonl"], options), {
+        code: 1, stderr: `Error: File not found: ${join(work, "missing.jsonl")}\n`,
+    });
+    assert.equal(await readFile(sessionPath, "utf8"), exportSource);
+    console.log("Native CLI export: default and explicit paths, saved transcript, and missing input passed");
     const lifecycleFile = join(work, "print-lifecycle.ts");
     await writeFile(lifecycleFile, `export default function(pi: {
         on(type: string, handler: (event: { reason: string }) => void): void;
