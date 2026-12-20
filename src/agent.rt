@@ -31,6 +31,15 @@ pub struct Session {
     before_start_hook: Value,
     next_turn_custom: Vec<Value>,
     routing_models: Vec<Value>,
+    pub prompt_preflights: usize,
+}
+
+pub const TREE_PROMPT_BUSY: &str = "Wait for the current response to finish before navigating the session tree.";
+pub const TREE_BUSY: &str = "Wait for the current compaction or tree navigation to finish before navigating the session tree.";
+pub const PROMPT_COMPACTION_BUSY: &str = "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.";
+
+pub fn update_prompt_preflights(count: &mut usize, entering: bool) {
+    if entering { *count += 1; } else { *count = count.saturating_sub(1); }
 }
 
 pub trait LiveTransport {
@@ -59,7 +68,7 @@ impl Session {
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
             tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, overflow_recovery_attempted: false,
             compact_overrides: Vec::new(), compaction_hooks: Value::Null, message_end_hook: Value::Null,
-            before_start_hook: Value::Null, next_turn_custom: Vec::new(), routing_models: Vec::new() }
+            before_start_hook: Value::Null, next_turn_custom: Vec::new(), routing_models: Vec::new(), prompt_preflights: 0 }
     }
 
     pub fn set_routing_models(&mut self, catalog: Value) {
@@ -276,6 +285,7 @@ impl Session {
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
         control.compaction_only = true;
+        control.prompt_preflights = Some(&mut self.prompt_preflights);
         control.routing_models = &self.routing_models;
         control.summary_callback = json::get(params, "callback").cloned();
         control.summary_auth = auth.cloned();
@@ -345,6 +355,7 @@ impl Session {
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all,
             &self.compaction_hooks, &self.message_end_hook, &mut loadout);
         control.compaction_only = true;
+        control.prompt_preflights = Some(&mut self.prompt_preflights);
         control.summary_auth = auth.cloned();
         let response = match json::get(params, "callback") {
             Some(Value::Number(callback)) => run_callback(callback, model, vec![message], control.faux.calls(), &mut control)?,
@@ -433,6 +444,7 @@ impl Session {
         let mut next_turn_position = current.len();
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
+        control.prompt_preflights = Some(&mut self.prompt_preflights);
         control.routing_models = &self.routing_models;
         control.transport = transport;
         if let Some(transport) = control.transport.as_mut() {
@@ -1794,6 +1806,7 @@ struct Control<'a> {
     passive_custom: Vec<Value>,
     tool_replies: Vec<Value>,
     routing_models: &'a [Value],
+    prompt_preflights: Option<&'a mut usize>,
 }
 
 impl<'a> Control<'a> {
@@ -1802,7 +1815,7 @@ impl<'a> Control<'a> {
     Self { deferred, faux, transport: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
         compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, summary_auth: None, stream_fixture: None, compacting: false, compaction_only: false, compaction_aborted: false,
         keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(),
-        passive_custom: Vec::new(), tool_replies: Vec::new(), routing_models: &[] }
+        passive_custom: Vec::new(), tool_replies: Vec::new(), routing_models: &[], prompt_preflights: None }
  }
 
  fn loadout_hook(&self, kind: &str) -> Option<Value> {
@@ -2075,13 +2088,22 @@ impl<'a> Control<'a> {
                 let params = json::get(&reply, "params").unwrap_or(&Value::Null);
                 respond(id, prepare_user_message(params))?;
             }
-            Some("session.checkTreeNavigation") => {
-                let message = if self.compaction_only {
-                    "Wait for the current compaction or tree navigation to finish before navigating the session tree."
+            Some("session.beginPromptPreflight" | "session.endPromptPreflight") => {
+                let entering = method == Some("session.beginPromptPreflight");
+                if entering && self.compaction_only {
+                    respond_busy(id, PROMPT_COMPACTION_BUSY)?;
                 } else {
-                    "Wait for the current response to finish before navigating the session tree."
+                    if let Some(count) = self.prompt_preflights.as_deref_mut() { update_prompt_preflights(count, entering); }
+                    respond(id, Ok(Value::Null))?;
+                }
+            }
+            Some("session.prepareTreeNavigation") => {
+                let message = if self.compaction_only {
+                    TREE_BUSY
+                } else {
+                    TREE_PROMPT_BUSY
                 };
-                write_frame(object([("id", id), ("error", object([("code", text("BUSY")), ("message", text(message))]))]))?;
+                respond_busy(id, message)?;
             }
             Some("session.recordBashResult") if !self.compaction_only => {
                 let result = bash_execution_message(json::get(&reply, "params").unwrap_or(&Value::Null)).map(|message| {
@@ -2144,8 +2166,7 @@ impl<'a> Control<'a> {
                 if callback.is_some() && self.compaction_aborted { return Ok(None); }
             }
             Some("session.prompt") if self.compaction_only => {
-                write_frame(object([("id", id), ("error", object([("code", text("BUSY")),
-                    ("message", text("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry."))]))]))?;
+                respond_busy(id, PROMPT_COMPACTION_BUSY)?;
             }
             Some("session.prompt") => {
                 let queued = json::get(&reply, "params").and_then(|params| match params {
@@ -2308,6 +2329,10 @@ fn queue_modes(steering: bool, follow_up: bool) -> Value {
 
 fn queue_mode_name(all: bool) -> &'static str {
     if all { "all" } else { "one-at-a-time" }
+}
+
+fn respond_busy(id: Value, message: &str) -> Result<(), &'static str> {
+    write_frame(object([("id", id), ("error", object([("code", text("BUSY")), ("message", text(message))]))]))
 }
 
 fn respond(id: Value, result: Result<Value, &'static str>) -> Result<(), &'static str> {

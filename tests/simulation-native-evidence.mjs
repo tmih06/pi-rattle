@@ -161,7 +161,7 @@ certify("5998-blocked-tool-terminate.test.ts", "session.prompt");
 certify("6647-compaction-retries-transient-stream-drop.test.ts", "session.summarize");
 certify("7048-compaction-truncated-summary.test.ts", "session.summarize");
 certify("3982-message-end-cost-override.test.ts", "session.prompt");
-certify("tree-during-streaming.test.ts", ["session.prompt", "session.checkTreeNavigation"]);
+certify("tree-during-streaming.test.ts", ["session.prompt", "session.prepareTreeNavigation"]);
 certify("11227-recovery-omits-tool-results.test.ts", ["session.appendMessage", "session.prompt"]);
 certify("pre-prompt-compaction-no-continue.test.ts", ["session.appendMessage", "session.prompt"]);
 certify("6363-agent-settled-event.test.ts", "session.prompt", [
@@ -188,11 +188,16 @@ export function nativeEvidence(file, title) {
     if (file === "agent-session-retry-events.test.ts" &&
         title === "cancels retry sleep when abortRetry is called") return ["session.prompt", "session.abortRetry"];
     if (file === "7150-rpc-prompt-during-compaction.test.ts" &&
-        title === "rejects an RPC prompt while manual compaction is in progress") return ["session.summarize", "session.prompt"];
+        title === "rejects an RPC prompt while manual compaction is in progress") return ["session.summarize", "session.beginPromptPreflight"];
     if (file === "7253-manual-compact-during-response.test.ts" &&
         title === "persists the aborted response before running the requested manual compaction") return ["session.prompt", "session.abort", "session.summarize"];
     if (file === "9178-tree-during-compaction.test.ts" &&
-        title === "rejects navigation before the active leaf can change") return ["session.summarize", "session.checkTreeNavigation"];
+        title === "rejects navigation before the active leaf can change") return ["session.summarize", "session.prepareTreeNavigation"];
+    if (file === "9154-prompt-during-tree-navigation.test.ts") {
+        const navigation = ["session.prepareTreeNavigation", "session.endTreeNavigation"];
+        return [...navigation, title === "allows navigation from an extension command"
+            ? "session.resolveCommand" : "session.beginPromptPreflight"];
+    }
     if (file === "virtual-models.test.ts" && title !== "projects the session once per request under a virtual selection") {
         const route = ["models.registerVirtual", "session.setModel", "session.prompt"];
         if (title === "checks compaction against the physical model that produced the response") return route;

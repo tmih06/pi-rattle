@@ -338,7 +338,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
         return step?.event as InputEvent | undefined;
     }
-    let preflightCount = 0;
     let navigation: AbortController | undefined;
     let beforeTree: ((event: SessionBeforeTreeEvent) => Promise<SessionBeforeTreeResult | undefined>) | undefined;
     let afterTree: ((event: SessionTreeEvent) => Promise<void>) | undefined;
@@ -1419,8 +1418,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     return;
                 }
             }
-            if (navigation) throw new Error("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.");
-            preflightCount++;
+            await native.request("session.beginPromptPreflight");
             try {
                 if (inputCallbacks.length && !customMessage) {
                     const prepared = await prepareInput({ type: "input", text: input, images: options?.images,
@@ -1443,7 +1441,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     input = expanded.text;
                 }
             } finally {
-                preflightCount--;
+                await native.request("session.endPromptPreflight");
             }
             if (customMessage && isStreaming && !options?.streamingBehavior) {
                 options = { ...options, streamingBehavior: "steer" };
@@ -1610,20 +1608,17 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
     }
     async function navigateTree(targetId: string, options: NonNullable<Parameters<Harness["session"]["navigateTree"]>[1]> = {}) {
-        if (preflightCount > 0) throw new Error("Wait for the current response to finish before navigating the session tree.");
-        if (navigation) throw new Error("Wait for the current compaction or tree navigation to finish before navigating the session tree.");
-        await native.request("session.checkTreeNavigation");
+        await write;
+        const preparation = await native.request("session.prepareTreeNavigation", { targetId }).catch((error: Error) => {
+            if (error.message === "Native SESSION: session entry not found") throw new Error(`Entry ${targetId} not found`);
+            throw error;
+        });
+        if (preparation.noOp) return { cancelled: false };
         const controller = new AbortController();
         navigation = controller;
         try {
-            await write;
-            const preparation = await native.request("session.prepareTreeNavigation", { targetId }).catch((error: Error) => {
-                if (error.message === "Native SESSION: session entry not found") throw new Error(`Entry ${targetId} not found`);
-                throw error;
-            });
             const { newLeafId, oldLeafId, commonAncestorId, entriesToSummarize, history } = preparation;
             const editorText = preparation.editorText ?? undefined;
-            if (preparation.noOp) return { cancelled: false };
             if (options.summarize && !model) throw new Error("No model available for summarization");
             const result = await beforeTree?.({
                 type: "session_before_tree", signal: controller.signal,
@@ -1655,11 +1650,15 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             lastAssistantText = [...messages].reverse().find((message) => message.role === "assistant")?.content
                 .filter((part) => part.type === "text").map(({ text }) => text).join("\n");
             const summaryEntry = summary ? journal.entries.find((entry: SessionEntry) => entry.id === journal.leafId) : undefined;
+            await native.request("session.endTreeNavigation");
             navigation = undefined;
             await afterTree?.({ type: "session_tree", newLeafId: journal.leafId, oldLeafId, summaryEntry, fromExtension });
             return { editorText, cancelled: false, summaryEntry };
         } finally {
-            if (navigation === controller) navigation = undefined;
+            if (navigation === controller) {
+                await native.request("session.endTreeNavigation");
+                navigation = undefined;
+            }
         }
     }
     async function sendCustomMessage(

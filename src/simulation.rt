@@ -53,6 +53,7 @@ fn main() -> u8 {
     let mut faux = faux::Provider::new();
     let mut session = agent::Session::new();
     let mut journal: Option<session_file::Journal> = None;
+    let mut navigation = false;
     let mut bash_runs = BTreeMap::new();
     let mut deferred = VecDeque::new();
     let mut line = String::new();
@@ -455,7 +456,15 @@ fn main() -> u8 {
                 .ok_or(("SESSION", "no open session file")),
             "session.buildSessionProjection" => journal.as_ref().map(session_file::Journal::projection)
                 .ok_or(("SESSION", "no open session file")),
-            "session.checkTreeNavigation" => Ok(Value::Null),
+            "session.beginPromptPreflight" if navigation => Err(("BUSY", agent::PROMPT_COMPACTION_BUSY)),
+            "session.beginPromptPreflight" | "session.endPromptPreflight" => {
+                agent::update_prompt_preflights(&mut session.prompt_preflights, method == "session.beginPromptPreflight");
+                Ok(Value::Null)
+            }
+            "session.endTreeNavigation" => {
+                navigation = false;
+                Ok(Value::Null)
+            }
             "session.getContextUsage" => journal.as_ref()
                 .map(|journal| journal.context_usage(selected_model.as_ref(), registry.as_ref().unwrap()))
                 .ok_or(("SESSION", "no open session file")),
@@ -511,10 +520,14 @@ fn main() -> u8 {
                 journal.append_label(id, target, field(&params, "label"))?;
                 Ok(journal.state())
             })().map_err(|message| ("SESSION", message)),
+            "session.prepareTreeNavigation" if session.prompt_preflights != 0 => Err(("BUSY", agent::TREE_PROMPT_BUSY)),
+            "session.prepareTreeNavigation" if navigation => Err(("BUSY", agent::TREE_BUSY)),
             "session.prepareTreeNavigation" => (|| {
                 let journal = journal.as_ref().ok_or("no open session file")?;
                 let id = field(&params, "targetId").ok_or("expected target session entry ID")?;
-                journal.prepare_tree_navigation(id).ok_or("session entry not found")
+                let preparation = journal.prepare_tree_navigation(id).ok_or("session entry not found")?;
+                navigation = !is_true(&preparation, "noOp");
+                Ok(preparation)
             })().map_err(|message| ("SESSION", message)),
             "session.summarizeBranch" => match selected_model.as_ref() {
                 Some(model) => {
@@ -605,6 +618,7 @@ fn main() -> u8 {
             }
             "session.branch" | "session.compact" => edit_session(method, &params, journal.as_mut(), &mut session)
                 .map_err(|message| ("SESSION", message)),
+            "session.prompt" if navigation => Err(("BUSY", agent::PROMPT_COMPACTION_BUSY)),
             "session.prompt" if !configured_auth => Err(("AUTH", "No API key found")),
             "session.prompt" => {
                 match selected_model.as_ref() {
