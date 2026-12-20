@@ -382,11 +382,26 @@ impl RpcInput {
     }
 
     fn poll_bash(&mut self) -> Result<bool, &'static str> {
-        while let Ok(line) = self.lines.try_recv() {
+        while self.deferred.len() < 64 {
+            let Ok(line) = self.lines.try_recv() else { break; };
             let request = line.as_ref().ok().and_then(|line| json::parse_record(line.as_str()).ok());
-            if let Some(request) = request.as_ref().filter(|request| field(request, "type") == Some("abort_bash")) {
-                rpc_response(json::get(request, "id"), "abort_bash", Ok(None))?;
-                return Ok(true);
+            if let Some(request) = request {
+                let id = json::get(&request, "id");
+                match field(&request, "type") {
+                    Some("abort_bash") => {
+                        rpc_response(id, "abort_bash", Ok(None))?;
+                        return Ok(true);
+                    }
+                    Some("get_state") => {
+                        rpc_response(id, "get_state", Ok(self.state.clone()))?;
+                        continue;
+                    }
+                    Some("get_commands") => {
+                        rpc_response(id, "get_commands", Ok(Some(self.resources.commands())))?;
+                        continue;
+                    }
+                    _ => (),
+                }
             }
             self.deferred.push_back(line);
         }
@@ -402,6 +417,10 @@ impl RpcInput {
                 Some("get_state") => {
                     let id = request.as_ref().and_then(|request| json::get(request, "id"));
                     rpc_response(id, "get_state", Ok(self.state.clone()))?;
+                }
+                Some("get_commands") => {
+                    let id = request.as_ref().and_then(|request| json::get(request, "id"));
+                    rpc_response(id, "get_commands", Ok(Some(self.resources.commands())))?;
                 }
                 Some("abort") => {
                     let id = request.as_ref().and_then(|request| json::get(request, "id")).cloned();
@@ -982,12 +1001,15 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     if let Err(error) = write_json(&Value::Object(event)) { output_error = Some(error); }
                 };
                 let mut poll_error = None;
+                let state = rpc_state(session, &model, active_id.as_str(), path.as_deref(), journal, false, pending);
                 let rpc = transport.rpc.as_mut().unwrap();
+                rpc.state = Some(state);
                 let mut should_cancel = || match rpc.poll_bash() {
                     Ok(cancelled) => cancelled,
                     Err(error) => { poll_error = Some(error); true }
                 };
                 let result = tools::run_session_bash(shell_command, &settings, Some(&mut on_chunk), Some(&mut should_cancel));
+                rpc.state = None;
                 if let Some(error) = output_error.or(poll_error) { return Err(error); }
                 match result {
                     Ok(result) => {

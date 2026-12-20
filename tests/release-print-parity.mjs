@@ -249,7 +249,7 @@ try {
     });
     const bashExchange = async (file, prefix) => {
         const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-session",
-            "--no-tools", "--thinking", "off", "--mode", "rpc"], options);
+            "--no-tools", "--no-extensions", "--thinking", "off", "--mode", "rpc"], options);
         const done = new Promise((resolve, reject) => {
             child.on("error", reject);
             child.on("close", resolve);
@@ -263,6 +263,10 @@ try {
             if (record.type === "response" && record.id === "done") {
                 send({ id: "cancelled", type: "bash", command: "printf waiting; sleep 15" });
             } else if (record.type === "bash_execution_update" && record.id === "cancelled") {
+                send({ id: "during-bash", type: "get_commands" });
+            } else if (record.type === "response" && record.id === "during-bash") {
+                send({ id: "bash-state", type: "get_state" });
+            } else if (record.type === "response" && record.id === "bash-state") {
                 send({ id: "abort-bash", type: "abort_bash" });
             } else if (record.type === "response" && record.id === "cancelled") {
                 send({ id: "history", type: "get_messages" });
@@ -278,8 +282,10 @@ try {
         assert.deepEqual(replies.find(({ id }) => id === "cancelled").data,
             { output: "waiting", cancelled: true, truncated: false });
         assert.equal(replies.find(({ id }) => id === "abort-bash").success, true);
+        assert.deepEqual(replies.find(({ id }) => id === "during-bash").data, { commands: [] });
+        assert.equal(replies.find(({ id }) => id === "bash-state").data.isStreaming, false);
         assert.equal(replies.find(({ id }) => id === "history").data.messages[0].excludeFromContext, true);
-        return JSON.parse(JSON.stringify(records, (key, value) => key === "timestamp" ? "<normalized>" : value));
+        return JSON.parse(JSON.stringify(records, (key, value) => key === "timestamp" || key === "sessionId" ? "<normalized>" : value));
     };
     assert.deepEqual(await bashExchange(candidate, []), await bashExchange(process.execPath, [upstream]));
     for (const provider of ["mock-openai", "mock-anthropic"]) {
