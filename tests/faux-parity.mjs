@@ -87,6 +87,32 @@ for (const options of [{}, {
             source: "stored credential", env,
         });
         await native.request("models.unregisterProvider", "custom");
+        const callbacks = [];
+        native.callbacks.set(9101, (credential, env) => {
+            callbacks.push([credential, env]);
+            return { auth: { headers: { Authorization: `Bearer ${credential?.key ?? "ambient"}` } }, source: "fixture" };
+        });
+        native.callbacks.set(9102, (model, context, options) => ({ model, context, options }));
+        await native.request("models.registerProvider", { provider: "custom", config: {
+            models: [external], authCallback: 9101, streamCallback: 9102,
+        } });
+        const reference = { provider: "custom", id: external.id };
+        assert.deepEqual(await native.request("models.getAuth", { provider: "custom", apiKey: "explicit", env }), {
+            auth: { headers: { Authorization: "Bearer explicit" } }, source: "fixture",
+        });
+        await native.request("session.setModel", reference);
+        const streamed = await native.request("models.streamFixture", {
+            model: reference, context: { messages: [] },
+            options: { apiKey: "explicit", env, headers: { "X-Custom": "header" } },
+        });
+        assert.deepEqual(streamed.options.headers, { Authorization: "Bearer explicit", "X-Custom": "header" });
+        assert.deepEqual(callbacks, [
+            [{ type: "api_key", key: "explicit", env }, env],
+            [null, null],
+            [{ type: "api_key", key: "explicit", env }, env],
+        ]);
+        await native.request("session.setModel", models[0]);
+        await native.request("models.unregisterProvider", "custom");
         await native.request("faux.setResponses", [third]);
         await assert.rejects(native.request("faux.setResponses", {}), /responses must be an array/);
         assert.equal(await native.request("faux.pending"), 1);

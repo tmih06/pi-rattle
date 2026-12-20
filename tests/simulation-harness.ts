@@ -161,12 +161,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             }
             const resolve = provider.auth?.apiKey?.resolve;
             const authCallback = resolve && ++nextCallback;
-            if (authCallback && resolve) native.callbacks.set(authCallback, async (credential) =>
+            if (authCallback && resolve) native.callbacks.set(authCallback, async (credential, env: Record<string, string> | null) =>
                 (await resolve({
                     credential: credential ?? undefined,
                     signal: new AbortController().signal,
                     ctx: {
-                        env: async (name) => process.env[name],
+                        env: async (name) => env?.[name] || process.env[name],
                         fileExists: async (path) => existsSync(path === "~" ? homedir() :
                             path.startsWith("~/") ? join(homedir(), path.slice(2)) : path),
                     },

@@ -162,9 +162,12 @@ fn main() -> u8 {
                 Some(provider) => resolve_model_auth(registry.as_ref().unwrap(), provider, &params).map_err(|message| ("AUTH", message)),
                 None => Err(("PARAMS", "expected provider ID")),
             },
-            "models.streamFixture" => registry.as_ref().unwrap().stream_fixture(&params)
-                .and_then(|(callback, args)| fixture_callback(&callback, "callback", args))
-                .map_err(|message| ("PROVIDER", message)),
+            "models.streamFixture" => {
+                let registry = registry.as_ref().unwrap();
+                registry.stream_fixture(&params, |provider, request| resolve_model_auth(registry, provider, request))
+                    .and_then(|(callback, args)| fixture_callback(&callback, "callback", args))
+                    .map_err(|message| ("PROVIDER", message))
+            }
             "models.registerVirtual" => registry.as_mut().unwrap().register_virtual(&params)
                 .map(|_| Value::Null).map_err(|message| ("PARAMS", message)),
             "models.get" => {
@@ -305,19 +308,28 @@ fn main() -> u8 {
                 let registry = registry.as_ref().unwrap();
                 match registry.resolve(&params) {
                     None => Err(("SESSION", "unknown model")),
-                    Some(model) if field(model, "api") != Some("pi-virtual")
-                        && matches!(registry.auth(field(model, "provider").unwrap_or("")), Value::Null) => {
-                        tool_error = format!("No API key for {}/{}", field(model, "provider").unwrap_or(""), field(model, "id").unwrap_or(""));
-                        Err(("AUTH", tool_error.as_str()))
-                    }
-                    Some(model) => change_model(journal.as_mut(), model, None, &params, &mut model_settings, &mut thinking_level)
-                        .map(|state| {
-                            if is_true(&params, "persist") {
-                                extend_model_scope(&mut model_scope, model, &mut model_settings);
+                    Some(model) => {
+                        let provider = field(model, "provider").unwrap_or("");
+                        let auth = if field(model, "api") == Some("pi-virtual") { Ok(Value::Bool(true)) } else {
+                            let auth_request = Value::Object(vec![(String::from("model"), model.clone())]);
+                            resolve_model_auth(registry, provider, &auth_request)
+                        };
+                        match auth {
+                            Err(message) => Err(("AUTH", message)),
+                            Ok(Value::Null) => {
+                                tool_error = format!("No API key for {}/{}", provider, field(model, "id").unwrap_or(""));
+                                Err(("AUTH", tool_error.as_str()))
                             }
-                            let previous = selected_model.replace(model.clone());
-                            model_change_reply(state, model, previous, thinking_level, &model_settings, "set", false, &model_select_hooks)
-                        }).map_err(|message| ("SESSION", message)),
+                            Ok(_) => change_model(journal.as_mut(), model, None, &params, &mut model_settings, &mut thinking_level)
+                                .map(|state| {
+                                    if is_true(&params, "persist") {
+                                        extend_model_scope(&mut model_scope, model, &mut model_settings);
+                                    }
+                                    let previous = selected_model.replace(model.clone());
+                                    model_change_reply(state, model, previous, thinking_level, &model_settings, "set", false, &model_select_hooks)
+                                }).map_err(|message| ("SESSION", message)),
+                        }
+                    }
                 }
             }
             "session.cycleModel" => {
@@ -620,11 +632,9 @@ fn custom_find(params: &Value) -> Result<Value, &'static str> {
 
 fn resolve_model_auth(registry: &models::Registry, provider: &str, params: &Value) -> Result<Value, &'static str> {
     if let Some(callback) = registry.auth_callback(provider) {
-        let credential = registry.auth(provider);
-        let credential = json::get(&credential, "auth").and_then(|auth| json::get(auth, "apiKey"))
-            .map(|key| Value::Object(vec![(String::from("type"), simulation_text("api_key")), (String::from("key"), key.clone())]))
-            .unwrap_or(Value::Null);
-        fixture_callback(callback, "authCallback", vec![credential])
+        let credential = registry.fixture_credential(provider, params);
+        let env = json::get(params, "env").cloned().unwrap_or(Value::Null);
+        fixture_callback(callback, "authCallback", vec![credential, env])
     } else { registry.resolve_auth(provider, params) }
 }
 

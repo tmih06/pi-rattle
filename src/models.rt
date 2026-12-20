@@ -81,7 +81,9 @@ impl Registry {
         self.extension(provider).filter(|config| matches!(json::get(config, "authCallback"), Some(Value::Number(_))))
     }
 
-    pub fn stream_fixture(&self, request: &Value) -> Result<(Value, Vec<Value>), &'static str> {
+    pub fn stream_fixture<F: FnOnce(&str, &Value) -> Result<Value, &'static str> + Drop>(
+        &self, request: &Value, resolve: F,
+    ) -> Result<(Value, Vec<Value>), &'static str> {
         let model = self.resolve(json::get(request, "model").ok_or("expected model")?).ok_or("unknown model")?;
         let provider = field(model, "provider").ok_or("expected provider")?;
         let callback = self.extension(provider).and_then(|config| json::get(config, "streamCallback"))
@@ -93,7 +95,7 @@ impl Registry {
             ("apiKey", json::get(options, "apiKey").cloned().unwrap_or(Value::Null)),
             ("env", json::get(options, "env").cloned().unwrap_or(Value::Null)),
         ]);
-        let resolution = self.resolve_auth(provider, &auth_request)?;
+        let resolution = resolve(provider, &auth_request)?;
         let auth = json::get(&resolution, "auth").ok_or("provider is not configured")?;
         let mut options_fields = match options {
             Value::Object(fields) => fields.clone(),
@@ -153,6 +155,18 @@ impl Registry {
             if let Some(env) = env { result.push((String::from("env"), env.clone())); }
         }
         Ok(Value::Object(result))
+    }
+
+    pub fn fixture_credential(&self, provider: &str, request: &Value) -> Value {
+        let key = field(request, "apiKey").or_else(|| {
+            if provider == self.faux_provider.as_str() && self.faux_auth { Some("faux-key") } else { None }
+        });
+        let Some(key) = key else { return Value::Null; };
+        let mut fields = vec![(String::from("type"), text("api_key")), (String::from("key"), text(key))];
+        if let Some(env @ Value::Object(_)) = json::get(request, "env") {
+            fields.push((String::from("env"), env.clone()));
+        }
+        Value::Object(fields)
     }
 
     pub fn snapshot(&self) -> Value {
