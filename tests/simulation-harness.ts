@@ -2,7 +2,7 @@ import { clampThinkingLevel, getSupportedThinkingLevels, validateToolArguments }
 import type { AgentToolCall, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -13,6 +13,8 @@ import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult
 import type { AgentBeforeSettleEvent, AgentEndEvent, AgentStartEvent, CustomMessageEntryDraft, SessionBoundaryDraft, TurnEndEvent, TurnEndEventResult } from "../../src/core/extensions/types.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { buildSessionProjection } from "../../src/core/session-manager.ts";
+import { expandPromptTemplate } from "../../src/core/prompt-templates.ts";
+import { stripFrontmatter } from "../../src/utils/frontmatter.ts";
 import { createToolNameMatcher, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
@@ -60,7 +62,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         customTools: options.tools !== undefined,
         sequentialTools: options.tools?.filter((tool) => tool.executionMode === "sequential").map((tool) => tool.name),
     });
-    if (options.resourceLoader || options.sessionManager || options.modelsJson) {
+    const resources = options.resourceLoader;
+    const fixtureExtensions = resources?.getExtensions();
+    if (fixtureExtensions?.extensions.length || fixtureExtensions?.errors.length || options.sessionManager || options.modelsJson) {
         const kinds = ["resourceLoader", "sessionManager", "modelsJson"] as const;
         throw new Error(`Unsupported native simulation: custom harness fixtures (${kinds.filter((kind) => options[kind] !== undefined).join(", ")})`);
     }
@@ -894,6 +898,23 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     input = prepared.text;
                     options = { ...options, images: prepared.images };
                 }
+                if (resources && options?.expandPromptTemplates !== false) {
+                    if (input.startsWith("/skill:")) {
+                        const [command, ...rest] = input.split(" ");
+                        const skill = resources.getSkills().skills.find(({ name }) => name === command.slice(7));
+                        if (skill) {
+                            try {
+                                const body = stripFrontmatter(readFileSync(skill.filePath, "utf8")).trim();
+                                const args = rest.join(" ").trim();
+                                input = `<skill name="${skill.name}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.\n\n${body}\n</skill>`;
+                                if (args) input += `\n\n${args}`;
+                            } catch (error) {
+                                reportExtensionError("skill_expansion", error, skill.filePath);
+                            }
+                        }
+                    }
+                    input = expandPromptTemplate(input, resources.getPrompts().prompts);
+                }
             } finally {
                 preflightCount--;
             }
@@ -1025,6 +1046,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 }
             };
             if (key === "messages") return messages;
+            if (key === "resourceLoader" && resources) return resources;
             if (key === "agent") return agent;
             if (key === "getActiveToolNames") return () => [...activeToolNames];
             if (key === "getCallableToolNames") return () => getToolLoadout().callable.map(({ name }) => name);
