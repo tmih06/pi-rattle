@@ -16,6 +16,7 @@ import { convertToLlm } from "../../src/core/messages.ts";
 import { buildSessionProjection } from "../../src/core/session-manager.ts";
 import { expandPromptTemplate } from "../../src/core/prompt-templates.ts";
 import { stripFrontmatter } from "../../src/utils/frontmatter.ts";
+import { createVirtualModel, getVirtualModelState, type ModelRouteRequest } from "../../src/core/virtual-models.ts";
 import { createToolNameMatcher, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
@@ -97,6 +98,17 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const models: Harness["models"] = await native.request("models.list");
     const getModel = (id?: string) => id === undefined ? models[0] : models.find((model) => model.id === id);
     type Model = Harness["models"][number];
+    const virtualModels = new Map<string, { model: Model; route: Parameters<ExtensionAPI["registerVirtualModel"]>[0]["route"] }>();
+    const findModel = (provider: string, id: string) =>
+        virtualModels.get(`${provider}/${id}`)?.model ?? models.find((candidate) => candidate.provider === provider && candidate.id === id);
+    const modelRuntime = {
+        getModel: findModel,
+        getAvailableSnapshot: () => [...models, ...Array.from(virtualModels.values(), ({ model }) => model)],
+        async refresh(options?: { signal?: AbortSignal }) {
+            if (!options?.signal?.aborted) await native.request("models.list");
+            return { aborted: options?.signal?.aborted ?? false, errors: new Map() };
+        },
+    };
     let model: Model | undefined = models[0];
     let thinkingLevel: ThinkingLevel = "off";
     let modelSettings = { ...options.settings };
@@ -171,6 +183,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let agentStartCallback: number | undefined;
     let agentEndCallback: number | undefined;
     let contextCallback: number | undefined;
+    let routeModelCallback: number | undefined;
     let collectingCustom: CustomMessageEntryDraft[] | undefined;
     let startingCustom: CustomMessageEntryDraft[] | undefined;
     let settledTriggers: CustomMessageEntryDraft[] | undefined;
@@ -246,7 +259,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const params = { tools: declarations, modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
             systemPrompt, missingTool: missingToolCallback, beforeTool: beforeToolCallback, afterTool: afterToolCallback,
             turnStart: turnStartCallback, turnEnd: turnEndCallback, beforeSettle: beforeSettleCallback,
-            agentStart: agentStartCallback, agentEnd: agentEndCallback, context: contextCallback };
+            agentStart: agentStartCallback, agentEnd: agentEndCallback, context: contextCallback, routeModel: routeModelCallback };
         write = write.then(() => native.request("session.setToolLoadout", params));
         void write.catch(() => {});
     }
@@ -406,8 +419,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 throw new Error(`Unsupported native simulation: extension context ${String(key)}`);
             },
         });
-        const fixtureModelRegistry = new Proxy({}, {
-            get(_target, key) {
+        const fixtureModelRegistry = new Proxy({ find: findModel }, {
+            get(target, key) {
+                if (key in target) return Reflect.get(target, key);
                 throw new Error(`Unsupported native simulation: extension model registry ${String(key)}`);
             },
         });
@@ -486,6 +500,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 } else {
                     throw new Error("Unsupported native simulation: extension custom message delivery");
                 }
+            },
+            registerVirtualModel(definition: Parameters<ExtensionAPI["registerVirtualModel"]>[0]) {
+                const { route, ...fields } = definition;
+                const virtual = createVirtualModel(fields);
+                if (findModel(virtual.provider, virtual.id)) throw new Error(`Duplicate virtual model ${virtual.provider}/${virtual.id}`);
+                virtualModels.set(`${virtual.provider}/${virtual.id}`, { model: virtual, route });
+                write = write.then(() => native.request("models.registerVirtual", virtual));
+                void write.catch(() => {});
             },
             registerToolRenderer(resolver: ToolRendererResolver) {
                 toolRenderers.push(resolver);
@@ -688,7 +710,33 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
         const hadLoadoutHooks = beforeToolCallback !== undefined || afterToolCallback !== undefined ||
             turnStartCallback !== undefined || turnEndCallback !== undefined || beforeSettleCallback !== undefined ||
-            agentStartCallback !== undefined || agentEndCallback !== undefined || contextCallback !== undefined;
+            agentStartCallback !== undefined || agentEndCallback !== undefined || contextCallback !== undefined || routeModelCallback !== undefined;
+        routeModelCallback = virtualModels.size ? ++nextCallback : undefined;
+        if (routeModelCallback !== undefined) native.callbacks.set(routeModelCallback, async ({ branch, failedMessage, ...request }) => {
+            const { model: virtual, reason } = request as ModelRouteRequest;
+            const route = virtualModels.get(`${virtual.provider}/${virtual.id}`)?.route;
+            const resolve = (message: ModelRouteRequest["failed"]["message"] | undefined) => {
+                if (!message) return undefined;
+                const physical = findModel(message.provider, message.model);
+                return physical && physical.api !== "pi-virtual" ? { model: physical, thinkingLevel: message.thinkingLevel } : undefined;
+            };
+            const messages = request.messages as Harness["session"]["messages"];
+            const previous = resolve(messages.findLast((message) =>
+                message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted"));
+            const failed = resolve(failedMessage);
+            const state = reason === "direct" ? undefined : getVirtualModelState(branch ?? [], virtual.provider, virtual.id);
+            try {
+                if (!route) throw new Error("Virtual model router unavailable");
+                const result = await route({ ...request, messages: convertToLlm(messages), previous, state,
+                    failed: failed && { ...failed, message: failedMessage }, signal: promptSignal?.signal }, hookContext);
+                const physical = findModel(result.model.provider, result.model.id);
+                if (!physical || physical.api === "pi-virtual") throw new Error("Virtual model must route to a registered physical model");
+                return { model: physical, thinkingLevel: result.thinkingLevel,
+                    state: reason !== "direct" && result.state !== state ? result.state : undefined };
+            } catch (error) {
+                return { error: error instanceof Error ? error.message : String(error) };
+            }
+        });
         contextCallback = contexts.size || systemContexts.size ? ++nextCallback : undefined;
         if (contextCallback !== undefined) native.callbacks.set(contextCallback, async (messages: ContextEvent["messages"]) => {
             for (const handler of [...contexts]) {
@@ -839,7 +887,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         }
         if (extensionTools.size > 0 || beforeToolCallback !== undefined || afterToolCallback !== undefined ||
             turnStartCallback !== undefined || turnEndCallback !== undefined || beforeSettleCallback !== undefined ||
-            agentStartCallback !== undefined || agentEndCallback !== undefined || contextCallback !== undefined || hadLoadoutHooks) {
+            agentStartCallback !== undefined || agentEndCallback !== undefined || contextCallback !== undefined ||
+            routeModelCallback !== undefined || hadLoadoutHooks) {
             bridgedTools = true;
             applyToolLoadout();
         }
@@ -1124,6 +1173,21 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "messages") return messages;
             if (key === "resourceLoader" && resources) return resources;
             if (key === "agent") return agent;
+            if (key === "modelRuntime") return modelRuntime;
+            if (key === "getContextUsage") return () => {
+                const response = messages.findLast((message) => message.role === "assistant" &&
+                    message.stopReason !== "error" && message.stopReason !== "aborted");
+                const limits = model?.api === "pi-virtual" && response ? findModel(response.provider, response.model) : model;
+                const contextWindow = limits?.contextWindow ?? 0;
+                if (!contextWindow) return undefined;
+                const cutoff = getBranch().findLast((entry) => entry.type === "compaction");
+                if (cutoff && (!response || response.timestamp <= Date.parse(cutoff.timestamp))) {
+                    return { tokens: null, contextWindow, percent: null };
+                }
+                const usage = response?.usage;
+                const tokens = usage ? usage.input + usage.output + usage.cacheRead + usage.cacheWrite : 0;
+                return { tokens, contextWindow, percent: tokens / contextWindow * 100 };
+            };
             if (key === "getActiveToolNames") return () => [...activeToolNames];
             if (key === "getCallableToolNames") return () => getToolLoadout().callable.map(({ name }) => name);
             if (key === "getAllTools") return getAllTools;

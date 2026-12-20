@@ -155,7 +155,7 @@ impl Session {
             ("willRetry", Value::Bool(retry))]))
     }
 
-    pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, deferred: &mut VecDeque<Value>, mut journal: Option<&mut Journal>) -> Result<Value, &'static str> {
+    pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, thinking: &str, deferred: &mut VecDeque<Value>, mut journal: Option<&mut Journal>) -> Result<Value, &'static str> {
         let Value::Array(args) = args else { return Err("expected prompt arguments"); };
         if args.len() > 2 {
             return Err("prompt options are not supported");
@@ -207,6 +207,10 @@ impl Session {
         let mut run_start = self.messages.len();
         let mut turn = 0u64;
         let mut pending_custom = Vec::new();
+        let mut failed_route = Value::Null;
+        let mut route_reason = if json::get(current.last().unwrap(), "role").and_then(json::text) == Some("custom")
+            && args.get(1).and_then(|opts| json::get(opts, "customMessage")).is_some() { "continuation" } else { "user" };
+        let mut last_model = model.clone();
         control.start_run()?;
         loop {
             control.emit(object([("type", text("turn_start"))]))?;
@@ -222,8 +226,39 @@ impl Session {
                 control.close_message(message)?;
                 additions.push(message.clone());
             }
-            let assistant = if control.aborted { aborted(Value::Object(Vec::new())) }
-                else { next_response(model, &self.messages, &current, &mut control)? };
+            let mut route_level = None;
+            let mut routing_error = None;
+            let mut routed = model.clone();
+            if !control.aborted && json::get(model, "api").and_then(json::text) == Some("pi-virtual") {
+                let mut transcript = self.messages.clone();
+                transcript.extend(current.iter().cloned());
+                let branch = journal.as_deref().map(Journal::branch_values).unwrap_or(Value::Null);
+                let route = control.route_model(model, thinking, route_reason, Value::Array(transcript), failed_route.clone(), branch)?;
+                if let Some(physical) = json::get(&route, "model") {
+                    routed = physical.clone();
+                    route_level = json::get(&route, "thinkingLevel").cloned();
+                    if let Some(data) = json::get(&route, "state") {
+                        if let Some(journal) = journal.as_deref_mut() {
+                            journal.append_boundary(&[object([("type", text("custom")), ("customType", text("pi.virtual-model-state")),
+                                ("data", object([("provider", json::get(model, "provider").cloned().unwrap_or(Value::Null)),
+                                    ("modelId", json::get(model, "id").cloned().unwrap_or(Value::Null)), ("state", data.clone())]))])])?;
+                        }
+                    }
+                } else {
+                    routing_error = Some(json::get(&route, "error").cloned().unwrap_or(text("Virtual model routing failed")));
+                }
+            }
+            let mut assistant = if control.aborted { aborted(Value::Object(Vec::new())) }
+                else if let Some(error) = routing_error {
+                    object([("role", text("assistant")), ("content", Value::Array(Vec::new())),
+                        ("stopReason", text("error")), ("errorMessage", error),
+                        ("api", text("pi-virtual")), ("provider", json::get(model, "provider").cloned().unwrap_or(Value::Null)),
+                        ("model", json::get(model, "id").cloned().unwrap_or(Value::Null))])
+                } else { next_response(&routed, &self.messages, &current, &mut control)? };
+            if let (Value::Object(fields), Some(level)) = (&mut assistant, route_level) {
+                json::set_entry(fields, String::from("thinkingLevel"), level);
+            }
+            if json::get(&assistant, "stopReason").and_then(json::text) != Some("error") { last_model = routed.clone(); }
             let mut assistant = stream_assistant(assistant, &mut control)?;
             control.close_message(&mut assistant)?;
             additions.push(assistant.clone());
@@ -281,6 +316,7 @@ impl Session {
             if !failed && !control.aborted {
                 let queued = control.take_queued(continue_tools)?;
                 if continue_tools || continue_boundary || !queued.is_empty() {
+                    route_reason = if queued.iter().any(|message| json::get(message, "role").and_then(json::text) == Some("user")) { "user" } else { "continuation" };
                     self.messages.append(&mut additions);
                     current = queued;
                     delay = self.retry.delay.min(self.retry.max_delay);
@@ -309,6 +345,8 @@ impl Session {
                         previous = self.messages.len();
                         if retry.is_ok() && !control.aborted {
                             recovered = true;
+                            failed_route = assistant.clone();
+                            route_reason = "retry";
                             current = Vec::new();
                             run_start = previous;
                             turn = 0;
@@ -363,6 +401,7 @@ impl Session {
                             let from_context = final_role.is_some_and(|role| role != "assistant") && explicit;
                             let queued = if final_role == Some("assistant") { control.take_queued(false)? } else { Vec::new() };
                             if from_context || !queued.is_empty() {
+                                route_reason = if queued.iter().any(|message| json::get(message, "role").and_then(json::text) == Some("user")) { "user" } else { "continuation" };
                                 current = queued;
                                 run_start = previous;
                                 turn = 0;
@@ -399,6 +438,8 @@ impl Session {
             run_start = self.messages.len();
             turn = 0;
             current = Vec::new();
+            failed_route = assistant.clone();
+            route_reason = "retry";
             control.start_run()?;
         }
         for message in additions {
@@ -407,7 +448,7 @@ impl Session {
         let journal_snapshot = if let Some(journal) = journal {
             journal.append(&self.messages[previous..])?;
             if self.compact_enabled && !control.aborted {
-                if let Some(tokens) = threshold_tokens(&self.messages, model, self.compact_reserve) {
+                if let Some(tokens) = threshold_tokens(&self.messages, &last_model, self.compact_reserve) {
                     if let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) {
                         if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry,
                             (split, self.compact_enabled, self.compact_reserve, self.compact_keep), false, &mut control)?.is_ok() {
@@ -527,6 +568,15 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
         conversation.push_str(instructions);
     }
     let prompt = [user_message(conversation.as_str(), None)];
+    let routed_model;
+    let model = if json::get(model, "api").and_then(json::text) == Some("pi-virtual") && !control.compaction_cancelled() {
+        let route = control.route_model(model, journal.thinking_level().unwrap_or("off"), "direct",
+            Value::Array(prompt.to_vec()), Value::Null, Value::Null)?;
+        if control.compaction_cancelled() { return Ok((Err("Compaction cancelled"), true)); }
+        let Some(physical) = json::get(&route, "model") else { return Ok((Err("Virtual model summarization routing failed"), false)); };
+        routed_model = physical.clone();
+        &routed_model
+    } else { model };
     let mut attempt = 0;
     let mut delay = retry.delay.min(retry.max_delay);
     let response = loop {
@@ -970,7 +1020,13 @@ impl<'a> Control<'a> {
 
  fn compaction_hook(&mut self, kind: &str, event: Value) -> Result<Value, &'static str> {
     let Some(callback @ Value::Number(_)) = json::get(self.compaction_hooks, kind).cloned() else { return Ok(Value::Null); };
-    self.extension_hook(callback, event)
+     self.extension_hook(callback, event)
+ }
+
+ fn route_model(&mut self, model: &Value, thinking: &str, reason: &str, messages: Value, failed: Value, branch: Value) -> Result<Value, &'static str> {
+    let Some(callback) = self.loadout_hook("routeModel") else { return Ok(Value::Null); };
+    self.extension_hook(callback, object([("model", model.clone()), ("thinkingLevel", text(thinking)),
+        ("reason", text(reason)), ("messages", messages), ("failedMessage", failed), ("branch", branch)]))
  }
 
  fn extension_hook(&mut self, callback: Value, event: Value) -> Result<Value, &'static str> {
