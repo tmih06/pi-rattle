@@ -82,6 +82,9 @@ certify("3616-settings-inmemory-reload.test.ts", "settings.memory.reload", [
 certify("11613-bash-timeout-after-shell-exit.test.ts", "tool.run");
 certify("5208-late-bash-output.test.ts", "bash.custom");
 certify("8989-fork-compaction-label-boundary.test.ts", "session.fork");
+certify("agent-session-bash-persistence.test.ts", "session.executeBash", [
+    "executes bash commands and records the result",
+]);
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 
 export function nativeEvidence(file, title) {

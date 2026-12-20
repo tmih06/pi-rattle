@@ -80,8 +80,29 @@ fn bash_result(code: i32, output: String, truncated: bool) -> Value {
     Value::Object(fields)
 }
 
-pub fn run_bash(command: &str, timeout: i32) -> Result<(i32, String, bool), &'static str> {
-    process::run(&["/bin/bash", "--noprofile", "--norc", "-c", command], timeout)
+pub fn run_session_bash(command: &str, settings: &Value, on_chunk: Option<&mut dyn FnMut(&[u8])>) -> Result<(i32, String, bool), String> {
+    let path = json::get(settings, "shellPath").and_then(json::text).filter(|path| !path.is_empty());
+    let shell = match path {
+        Some(path) => {
+            let resolved = resolve(path);
+            if !resolved.exists() { return Err(format!("Custom shell path not found: {}", path)); }
+            if resolved.is_absolute() { resolved } else {
+                env::current_dir().map_err(|_| String::from("could not read current directory"))?.join(resolved)
+            }
+        }
+        None if fs::metadata("/bin/bash").is_ok() => PathBuf::from("/bin/bash"),
+        None => {
+            let bash = env::var_os("PATH").and_then(|path| env::split_paths(&path)
+                .map(|dir| dir.join("bash")).find(|path| path.is_file()));
+            bash.unwrap_or_else(|| PathBuf::from("sh"))
+        }
+    };
+    let command = match json::get(settings, "shellCommandPrefix").and_then(json::text) {
+        Some(prefix) if !prefix.is_empty() => format!("{}\n{}", prefix, command),
+        _ => String::from(command),
+    };
+    let shell = shell.to_str().ok_or_else(|| String::from("shell path is not UTF-8"))?;
+    process::run_with(&[shell, "-c", command.as_str()], 0, on_chunk).map_err(String::from)
 }
 
 pub fn bash_tail(source: &str) -> &str {

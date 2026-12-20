@@ -333,8 +333,13 @@ fn main() -> u8 {
                 }
                 state
             }).ok_or(("SESSION", "no open session file")),
-            "session.executeBash" => execute_bash(&params, journal.as_mut(), &mut session)
-                .map_err(|message| ("SESSION", message)),
+            "session.executeBash" => match execute_bash(&params, &model_settings, journal.as_mut(), &mut session) {
+                Ok(snapshot) => Ok(snapshot),
+                Err(error) => {
+                    tool_error = error;
+                    Err(("SESSION", tool_error.as_str()))
+                }
+            },
             "session.addCustom" => session.add_custom(&params, journal.as_mut())
                 .map_err(|message| ("SESSION", message)),
             "session.summarize" | "session.autoCompact" => {
@@ -730,7 +735,7 @@ fn append_session_metadata(method: &str, params: &Value, journal: Option<&mut se
     Ok(journal.state())
 }
 
-fn execute_bash(params: &Value, journal: Option<&mut session_file::Journal>, session: &mut agent::Session) -> Result<Value, &'static str> {
+fn execute_bash(params: &Value, settings: &Value, journal: Option<&mut session_file::Journal>, session: &mut agent::Session) -> Result<Value, String> {
     let command = json::get(params, "command").and_then(json::text).ok_or("expected bash command")?;
     let stream = is_true(params, "stream");
     let token = json::get(params, "streamToken").cloned().unwrap_or(Value::Null);
@@ -742,9 +747,8 @@ fn execute_bash(params: &Value, journal: Option<&mut session_file::Journal>, ses
             (String::from("event"), event)]);
         let _ = io::write_all(1, json::stringify_record(&frame).as_bytes());
     };
-    let (code, output, truncated) = if stream {
-        process::run_with(&["/bin/bash", "--noprofile", "--norc", "-c", command], 0, Some(&mut on_chunk))?
-    } else { tools::run_bash(command, 0)? };
+    let callback: Option<&mut dyn FnMut(&[u8])> = if stream { Some(&mut on_chunk) } else { None };
+    let (code, output, truncated) = tools::run_session_bash(command, settings, callback)?;
     let tail = tools::bash_tail(output.as_str());
     let exclude = matches!(json::get(params, "excludeFromContext"), Some(Value::Bool(true)));
     let result = vec![

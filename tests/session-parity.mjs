@@ -80,6 +80,17 @@ try {
         return state;
     }, { path: metadataPath });
     await useSession((_native, opened) => assert.deepEqual(opened, metadata), { path: metadataPath });
+    const bashPath = join(directory, "bash.jsonl");
+    await useSession(async (native) => {
+        const command = 'printf "%s" "$PI_BASH_TEST"';
+        const snapshot = await native.request("session.executeBash", { command, excludeFromContext: true });
+        assert.equal(snapshot.result.output, "prefix");
+        assert.equal(snapshot.messages.at(-1).command, command);
+        assert.equal(snapshot.messages.at(-1).excludeFromContext, true);
+        assert.deepEqual(SessionManager.open(bashPath).buildSessionContext().messages, snapshot.messages);
+    }, { path: bashPath, settings: {
+        shellPath: "/bin/sh", shellCommandPrefix: "PI_BASH_TEST=prefix",
+    } });
     await useSession(async (native) => {
         const getState = () => native.request("session.getModelState");
         const getThinkingLevels = () => native.request("settings.getAllModelThinkingLevels");
