@@ -1220,6 +1220,21 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                     rpc_response(id, command, Err("Expected a bash command"))?;
                     continue;
                 };
+                let exclude = matches!(json::get(&request, "excludeFromContext"), Some(Value::Bool(true)));
+                let event = object([("type", text("user_bash")), ("command", text(shell_command)),
+                    ("excludeFromContext", Value::Bool(exclude)), ("cwd", text(cwd.as_path().to_str().unwrap_or("")))]);
+                let (actions, supplied) = match transport.extensions.user_bash(&event) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        write_json(&object([("type", text("extension_error")), ("event", text("user_bash")),
+                            ("error", text(error.as_str()))]))?;
+                        rpc_response(id, command, Err(error.as_str()))?;
+                        continue;
+                    }
+                };
+                for entry in journal.append_boundary(&actions)? {
+                    write_json(&object([("type", text("entry_appended")), ("entry", entry)]))?;
+                }
                 let mut output_error = None;
                 let mut on_chunk = |delta: &str| {
                     let mut event = vec![(String::from("type"), text("bash_execution_update"))];
@@ -1235,7 +1250,10 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                     Ok(cancelled) => cancelled,
                     Err(error) => { poll_error = Some(error); true }
                 };
-                let result = tools::run_session_bash(shell_command, &settings, Some(&mut on_chunk), Some(&mut should_cancel));
+                let result = match supplied {
+                    Some(result) => Ok(result),
+                    None => tools::run_session_bash(shell_command, &settings, Some(&mut on_chunk), Some(&mut should_cancel)),
+                };
                 rpc.state = None;
                 if let Some(error) = output_error.or(poll_error) { return Err(error); }
                 match result {

@@ -208,6 +208,32 @@ exclude_tools="$suite/regressions/5109-exclude-tools.test.ts"
         -e 's/harness.session\./session./g'
 } >"$exclude_tools.native"
 mv "$exclude_tools.native" "$exclude_tools"
+user_bash="$suite/regressions/9068-user-bash-fail-closed.test.ts"
+{
+    printf '%s\n' 'import { existsSync } from "node:fs";' 'import { writeFile } from "node:fs/promises";' 'import { join } from "node:path";' \
+        'import { startRpc } from "../simulation-rpc-extension.ts";'
+    sed '/^describe("RPC user_bash/,$d' "$user_bash" | sed \
+        -e 's/extension: (pi: ExtensionAPI) => void;/extension: string;/' \
+        -e 's/extension: (pi) => {/extension: `(pi) => {/' \
+        -e '/extension: `/,/^\s*},$/s/^\(\s*\)},$/\1}`,/'
+    printf '%s\n' 'describe("RPC user_bash failure handling (#9068)", () => {' \
+        '    for (const { name, extension, error, executeCount } of rpcCases) test(name, async () => {' \
+        '        const rpc = await startRpc({ extension: async (root) => {' \
+        '            const path = join(root, "user-bash.ts");' \
+        '            await writeFile(path, `export default (${extension});`);' \
+        '            return path;' \
+        '        } });' \
+        '        const response = await rpc.send({ id: "bash-request", type: "bash", command: "touch bash-ran && printf '\''local output'\''" }, !error);' \
+        '        expect(response).toMatchObject({ id: "bash-request", type: "response", command: "bash", success: !error,' \
+        '            ...(error ? { error: expect.stringContaining(error) } : { data: localResult }) });' \
+        '        if (error) expect(rpc.records).toContainEqual(expect.objectContaining({ type: "extension_error", event: "user_bash", error: expect.stringContaining(error) }));' \
+        '        expect((await rpc.entries()).filter(({ message }) => message?.role === "bashExecution")).toHaveLength(executeCount);' \
+        '        expect(existsSync(join(rpc.root, "bash-ran"))).toBe(executeCount > 0);' \
+        '        expect(rpc.records.some(({ type }) => type === "bash_execution_update")).toBe(executeCount > 0);' \
+        '    });' '});'
+    sed -n '/^describe("Interactive user_bash/,$p' "$user_bash"
+} >"$user_bash.native"
+mv "$user_bash.native" "$user_bash"
 cp "$root/tests/simulation-branch-oauth.ts" "$suite/regressions/11520-sdk-summary-oauth-auth.test.ts"
 codemode="$suite/agent-session-codemode.test.ts"
 sed -i '/^\s*it("applies the timeout_ms option/,/^\s*it("resolves bash calls/{ /^\s*it("resolves bash calls/!d; }' "$codemode"

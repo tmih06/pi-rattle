@@ -51,7 +51,7 @@ static JSValue on(JSContext *ctx, JSValueConst self, int argc, JSValueConst *arg
     const char *name = JS_ToCString(ctx, argv[0]);
     if (!name) return JS_EXCEPTION;
     int supported = !strcmp(name, "session_start") || !strcmp(name, "session_shutdown") ||
-        !strcmp(name, "session_before_switch") || !strcmp(name, "session_before_fork");
+        !strcmp(name, "session_before_switch") || !strcmp(name, "session_before_fork") || !strcmp(name, "user_bash");
     JS_FreeCString(ctx, name);
     if (!supported) return JS_ThrowTypeError(ctx, "unsupported extension event");
     JSValue handler = JS_NewArray(ctx);
@@ -246,6 +246,8 @@ fail:
     return NULL;
 }
 
+static int receive_json(JSContext *ctx, JSValue value, receive_fn receive, void *output);
+
 int pi_extension_event(Extension *ext, const char *payload, size_t len, receive_fn receive, void *output) {
     JSContext *ctx = ext->ctx;
     ext->deadline = now_ms() + 1000;
@@ -253,14 +255,17 @@ int pi_extension_event(Extension *ext, const char *payload, size_t len, receive_
     JSValue type = JS_GetPropertyStr(ctx, event, "type");
     const char *kind = JS_ToCString(ctx, type);
     int cancellable = kind && (!strcmp(kind, "session_before_switch") || !strcmp(kind, "session_before_fork"));
+    int bash = kind && !strcmp(kind, "user_bash");
     if (kind) JS_FreeCString(ctx, kind);
     JSValue args[] = { event, JS_NewObject(ctx) };
     ext->actions = JS_NewArray(ctx);
     ext->actions_len = 0;
     int ok = !JS_IsException(event) && !JS_IsException(ext->actions);
     int cancelled = 0;
+    JSValue decision = JS_UNDEFINED;
+    JSValue error = JS_UNDEFINED;
     const uint32_t count = ext->handlers_len;
-    for (uint32_t i = 0; ok && !cancelled && i < count; i++) {
+    for (uint32_t i = 0; ok && !cancelled && JS_IsUndefined(decision) && i < count; i++) {
         JSValue handler = JS_GetPropertyUint32(ctx, ext->handlers, i);
         JSValue name = JS_GetPropertyUint32(ctx, handler, 0);
         if (JS_IsStrictEqual(ctx, name, type)) {
@@ -268,6 +273,11 @@ int pi_extension_event(Extension *ext, const char *payload, size_t len, receive_
             JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 2, args);
             JSPromiseStateEnum state = drain(ext, result);
             ok = state == JS_PROMISE_NOT_A_PROMISE || state == JS_PROMISE_FULFILLED;
+            if (bash) {
+                if (ok) decision = state == JS_PROMISE_FULFILLED ? JS_PromiseResult(ctx, result) : JS_DupValue(ctx, result);
+                else if (JS_IsException(result)) error = JS_GetException(ctx);
+                else if (JS_PromiseState(ctx, result) == JS_PROMISE_REJECTED) error = JS_PromiseResult(ctx, result);
+            }
             if (ok && cancellable) {
                 JSValue value = state == JS_PROMISE_FULFILLED ? JS_PromiseResult(ctx, result) : JS_DupValue(ctx, result);
                 if (JS_IsObject(value)) {
@@ -284,7 +294,20 @@ int pi_extension_event(Extension *ext, const char *payload, size_t len, receive_
         JS_FreeValue(ctx, handler);
         JS_FreeValue(ctx, name);
     }
-    if (ok) {
+    if (bash) {
+        JSValue reply = JS_NewObject(ctx);
+        if (ok) {
+            JS_SetPropertyStr(ctx, reply, "decision", JS_DupValue(ctx, decision));
+            JS_SetPropertyStr(ctx, reply, "actions", JS_DupValue(ctx, ext->actions));
+        } else {
+            JSValue message = JS_IsObject(error) ? JS_GetPropertyStr(ctx, error, "message") : JS_DupValue(ctx, error);
+            JS_SetPropertyStr(ctx, reply, "error", JS_IsUndefined(message)
+                ? JS_NewString(ctx, "Extension event handler failed") : JS_ToString(ctx, message));
+            JS_FreeValue(ctx, message);
+        }
+        ok = receive_json(ctx, reply, receive, output) == 0;
+        JS_FreeValue(ctx, reply);
+    } else if (ok) {
         JSValue encoded = JS_JSONStringify(ctx, ext->actions, JS_UNDEFINED, JS_UNDEFINED);
         size_t size = 0;
         const char *record = JS_ToCStringLen(ctx, &size, encoded);
@@ -296,6 +319,8 @@ int pi_extension_event(Extension *ext, const char *payload, size_t len, receive_
     JS_FreeValue(ctx, args[0]);
     JS_FreeValue(ctx, args[1]);
     JS_FreeValue(ctx, type);
+    JS_FreeValue(ctx, decision);
+    JS_FreeValue(ctx, error);
     JS_FreeValue(ctx, ext->actions);
     ext->actions = JS_UNDEFINED;
     if (!ok) JS_FreeValue(ctx, JS_GetException(ctx));
