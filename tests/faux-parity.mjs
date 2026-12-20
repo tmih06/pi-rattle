@@ -352,8 +352,10 @@ try {
     const projectPrompts = join(work, ".pi", "prompts");
     const globalSkills = join(agentDir, "skills", "user-skill");
     const projectSkills = join(work, ".pi", "skills", "project-skill");
-    const packageSkills = join(work, ".pi", "local-package", "skills", "package-skill");
-    await Promise.all([globalPrompts, projectPrompts, globalSkills, projectSkills, packageSkills]
+    const packageRoot = join(work, ".pi", "local-package");
+    const packageSkills = join(packageRoot, "skills", "package-skill");
+    const packagePrompts = join(packageRoot, "templates", "nested");
+    await Promise.all([globalPrompts, projectPrompts, globalSkills, projectSkills, packageSkills, packagePrompts]
         .map((path) => mkdir(path, { recursive: true })));
     for (const [path, name] of [[globalSkills, "user-skill"], [projectSkills, "project-skill"], [packageSkills, "package-skill"]]) {
         await writeFile(join(path, "SKILL.md"), `---\nname: ${name}\ndescription: Fixture\n---\n`);
@@ -362,14 +364,21 @@ try {
     await writeFile(join(work, "AGENTS.md"), "Project context");
     await writeFile(join(globalPrompts, "review.md"), "User review");
     await writeFile(join(projectPrompts, "review.md"), '---\ndescription: Project review\nargument-hint: "<target>"\n---\nReview $1');
+    await writeFile(join(packageRoot, "package.json"), JSON.stringify({ pi: { skills: ["skills"], prompts: ["templates"] } }));
+    await writeFile(join(packagePrompts, "package-review.md"), "Package review");
     await native.hello();
     await native.request("init", {});
     const options = { cwd: work, agentDir, noSkills: true };
     const trusted = (await native.request("resources.reload", options)).prompts;
-    assert.equal(trusted.prompts.length, 1);
+    assert.equal(trusted.prompts.length, 2);
     assert.equal(trusted.prompts[0].description, "Project review");
     assert.equal(trusted.prompts[0].argumentHint, "<target>");
     assert.equal(trusted.diagnostics[0].collision.loserPath, join(globalPrompts, "review.md"));
+    assert.deepEqual(trusted.prompts[1].sourceInfo, {
+        path: join(packagePrompts, "package-review.md"), source: "./local-package",
+        scope: "project", origin: "package", baseDir: packageRoot,
+    });
+    assert.deepEqual((await native.request("resources.reload", { ...options, noPromptTemplates: true })).prompts.prompts, []);
     assert.equal((await native.request("prompt.expand", { text: "/review change", prompts: trusted.prompts })).text,
         "Review change");
     await native.request("settings.setProjectTrusted", false);

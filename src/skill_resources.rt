@@ -144,6 +144,7 @@ pub fn discover_prompts(params: &Value, trusted: bool) -> Result<Value, &'static
     }
     if !matches!(json::get(params, "noPromptTemplates"), Some(Value::Bool(true))) {
         let project = cwd.join(".pi");
+        let mut packages = Vec::new();
         for (base, scope) in [(&project, "project"), (&agent, "user")] {
             if scope == "project" && !trusted { continue; }
             let config = Value::Object(storage::read(&base.join("settings.json"), false).unwrap_or_default());
@@ -152,6 +153,26 @@ pub fn discover_prompts(params: &Value, trusted: bool) -> Result<Value, &'static
                 loader.scan(&resolve(base, path), base, scope, "local", paths);
             }
             loader.scan(&base.join("prompts"), base, scope, "auto", paths);
+            for package in array(&config, "packages") {
+                let Some(source) = json::text(package).or_else(|| field(package, "source")) else { continue; };
+                let Some(root) = package_root(base, source) else { continue; };
+                packages.push((root, scope, String::from(source), package.clone()));
+            }
+        }
+        for (root, scope, source, package) in packages {
+            if matches!(json::get(&package, "autoload"), Some(Value::Bool(false))) || json::get(&package, "prompts").is_some() {
+                continue;
+            }
+            let Ok(root) = fs::canonicalize(&root) else { continue; };
+            let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+            let mut candidates = Vec::new();
+            for path in manifest_paths(&root, &manifest, "prompts") {
+                collect_prompts(&path, &mut candidates, &mut Vec::new());
+            }
+            for candidate in &candidates {
+                let Some(path) = field(candidate, "path") else { continue; };
+                loader.load(&PathBuf::from(path), &root, scope, source.as_str(), "package", &[]);
+            }
         }
     }
     Ok(object([("prompts", Value::Array(loader.prompts)), ("diagnostics", Value::Array(loader.diagnostics))]))
@@ -167,7 +188,7 @@ impl PromptLoader {
     fn scan(&mut self, path: &PathBuf, base: &PathBuf, scope: &str, source: &str, settings: &[Value]) {
         let Ok(stat) = fs::metadata(path) else { return; };
         if stat.is_file() {
-            self.load(path, base, scope, source, settings);
+            self.load(path, base, scope, source, "top-level", settings);
         } else if stat.is_dir() {
             let Ok(entries) = fs::read_dir(path) else { return; };
             let mut names: Vec<String> = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok())
@@ -176,13 +197,13 @@ impl PromptLoader {
             for name in names {
                 let child = path.join(name.as_str());
                 if fs::metadata(&child).is_ok_and(|stat| stat.is_file()) {
-                    self.load(&child, base, scope, source, settings);
+                    self.load(&child, base, scope, source, "top-level", settings);
                 }
             }
         }
     }
 
-    fn load(&mut self, path: &PathBuf, base: &PathBuf, scope: &str, source: &str, settings: &[Value]) {
+    fn load(&mut self, path: &PathBuf, base: &PathBuf, scope: &str, source: &str, origin: &str, settings: &[Value]) {
         let Some(file) = path.as_path().to_str() else { return; };
         let Some(name) = file.rsplit('/').next().and_then(|name| name.strip_suffix(".md")) else { return; };
         let relative = path.as_path().strip_prefix(base).ok().and_then(|path| path.to_str()).unwrap_or(file);
@@ -228,7 +249,7 @@ impl PromptLoader {
         }
         prompt.extend([(String::from("content"), text(body)), (String::from("filePath"), text(file)),
             (String::from("sourceInfo"), object([("path", text(file)), ("source", text(source)), ("scope", text(scope)),
-                ("origin", text("top-level")), ("baseDir", text(base.as_path().to_str().unwrap_or("")))]))]);
+                ("origin", text(origin)), ("baseDir", text(base.as_path().to_str().unwrap_or("")))]))]);
         self.prompts.push(Value::Object(prompt));
     }
 }
