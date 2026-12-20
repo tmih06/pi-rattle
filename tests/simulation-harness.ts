@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
+import { executeBashWithOperations, type BashResult } from "../../src/core/bash-executor.ts";
+import type { BashOperations } from "../../src/core/tools/bash.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
 import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventResult, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
 import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult, SessionTreeEvent } from "../../src/core/extensions/types.ts";
@@ -319,6 +321,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let lastAssistantText: string | undefined;
     let pending = 0;
     let isStreaming = false;
+    const activeBash = new Set<AbortController>();
+    const pendingBash: Extract<Harness["session"]["messages"][number], { role: "bashExecution" }>[] = [];
     let promptSignal: AbortController | undefined;
     let isCompacting = false;
     let compactionSignal: AbortController | undefined;
@@ -1044,6 +1048,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             }
             messages = snapshot.messages;
             journal = snapshot.session;
+            for (const message of pendingBash.splice(0)) appendBashMessage(message);
+            await write;
             pending = snapshot.pending;
             faux.state.callCount = snapshot.calls;
             lastAssistantText = snapshot.lastAssistantText ?? undefined;
@@ -1083,6 +1089,47 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         } finally {
             if (compactionRun === run) compactionRun = undefined;
         }
+    }
+    function appendBashMessage(message: (typeof pendingBash)[number]) {
+        messages = [...messages, message];
+        appendEntry("session.appendMessage", (base) => ({ ...base, type: "message", message }), { message });
+        write = write.then(async () => { journal = await native.request("session.refreshContext"); });
+        void write.catch(() => {});
+    }
+    function recordBashResult(command: string, result: BashResult, options?: { excludeFromContext?: boolean }) {
+        const message = { role: "bashExecution", command, ...result, timestamp: Date.now(),
+            excludeFromContext: options?.excludeFromContext } as const;
+        if (isStreaming) pendingBash.push(message);
+        else appendBashMessage(message);
+    }
+    async function executeBash(command: string, onChunk?: (chunk: string) => void,
+        options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations }) {
+        if (options?.operations) {
+            const controller = new AbortController();
+            activeBash.add(controller);
+            try {
+                const result = await executeBashWithOperations(command, tempDir, options.operations, {
+                    signal: controller.signal,
+                    onChunk(delta) {
+                        onChunk?.(delta);
+                        const event = { type: "bash_execution_update", id: options.id, delta } as const;
+                        events.push(event);
+                        for (const listener of listeners) listener(event);
+                    },
+                });
+                recordBashResult(command, result, options);
+                if (!isStreaming) await write;
+                return result;
+            } finally {
+                activeBash.delete(controller);
+            }
+        }
+        if (onChunk || options?.id !== undefined) throw new Error("Unsupported native simulation: streaming local bash");
+        await write;
+        const snapshot = await native.request("session.executeBash", { command, excludeFromContext: options?.excludeFromContext });
+        journal = snapshot.session;
+        messages = snapshot.messages;
+        return snapshot.result;
     }
     async function navigateTree(targetId: string, options: NonNullable<Parameters<Harness["session"]["navigateTree"]>[1]> = {}) {
         if (isStreaming || preflightCount > 0) throw new Error("Wait for the current response to finish before navigating the session tree.");
@@ -1128,6 +1175,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     }
     const session = new Proxy({
         get model() { return model; },
+        executeBash,
+        recordBashResult,
+        abortBash() {
+            for (const controller of activeBash) controller.abort();
+        },
+        get isBashRunning() { return activeBash.size > 0; },
+        get hasPendingBashMessages() { return pendingBash.length > 0; },
         _runAutoCompaction(reason: "threshold" | "overflow", willRetry: boolean) {
             return compactSession(undefined, { reason, willRetry });
         },
@@ -1283,20 +1337,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 return { model, thinkingLevel, isScoped: snapshot.isScoped };
             };
             if (key === "compact") return (instructions?: string) => compactSession(instructions);
-            if (key === "executeBash") return async (
-                command: string,
-                onChunk?: (chunk: string) => void,
-                options?: { excludeFromContext?: boolean; id?: string; operations?: unknown },
-            ) => {
-                if (onChunk || options?.operations || options?.id !== undefined) {
-                    throw new Error("Unsupported native simulation: streaming or custom bash operations");
-                }
-                await write;
-                const snapshot = await native.request("session.executeBash", { command, excludeFromContext: options?.excludeFromContext });
-                journal = snapshot.session;
-                messages = snapshot.messages;
-                return snapshot.result;
-            };
             if (key === "setModel") return async (requested: Model, options?: { persist?: boolean }) => {
                 await write;
                 try {
