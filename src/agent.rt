@@ -627,12 +627,12 @@ impl Session {
                     let mut pending: Vec<Value> = control.steer.iter().cloned().collect();
                     pending.extend(control.follow_up.iter().cloned());
                     let outcome = if control.aborted { "aborted" } else if failed { "error" } else { "completed" };
-                    let reply = control.extension_hook(callback.clone(), object([
+                    let reply = control.boundary_hook(callback.clone(), object([
                         ("type", text("turn_end")), ("turnIndex", number(turn)), ("message", assistant.clone()),
                         ("toolResults", Value::Array(tool_results.clone())), ("messageEntryId", ids[0].clone()),
                         ("toolResultEntryIds", Value::Array(ids[1..].to_vec())), ("outcome", text(outcome)),
                         ("session", journal.state()), ("pendingMessages", Value::Array(pending)),
-                    ]))?;
+                    ]), journal)?;
                     if let Some(Value::Array(drafts)) = json::get(&reply, "entries") {
                         let appended = journal.append_boundary(drafts)?;
                         self.messages = journal.messages();
@@ -768,8 +768,8 @@ impl Session {
                             }
                             let outcome = if control.aborted { "aborted" } else if failed { "error" } else { "completed" };
                             control.keep_callback_on_abort = true;
-                            let reply = control.extension_hook(callback.clone(), object([("type", text("agent_before_settle")),
-                                ("outcome", text(outcome)), ("session", journal.state()), ("pendingMessages", Value::Array(pending))]));
+                            let reply = control.boundary_hook(callback.clone(), object([("type", text("agent_before_settle")),
+                                ("outcome", text(outcome)), ("session", journal.state()), ("pendingMessages", Value::Array(pending))]), journal);
                             control.keep_callback_on_abort = false;
                             let reply = reply?;
                             explicit = matches!(json::get(&reply, "continue"), Some(Value::Bool(true)));
@@ -1777,6 +1777,19 @@ impl<'a> Control<'a> {
     }
  }
 
+ fn boundary_hook(&mut self, callback: Value, event: Value, journal: &Journal) -> Result<Value, &'static str> {
+    let pending = match json::get(&event, "pendingMessages") {
+        Some(Value::Array(messages)) => messages.clone(),
+        _ => Vec::new(),
+    };
+    let turn_end = json::get(&event, "type").and_then(json::text) == Some("turn_end");
+    write_frame(object([("kind", text("callback")), ("callback", callback.clone()), ("args", Value::Array(vec![event]))]))?;
+    match self.wait_with_boundary(Some(&callback), Some((journal, pending.as_slice(), turn_end)))? {
+        Some(reply) => json::get(&reply, "result").cloned().ok_or("simulation extension callback failed"),
+        None => Ok(Value::Null),
+    }
+ }
+
  fn take_queued(&mut self, continue_tools: bool) -> Result<Vec<Value>, &'static str> {
     let mut messages = Vec::new();
     let (queue, all) = if !self.steer.is_empty() { (&mut self.steer, *self.steering_all) }
@@ -1851,6 +1864,10 @@ impl<'a> Control<'a> {
  }
 
  fn wait(&mut self, callback: Option<&Value>) -> Result<Option<Value>, &'static str> {
+    self.wait_with_boundary(callback, None)
+ }
+
+ fn wait_with_boundary(&mut self, callback: Option<&Value>, boundary: Option<(&Journal, &[Value], bool)>) -> Result<Option<Value>, &'static str> {
     if let Some(index) = self.tool_replies.iter().position(|reply| same_callback(callback, json::get(reply, "callback"))) {
         return Ok(Some(self.tool_replies.swap_remove(index)));
     }
@@ -1876,6 +1893,25 @@ impl<'a> Control<'a> {
         let method = json::get(&reply, "method").and_then(json::text);
         let id = json::get(&reply, "id").cloned().unwrap_or(Value::Null);
         match method {
+            Some("session.previewBoundary") => {
+                let result = (|| {
+                    let (journal, pending, turn_end) = boundary.ok_or("no active extension boundary")?;
+                    let Some(Value::Array(drafts)) = json::get(&reply, "params") else { return Err("expected boundary drafts"); };
+                    let projection = journal.preview_boundary(drafts)?;
+                    let Some(Value::Array(messages)) = json::get(&projection, "messages") else { return Err("expected projected messages"); };
+                    let llm: Vec<Value> = messages.iter().filter_map(llm_message).collect();
+                    let last = llm.last().and_then(|message| json::get(message, "role")).and_then(json::text);
+                    let can_continue = (!pending.is_empty() && (turn_end || last == Some("assistant"))) ||
+                        pending.iter().any(|message| json::get(message, "role").and_then(json::text) == Some("custom")) ||
+                        (last != Some("assistant") && llm.iter().any(|message| !is_system(message)));
+                    Ok(object([
+                        ("contextEntries", json::get(&projection, "entries").cloned().unwrap_or(Value::Null)),
+                        ("contextMessages", Value::Array(messages.clone())), ("llmMessages", Value::Array(llm)),
+                        ("pendingMessages", Value::Array(pending.to_vec())), ("canContinue", Value::Bool(can_continue)),
+                    ]))
+                })();
+                respond(id, result)?;
+            }
             Some("models.streamFixture") if self.stream_fixture.is_some() => {
                 let params = json::get(&reply, "params").unwrap_or(&Value::Null);
                 let result = self.stream_fixture.as_mut().unwrap()(params, self.deferred);

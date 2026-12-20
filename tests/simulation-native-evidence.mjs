@@ -222,6 +222,14 @@ export function nativeEvidence(file, title) {
     ].includes(title)) return "session.prompt";
     if (file === "agent-session-boundaries.test.ts") {
         if ([
+            "commits a retain-none turn_end compaction and explicitly continues once",
+            "refreshes canonical context before publishing boundary entry notifications",
+            "continues from an agent_before_settle custom message before final settlement",
+            "persists custom context queued by agent_end before pre-settlement continuation",
+            "does not let an invalid explicit continuation suppress natural tool continuation",
+            "persists custom context sent during pre-settlement before continuing",
+        ].includes(title)) return ["session.prompt", "session.previewBoundary"];
+        if ([
             "omits a recoverable projected replacement by its source entry ID",
             "keeps omissions and does not retry when recovery compaction fails",
         ].includes(title)) return ["session.prompt", "session.buildSessionProjection"];

@@ -1162,7 +1162,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         ) {
             if (!handlers.size) return undefined;
             const callback = ++nextCallback;
-            native.callbacks.set(callback, async ({ session: snapshot, pendingMessages, ...base }) => {
+            native.callbacks.set(callback, async ({ session: snapshot, pendingMessages: _pendingMessages, ...base }) => {
                 if (base.invalidContinuation) {
                     reportExtensionError(type, new Error(`${type} requested continuation without runnable model context`));
                     return null;
@@ -1176,23 +1176,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 try {
                 for (const handler of [...handlers]) {
                     try {
-                        let parentId = snapshot.leafId;
-                        const previews = entries.map((entry) => {
-                            const id = randomUUID();
-                            const preview = { ...entry, id, parentId, timestamp: new Date().toISOString() };
-                            parentId = id;
-                            return preview.type === "compaction"
-                                ? { ...preview, firstKeptEntryId: preview.firstKeptEntryId ?? id, tokensBefore: 0, fromExtension: true }
-                                : preview;
-                        });
-                        const projection = buildSessionProjection([...snapshot.entries, ...previews], parentId);
-                        const llmMessages = convertToLlm(projection.messages);
-                        const canContinue = (pendingMessages.length > 0 && (type === "turn_end" || llmMessages.at(-1)?.role === "assistant")) ||
-                            pendingMessages.some((message) => message.role === "custom") ||
-                            (llmMessages.some((message) => message.role !== "system") && llmMessages.at(-1)?.role !== "assistant");
-                        const result = await handler({ ...base, entries, continue: shouldContinue, context: {
-                            contextEntries: projection.entries, contextMessages: projection.messages, llmMessages, pendingMessages, canContinue,
-                        } } as Event, hookContext);
+                        const context = await native.request("session.previewBoundary", entries);
+                        const result = await handler({ ...base, entries, continue: shouldContinue, context } as Event, hookContext);
                         entries = result?.entries ?? entries;
                         shouldContinue = result?.continue ?? shouldContinue;
                     } catch (error) {
