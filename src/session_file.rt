@@ -672,6 +672,10 @@ impl Journal {
     }
 
     pub fn messages(&self) -> Vec<Value> {
+        self.projected_messages().into_iter().map(|(_, message)| message).collect()
+    }
+
+    fn projected_messages(&self) -> Vec<(usize, Value)> {
         let branch = self.branch_entries();
         let mut messages = Vec::new();
         let compacted = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"));
@@ -681,19 +685,102 @@ impl Journal {
         let edits = context_edits(&branch[first_kept..]);
         if let Some(index) = compacted {
             let entry = branch[index];
-            if let Some(system) = json::get(entry, "systemMessage") { messages.push(system.clone()); }
-            messages.push(object([("role", text("compactionSummary")),
+            if let Some(system) = json::get(entry, "systemMessage") { messages.push((index, system.clone())); }
+            messages.push((index, object([("role", text("compactionSummary")),
                 ("summary", json::get(entry, "summary").cloned().unwrap_or(text(""))),
                 ("tokensBefore", json::get(entry, "tokensBefore").cloned().unwrap_or(number(0))),
-                ("timestamp", json::get(entry, "createdAtMs").cloned().unwrap_or(number(0)))]));
+                ("timestamp", json::get(entry, "createdAtMs").cloned().unwrap_or(number(0)))])));
         }
         for (index, entry) in branch.iter().enumerate().skip(first_kept) {
             if let Some(message) = visible_message(entry, &edits) {
                 if compacted.is_some_and(|compact| index < compact) && field(&message, "role") == Some("system") { continue; }
-                messages.push(message);
+                messages.push((index, message));
             }
         }
         messages
+    }
+
+    pub fn stats(&self, session_id: &str, path: Option<&str>, model: &Value) -> Value {
+        let mut counts = [0u64; 5];
+        let mut tokens = [0u64; 4];
+        let mut cost = 0.0;
+        for entry in &self.entries {
+            let usage = match field(entry, "type") {
+                Some("usage" | "branch_summary" | "compaction") => json::get(entry, "usage"),
+                Some("message") => {
+                    counts[4] += 1;
+                    let Some(message) = json::get(entry, "message") else { continue; };
+                    match field(message, "role") {
+                        Some("user") => { counts[0] += 1; None }
+                        Some("assistant") => {
+                            counts[1] += 1;
+                            if let Some(Value::Array(blocks)) = json::get(message, "content") {
+                                counts[2] += blocks.iter().filter(|block| field(block, "type") == Some("toolCall")).count() as u64;
+                            }
+                            json::get(message, "usage")
+                        }
+                        Some("toolResult") => { counts[3] += 1; json::get(message, "usage") }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(usage) = usage {
+                for (index, key) in ["input", "output", "cacheRead", "cacheWrite"].into_iter().enumerate() {
+                    tokens[index] = tokens[index].saturating_add(numeric_field(usage, key));
+                }
+                if let Some(Value::Number(total)) = json::get(usage, "cost").and_then(|cost| json::get(cost, "total")) {
+                    cost += total.as_str().parse::<f64>().unwrap_or(0.0);
+                }
+            }
+        }
+        let mut stats = object([
+            ("sessionId", text(session_id)), ("userMessages", number(counts[0])), ("assistantMessages", number(counts[1])),
+            ("toolCalls", number(counts[2])), ("toolResults", number(counts[3])), ("totalMessages", number(counts[4])),
+            ("tokens", object([("input", number(tokens[0])), ("output", number(tokens[1])), ("cacheRead", number(tokens[2])),
+                ("cacheWrite", number(tokens[3])), ("total", number(tokens.into_iter().fold(0u64, u64::saturating_add)))])),
+            ("cost", Value::Number(cost.to_string())),
+        ]);
+        if let Value::Object(fields) = &mut stats {
+            if let Some(path) = path { fields.insert(0, (String::from("sessionFile"), text(path))); }
+            let context_window = numeric_field(model, "contextWindow");
+            if context_window > 0 {
+                let tokens = self.context_tokens();
+                let percent = tokens.map(|tokens| Value::Number((tokens as f64 / context_window as f64 * 100.0).to_string()))
+                    .unwrap_or(Value::Null);
+                fields.push((String::from("contextUsage"), object([("tokens", tokens.map(number).unwrap_or(Value::Null)),
+                    ("contextWindow", number(context_window)), ("percent", percent)])));
+            }
+        }
+        stats
+    }
+
+    fn context_tokens(&self) -> Option<u64> {
+        let branch = self.branch_entries();
+        let projected = self.projected_messages();
+        let compaction = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"));
+        let latest_edit = branch.iter().rposition(|entry| field(entry, "type") == Some("context_edit"));
+        let mut trailing = 0u64;
+        for (index, message) in projected.iter().rev() {
+            if field(message, "role") == Some("assistant") && !matches!(field(message, "stopReason"), Some("error" | "aborted")) {
+                let tokens = json::get(message, "usage").map(assistant_tokens).unwrap_or(0);
+                if tokens > 0 {
+                    if compaction.is_some_and(|compaction| *index <= compaction) { return None; }
+                    if !latest_edit.is_some_and(|edit| *index <= edit) { return Some(tokens.saturating_add(trailing)); }
+                    break;
+                }
+            }
+            trailing = trailing.saturating_add(estimate(message));
+        }
+        if compaction.is_some() && !projected.iter().any(|(index, message)| {
+            *index > compaction.unwrap() && field(message, "role") == Some("assistant")
+                && !matches!(field(message, "stopReason"), Some("error" | "aborted"))
+                && json::get(message, "usage").map(assistant_tokens).unwrap_or(0) > 0
+        }) { return None; }
+        let system = projected.iter().rev().find(|(_, message)| field(message, "role") == Some("system"))
+            .map_or(0, |(_, message)| estimate(message));
+        Some(projected.iter().filter(|(_, message)| field(message, "role") != Some("system"))
+            .fold(system, |tokens, (_, message)| tokens.saturating_add(estimate(message))))
     }
 
     pub fn compact(&mut self, summary: &str, keep: usize, tokens_before: u64) -> Result<(), &'static str> {
@@ -942,6 +1029,20 @@ fn timestamp(millis: u64) -> Result<Value, &'static str> {
     let len = unsafe { pi_session_timestamp(millis, bytes.as_mut_ptr(), bytes.len()) };
     if len != 24 { return Err("could not format session timestamp"); }
     Ok(text(str::from_utf8(&bytes[..len]).map_err(|_| "invalid session timestamp")?))
+}
+
+fn numeric_field(value: &Value, key: &str) -> u64 {
+    match json::get(value, key) {
+        Some(Value::Number(value)) => value.as_str().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn assistant_tokens(usage: &Value) -> u64 {
+    let total = numeric_field(usage, "totalTokens");
+    if total > 0 { return total; }
+    ["input", "output", "cacheRead", "cacheWrite"].into_iter()
+        .fold(0u64, |sum, key| sum.saturating_add(numeric_field(usage, key)))
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {

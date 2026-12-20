@@ -685,6 +685,7 @@ try {
                 request("missing", "get_entries", { since: "missing" }),
                 request("fork", "get_fork_messages"),
                 request("tree", "get_tree"),
+                request("stats", "get_session_stats"),
                 "",
             ].join("\n"));
         assert.equal(stderr, "");
@@ -694,6 +695,11 @@ try {
         assert.equal(result.all.data.leafId, result.all.data.entries.at(-1).id);
         assert.equal(result.tree.data.leafId, result.all.data.leafId);
         assert.equal(result.tree.data.tree[0].entry.id, result.all.data.entries[0].id);
+        assert.equal(result.stats.data.userMessages, saved ? 1 : 0);
+        assert.equal(result.stats.data.totalMessages, saved ? 1 : 0);
+        assert.equal(result.stats.data.contextUsage.tokens, saved ? 4 : 0);
+        assert.deepEqual(result.stats.data.tokens, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
+        if (!saved) delete result.stats.data.sessionId;
         if (saved) {
             assert.deepEqual(result.since.data.entries.slice(0, 2), branchEntries);
             assert.equal(result.since.data.entries.at(-1).type, "thinking_level_change");
