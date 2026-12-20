@@ -193,9 +193,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const reportedMcpServers = new Set<string>();
     const noUi = createTestUiContext();
     let inputCallbacks: number[] = [];
-    async function prepareInput(event: InputEvent) {
+    async function prepareInput(event: InputEvent, directQueue: boolean) {
         const handlers = inputCallbacks.slice();
-        let step = await native.request("session.inputStep", { event, handlers });
+        let step = await native.request("session.inputStep", { event, handlers, directQueue });
         while (step?.callback !== undefined) {
             const result = await native.callbacks.get(step.callback)?.(step.event);
             step = await native.request("session.inputStep", { event: step.event, handlers, next: step.next, result });
@@ -1286,7 +1286,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 if (inputCallbacks.length && !customMessage) {
                     const prepared = await prepareInput({ type: "input", text: input, images: options?.images,
                         source: options?.source ?? "interactive",
-                        streamingBehavior: isStreaming || directQueue ? options?.streamingBehavior : undefined });
+                        streamingBehavior: options?.streamingBehavior }, directQueue);
                     if (!prepared) {
                         options?.preflightResult?.("handled");
                         return "handled";

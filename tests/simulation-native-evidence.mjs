@@ -115,6 +115,10 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-prompt.test.ts" && [
+        "does not report streamingBehavior to input handlers while idle",
+        "reports streamingBehavior to input handlers while streaming",
+    ].includes(title)) return ["session.inputStep", "session.prompt"];
     if ((file === "agent-session-queue.test.ts" && title === "runs direct steering and follow-up messages through input handlers") ||
         (file === "agent-session-model-extension.test.ts" && title === "allows extension input handlers to transform or handle input")) {
         return ["session.inputStep", "session.prompt"];
