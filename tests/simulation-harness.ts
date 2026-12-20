@@ -1,4 +1,5 @@
 import { clampThinkingLevel, getCurrentSystemMessage, getSupportedThinkingLevels, validateToolArguments } from "@earendil-works/pi-ai";
+import { runToolCall } from "@earendil-works/pi-agent-core";
 import type { AgentToolCall, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
 import { randomUUID } from "node:crypto";
@@ -17,6 +18,8 @@ import type { ContextEvent, ContextEventResult, ContextWithSystemEvent, UserBash
 import { convertToLlm } from "../../src/core/messages.ts";
 import { buildSessionProjection } from "../../src/core/session-manager.ts";
 import { expandPromptTemplate } from "../../src/core/prompt-templates.ts";
+import { NestedToolCallRunner } from "../../src/core/nested-tool-calls.ts";
+import { combineUsage } from "../../src/core/usage-totals.ts";
 import { stripFrontmatter } from "../../src/utils/frontmatter.ts";
 import { splitIncompleteAnsiSuffix, stripAnsi } from "../../src/utils/ansi.ts";
 import { sanitizeBinaryOutput } from "../../src/utils/shell.ts";
@@ -308,29 +311,85 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             (extensionTools.has(name) || tools.has(name) || (!options.tools && builtins.has(name))));
         applyToolLoadout();
     }
-    native.onTool = (call: AgentToolCall, signal: AbortSignal, onUpdate: AgentToolUpdateCallback) => {
+    const nested = new NestedToolCallRunner({
+        getTools: () => getToolLoadout().callable,
+        isSequential: () => false,
+        async runToolCall(toolCall, parentToolCallId, signal, onUpdate) {
+            const assistantMessage = messages.findLast((message) => message.role === "assistant");
+            if (!assistantMessage) {
+                return { toolCall, result: { content: [{ type: "text", text: "No assistant message issued this call" }], details: {} }, isError: true };
+            }
+            const callable = getToolLoadout().callable.map((tool) => ({
+                ...tool,
+                execute: (id: string, args: unknown, signal?: AbortSignal, onUpdate?: AgentToolUpdateCallback) =>
+                    !options.tools && !extensionTools.has(tool.name)
+                        ? native.request("tool.run", { name: tool.name, arguments: args })
+                        : invokeTool({ type: "toolCall", name: tool.name, id, arguments: args as AgentToolCall["arguments"] }, signal, onUpdate, true),
+            }));
+            return runToolCall(toolCall, {
+                tools: callable, assistantMessage, context: { messages, tools: declaredTools }, signal, onUpdate,
+                beforeToolCall: async ({ args }) => {
+                    if (beforeToolCallback === undefined) return;
+                    const result = await native.callbacks.get(beforeToolCallback)?.({
+                        type: "tool_call", toolName: toolCall.name, toolCallId: toolCall.id, parentToolCallId, input: args,
+                    });
+                    if (result?.error) throw new Error(result.error);
+                    return result;
+                },
+                afterToolCall: async ({ args, result, isError }) => {
+                    if (afterToolCallback === undefined) return;
+                    return native.callbacks.get(afterToolCallback)?.({
+                        type: "tool_result", toolName: toolCall.name, toolCallId: toolCall.id, parentToolCallId, input: args, result, isError,
+                    });
+                },
+            });
+        },
+        async emit(event) {
+            events.push(event);
+            for (const listener of listeners) listener(event);
+        },
+    });
+    const fixtureModelRegistry = { find: findModel };
+    function invokeTool(call: AgentToolCall, signal?: AbortSignal, onUpdate?: AgentToolUpdateCallback, validated = false) {
         const extension = extensionTools.get(call.name);
         if (extension) {
-            const prepared = extension.prepareArguments ? { ...call, arguments: extension.prepareArguments(call.arguments) } : call;
+            const prepared = !validated && extension.prepareArguments ? { ...call, arguments: extension.prepareArguments(call.arguments) } : call;
             const context = new Proxy({
                 cwd: tempDir, model, thinkingLevel, signal, hasUI: false,
                 getSystemPrompt: () => runSystemPrompt ?? systemPrompt,
+                get tools() { return getToolLoadout().callable; },
+                get sessionManager() { return supported.sessionManager; },
+                modelRegistry: fixtureModelRegistry,
+                executeTool: (name: string, args: unknown, options?: Parameters<ExtensionToolContext["executeTool"]>[2]) =>
+                    nested.execute(call.id, name, args, { ...options, signal: options?.signal ?? signal }),
             }, {
                 get(target, key) {
                     if (key in target) return Reflect.get(target, key);
                     throw new Error(`Unsupported native simulation: extension tool context ${String(key)}`);
                 },
             }) as unknown as ExtensionToolContext;
-            return extension.execute(call.id, validateToolArguments(extension, prepared), signal, onUpdate, context);
+            return extension.execute(call.id, validated ? call.arguments : validateToolArguments(extension, prepared), signal, onUpdate, context);
         }
         const tool = tools.get(call.name);
-        if (!tool || options.excludedToolNames?.includes(call.name) ||
+        if (!tool || (!validated && (options.excludedToolNames?.includes(call.name) ||
             (options.allowedToolNames && !options.allowedToolNames.includes(call.name)) ||
-            (!bridgedTools && options.initialActiveToolNames && !options.initialActiveToolNames.includes(call.name))) {
+            (!bridgedTools && options.initialActiveToolNames && !options.initialActiveToolNames.includes(call.name))))) {
             throw new Error(`Tool ${call.name} not found`);
         }
-        const prepared = tool.prepareArguments ? { ...call, arguments: tool.prepareArguments(call.arguments) } : call;
-        return tool.execute(call.id, validateToolArguments(tool, prepared), signal, onUpdate);
+        const prepared = !validated && tool.prepareArguments ? { ...call, arguments: tool.prepareArguments(call.arguments) } : call;
+        return tool.execute(call.id, validated ? call.arguments : validateToolArguments(tool, prepared), signal, onUpdate);
+    }
+    native.onTool = async (call: AgentToolCall, signal: AbortSignal, onUpdate: AgentToolUpdateCallback) => {
+        try {
+            const result = await invokeTool(call, signal, onUpdate);
+            const nestedResult = nested.takeRecord(call.id);
+            if (!nestedResult) return result;
+            const usage = result.usage && nestedResult.usage ? combineUsage(result.usage, nestedResult.usage) :
+                result.usage ?? nestedResult.usage;
+            return { ...result, nestedCalls: nestedResult.calls, usage };
+        } finally {
+            nested.takeRecord(call.id);
+        }
     };
     const events: Harness["events"] = [];
     const listeners = new Set<(event: Harness["events"][number]) => void>();
@@ -1600,11 +1659,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             applyOverrides: (overrides: Parameters<Harness["settingsManager"]["applyOverrides"]>[0]) => {
                 for (const [key, value] of Object.entries(overrides)) {
                     const fields = key === "compaction" ? ["enabled", "reserveTokens", "keepRecentTokens"] :
-                        key === "retry" ? ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs"] : undefined;
+                        key === "retry" ? ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs"] :
+                        key === "codemode" ? ["mode", "inlineBudget"] : undefined;
                     if (!fields || !value || typeof value !== "object" ||
                         Object.keys(value).some((field) => !fields.includes(field))) {
                         throw new Error(`Unsupported native simulation: settings override ${key}`);
                     }
+                }
+                if (overrides.codemode) {
+                    modelSettings = { ...modelSettings, codemode: { ...modelSettings.codemode, ...overrides.codemode } };
+                    if (extensionTools.size > 0) applyToolLoadout();
                 }
                 write = write.then(() => native.request("session.applySettings", overrides));
                 void write.catch(() => {});
