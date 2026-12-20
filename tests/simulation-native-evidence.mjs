@@ -159,6 +159,8 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-codemode.test.ts" && title === "loads the values written on the current branch")
+        return ["rpc.codemode", "rpc.fork"];
     if (file === "agent-session-runtime.test.ts" && runtimeFork.has(title)) return runtimeFork.get(title);
     if (file === "agent-session-prompt.test.ts" && title === "sendUserMessage while idle triggers a turn") {
         return ["session.prepareUserMessage", "session.prompt"];

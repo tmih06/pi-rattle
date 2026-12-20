@@ -38,4 +38,13 @@ describe("codemode options and store", () => {
         expect((await rpc.run('return load("count") ?? "missing";'))?.isError).toBe(false);
         expect(await rpc.storeEntries()).toEqual([]);
     });
+
+    it("loads the values written on the current branch", async () => {
+        const rpc = await setup();
+        const firstPrompt = await rpc.promptOnce("go");
+        expect((await rpc.run(increment))?.value).toBe(1);
+        expect((await rpc.run(increment))?.value).toBe(2);
+        await rpc.send({ type: "fork", entryId: firstPrompt, position: "at" });
+        expect((await rpc.run(increment))?.value).toBe(1);
+    });
 });
