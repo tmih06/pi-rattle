@@ -1025,6 +1025,31 @@ try {
     assert.deepEqual(await markers("--no-extensions", "--extension", bundle, "--approve"), ["global"]);
     assert.deepEqual(await markers("--extension", bundle, "--no-approve"), ["global"]);
     console.log("Extension discovery: trust, manifest entries, explicit overrides, and canonical deduplication passed");
+    const globalThemes = join(agent, "themes");
+    const projectThemes = join(work, ".pi", "themes");
+    const explicitThemes = join(work, "explicit-themes");
+    const customTheme = (color) => JSON.stringify({ name: "export-fixture", colors: {},
+        vars: { blank: color }, export: { pageBg: "blank" } });
+    await Promise.all([globalThemes, projectThemes, explicitThemes].map((path) => mkdir(path, { recursive: true })));
+    await Promise.all([
+        writeFile(join(agent, "settings.json"), JSON.stringify({ theme: "export-fixture" })),
+        writeFile(join(globalThemes, "global.json"), customTheme("#112233")),
+        writeFile(join(projectThemes, "project.json"), customTheme("#445566")),
+        writeFile(join(explicitThemes, "explicit.json"), customTheme("#778899")),
+    ]);
+    const exportTheme = async (expected, ...extra) => {
+        const outputPath = join(work, `theme-${expected.slice(1)}.html`);
+        const { stdout } = await execute(candidate, [...modelArgs, "--mode", "rpc", "--session", sessionPath,
+            "--no-extensions", ...extra], options, JSON.stringify({ type: "export_html", outputPath }) + "\n");
+        const exported = stdout.trim().split("\n").map(JSON.parse).find(({ command }) => command === "export_html");
+        assert.equal(exported?.data?.path, outputPath);
+        assert.match(await readFile(outputPath, "utf8"), new RegExp(`background:${expected}`));
+    };
+    await exportTheme("#112233", "--no-approve");
+    await exportTheme("#445566", "--approve");
+    await exportTheme("#18181e", "--approve", "--no-themes");
+    await exportTheme("#778899", "--approve", "--no-themes", "--theme", "explicit-themes");
+    console.log("Native theme export: declared names, trust, explicit paths, and fallback passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });

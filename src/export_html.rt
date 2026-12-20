@@ -1,10 +1,11 @@
 #![dialect(Rust)]
 
+use crate::cli::Args;
 use crate::json::{self, Value};
 use crate::models::field;
 use crate::session_file::Journal;
 use std::{fs, env};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::string::String;
 
 fn escape(output: &mut String, value: &str) {
@@ -32,20 +33,45 @@ fn color(theme: &Value, group: &str, key: &str, fallback: &'static str) -> Strin
     String::from(fallback)
 }
 
-fn user_theme(agent: &PathBuf, name: &str) -> Value {
-    if name.is_empty() || name.contains('/') || matches!(name, "system" | "dark" | "light") {
-        return Value::Null;
+fn read_theme(path: &Path, name: &str) -> Option<Value> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("json") ||
+        !fs::metadata(path).is_ok_and(|stat| stat.is_file() && stat.len() <= 1024 * 1024) {
+        return None;
     }
-    let path = agent.join("themes").join(format!("{}.json", name).as_str());
-    if !fs::metadata(&path).is_ok_and(|stat| stat.is_file() && stat.len() <= 1024 * 1024) {
-        return Value::Null;
+    let contents = fs::read_to_string(path).ok()?;
+    let theme = json::parse(contents.trim_start_matches('\u{feff}')).ok()?;
+    if field(&theme, "name") == Some(name) && matches!(json::get(&theme, "colors"), Some(Value::Object(_))) {
+        Some(theme)
+    } else {
+        None
     }
-    fs::read_to_string(&path).ok().and_then(|contents| json::parse(contents.as_str()).ok())
-        .unwrap_or(Value::Null)
 }
 
-pub fn write(journal: &Journal, agent: &PathBuf, settings: &Value, output: Option<&str>,
-             themes_enabled: bool) -> Result<String, &'static str> {
+fn find_theme(path: &Path, name: &str) -> Option<Value> {
+    if !fs::metadata(path).is_ok_and(|stat| stat.is_dir()) { return read_theme(path, name); }
+    let mut files: Vec<_> = fs::read_dir(path).ok()?.flatten().map(|entry| entry.path()).collect();
+    files.sort();
+    files.iter().find_map(|path| read_theme(path.as_path(), name))
+}
+
+fn user_theme(args: &Args<'_>, agent: &PathBuf, cwd: &PathBuf, base: &PathBuf, trusted: bool, name: &str) -> Value {
+    if name.is_empty() || name.contains('/') || matches!(name, "system" | "dark" | "light") { return Value::Null; }
+    for path in args.flags.iter().filter(|flag| flag.0 == "--theme").filter_map(|flag| flag.1) {
+        let resolved = if let Some(relative) = path.strip_prefix("~/") {
+            let Some(home) = env::home_dir() else { continue; };
+            home.join(relative)
+        } else { base.join(path) };
+        if let Some(theme) = find_theme(resolved.as_path(), name) { return theme; }
+    }
+    if args.has("--no-themes") { return Value::Null; }
+    if trusted {
+        if let Some(theme) = find_theme(cwd.join(".pi").join("themes").as_path(), name) { return theme; }
+    }
+    find_theme(agent.join("themes").as_path(), name).unwrap_or(Value::Null)
+}
+
+pub fn write(journal: &Journal, args: &Args<'_>, agent: &PathBuf, cwd: &PathBuf, base: &PathBuf, trusted: bool,
+             settings: &Value, output: Option<&str>) -> Result<String, &'static str> {
     let file = journal.path().as_path();
     let stem = file.file_stem().and_then(|stem| stem.to_str()).ok_or("Cannot export in-memory session to HTML")?;
     if !fs::metadata(journal.path()).is_ok_and(|stat| stat.is_file()) {
@@ -59,7 +85,7 @@ pub fn write(journal: &Journal, agent: &PathBuf, settings: &Value, output: Optio
         None => PathBuf::from(format!("pi-session-{}.html", stem).as_str()),
     };
     let name = field(settings, "theme").unwrap_or("system");
-    let theme = if themes_enabled { user_theme(agent, name) } else { Value::Null };
+    let theme = user_theme(args, agent, cwd, base, trusted, name);
     let light = name == "light" || field(&theme, "appearance") == Some("light");
     let fg = color(&theme, "colors", "text", if light { "#222222" } else { "#dddddd" });
     let page = color(&theme, "export", "pageBg", if light { "#f4f4f4" } else { "#18181e" });

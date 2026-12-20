@@ -28,7 +28,7 @@ Release RPC passes inline image attachments through prompts, steering, and follo
 
 Release RPC embeds QuickJS-ng for extension files that export a default factory. It discovers loose files and package entry points in the agent and trusted project extension directories; `--no-extensions` still allows explicit `--extension` paths. esbuild strips types and bundles dependencies that do not need Node.js APIs. Supported extension APIs are `on("session_start", handler)`, `on("session_shutdown", handler)`, and `appendEntry`. Configured package sources, Node.js and Pi virtual modules, the rest of the extension API, and print/TUI extension loading are not implemented.
 
-RPC `export_html` writes a static transcript and uses a fallback palette when the configured theme is missing. It supports hex colors from user theme files in the agent directory; it does not reproduce Pi's interactive HTML viewer or implement TUI theme selection.
+RPC `export_html` writes a static transcript and uses a fallback palette when the configured theme is missing. It supports hex colors from explicitly supplied themes and from themes discovered by name in the agent and trusted project directories. It does not reproduce Pi's interactive HTML viewer or implement TUI theme selection.
 
 RPC extensions can cancel new or resumed sessions and forks through `session_before_switch` and `session_before_fork`.
 
