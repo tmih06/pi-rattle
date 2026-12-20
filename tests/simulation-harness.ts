@@ -77,8 +77,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let journal = await native.request("session.open", { path: join(tempDir, "session.jsonl") });
     type SessionEntry = ReturnType<Harness["sessionManager"]["getEntries"]>[number];
     const pendingEntries = new Map<string, SessionEntry>();
+    let pendingLeaf: { id: string | null } | undefined;
     const entries = () => [...journal.entries, ...pendingEntries.values()];
-    const leafId = () => Array.from(pendingEntries.keys()).at(-1) ?? journal.leafId;
+    const leafId = () => pendingLeaf ? pendingLeaf.id : journal.leafId;
     function getBranch(fromId?: string) {
         const byId = new Map<string, SessionEntry>(entries().map((entry: SessionEntry) => [entry.id, entry]));
         const branch: SessionEntry[] = [];
@@ -92,9 +93,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         do { id = randomUUID().replaceAll("-", "").slice(0, 8); }
         while (pendingEntries.has(id) || journal.entries.some((entry: SessionEntry) => entry.id === id));
         pendingEntries.set(id, makeEntry({ id, parentId: leafId(), timestamp: new Date().toISOString() }));
+        const leaf = pendingLeaf = { id };
         write = write.then(async () => {
             journal = await native.request(method, { entryId: id, ...params });
             pendingEntries.delete(id);
+            if (pendingLeaf === leaf) pendingLeaf = undefined;
         });
         void write.catch(() => {});
         return id;
@@ -309,6 +312,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const listeners = new Set<(event: Harness["events"][number]) => void>();
     let messages: Harness["session"]["messages"] = [];
     const agent = {
+        streamFunction: undefined as Harness["session"]["agent"]["streamFunction"] | undefined,
         async waitForIdle() {
             while (pendingPrompts.size) await Promise.allSettled([...pendingPrompts]);
         },
@@ -1220,18 +1224,34 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             });
             if (controller.signal.aborted) return { cancelled: true, aborted: true };
             if (result?.cancel) return { cancelled: true };
-            const summary = options.summarize ? result?.summary : undefined;
-            if (options.summarize && !summary && entriesToSummarize.length > 0) {
-                throw new Error("Unsupported native simulation: provider-generated branch summary");
-            }
             if (result?.label ?? options.label) throw new Error("Unsupported native simulation: branch labels");
+            let summary = options.summarize ? result?.summary : undefined;
+            const fromExtension = summary !== undefined;
+            if (options.summarize && !summary && entriesToSummarize.length > 0) {
+                const stream = agent.streamFunction;
+                const callback = stream ? ++nextCallback : undefined;
+                if (callback !== undefined && stream) {
+                    native.callbacks.set(callback, async (context, _options, _state, routedModel) =>
+                        (await stream(routedModel, context, { signal: controller.signal })).result());
+                }
+                try {
+                    const history = buildSessionProjection(entriesToSummarize.map((entry, index) =>
+                        index === 0 ? { ...entry, parentId: null } : entry)).messages;
+                    summary = await native.request("session.summarizeBranch", { history, callback,
+                        instructions: result?.customInstructions ?? options.customInstructions,
+                        replaceInstructions: result?.replaceInstructions ?? options.replaceInstructions });
+                } finally {
+                    if (callback !== undefined) native.callbacks.delete(callback);
+                }
+                if (controller.signal.aborted) return { cancelled: true, aborted: true };
+            }
             journal = await native.request("session.branch", { entryId: newLeafId, summary });
             messages = journal.messages;
             lastAssistantText = [...messages].reverse().find((message) => message.role === "assistant")?.content
                 .filter((part) => part.type === "text").map(({ text }) => text).join("\n");
             const summaryEntry = summary ? journal.entries.find((entry: SessionEntry) => entry.id === journal.leafId) : undefined;
             navigation = undefined;
-            await afterTree?.({ type: "session_tree", newLeafId: journal.leafId, oldLeafId, summaryEntry, fromExtension: summary ? true : undefined });
+            await afterTree?.({ type: "session_tree", newLeafId: journal.leafId, oldLeafId, summaryEntry, fromExtension });
             return { editorText, cancelled: false, summaryEntry };
         } finally {
             if (navigation === controller) navigation = undefined;
@@ -1501,6 +1521,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             },
         }),
         sessionManager: new Proxy({
+            getCwd: () => journal.header.cwd,
             getSessionId: () => journal.header.id,
             getSessionFile: () => undefined,
             getHeader: () => journal.header,
@@ -1510,6 +1531,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getEntries: entries,
             getBranch,
             getEntryCount: () => entries().length,
+            branch: (id: string) => {
+                const leaf = pendingLeaf = { id };
+                write = write.then(async () => {
+                    journal = await native.request("session.moveLeaf", { entryId: id });
+                    if (pendingLeaf === leaf) pendingLeaf = undefined;
+                });
+                void write.catch(() => {});
+            },
             buildSessionContext: () => {
                 const pendingMessages = [...pendingEntries.values()].map((entry) => {
                     if (entry.type !== "message") throw new Error("Unsupported native simulation: synchronous context projection with pending journal metadata");
@@ -1520,6 +1549,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             appendMessage: (message: Parameters<Harness["sessionManager"]["appendMessage"]>[0]) => {
                 message = structuredClone(message);
                 return appendEntry("session.appendMessage", (base) => ({ ...base, type: "message", message }), { message });
+            },
+            appendCustomMessageEntry: (...[customType, content, display, details]:
+                Parameters<Harness["sessionManager"]["appendCustomMessageEntry"]>) => {
+                const fields = structuredClone({ customType, content, display, details });
+                return appendEntry("session.appendCustomMessageEntry", (base) => ({ ...base, type: "custom_message", ...fields }), fields);
             },
             appendContextEdit: (...[targetId, replacement]: Parameters<Harness["sessionManager"]["appendContextEdit"]>) => {
                 replacement = structuredClone(replacement);

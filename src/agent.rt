@@ -210,6 +210,47 @@ impl Session {
             ("willRetry", Value::Bool(retry))]))
     }
 
+    pub fn summarize_branch(&mut self, params: &Value, model: &Value, faux: &mut Provider,
+                            deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+        let history = json::get(params, "history").and_then(|value| match value {
+            Value::Array(messages) => Some(messages), _ => None,
+        }).ok_or("expected branch history")?;
+        let mut conversation = String::from("<conversation>\n");
+        for message in history {
+            let speaker = match json::get(message, "role").and_then(json::text) {
+                Some("user") => "[User]: ", Some("assistant") => "[Assistant]: ",
+                Some("custom") => "[Custom]: ", _ => continue,
+            };
+            conversation.push_str(speaker);
+            conversation.push_str(message_text(message).as_str());
+            conversation.push_str("\n\n");
+        }
+        conversation.push_str("</conversation>\n\n");
+        let instructions = json::get(params, "instructions").and_then(json::text).filter(|text| !text.is_empty());
+        if !matches!(json::get(params, "replaceInstructions"), Some(Value::Bool(true))) || instructions.is_none() {
+            conversation.push_str("Create a structured summary of this conversation branch for context when returning later. Include the goal, constraints and preferences, progress, key decisions, and next steps. Preserve exact file paths, function names, and error messages.");
+            if instructions.is_some() { conversation.push_str("\n\nAdditional focus: "); }
+        }
+        if let Some(instructions) = instructions { conversation.push_str(instructions); }
+        let message = user_message(conversation.as_str(), Some(&object([("textBlock", Value::Bool(true))])));
+        let mut loadout = None;
+        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all,
+            &self.compaction_hooks, &self.message_end_hook, &mut loadout);
+        control.compaction_only = true;
+        let response = match json::get(params, "callback") {
+            Some(Value::Number(callback)) => run_callback(callback, model, vec![message], control.faux.calls(), &mut control)?,
+            _ => next_response(model, &[], &[message], &mut control)?,
+        };
+        if matches!(json::get(&response, "stopReason").and_then(json::text), Some("error" | "aborted" | "length")) {
+            if control.aborted { return Ok(Value::Null); }
+            return Err("Branch summarization failed");
+        }
+        let mut fields = vec![(String::from("summary"), Value::Text(message_text(&response))),
+            (String::from("fromHook"), Value::Bool(false))];
+        if let Some(usage) = json::get(&response, "usage") { fields.push((String::from("usage"), usage.clone())); }
+        Ok(Value::Object(fields))
+    }
+
     pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, thinking: &str, deferred: &mut VecDeque<Value>, mut journal: Option<&mut Journal>) -> Result<Value, &'static str> {
         self.overflow_recovery_attempted = false;
         let Value::Array(args) = args else { return Err("expected prompt arguments"); };
