@@ -1,8 +1,10 @@
 #![dialect(Rust)]
 
 mod faux;
+mod http;
 mod json;
 mod models;
+mod provider;
 mod sse;
 
 use json::Value;
@@ -66,6 +68,8 @@ fn main() -> u8 {
             "faux.calls" => Ok(Value::Number(faux.calls().to_string())),
             "sse.push" => decode_sse_chunk(&mut sse_decoder, params).map_err(|message| ("PARAMS", message)),
             "sse.end" => Ok(sse_events(sse_decoder.end())),
+            "http.postSse" => post_sse(&params),
+            "provider.text" => provider::text_completion(&params).map_err(|message| ("PROVIDER", message)),
             _ => Err(("UNSUPPORTED", method)),
         };
         let mut reply = Vec::new();
@@ -84,6 +88,17 @@ fn main() -> u8 {
         }
         if method == "close" && greeted { return 0; }
     }
+}
+
+fn post_sse(params: &Value) -> Result<Value, (&'static str, &'static str)> {
+    let Some(url) = json::get(params, "url").and_then(json::text) else { return Err(("PARAMS", "expected URL")); };
+    let headers = json::get(params, "headers").and_then(json::text).unwrap_or("");
+    let body = json::get(params, "body").and_then(json::text).unwrap_or("");
+    let (status, events) = http::post_sse(url, headers, body).map_err(|_| ("HTTP", "transfer failed"))?;
+    let mut fields = Vec::new();
+    fields.push((String::from("status"), Value::Number(status.to_string())));
+    fields.push((String::from("events"), sse_events(events)));
+    Ok(Value::Object(fields))
 }
 
 fn decode_sse_chunk(decoder: &mut sse::Decoder, chunk: Value) -> Result<Value, &'static str> {

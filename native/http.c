@@ -1,0 +1,96 @@
+#include <curl/curl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t (*pi_http_chunk)(void *, const char *, size_t);
+
+struct stream {
+    pi_http_chunk chunk;
+    void *context;
+};
+
+static size_t write_chunk(char *bytes, size_t size, size_t count, void *context) {
+    struct stream *stream = context;
+    size_t length = size * count;
+    return stream->chunk(stream->context, bytes, length) ? length : 0;
+}
+
+int32_t pi_http_post(const char *url, size_t url_length, const char *body, size_t body_length,
+                     const char *headers, size_t headers_length, pi_http_chunk chunk, void *context,
+                     int32_t *status) {
+    if (url_length == 0 || url_length == SIZE_MAX || memchr(url, 0, url_length) ||
+        memchr(headers, 0, headers_length) || memchr(headers, '\r', headers_length)) {
+        return CURLE_BAD_FUNCTION_ARGUMENT;
+    }
+    CURLcode result = curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (result != CURLE_OK) return result;
+    CURL *curl = curl_easy_init();
+    char *target = malloc(url_length + 1);
+    struct curl_slist *list = NULL;
+    struct stream receiver = {chunk, context};
+    long response = 0;
+    if (!curl || !target) {
+        result = CURLE_OUT_OF_MEMORY;
+        goto done;
+    }
+    memcpy(target, url, url_length);
+    target[url_length] = 0;
+    while (headers_length) {
+        const char *end = memchr(headers, '\n', headers_length);
+        size_t length = end ? (size_t)(end - headers) : headers_length;
+        if (!length || !memchr(headers, ':', length)) {
+            result = CURLE_BAD_FUNCTION_ARGUMENT;
+            goto done;
+        }
+        char *line = malloc(length + 1);
+        if (!line) {
+            result = CURLE_OUT_OF_MEMORY;
+            goto done;
+        }
+        memcpy(line, headers, length);
+        line[length] = 0;
+        struct curl_slist *next = curl_slist_append(list, line);
+        free(line);
+        if (!next) {
+            result = CURLE_OUT_OF_MEMORY;
+            goto done;
+        }
+        list = next;
+        if (!end) break;
+        headers = end + 1;
+        headers_length -= length + 1;
+    }
+#define SET(option, value) do { \
+    result = curl_easy_setopt(curl, option, value); \
+    if (result != CURLE_OK) goto done; \
+} while (0)
+    SET(CURLOPT_URL, target);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    SET(CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+    SET(CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+    SET(CURLOPT_FOLLOWLOCATION, 0L);
+    SET(CURLOPT_SSL_VERIFYPEER, 1L);
+    SET(CURLOPT_SSL_VERIFYHOST, 2L);
+    SET(CURLOPT_NOSIGNAL, 1L);
+    SET(CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+    SET(CURLOPT_TIMEOUT_MS, 120000L);
+    SET(CURLOPT_HTTPHEADER, list);
+    SET(CURLOPT_POSTFIELDS, body);
+    SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_length);
+    SET(CURLOPT_WRITEFUNCTION, write_chunk);
+    SET(CURLOPT_WRITEDATA, &receiver);
+#undef SET
+    result = curl_easy_perform(curl);
+    if (result == CURLE_OK) result = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
+done:
+    *status = (int32_t)response;
+    curl_easy_cleanup(curl);
+    curl_slist_free_all(list);
+    free(target);
+    curl_global_cleanup();
+    return result;
+}

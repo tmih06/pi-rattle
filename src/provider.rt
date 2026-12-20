@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+
+use crate::http;
+use crate::json::{self, Value};
+use std::string::String;
+use std::vec::Vec;
+
+pub fn text_completion(params: &Value) -> Result<Value, &'static str> {
+    let api = field(params, "api")?;
+    let base = field(params, "baseUrl")?.trim_end_matches('/');
+    let model = field(params, "model")?;
+    let prompt = field(params, "prompt")?;
+    let key = field(params, "apiKey")?;
+    if key.contains('\r') || key.contains('\n') || key.contains('\0') {
+        return Err("invalid API key");
+    }
+    let mut url = String::from(base);
+    let mut headers = String::from("Content-Type: application/json\nAccept: text/event-stream\n");
+    let mut body = Vec::new();
+    match api {
+        "openai-completions" | "anthropic-messages" => {
+            body.push(entry("model", text(model)));
+            body.push(entry("stream", Value::Bool(true)));
+            body.push(entry("messages", Value::Array([object([
+                ("role", text("user")), ("content", text(prompt)),
+            ])].into_iter().collect())));
+            if api == "openai-completions" {
+                url.push_str("/chat/completions");
+                headers.push_str("Authorization: Bearer ");
+            } else {
+                url.push_str("/messages");
+                headers.push_str("anthropic-version: 2023-06-01\nx-api-key: ");
+                body.push(entry("max_tokens", Value::Number(String::from("1024"))));
+            }
+        }
+        "google-generative-ai" => {
+            if model.is_empty() || !model.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+                || byte == b'.') {
+                return Err("invalid Google model id");
+            }
+            url.push_str("/models/");
+            url.push_str(model);
+            url.push_str(":streamGenerateContent?alt=sse");
+            headers.push_str("x-goog-api-key: ");
+            body.push(entry("contents", Value::Array([object([
+                ("role", text("user")),
+                ("parts", Value::Array([object([("text", text(prompt))])].into_iter().collect())),
+            ])].into_iter().collect())));
+        }
+        _ => return Err("unsupported provider API"),
+    }
+    headers.push_str(key);
+    let (status, events) = http::post_sse(url.as_str(), headers.as_str(), json::stringify(&Value::Object(body)).as_str())
+        .map_err(|_| "transfer failed")?;
+    if !(200..300).contains(&status) {
+        return Err("provider rejected request");
+    }
+    let mut output = String::new();
+    for event in events {
+        if event.data.is_empty() {
+            continue;
+        }
+        if api == "openai-completions" && event.data.as_str() == "[DONE]" {
+            break;
+        }
+        let payload = json::parse(event.data.as_str()).map_err(|_| "invalid provider SSE payload")?;
+        if json::get(&payload, "error").is_some() || event.event.as_ref().map(|name| name.as_str()) == Some("error") {
+            return Err("provider stream returned an error");
+        }
+        match api {
+            "openai-completions" => {
+                if let Some(delta) = first(&payload, "choices").and_then(|choice| json::get(choice, "delta")) {
+                    append(&mut output, delta, "content");
+                }
+            }
+            "anthropic-messages" => {
+                match json::get(&payload, "type").and_then(json::text) {
+                    Some("content_block_start") => {
+                        if let Some(block) = json::get(&payload, "content_block") {
+                            append(&mut output, block, "text");
+                        }
+                    }
+                    Some("content_block_delta") => {
+                        if let Some(delta) = json::get(&payload, "delta") {
+                            append(&mut output, delta, "text");
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            _ => {
+                if let Some(Value::Array(parts)) = first(&payload, "candidates")
+                    .and_then(|candidate| json::get(candidate, "content")).and_then(|content| json::get(content, "parts")) {
+                    for part in parts {
+                        if !matches!(json::get(part, "thought"), Some(Value::Bool(true))) {
+                            append(&mut output, part, "text");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Value::Text(output))
+}
+
+fn field<'a>(params: &'a Value, name: &str) -> Result<&'a str, &'static str> {
+    json::get(params, name).and_then(json::text).ok_or("invalid provider parameters")
+}
+
+fn first<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match json::get(value, key) {
+        Some(Value::Array(values)) => values.first(),
+        _ => None,
+    }
+}
+
+fn append(output: &mut String, value: &Value, key: &str) {
+    if let Some(delta) = json::get(value, key).and_then(json::text) {
+        output.push_str(delta);
+    }
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(String::from(value))
+}
+
+fn entry(key: &str, value: Value) -> (String, Value) {
+    (String::from(key), value)
+}
+
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(key, value)| entry(key, value)).collect())
+}

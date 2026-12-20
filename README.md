@@ -7,7 +7,7 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 | CLI | Argument parsing, help, version, and selected input diagnostics; no agent execution. |
 | Data and settings | JSON/JSONL codec, scoped settings reads and writes with Pi-compatible lock directories, selected legacy migrations, and persisted project trust with ancestor lookup. CLI approval flags remain session-only; interactive trust prompts are not implemented. |
 | Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 0/569 passed, 568 failed, 1 upstream skip (119 files). |
-| Providers | Faux model registry, literal response FIFO, and SSE decoding in the simulation binary. No HTTP or live provider adapters. |
+| Providers | Faux model registry, literal response FIFO, SSE decoding, libcurl POST transport, and text-only OpenAI-compatible, Anthropic, and Google fixture adapters in the simulation binary. No live provider integration. |
 | Agent, RPC, TUI, MCP, codemode | Not implemented. |
 
 ## Build
@@ -29,6 +29,6 @@ The CLI test needs a built [pinned Pi checkout](docs/parity-adapter.md), by defa
 
 Run `./build.sh --simulation && ./tests/simulation-parity.sh` to measure the upstream suite against the separate native test binary. The runner exits 1 for simulation failures and writes the full report to `build/simulation-results.json`.
 
-With that test binary, `node tests/faux-parity.mjs` checks the faux registry and queue, and `node tests/sse-parity.mjs` compares the decoder to pinned Pi.
+The simulation build needs libcurl development headers and a linkable libcurl (on Ubuntu, `libcurl4-openssl-dev`); `CURL_CFLAGS` and `CURL_LIBS` override the compiler and linker flags. With that binary, `node tests/faux-parity.mjs` checks the faux registry and queue, `node tests/sse-parity.mjs` compares the decoder to pinned Pi, and `node tests/http-parity.mjs` and `node tests/provider-parity.mjs` run loopback HTTP/SSE fixtures.
 
 `./tests/ffi-build.sh && ./tests/ffi-smoke.sh` requests an independent optimized C archive linkage smoke test with the full compiler. With `RATTLE_BOOTSTRAP_LIB_DIR` and an explicit Stage 1 `RATTLE_COMPILER`, the smoke test exercises C linkage without Rattle optimization.
