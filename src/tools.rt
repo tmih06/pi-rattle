@@ -36,7 +36,27 @@ fn bash(args: &Value) -> Result<Value, String> {
         }
         _ => return Err(String::from("Invalid timeout")),
     };
-    let (code, output, truncated) = run_bash(command, timeout).map_err(String::from)?;
+    let execution = process::run_detailed(&["/bin/bash", "--noprofile", "--norc", "-c", command], timeout, None)
+        .map_err(String::from)?;
+    let (code, output, truncated) = match execution {
+        process::Completion::Exited(code, output, truncated) => (code, output, truncated),
+        process::Completion::TimedOut(output, exit) => {
+            let mut message = String::from(bash_tail(output.as_str()).trim_end());
+            if !message.is_empty() { message.push_str("\n\n"); }
+            let duration = match json::get(args, "timeout") {
+                Some(Value::Number(value)) => value.as_str(),
+                _ => "",
+            };
+            message.push_str(format!("Command timed out after {} seconds", duration).as_str());
+            if let Some((code, millis)) = exit {
+                let tenths = (millis + 50) / 100;
+                let seconds = if tenths % 10 == 0 { (tenths / 10).to_string() }
+                    else { format!("{}.{}", tenths / 10, tenths % 10) };
+                message.push_str(format!(". The shell exited with code {} after {} seconds, but background processes it started kept writing output until the timeout.", code, seconds).as_str());
+            }
+            return Err(message);
+        }
+    };
     let mut display = String::from(bash_tail(output.as_str()));
     let shortened = display.len() != output.len();
     if output.is_empty() { display.push_str("(no output)"); }

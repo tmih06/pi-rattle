@@ -7,7 +7,8 @@ use std::vec::Vec;
 type Receive = extern "C" fn(&mut Output<'_>, *const u8, usize);
 
 unsafe extern "C" {
-    fn pi_process_run(args: *const u8, length: usize, timeout_ms: i32, receive: Receive, output: &mut Output<'_>) -> i32;
+    fn pi_process_run(args: *const u8, length: usize, timeout_ms: i32, receive: Receive,
+        output: &mut Output<'_>, exit_code: &mut i32, exit_ms: &mut i64) -> i32;
 }
 
 const MAX_BYTES: usize = 1024 * 1024;
@@ -31,6 +32,19 @@ pub fn run(args: &[&str], timeout_ms: i32) -> Result<(i32, String, bool), &'stat
 }
 
 pub fn run_with(args: &[&str], timeout_ms: i32, on_chunk: Option<&mut dyn FnMut(&[u8])>) -> Result<(i32, String, bool), &'static str> {
+    match run_detailed(args, timeout_ms, on_chunk)? {
+        Completion::Exited(status, output, truncated) => Ok((status, output, truncated)),
+        Completion::TimedOut(..) => Err("command timed out"),
+    }
+}
+
+#[derive(Drop)]
+pub enum Completion {
+    Exited(i32, String, bool),
+    TimedOut(String, Option<(i32, i64)>),
+}
+
+pub fn run_detailed(args: &[&str], timeout_ms: i32, on_chunk: Option<&mut dyn FnMut(&[u8])>) -> Result<Completion, &'static str> {
     let mut packed = Vec::new();
     for arg in args {
         if arg.as_bytes().contains(&0) { return Err("process argument contains NUL"); }
@@ -38,8 +52,13 @@ pub fn run_with(args: &[&str], timeout_ms: i32, on_chunk: Option<&mut dyn FnMut(
         packed.push(0);
     }
     let mut output = Output { bytes: Vec::new(), truncated: false, on_chunk };
-    let status = unsafe { pi_process_run(packed.as_ptr(), packed.len(), timeout_ms, receive, &mut output) };
-    if status == -256 { return Err("command timed out"); }
+    let mut exit_code = -1;
+    let mut exit_ms = 0;
+    let status = unsafe { pi_process_run(packed.as_ptr(), packed.len(), timeout_ms, receive, &mut output, &mut exit_code, &mut exit_ms) };
+    if status == -256 {
+        let exit = if exit_code >= 0 { Some((exit_code, exit_ms)) } else { None };
+        return Ok(Completion::TimedOut(String::from_utf8_lossy(&output.bytes).into_owned(), exit));
+    }
     if status < 0 { return Err("could not run process"); }
-    Ok((status, String::from_utf8_lossy(&output.bytes).into_owned(), output.truncated))
+    Ok(Completion::Exited(status, String::from_utf8_lossy(&output.bytes).into_owned(), output.truncated))
 }

@@ -22,7 +22,8 @@ static int64_t monotonic_ms(void) {
 }
 
 int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
-                       pi_process_chunk chunk, void *context) {
+                       pi_process_chunk chunk, void *context,
+                       int32_t *exit_code, int64_t *exit_ms) {
     if (length == 0 || packed[length - 1] != 0) return -EINVAL;
     char *copy = malloc(length);
     char *argv[65] = {0};
@@ -56,18 +57,25 @@ int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
     close(fds[1]);
     if (error) { close(fds[0]); return -error; }
 
-    int64_t deadline = timeout_ms > 0 ? monotonic_ms() + timeout_ms : 0;
+    int64_t start = monotonic_ms();
+    int64_t deadline = timeout_ms > 0 ? start + timeout_ms : 0;
     int status = 0;
     int finished = 0;
     struct pollfd output = {fds[0], POLLIN, 0};
     while (!finished || output.fd >= 0) {
         if (!finished) {
             pid_t waited = waitpid(pid, &status, WNOHANG);
-            if (waited == pid) finished = 1;
+            if (waited == pid) {
+                finished = 1;
+                if (WIFEXITED(status)) {
+                    *exit_code = WEXITSTATUS(status);
+                    *exit_ms = monotonic_ms() - start;
+                }
+            }
             if (waited < 0 && errno != EINTR) { error = errno; break; }
         }
         if (finished && output.fd < 0) break;
-        int wait = output.fd < 0 ? 25 : -1;
+        int wait = !finished ? 25 : -1;
         if (deadline) {
             int64_t remaining = deadline - monotonic_ms();
             if (remaining <= 0) { error = ETIMEDOUT; break; }

@@ -70,6 +70,7 @@ export class NativeSimulation {
                 if (response.error) {
                     const { code, message } = response.error;
                     if (code === "AUTH" && ["session.setModel", "session.prompt"].includes(request.method)) this.operations++;
+                    if (code === "TOOL" && request.method === "tool.run") this.operations++;
                     request.reject(new Error(code === "BUSY" ? message : `Native ${code}: ${message}`));
                 } else {
                     if (request.method === "tool.run" || request.method === "cli.parse" || request.method === "settings.providerRetry" || request.method.startsWith("find.") || (request.method.startsWith("session.") &&
