@@ -898,46 +898,51 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
         Err(error) => object([("role", text("assistant")), ("content", Value::Array(Vec::new())),
             ("stopReason", text("error")), ("errorMessage", text(error))]),
     };
-    if let Some(Value::Number(callback)) = json::get(&assistant, "callback") {
-        let (history, input) = match transformed.as_ref() {
-            Some(messages) => (messages.as_slice(), &[][..]),
-            None => (prior, current),
-        };
-        let mut messages: Vec<Value> = history.iter().chain(input.iter()).filter_map(|message| {
-            if json::get(message, "role").and_then(json::text) == Some("custom") {
-                let mut message = message.clone();
-                let content = match json::get(&message, "content") {
-                    Some(Value::Text(value)) => Value::Array(vec![object([("type", text("text")), ("text", Value::Text(value.clone()))])]),
-                    Some(value @ Value::Array(_)) => value.clone(),
-                    _ => Value::Array(Vec::new()),
-                };
-                if let Value::Object(fields) = &mut message {
-                    json::set_entry(fields, String::from("role"), text("user"));
-                    json::set_entry(fields, String::from("content"), content);
-                    fields.retain(|(key, _)| matches!(key.as_str(), "role" | "content" | "timestamp"));
-                }
-                return Some(message);
+    let (history, input) = match transformed.as_ref() {
+        Some(messages) => (messages.as_slice(), &[][..]),
+        None => (prior, current),
+    };
+    let mut messages: Vec<Value> = history.iter().chain(input.iter()).filter_map(|message| {
+        if json::get(message, "role").and_then(json::text) == Some("custom") {
+            let mut message = message.clone();
+            let content = match json::get(&message, "content") {
+                Some(Value::Text(value)) => Value::Array(vec![object([("type", text("text")), ("text", Value::Text(value.clone()))])]),
+                Some(value @ Value::Array(_)) => value.clone(),
+                _ => Value::Array(Vec::new()),
+            };
+            if let Value::Object(fields) = &mut message {
+                json::set_entry(fields, String::from("role"), text("user"));
+                json::set_entry(fields, String::from("content"), content);
+                fields.retain(|(key, _)| matches!(key.as_str(), "role" | "content" | "timestamp"));
             }
-            if json::get(message, "role").and_then(json::text) == Some("bashExecution") {
-                return bash_context(message);
-            }
-            if json::get(message, "role").and_then(json::text) == Some("branchSummary") {
-                let summary = json::get(message, "summary").and_then(json::text).unwrap_or("");
-                return Some(context_text(message, format!("The following is a summary of a branch that this conversation came back from:\n\n<summary>\n{}\n</summary>", summary)));
-            }
-            if json::get(message, "role").and_then(json::text) != Some("compactionSummary") { return Some(message.clone()); }
+            return Some(message);
+        }
+        if json::get(message, "role").and_then(json::text) == Some("bashExecution") {
+            return bash_context(message);
+        }
+        if json::get(message, "role").and_then(json::text) == Some("branchSummary") {
             let summary = json::get(message, "summary").and_then(json::text).unwrap_or("");
-            let content = format!("The conversation history before this point was compacted into the following summary:\n\n<summary>\n{}\n</summary>", summary);
-            Some(context_text(message, content))
-        }).collect();
-        if transformed.is_none() { prepare_request_system(&mut messages, control); }
+            return Some(context_text(message, format!("The following is a summary of a branch that this conversation came back from:\n\n<summary>\n{}\n</summary>", summary)));
+        }
+        if json::get(message, "role").and_then(json::text) != Some("compactionSummary") { return Some(message.clone()); }
+        let summary = json::get(message, "summary").and_then(json::text).unwrap_or("");
+        let content = format!("The conversation history before this point was compacted into the following summary:\n\n<summary>\n{}\n</summary>", summary);
+        Some(context_text(message, content))
+    }).collect();
+    if transformed.is_none() { prepare_request_system(&mut messages, control); }
+    let input_tokens = crate::faux::estimate_input(&messages);
+    if let Some(Value::Number(callback)) = json::get(&assistant, "callback") {
         assistant = run_callback(callback, model, messages, control.faux.calls(), control)?;
     }
     let Some(Value::Array(blocks)) = json::get(&assistant, "content") else { return Err("expected assistant content"); };
     if !blocks.iter().all(|block| matches!(json::get(block, "type").and_then(json::text), Some("text" | "thinking" | "toolCall"))) {
         return Err("unsupported assistant content block");
     }
+    let usage = if !control.aborted && usage_tokens(&assistant) == 0 {
+        Some(crate::faux::estimate_usage(input_tokens, &assistant))
+    } else { None };
     let Value::Object(fields) = &mut assistant else { return Err("expected an assistant response"); };
+    if let Some(usage) = usage { json::set_entry(fields, String::from("usage"), usage); }
     for (target, source) in [("api", "api"), ("provider", "provider"), ("model", "id")] {
         if let Some(value) = json::get(model, source) {
             json::set_entry(fields, String::from(target), value.clone());

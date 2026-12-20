@@ -1,11 +1,84 @@
 #![dialect(Rust)]
 
-use crate::json::Value;
+use crate::json::{self, Value};
 use std::collections::VecDeque;
+use std::string::{String, ToString};
+use std::vec::Vec;
 
 pub struct Provider {
     pending: VecDeque<Value>,
     calls: usize,
+}
+
+pub fn estimate_input(messages: &[Value]) -> usize {
+    let characters = messages.iter().enumerate().map(|(index, message)| {
+        let role = field(message, "role");
+        len(role) + 1 + message_length(message, role) + if index == 0 { 0 } else { 2 }
+    }).sum::<usize>();
+    (characters + 3) / 4
+}
+
+pub fn estimate_usage(input: usize, response: &Value) -> Value {
+    let output = (content_length(response, true) + 3) / 4;
+    let number = |value: usize| Value::Number(value.to_string());
+    let costs = ["input", "output", "cacheRead", "cacheWrite", "total"].into_iter()
+        .map(|key| (String::from(key), number(0))).collect();
+    Value::Object(vec![
+        (String::from("input"), number(input)), (String::from("output"), number(output)),
+        (String::from("cacheRead"), number(0)), (String::from("cacheWrite"), number(0)),
+        (String::from("totalTokens"), number(input + output)), (String::from("cost"), Value::Object(costs)),
+    ])
+}
+
+fn message_length(message: &Value, role: &str) -> usize {
+    match role {
+        "assistant" => content_length(message, true),
+        "system" => {
+            let mut parts = Vec::new();
+            let content = content_length(message, false);
+            if content > 0 { parts.push(content); }
+            if let Some(Value::Object(sections)) = json::get(message, "sections") {
+                parts.extend(sections.iter().filter_map(|(_, value)| json::text(value)).filter(|value| !value.is_empty()).map(len));
+            }
+            let prompt = parts.iter().sum::<usize>() + parts.len().saturating_sub(1) * 2;
+            parts.clear();
+            if prompt > 0 { parts.push(prompt); }
+            for key in ["toolsRemoved", "toolsAdded"] {
+                if let Some(Value::Array(tools)) = json::get(message, key) {
+                    parts.extend(tools.iter().map(|tool| 6 + len(json::stringify(tool).as_str())));
+                }
+            }
+            parts.iter().sum::<usize>() + parts.len().saturating_sub(1)
+        }
+        "toolResult" => {
+            let blocks = match json::get(message, "content") { Some(Value::Array(blocks)) => blocks.len(), _ => 0 };
+            len(field(message, "toolName")) + content_length(message, false) + usize::from(blocks > 0)
+        }
+        _ => content_length(message, false),
+    }
+}
+
+fn content_length(message: &Value, assistant: bool) -> usize {
+    match json::get(message, "content") {
+        Some(Value::Text(text)) => len(text),
+        Some(Value::Array(blocks)) => blocks.iter().map(|block| match field(block, "type") {
+            "text" => len(field(block, "text")),
+            "thinking" if assistant => len(field(block, "thinking")),
+            "toolCall" if assistant => len(field(block, "name")) + 1 + json::get(block, "arguments")
+                .map(|value| len(json::stringify(value).as_str())).unwrap_or(0),
+            "image" if !assistant => 9 + len(field(block, "mimeType")) + len(len(field(block, "data")).to_string().as_str()),
+            _ => 0,
+        }).sum::<usize>() + blocks.len().saturating_sub(1),
+        _ => 0,
+    }
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> &'a str {
+    json::get(value, key).and_then(json::text).unwrap_or("")
+}
+
+fn len(text: &str) -> usize {
+    text.chars().map(char::len_utf16).sum()
 }
 
 impl Provider {
