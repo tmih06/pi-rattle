@@ -46,6 +46,7 @@ certify("agent-session-prompt.test.ts", "session.prompt", [
     "throws when prompting without configured auth",
 ]);
 certify("agent-session-model-extension.test.ts", "session.setModel", [
+    "throws when setModel is called without configured auth",
     "setModel saves the model to the session and emits model_select",
     "only persists model and thinking defaults when requested",
     "applies per-model thinking level override on model switch",

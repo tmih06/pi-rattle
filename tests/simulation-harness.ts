@@ -1640,18 +1640,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "compact") return (instructions?: string) => compactSession(instructions);
             if (key === "setModel") return async (requested: Model, options?: { persist?: boolean }) => {
                 await write;
-                try {
-                    const snapshot = await native.request("session.setModel", {
-                        provider: requested.provider, id: requested.id, persist: options?.persist,
-                        thinkingLevelMap: requested.thinkingLevelMap,
-                    });
-                    await applyModelChange(snapshot);
-                } catch (error) {
-                    if (error instanceof Error && error.message.startsWith("Native AUTH:")) {
-                        throw new Error(`No API key for ${requested.provider}/${requested.id}`);
-                    }
-                    throw error;
-                }
+                const snapshot = await native.request("session.setModel", {
+                    provider: requested.provider, id: requested.id, persist: options?.persist,
+                    thinkingLevelMap: requested.thinkingLevelMap,
+                });
+                await applyModelChange(snapshot);
             };
             if (key === "isStreaming") return isStreaming;
             if (key === "isCompacting") return isCompacting || navigation !== undefined;
@@ -1700,6 +1693,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getDefaultModel: () => modelSettings.defaultModel,
             getDefaultProvider: () => modelSettings.defaultProvider,
             getDefaultThinkingLevel: () => modelSettings.defaultThinkingLevel,
+            getEnabledModels: () => modelSettings.enabledModels,
             getAllModelThinkingLevels: () => ({ ...modelThinkingLevels }),
             getModelThinkingLevel: (provider: string, id: string) => modelThinkingLevels[`${provider}/${id}`],
             setModelThinkingLevel: (provider: string, id: string, level: ThinkingLevel) =>

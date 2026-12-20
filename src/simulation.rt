@@ -229,9 +229,15 @@ fn main() -> u8 {
                 let registry = registry.as_ref().unwrap();
                 match registry.resolve(&params) {
                     None => Err(("SESSION", "unknown model")),
-                    Some(_) if !configured_auth => Err(("AUTH", "No API key for selected model")),
+                    Some(model) if !configured_auth => {
+                        tool_error = format!("No API key for {}/{}", field(model, "provider").unwrap_or(""), field(model, "id").unwrap_or(""));
+                        Err(("AUTH", tool_error.as_str()))
+                    }
                     Some(model) => change_model(journal.as_mut(), model, None, &params, &mut model_settings, &mut thinking_level)
                         .map(|state| {
+                            if is_true(&params, "persist") {
+                                extend_model_scope(&mut model_scope, model, &mut model_settings);
+                            }
                             let previous = selected_model.replace(model.clone());
                             model_change_reply(state, model, previous, thinking_level, &model_settings, "set", false, &model_select_hooks)
                         }).map_err(|message| ("SESSION", message)),
@@ -602,6 +608,25 @@ fn model_thinking_levels(settings: &Value) -> Vec<(String, Value)> {
     match json::get(settings, "modelThinkingLevels") {
         Some(Value::Object(entries)) => entries.clone(),
         _ => Vec::new(),
+    }
+}
+
+fn extend_model_scope(scope: &mut Vec<Value>, model: &Value, settings: &mut Value) {
+    if scope.is_empty() { return; }
+    let (Some(provider), Some(id)) = (field(model, "provider"), field(model, "id")) else { return; };
+    if scope.iter().filter_map(|entry| json::get(entry, "model")).any(|candidate|
+        field(candidate, "provider") == Some(provider) && field(candidate, "id") == Some(id)) { return; }
+    scope.push(Value::Object(vec![(String::from("model"), Value::Object(vec![
+        (String::from("provider"), simulation_text(provider)), (String::from("id"), simulation_text(id)),
+    ]))]));
+    if let Some(Value::Array(patterns)) = json::get(settings, "enabledModels") {
+        let reference = format!("{}/{}", provider, id);
+        if !patterns.is_empty() && !patterns.iter().filter_map(json::text).any(|pattern|
+            pattern.to_lowercase() == reference.as_str().to_lowercase()) {
+            let mut updated = patterns.clone();
+            updated.push(Value::Text(reference));
+            set_field(settings, "enabledModels", Value::Array(updated));
+        }
     }
 }
 

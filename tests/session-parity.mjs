@@ -95,6 +95,9 @@ try {
         assert.equal(cycled.isScoped, true);
         assert.equal(await native.request("session.cycleModel"), null);
         assert.equal((await getState()).settings.defaultModel, "second");
+        const scoped = await native.request("session.setModel", { provider: "faux", id: "first", persist: true });
+        assert.deepEqual(scoped.settings.enabledModels, ["faux/second", "faux/first"]);
+        assert.equal((await native.request("session.cycleModel")).model.id, "second");
         const clamped = await native.request("session.setThinkingLevel", { level: "max", persist: true });
         assert.equal(clamped.thinkingLevel, "high");
         assert.equal(clamped.settings.defaultThinkingLevel, "max");
@@ -103,7 +106,8 @@ try {
         await native.request("session.setAgentModel", null);
         await assert.rejects(native.request("session.summarize"), /No model selected/);
         assert.deepEqual(await native.request("session.state"), journal);
-    }, { path: join(directory, "model-selection.jsonl"), models: [{ id: "first" }, { id: "second", reasoning: true }] });
+    }, { path: join(directory, "model-selection.jsonl"), models: [{ id: "first" }, { id: "second", reasoning: true }],
+        settings: { enabledModels: ["faux/second"] } });
     await useSession(async (native) => {
         const turn = await addTurn(native, "single question", "retained answer");
         await native.request("extension.setCompactionHooks", { session_before_compact: 1 });
