@@ -100,7 +100,7 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
             path, &mut journal, settings, trusted);
     }
     let answer = if agent_api {
-        run_agent(args, agent_dir, params, &settings, prompt, json_output, saved.as_mut().map(|(_, journal)| journal))?
+        run_agent(args, agent_dir, params, &settings, prompt, json_output, saved.as_mut().map(|(_, journal)| journal), trusted)?
     } else {
         provider::text_completion(&params, &mut |_| true)?
     };
@@ -618,19 +618,28 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
 }
 
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompt: &str, json_output: bool,
-             journal: Option<&mut Journal>) -> Result<Value, &'static str> {
+             journal: Option<&mut Journal>, trusted: bool) -> Result<Value, &'static str> {
     let (mut session, model, sections, mut transport) = open_agent(args, agent_dir, params, settings, json_output)?;
-    if let Some(journal) = journal.as_deref() { session.restore(journal.messages()); }
-    if json_output {
-        if let Some(journal) = journal.as_deref() { write_json(journal.header())?; }
-        else {
+    let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+    let extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
+    let mut memory;
+    let journal = match journal {
+        Some(journal) => journal,
+        None => {
             let uuid = session_id(args)?;
-            write_json(&session_file::ephemeral_header(uuid.trim())?)?;
+            memory = Journal::in_memory(uuid.trim())?;
+            &mut memory
         }
-    }
+    };
+    if json_output { write_json(journal.header())?; }
+    extension_session_event(&extensions, journal, "session_start", "startup", None, json_output)?;
+    session.restore(journal.messages());
     let thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
     let state = session.live_prompt(&Value::Array(vec![text(prompt), object([
-        ("textBlock", Value::Bool(true)), ("systemSections", sections)])]), &model, thinking.as_str(), &mut transport, journal)?;
+        ("textBlock", Value::Bool(true)), ("systemSections", sections)])]), &model, thinking.as_str(), &mut transport, Some(journal));
+    let shutdown = extension_session_event(&extensions, journal, "session_shutdown", "quit", None, json_output);
+    let state = state?;
+    shutdown?;
     if let Some(Value::Array(messages)) = json::get(&state, "messages") {
         if let Some(last) = messages.last().filter(|message| field(message, "role") == Some("assistant")) {
             if field(last, "stopReason") == Some("error") { return Err("Provider request failed"); }
@@ -711,10 +720,10 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
     let extension_base = cwd.clone();
     let mut extensions = Extensions::load(args, agent_dir, &cwd, &extension_base, trusted)?;
     transport.rpc = Some(RpcInput::new(PromptResources::discover(args, agent_dir, &cwd, trusted)?));
-    extension_session_event(&extensions, journal, "session_start", "startup", None)?;
+    extension_session_event(&extensions, journal, "session_start", "startup", None, true)?;
     loop {
         let Some(line) = transport.rpc.as_mut().unwrap().next()? else {
-            extension_session_event(&extensions, journal, "session_shutdown", "quit", None)?;
+            extension_session_event(&extensions, journal, "session_shutdown", "quit", None, true)?;
             return Ok(0);
         };
         if line.trim().is_empty() { continue; }
@@ -892,7 +901,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                         input.follow_up.clear();
                     }
                     for warning in &loaded.warnings { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
-                    extension_session_event(&extensions, journal, "session_shutdown", "resume", Some(target_path.as_str()))?;
+                    extension_session_event(&extensions, journal, "session_shutdown", "resume", Some(target_path.as_str()), true)?;
                     if let Some(next_extensions) = next_extensions { extensions = next_extensions; }
                     let previous = path.take();
                     *session = next_session;
@@ -905,7 +914,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     cwd = target;
                     active_id = next_id;
                     path = Some(target_path);
-                    extension_session_event(&extensions, journal, "session_start", "resume", previous.as_deref())?;
+                    extension_session_event(&extensions, journal, "session_start", "resume", previous.as_deref(), true)?;
                     Ok(Some(object([("cancelled", Value::Bool(false))])))
                 })();
                 match replacement {
@@ -925,7 +934,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                         let entry = target.or_else(|| journal.leaf_entry().and_then(|entry| field(entry, "id")))
                             .ok_or("Cannot clone session: no current entry selected")?;
                         extension_event(&extensions, journal, object([("type", text("session_before_fork")),
-                            ("entryId", text(entry)), ("position", text(if at { "at" } else { "before" }))]), true)?
+                            ("entryId", text(entry)), ("position", text(if at { "at" } else { "before" }))]), true, true)?
                     };
                     if cancelled { return Ok(Some(object([("cancelled", Value::Bool(true))]))); }
                     let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
@@ -956,7 +965,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                         Some(String::from(next.path().as_path().to_str().ok_or("Invalid session path")?))
                     } else { None };
                     let reason = if command == "new_session" { "new" } else { "fork" };
-                    extension_session_event(&extensions, journal, "session_shutdown", reason, next_path.as_deref())?;
+                    extension_session_event(&extensions, journal, "session_shutdown", reason, next_path.as_deref(), true)?;
                     let previous = path.take();
                     *journal = next;
                     active_id = String::from(new_id);
@@ -965,7 +974,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     let rpc = transport.rpc.as_mut().unwrap();
                     rpc.steer.clear();
                     rpc.follow_up.clear();
-                    extension_session_event(&extensions, journal, "session_start", reason, previous.as_deref())?;
+                    extension_session_event(&extensions, journal, "session_start", reason, previous.as_deref(), true)?;
                     Ok(Some(match selected {
                         Some(selected) => object([("text", Value::Text(selected)), ("cancelled", Value::Bool(false))]),
                         None => object([("cancelled", Value::Bool(false))]),
@@ -1115,23 +1124,23 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
 }
 
 fn extension_session_event(extensions: &Extensions, journal: &mut Journal, kind: &str, reason: &str,
-                           related_path: Option<&str>) -> Result<(), &'static str> {
+                           related_path: Option<&str>, json_output: bool) -> Result<(), &'static str> {
     let mut event = object([("type", text(kind)), ("reason", text(reason))]);
     if let Some(path) = related_path {
         let key = if kind == "session_start" { "previousSessionFile" } else { "targetSessionFile" };
         set_param(&mut event, key, text(path));
     }
-    extension_event(extensions, journal, event, false).map(|_| ())
+    extension_event(extensions, journal, event, false, json_output).map(|_| ())
 }
 
 fn extension_before_switch(extensions: &Extensions, journal: &mut Journal, reason: &str, target: Option<&str>)
     -> Result<bool, &'static str> {
     let mut event = object([("type", text("session_before_switch")), ("reason", text(reason))]);
     if let Some(path) = target { set_param(&mut event, "targetSessionFile", text(path)); }
-    extension_event(extensions, journal, event, true)
+    extension_event(extensions, journal, event, true, true)
 }
 
-fn extension_event(extensions: &Extensions, journal: &mut Journal, event: Value, cancellable: bool)
+fn extension_event(extensions: &Extensions, journal: &mut Journal, event: Value, cancellable: bool, json_output: bool)
     -> Result<bool, &'static str> {
     let (actions, cancelled) = match extensions.event(&event, cancellable) {
         Ok(actions) => actions,
@@ -1141,7 +1150,7 @@ fn extension_event(extensions: &Extensions, journal: &mut Journal, event: Value,
         }
     };
     for entry in journal.append_boundary(&actions)? {
-        write_json(&object([("type", text("entry_appended")), ("entry", entry)]))?;
+        if json_output { write_json(&object([("type", text("entry_appended")), ("entry", entry)]))?; }
     }
     Ok(cancelled)
 }

@@ -156,6 +156,7 @@ try {
     await writeFile(join(agent, "models.json"), JSON.stringify({ providers }));
     const options = { cwd: work, timeout: 20000, env: {
         HOME: work, PATH: process.env.PATH, NO_COLOR: "1", PI_OFFLINE: "1", FIXTURE_KEY: "fixture",
+        ...(process.env.PI_RATTLE_ESBUILD ? { PI_RATTLE_ESBUILD: process.env.PI_RATTLE_ESBUILD } : {}),
         PI_CODING_AGENT_DIR: agent, PI_PACKAGE_DIR: resolve(upstream, "../.."),
     } };
     for (const [provider, path, header, auth] of [
@@ -1050,6 +1051,23 @@ try {
     await exportTheme("#18181e", "--approve", "--no-themes");
     await exportTheme("#778899", "--approve", "--no-themes", "--theme", "explicit-themes");
     console.log("Native theme export: declared names, trust, explicit paths, and fallback passed");
+    const lifecycleFile = join(work, "print-lifecycle.ts");
+    await writeFile(lifecycleFile, `export default function(pi: {
+        on(type: string, handler: (event: { reason: string }) => void): void;
+        appendEntry(type: string, data: string): void;
+    }) {
+        pi.on("session_start", event => pi.appendEntry("print-startup", event.reason));
+    }`);
+    const lifecycleArgs = [...modelArgs, "--no-session", "--no-extensions", "--extension", lifecycleFile];
+    const printJson = await execute(candidate, [...lifecycleArgs, "--mode", "json", "hello"], options);
+    const printEvents = printJson.stdout.trim().split("\n").map(JSON.parse);
+    assert.equal(printEvents[0]?.type, "session");
+    assert.equal(printEvents[1]?.type, "entry_appended");
+    assert.equal(printEvents[1]?.entry?.customType, "print-startup");
+    assert.equal(printEvents[1]?.entry?.data, "startup");
+    const printText = await execute(candidate, [...lifecycleArgs, "-p", "hello"], options);
+    assert.equal(printText.stdout, "héllo\n");
+    console.log("Native print extensions: JSON startup entries and clean text output passed");
 } finally {
     await new Promise((done) => server.close(done));
     await rm(work, { recursive: true, force: true });
