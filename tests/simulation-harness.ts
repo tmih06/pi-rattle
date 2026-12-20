@@ -10,7 +10,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
 import { executeBashWithOperations, type BashResult } from "../../src/core/bash-executor.ts";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
-import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
+import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
 import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventResult, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
 import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult, SessionTreeEvent } from "../../src/core/extensions/types.ts";
 import type { AgentBeforeSettleEvent, AgentEndEvent, AgentStartEvent, CustomMessageEntryDraft, SessionBoundaryDraft, TurnEndEvent, TurnEndEventResult } from "../../src/core/extensions/types.ts";
@@ -515,6 +515,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         type ToolCallHandler = Handler<ToolCallEvent, ToolCallEventResult>;
         type ToolResultHandler = Handler<ToolResultEvent, ToolResultEventResult>;
         const handlers = new Set<CompactHandler>();
+        const compactedHandlers = new Set<Handler<SessionCompactEvent, void>>();
         const messageHandlers = new Set<MessageHandler>();
         const startHandlers = new Set<StartHandler>();
         const toolCalls = new Set<ToolCallHandler>();
@@ -695,7 +696,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 void entry.ready.then(finish, finish);
             },
             getPendingNamespaces: () => [...pendingNamespaces.values()],
-            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void> | Handler<InputEvent, InputEventResult> | Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult> | Handler<SessionTreeEvent, void> | Handler<AgentSettledEvent, void> | Handler<ModelSelectEvent, void>) {
+            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void> | Handler<InputEvent, InputEventResult> | Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult> | Handler<SessionTreeEvent, void> | Handler<AgentSettledEvent, void> | Handler<ModelSelectEvent, void> | Handler<SessionCompactEvent, void>) {
                 if (event === "model_select") {
                     const id = ++nextCallback;
                     const callback = handler as Handler<ModelSelectEvent, void>;
@@ -723,6 +724,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 if (event === "session_before_compact") {
                     handlers.add(handler as CompactHandler);
                     return () => { handlers.delete(handler as CompactHandler); };
+                }
+                if (event === "session_compact") {
+                    const registered = handler as Handler<SessionCompactEvent, void>;
+                    compactedHandlers.add(registered);
+                    return () => { compactedHandlers.delete(registered); };
                 }
                 if (event === "message_end") {
                     messageHandlers.add(handler as MessageHandler);
@@ -1094,6 +1100,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             bridgedTools = true;
             applyToolLoadout();
         }
+        const compactionHooks: Record<string, number> = {};
         if (handlers.size > 0) {
             const id = ++nextCallback;
             native.callbacks.set(id, async (input: Omit<SessionBeforeCompactEvent, "signal">) => {
@@ -1108,9 +1115,20 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 }
                 return result;
             });
-            await native.request("extension.setCompactionHooks", { session_before_compact: id });
-        } else if (reloading) {
-            await native.request("extension.setCompactionHooks", null);
+            compactionHooks.session_before_compact = id;
+        }
+        if (compactedHandlers.size > 0) {
+            const id = ++nextCallback;
+            native.callbacks.set(id, async ({ session: snapshot, ...event }: SessionCompactEvent & { session: typeof journal }) => {
+                journal = snapshot;
+                messages = journal.messages;
+                await emit(compactedHandlers, event);
+                return null;
+            });
+            compactionHooks.session_compact = id;
+        }
+        if (Object.keys(compactionHooks).length || reloading) {
+            await native.request("extension.setCompactionHooks", compactionHooks);
         }
         if (messageHandlers.size > 0) {
             const id = ++nextCallback;

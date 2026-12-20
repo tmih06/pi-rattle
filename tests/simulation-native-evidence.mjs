@@ -7,6 +7,10 @@ function certify(file, method, titles) {
 // File-wide entries are restricted to suites whose assertions all exercise
 // the same native entry point; mixed suites require individual case titles.
 certify("3302-find-path-glob.test.ts", "tool.run");
+certify("5217-compaction-reason.test.ts", "session.autoCompact", [
+    "reports threshold reason for auto-compaction",
+    "reports overflow reason and willRetry for overflow recovery",
+]);
 certify("3303-find-nested-gitignore.test.ts", "tool.run");
 certify("12066-find-ancestor-glob.test.ts", "tool.run");
 certify("6104-find-root-relativization.test.ts", "find.relativize", [
@@ -73,6 +77,9 @@ certify("8989-fork-compaction-label-boundary.test.ts", "session.fork");
 certify("6260-inline-extension-naming.test.ts", "extensions.loadInline");
 
 export function nativeEvidence(file, title) {
+    if (file === "5217-compaction-reason.test.ts" && title === "reports manual reason for compact()") {
+        return "session.summarize";
+    }
     if (file === "agent-session-model-extension.test.ts") {
         if (title === "persists the requested default thinking level even when the current model clamps it") {
             return "session.setThinkingLevel";
