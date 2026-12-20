@@ -246,7 +246,7 @@ fn google_message(message: &Value, model: &str) -> Option<Value> {
     let mut parts = Vec::new();
     let role = match field(message, "role").ok()? {
         "user" => {
-            parts.push(object([("text", Value::Text(message_text(message)))]));
+            parts = user_content(message, "google");
             "user"
         }
         "assistant" => {
@@ -353,10 +353,30 @@ fn transcript_role(block: Option<&Value>) -> Option<&str> {
     field(block?, "type").ok()
 }
 
+fn user_content(message: &Value, api: &str) -> Vec<Value> {
+    let text_part = |value: &str| if api == "google" { object([("text", text(value))]) }
+        else { object([("type", text("text")), ("text", text(value))]) };
+    match json::get(message, "content") {
+        Some(Value::Text(value)) if !value.is_empty() => vec![text_part(value.as_str())],
+        Some(Value::Array(blocks)) => blocks.iter().filter_map(|block| match field(block, "type").ok()? {
+            "text" => field(block, "text").ok().filter(|value| !value.is_empty()).map(text_part),
+            "image" => {
+                let mime = text(field(block, "mimeType").ok()?);
+                let data = text(field(block, "data").ok()?);
+                Some(if api == "google" { object([("inlineData", object([("mimeType", mime), ("data", data)]))]) }
+                    else { object([("type", text("image")), ("source", object([
+                        ("type", text("base64")), ("media_type", mime), ("data", data)]))]) })
+            }
+            _ => None,
+        }).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn anthropic_message(message: &Value) -> Option<Value> {
     let role = field(message, "role").ok()?;
     let content = match role {
-        "user" => vec![object([("type", text("text")), ("text", Value::Text(message_text(message)))])],
+        "user" => user_content(message, "anthropic"),
         "toolResult" => vec![object([("type", text("tool_result")), ("tool_use_id", json::get(message, "toolCallId")?.clone()),
             ("content", Value::Text(message_text(message))),
             ("is_error", json::get(message, "isError").cloned().unwrap_or(Value::Bool(false)))])],

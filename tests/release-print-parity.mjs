@@ -50,6 +50,10 @@ const candidate = resolve(process.env.PI_CANDIDATE ?? "build/pi");
 const work = await mkdtemp(join(tmpdir(), "pi-release-print-"));
 const agent = join(work, "agent");
 const requests = [];
+const image = {
+    type: "image", mimeType: "image/png",
+    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+};
 let onAbortFixture;
 let onQueueFixture;
 const openai = (delta, finish_reason = null) => ({
@@ -145,7 +149,7 @@ try {
     const providers = {
         "mock-openai": { baseUrl, api: "openai-completions", apiKey: "$FIXTURE_KEY", authHeader: true,
             headers: { "X-Shared": "provider", "X-Provider": "$FIXTURE_KEY", "X-Literal": "FIXTURE_KEY" },
-            models: [{ id: "demo", headers: { "x-shared": "model" } }] },
+            models: [{ id: "demo", headers: { "x-shared": "model" } }, { id: "vision", input: ["text", "image"] }] },
         "mock-anthropic": { baseUrl: origin, api: "anthropic-messages", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
         "mock-google": { baseUrl: `${origin}/v1beta`, api: "google-generative-ai", apiKey: "$FIXTURE_KEY", models: [{ id: "demo" }] },
     };
@@ -474,7 +478,7 @@ try {
     }
     const queueExchange = async (file, prefix) => {
         requests.length = 0;
-        const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-session", "--no-tools",
+        const child = spawn(file, [...prefix, "--model", "mock-openai/vision", "--no-session", "--no-tools",
             "--thinking", "off", "--mode", "rpc"], options);
         const send = (id, type, fields = {}) => child.stdin.write(JSON.stringify({ id, type, ...fields }) + "\n");
         const records = [];
@@ -487,15 +491,15 @@ try {
             const record = JSON.parse(line);
             records.push(record);
             if (record.id === "discard") send("clear", "clear_queue");
-            if (record.id === "clear") send("follow", "follow_up", { message: "follow" });
-            if (record.id === "follow") send("steering", "steer", { message: "steering" });
-            if (record.id === "steering") send("queued", "prompt", { message: "also steering", streamingBehavior: "steer" });
+            if (record.id === "clear") send("follow", "follow_up", { message: "follow", images: [image] });
+            if (record.id === "follow") send("steering", "steer", { message: "steering", images: [image] });
+            if (record.id === "steering") send("queued", "prompt", { message: "also steering", streamingBehavior: "steer", images: [image] });
             if (record.id === "queued") send("busy", "prompt", { message: "not queued" });
             if (record.id === "busy") send("pending", "get_state");
             if (record.id === "pending") release();
             if (record.type === "agent_settled") child.stdin.end();
         });
-        send("start", "prompt", { message: "queue fixture" });
+        send("start", "prompt", { message: "queue fixture", images: [image] });
         const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
         try {
             assert.equal(await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); }), 0);
@@ -508,6 +512,9 @@ try {
         assert.equal(pending.data.pendingMessageCount, 3);
         assert.deepEqual(requests.map(({ body }) => body.messages.at(-1).content[0].text), ["queue fixture", "also steering", "follow"]);
         assert.deepEqual(requests[1].body.messages.slice(-2).map(({ content }) => content[0].text), ["steering", "also steering"]);
+        const expectedImage = { type: "image_url", image_url: { url: `data:image/png;base64,${image.data}` } };
+        for (const { body } of requests) assert.deepEqual(body.messages.at(-1).content[1], expectedImage);
+        assert.deepEqual(requests[1].body.messages.at(-2).content[1], expectedImage);
         return normalize({ stdout: records.filter(({ type }) => type === "response").map(JSON.stringify).join("\n"), stderr: "" });
     };
     assert.deepEqual(await queueExchange(candidate, []), await queueExchange(process.execPath, [upstream]));
@@ -516,12 +523,12 @@ try {
         const commands = [
             { id: "discard", type: "follow_up", message: "discarded while idle" },
             { id: "clear", type: "clear_queue" },
-            { id: "steer", type: "steer", message: "queued steering" },
-            { id: "follow", type: "follow_up", message: "queued follow-up" },
+            { id: "steer", type: "steer", message: "queued steering", images: [image] },
+            { id: "follow", type: "follow_up", message: "queued follow-up", images: [image] },
             { id: "state", type: "get_state" },
             { id: "prompt", type: "prompt", message: "start queued turn" },
         ];
-        const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-session",
+        const child = spawn(file, [...prefix, "--model", "mock-openai/vision", "--no-session",
             "--no-tools", "--thinking", "off", "--mode", "rpc"], options);
         let stderr = "";
         const responses = [];
@@ -545,6 +552,8 @@ try {
         const messages = requests.map(({ body }) => body.messages.filter(({ role }) => role === "user")
             .map(({ content }) => content[0].text));
         assert.deepEqual(messages, [["start queued turn", "queued steering"], ["start queued turn", "queued steering", "queued follow-up"]]);
+        for (const { body } of requests) assert.equal(body.messages.at(-1).content[1]?.image_url?.url,
+            `data:image/png;base64,${image.data}`);
         return normalize({ stdout: responses.map(JSON.stringify).join("\n"), stderr });
     };
     assert.deepEqual(await idleQueueExchange(candidate, []), await idleQueueExchange(process.execPath, [upstream]));

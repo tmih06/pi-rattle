@@ -22,6 +22,8 @@ The simulation model registry reloads local `models.json` catalogs on refresh an
 
 Native stored API-key resolution supports `!command` values and reports a failed command as stored but not configured. Release RPC can serve state and command discovery while a Bash command runs.
 
+Release RPC passes inline image attachments through prompts, steering, and follow-up queues. OpenAI Chat Completions image delivery is covered by the differential; image conversion, resizing, and Responses image requests are not implemented.
+
 ## Build
 
 Use Bash, a C compiler and archiver, and a Rattle checkout at revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`. The default checkout location is `../rattle`, relative to this repository:

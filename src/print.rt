@@ -447,10 +447,10 @@ impl RpcInput {
                         rpc_response(id, command, Err("Expected a prompt message"))?;
                         continue;
                     };
-                    if matches!(json::get(request, "images"), Some(Value::Array(images)) if !images.is_empty()) {
-                        rpc_response(id, command, Err("RPC images are not supported"))?;
-                        continue;
-                    }
+                    let options = match rpc_prompt_options(request, None) {
+                        Ok(options) => options,
+                        Err(error) => { rpc_response(id, command, Err(error))?; continue; }
+                    };
                     let mode = match command {
                         "steer" => Some("steer"),
                         "follow_up" => Some("followUp"),
@@ -465,7 +465,7 @@ impl RpcInput {
                         }
                     };
                     let prompt = self.resources.expand(prompt)?;
-                    queue.push_back(crate::agent::user_message(prompt.as_str(), Some(&object([("textBlock", Value::Bool(true))]))));
+                    queue.push_back(crate::agent::user_message(prompt.as_str(), Some(&options)));
                     self.queue_changed(steer, follow_up)?;
                     rpc_response(id, command, Ok(Some(object([("disposition", text("queued"))]))))?;
                 }
@@ -485,6 +485,21 @@ impl RpcInput {
         self.pending(steer.len() + follow_up.len());
         write_json(&crate::agent::queue_event(steer, follow_up))
     }
+}
+
+fn rpc_prompt_options(request: &Value, sections: Option<&Value>) -> Result<Value, &'static str> {
+    let mut fields = vec![(String::from("textBlock"), Value::Bool(true))];
+    if let Some(images) = json::get(request, "images") {
+        let Value::Array(blocks) = images else { return Err("Expected an array of images"); };
+        if blocks.iter().any(|image| field(image, "type") != Some("image") ||
+            !matches!(field(image, "mimeType"), Some("image/png" | "image/jpeg" | "image/webp" | "image/gif")) ||
+            field(image, "data").is_none_or(|data| data.is_empty())) {
+            return Err("Expected an image with a supported MIME type and data");
+        }
+        fields.push((String::from("images"), images.clone()));
+    }
+    if let Some(sections) = sections { fields.push((String::from("systemSections"), sections.clone())); }
+    Ok(Value::Object(fields))
 }
 
 fn clear_queues(steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Value {
@@ -713,16 +728,15 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     rpc_response(id, command, Err("Expected a prompt message"))?;
                     continue;
                 };
-                if matches!(json::get(&request, "images"), Some(Value::Array(images)) if !images.is_empty()) {
-                    rpc_response(id, command, Err("RPC images are not supported"))?;
-                    continue;
-                }
+                let options = match rpc_prompt_options(&request, Some(&sections)) {
+                    Ok(options) => options,
+                    Err(error) => { rpc_response(id, command, Err(error))?; continue; }
+                };
                 let prompt = transport.rpc.as_ref().unwrap().resources.expand(prompt)?;
                 rpc_response(id, command, Ok(Some(object([("disposition", text("started"))]))))?;
                 transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, &model, active_id.as_str(), path.as_deref(),
                     journal, true, pending));
-                session.live_prompt(&Value::Array(vec![Value::Text(prompt), object([
-                    ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]), &model,
+                session.live_prompt(&Value::Array(vec![Value::Text(prompt), options]), &model,
                     &String::from(journal.thinking_level().unwrap_or("off")), transport,
                     Some(journal))?;
                 let input = transport.rpc.as_mut().unwrap();
@@ -914,14 +928,14 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                     rpc_response(id, command, Err("Expected a prompt message"))?;
                     continue;
                 };
-                if matches!(json::get(&request, "images"), Some(Value::Array(images)) if !images.is_empty()) {
-                    rpc_response(id, command, Err("RPC images are not supported"))?;
-                    continue;
-                }
+                let options = match rpc_prompt_options(&request, None) {
+                    Ok(options) => options,
+                    Err(error) => { rpc_response(id, command, Err(error))?; continue; }
+                };
                 let rpc = transport.rpc.as_mut().unwrap();
                 let prompt = rpc.resources.expand(prompt)?;
                 let queue = if command == "steer" { &mut rpc.steer } else { &mut rpc.follow_up };
-                queue.push_back(crate::agent::user_message(prompt.as_str(), Some(&object([("textBlock", Value::Bool(true))]))));
+                queue.push_back(crate::agent::user_message(prompt.as_str(), Some(&options)));
                 write_json(&crate::agent::queue_event(&rpc.steer, &rpc.follow_up))?;
                 rpc_response(id, command, Ok(Some(object([("disposition", text("queued"))]))))?;
             }
