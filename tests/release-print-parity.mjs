@@ -338,6 +338,61 @@ try {
         return { records, providerPaths };
     };
     assert.deepEqual(await modelExchange(candidate, []), await modelExchange(process.execPath, [upstream]));
+    const thinkingProviders = {
+        ...providers,
+        "mock-openai": { ...providers["mock-openai"], models: [
+            { ...providers["mock-openai"].models[0], reasoning: true, thinkingLevelMap: { minimal: null, xhigh: "high" } },
+        ] },
+    };
+    await writeFile(join(agent, "models.json"), JSON.stringify({ providers: thinkingProviders }));
+    const thinkingExchange = async (file, prefix) => {
+        const before = requests.length;
+        const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-session", "--no-tools",
+            "--thinking", "off", "--mode", "rpc"], options);
+        const commands = [
+            { id: "levels", type: "get_available_thinking_levels" },
+            { id: "set", type: "set_thinking_level", level: "minimal" },
+            { id: "clamped", type: "get_state" },
+            { id: "cycle", type: "cycle_thinking_level" },
+            { id: "prompt", type: "prompt", message: "reasoning fixture" },
+            { id: "model", type: "set_model", provider: "mock-anthropic", modelId: "demo" },
+            { id: "off", type: "get_state" },
+            { id: "no-cycle", type: "cycle_thinking_level" },
+        ];
+        const records = {};
+        let stderr = "";
+        child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+        const next = () => {
+            const record = commands.shift();
+            if (record) child.stdin.write(JSON.stringify(record) + "\n");
+            else child.stdin.end();
+        };
+        createInterface({ input: child.stdout }).on("line", (line) => {
+            const record = JSON.parse(line);
+            if (record.type === "response") {
+                records[record.id] = record;
+                if (record.command !== "prompt") next();
+            } else if (record.type === "agent_settled") next();
+        });
+        next();
+        const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+        try {
+            assert.equal(await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); }), 0, stderr);
+        } finally { clearTimeout(timer); }
+        assert.equal(stderr, "");
+        assert.deepEqual(records.levels.data.levels, ["off", "low", "medium", "high", "xhigh"]);
+        assert.equal(records.clamped.data.thinkingLevel, "low");
+        assert.equal(records.cycle.data.level, "medium");
+        assert.equal(records.off.data.thinkingLevel, "off");
+        assert.equal(records["no-cycle"].data, null);
+        assert.equal(requests.slice(before).length, 1);
+        assert.equal(requests[before].body.reasoning_effort, "medium");
+        delete records.clamped.data.sessionId;
+        delete records.off.data.sessionId;
+        return records;
+    };
+    assert.deepEqual(await thinkingExchange(candidate, []), await thinkingExchange(process.execPath, [upstream]));
+    await writeFile(join(agent, "models.json"), JSON.stringify({ providers }));
     const cancelRetry = async (file, prefix) => {
         await writeFile(join(agent, "settings.json"), JSON.stringify({
             retry: { enabled: true, maxRetries: 1, baseDelayMs: 10000 },

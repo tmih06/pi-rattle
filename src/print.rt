@@ -5,7 +5,7 @@ use crate::cli::Args;
 use crate::credentials::{resolve_key, resolve_key_with_env};
 use crate::json::{self, Value};
 use crate::session_file::{self, Journal, SessionMatch};
-use crate::{context_files, provider, settings as config, storage, tools};
+use crate::{context_files, models, provider, settings as config, storage, tools};
 use std::{env, fs, io};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -54,8 +54,10 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<
     let rpc_id = if let Some((_, journal)) = saved.as_ref() {
         Some(String::from(field(journal.header(), "id").ok_or("Invalid session ID")?))
     } else if rpc { Some(session_id(args)?) } else { None };
-    let (params, rpc_model) = model_parameters(args, agent_dir, &settings, saved.as_ref().map(|(_, journal)| journal),
+    let (mut params, rpc_model) = model_parameters(args, agent_dir, &settings, saved.as_ref().map(|(_, journal)| journal),
         prompt, rpc_id.as_deref().map(str::trim))?;
+    let thinking = initial_thinking(args, &settings, &rpc_model, saved.as_ref().map(|(_, journal)| journal));
+    set_param(&mut params, "thinkingLevel", text(thinking));
     let api = field(&params, "api").ok_or("No API configured")?;
     let json_output = args.value("--mode") == Some("json");
     let agent_api = supports_agent(api);
@@ -65,7 +67,7 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<
         if journal.is_pending() {
             journal.append_model(field(&params, "provider").ok_or("No provider selected")?,
                 field(&params, "model").ok_or("No model selected")?)?;
-            journal.append_thinking_level("off")?;
+            journal.append_thinking_level(thinking)?;
         }
     }
     if rpc {
@@ -74,14 +76,14 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<
         let id = rpc_id.ok_or("Could not create RPC session ID")?;
         let (path, mut journal) = match saved {
             Some((path, mut journal)) => {
-                if journal.thinking_level().is_none() { journal.append_thinking_level("off")?; }
+                if journal.thinking_level() != Some(thinking) { journal.append_thinking_level(thinking)?; }
                 (Some(path), journal)
             }
             None => {
                 let mut journal = Journal::in_memory(id.trim())?;
                 journal.append_model(field(&rpc_model, "provider").ok_or("No provider selected")?,
                     field(&rpc_model, "id").ok_or("No model selected")?)?;
-                journal.append_thinking_level("off")?;
+                journal.append_thinking_level(thinking)?;
                 (None, journal)
             }
         };
@@ -97,6 +99,22 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value) -> Result<
     let answer = json::text(&answer).ok_or("Provider did not return text")?;
     if !json_output && !answer.is_empty() && (!crate::write(1, answer) || !crate::write(1, "\n")) { return Ok(1); }
     Ok(0)
+}
+
+fn model_thinking<'a>(settings: &'a Value, model: &Value) -> Option<&'a str> {
+    let key = format!("{}/{}", field(model, "provider")?, field(model, "id")?);
+    field(json::get(settings, "modelThinkingLevels")?, key.as_str())
+}
+
+fn initial_thinking(args: &Args<'_>, settings: &Value, model: &Value, journal: Option<&Journal>) -> &'static str {
+    let requested = args.value("--thinking").or_else(|| journal.and_then(Journal::thinking_level))
+        .or_else(|| model_thinking(settings, model))
+        .or_else(|| field(settings, "defaultThinkingLevel")).unwrap_or("medium");
+    models::thinking_level(Some(model), None, requested)
+}
+
+fn set_param(params: &mut Value, name: &str, value: Value) {
+    if let Value::Object(fields) = params { json::set_entry(fields, String::from(name), value); }
 }
 
 fn supports_agent(api: &str) -> bool {
@@ -175,7 +193,9 @@ fn provider_model_parameters(models: &Value, credentials: &Value, name: &str, id
     }
     if !headers.is_empty() { fields.push((String::from("headers"), Value::Object(headers))); }
     fields.push((String::from("modelName"), text(model.and_then(|model| field(model, "name")).unwrap_or(id))));
-    let rpc_model = object([
+    let reasoning = model.and_then(|model| json::get(model, "reasoning")).cloned().unwrap_or(Value::Bool(false));
+    fields.push((String::from("reasoning"), reasoning.clone()));
+    let mut rpc_model = object([
         ("id", text(id)), ("name", text(model.and_then(|model| field(model, "name")).unwrap_or(id))),
         ("provider", text(name)), ("baseUrl", text(url)),
         ("input", model.and_then(|model| json::get(model, "input")).cloned().unwrap_or_else(|| Value::Array(vec![text("text")]))),
@@ -184,12 +204,20 @@ fn provider_model_parameters(models: &Value, credentials: &Value, name: &str, id
             object([("input", zero.clone()), ("output", zero.clone()), ("cacheRead", zero.clone()), ("cacheWrite", zero)])
         })),
         ("api", text(api)),
-        ("reasoning", model.and_then(|model| json::get(model, "reasoning")).cloned().unwrap_or(Value::Bool(false))),
+        ("reasoning", reasoning),
         ("contextWindow", model.and_then(|model| json::get(model, "contextWindow")).cloned()
             .unwrap_or_else(|| Value::Number(String::from("128000")))),
         ("maxTokens", model.and_then(|model| json::get(model, "maxTokens")).cloned()
             .unwrap_or_else(|| Value::Number(String::from("16384")))),
     ]);
+    if let Some(map) = model.and_then(|model| json::get(model, "thinkingLevelMap")) {
+        set_param(&mut rpc_model, "thinkingLevelMap", map.clone());
+        fields.push((String::from("thinkingLevelMap"), map.clone()));
+    }
+    if let Some(compat) = model.and_then(|model| json::get(model, "compat")) {
+        set_param(&mut rpc_model, "compat", compat.clone());
+        fields.push((String::from("compat"), compat.clone()));
+    }
     if let Some(tokens @ Value::Number(_)) = model.and_then(|model| json::get(model, "maxTokens")) {
         fields.push((String::from("maxTokens"), tokens.clone()));
     }
@@ -539,8 +567,9 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             write_json(&session_file::ephemeral_header(uuid.trim())?)?;
         }
     }
+    let thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
     let state = session.live_prompt(&Value::Array(vec![text(prompt), object([
-        ("textBlock", Value::Bool(true)), ("systemSections", sections)])]), &model, &mut transport, journal)?;
+        ("textBlock", Value::Bool(true)), ("systemSections", sections)])]), &model, thinking.as_str(), &mut transport, journal)?;
     if let Some(Value::Array(messages)) = json::get(&state, "messages") {
         if let Some(last) = messages.last().filter(|message| field(message, "role") == Some("assistant")) {
             if field(last, "stopReason") == Some("error") { return Err("Provider request failed"); }
@@ -601,9 +630,10 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                 }
                 rpc_response(id, command, Ok(Some(object([("disposition", text("started"))]))))?;
                 transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, &model, active_id.as_str(), path.as_deref(),
-                    journal.name(), true, pending));
+                    journal, true, pending));
                 session.live_prompt(&Value::Array(vec![text(prompt), object([
-                    ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]), &model, transport,
+                    ("textBlock", Value::Bool(true)), ("systemSections", sections.clone())])]), &model,
+                    &String::from(journal.thinking_level().unwrap_or("off")), transport,
                     Some(journal))?;
                 let input = transport.rpc.as_mut().unwrap();
                 input.state = None;
@@ -611,7 +641,25 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
             }
             "get_messages" => rpc_response(id, command, Ok(Some(object([("messages", Value::Array(session.messages().to_vec()))]))))?,
             "get_state" => rpc_response(id, command, Ok(Some(rpc_state(session, &model, active_id.as_str(),
-                path.as_deref(), journal.name(), false, pending))))?,
+                path.as_deref(), journal, false, pending))))?,
+            "get_available_thinking_levels" => rpc_response(id, command, Ok(Some(object([("levels",
+                Value::Array(models::available_thinking_levels(Some(&model), None).into_iter().map(text).collect()))]))))?,
+            "set_thinking_level" | "cycle_thinking_level" => {
+                let current = String::from(journal.thinking_level().unwrap_or("off"));
+                let next = if command == "set_thinking_level" {
+                    Some(models::thinking_level(Some(&model), None, field(&request, "level").unwrap_or("")))
+                } else { models::next_thinking_level(Some(&model), None, current.as_str()) };
+                let changed = (|| {
+                    if let Some(level) = next.filter(|level| *level != current.as_str()) {
+                        journal.append_thinking_level(level)?;
+                        set_param(&mut transport.params, "thinkingLevel", text(level));
+                    }
+                    Ok(if command == "set_thinking_level" { None } else {
+                        Some(next.map(|level| object([("level", text(level))])).unwrap_or(Value::Null))
+                    })
+                })();
+                rpc_response(id, command, changed)?;
+            }
             "get_available_models" | "set_model" | "cycle_model" => {
                 let changed = (|| {
                     let available = rpc_models(agent_dir, &model, &transport.params, active_id.as_str())?;
@@ -629,19 +677,24 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                         available.iter().position(|(_, candidate)| field(candidate, "provider") == field(&model, "provider")
                             && field(candidate, "id") == field(&model, "id")).map_or(0, |index| (index + 1) % available.len())
                     };
-                    let (params, next_model) = available.into_iter().nth(index).ok_or("Model not found")?;
+                    let (mut params, next_model) = available.into_iter().nth(index).ok_or("Model not found")?;
                     if !field(&params, "api").is_some_and(supports_agent) {
                         return Err(String::from("RPC is not supported for this provider API"));
                     }
+                    let previous = String::from(journal.thinking_level().unwrap_or("off"));
+                    let thinking = models::thinking_level(Some(&next_model), None, model_thinking(&settings, &next_model)
+                        .or_else(|| field(&settings, "defaultThinkingLevel")).unwrap_or(previous.as_str()));
+                    set_param(&mut params, "thinkingLevel", text(thinking));
                     let (_, _, next_sections, next_transport) = open_agent(args, agent_dir, params, &settings, true)?;
                     journal.append_model(field(&next_model, "provider").ok_or("No provider selected")?,
                         field(&next_model, "id").ok_or("No model selected")?)?;
+                    if thinking != previous.as_str() { journal.append_thinking_level(thinking)?; }
                     transport.params = next_transport.params;
                     transport.tools = next_transport.tools;
                     sections = next_sections;
                     model = next_model;
                     if command == "set_model" { return Ok(Some(model.clone())); }
-                    Ok(Some(object([("model", model.clone()), ("thinkingLevel", text("off")), ("isScoped", Value::Bool(false))])))
+                    Ok(Some(object([("model", model.clone()), ("thinkingLevel", text(thinking)), ("isScoped", Value::Bool(false))])))
                 })();
                 match changed {
                     Ok(result) => rpc_response(id, command, Ok(result))?,
@@ -664,13 +717,15 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                         .map(|flag| flag.0 == "--approve");
                     let loaded = config::load(agent_dir, &target, trusted);
                     let next_settings = Value::Object(loaded.values);
-                    let (params, next_model) = model_parameters(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()))?;
+                    let (mut params, next_model) = model_parameters(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()))?;
                     if !field(&params, "api").is_some_and(supports_agent) { return Err(String::from("RPC is not supported for this provider API")); }
                     if next.model().is_none() {
                         next.append_model(field(&next_model, "provider").ok_or("No provider selected")?,
                             field(&next_model, "id").ok_or("No model selected")?)?;
                     }
-                    if next.thinking_level().is_none() { next.append_thinking_level("off")?; }
+                    let thinking = initial_thinking(args, &next_settings, &next_model, Some(&next));
+                    if next.thinking_level() != Some(thinking) { next.append_thinking_level(thinking)?; }
+                    set_param(&mut params, "thinkingLevel", text(thinking));
                     env::set_current_dir(&target).map_err(|_| "Could not change session working directory")?;
                     let (mut next_session, _, next_sections, mut next_transport) = match open_agent(args, agent_dir, params, &next_settings, true) {
                         Ok(opened) => opened,
@@ -727,7 +782,10 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
                         next.append_model(field(&model, "provider").ok_or("No provider selected")?,
                             field(&model, "id").ok_or("No model selected")?)?;
                     }
-                    if next.thinking_level().is_none() { next.append_thinking_level("off")?; }
+                    let thinking = models::thinking_level(Some(&model), None,
+                        next.thinking_level().or_else(|| journal.thinking_level()).unwrap_or("off"));
+                    if next.thinking_level() != Some(thinking) { next.append_thinking_level(thinking)?; }
+                    set_param(&mut transport.params, "thinkingLevel", text(thinking));
                     let next_path = if path.is_some() {
                         Some(String::from(next.path().as_path().to_str().ok_or("Invalid session path")?))
                     } else { None };
@@ -832,18 +890,18 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, mut section
 }
 
 fn rpc_state(session: &Session, model: &Value, session_id: &str, path: Option<&str>,
-             name: Option<&str>, streaming: bool, pending: usize) -> Value {
+             journal: &Journal, streaming: bool, pending: usize) -> Value {
     let queue = session.queue_modes();
     let compaction = session.compaction_snapshot();
     let mut state = vec![
-        ("model", model.clone()), ("thinkingLevel", text("off")),
+        ("model", model.clone()), ("thinkingLevel", text(journal.thinking_level().unwrap_or("off"))),
         ("isStreaming", Value::Bool(streaming)), ("isCompacting", Value::Bool(false)),
         ("steeringMode", json::get(&queue, "steeringMode").cloned().unwrap_or(Value::Null)),
         ("followUpMode", json::get(&queue, "followUpMode").cloned().unwrap_or(Value::Null)),
     ];
     if let Some(path) = path { state.push(("sessionFile", text(path))); }
     state.push(("sessionId", text(session_id)));
-    if let Some(name) = name { state.push(("sessionName", text(name))); }
+    if let Some(name) = journal.name() { state.push(("sessionName", text(name))); }
     state.extend([
         ("autoCompactionEnabled", json::get(&compaction, "enabled").cloned().unwrap_or(Value::Bool(true))),
         ("messageCount", Value::Number(session.messages().len().to_string())),

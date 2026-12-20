@@ -136,6 +136,7 @@ pub fn chat_turn(params: &Value, transcript: &[Value], tools: &[Value],
     let api = field(params, "api")?;
     let anthropic = api == "anthropic-messages";
     let google = api == "google-generative-ai";
+    let thinking = field(params, "thinkingLevel").unwrap_or("off");
     let mut headers = String::from("Content-Type: application/json\nAccept: text/event-stream\n");
     headers.push_str(if anthropic { "anthropic-version: 2023-06-01\nx-api-key: " }
         else if google { "x-goog-api-key: " } else { "Authorization: Bearer " });
@@ -174,6 +175,16 @@ pub fn chat_turn(params: &Value, transcript: &[Value], tools: &[Value],
     if !tools.is_empty() {
         let definitions = Value::Array(tools.to_vec());
         body.push(entry("tools", if google { Value::Array(vec![object([("functionDeclarations", definitions)])]) } else { definitions }));
+    }
+    if !anthropic && !google && matches!(json::get(params, "reasoning"), Some(Value::Bool(true))) {
+        let compat = json::get(params, "compat").unwrap_or(&Value::Null);
+        if !matches!(json::get(compat, "supportsReasoningEffort"), Some(Value::Bool(false)))
+            && matches!(field(compat, "thinkingFormat").ok(), None | Some("openai")) {
+            let mapped = json::get(params, "thinkingLevelMap").and_then(|map| json::get(map, thinking)).and_then(json::text);
+            if let Some(effort) = mapped.or_else(|| if thinking == "off" { None } else { Some(thinking) }) {
+                body.push(entry("reasoning_effort", text(effort)));
+            }
+        }
     }
     if anthropic {
         body.push(entry("max_tokens", json::get(params, "maxTokens").cloned().unwrap_or_else(|| integer(16384))));
@@ -214,11 +225,11 @@ pub fn chat_turn(params: &Value, transcript: &[Value], tools: &[Value],
         response.reason = Some("aborted");
         response.tools.clear();
         response.text_deltas.clear();
-        return response.finish(model, started.elapsed().as_millis());
+        return response.finish(model, thinking, started.elapsed().as_millis());
     }
     if let Some(error) = stream_error { return Err(error); }
     check_status(status.map_err(|_| "transfer failed")?)?;
-    response.finish(model, started.elapsed().as_millis())
+    response.finish(model, thinking, started.elapsed().as_millis())
 }
 
 fn google_url(base: &str, model: &str) -> Result<String, &'static str> {
@@ -530,7 +541,7 @@ impl ChatResponse {
         Ok(())
     }
 
-    fn finish(mut self, model: &str, duration: u128) -> Result<Value, &'static str> {
+    fn finish(mut self, model: &str, thinking: &str, duration: u128) -> Result<Value, &'static str> {
         let reason = self.reason.ok_or("provider stream ended without a stop reason")?;
         let mut blocks = Vec::new();
         if !self.content.is_empty() { blocks.push(object([("type", text("text")), ("text", Value::Text(self.content))])); }
@@ -555,7 +566,7 @@ impl ChatResponse {
         }
         if let Some(reason) = self.raw_reason { fields.push(entry("rawStopReason", Value::Text(reason))); }
         fields.push(entry("durationMs", Value::Number(duration.to_string())));
-        fields.push(entry("thinkingLevel", text("off")));
+        fields.push(entry("thinkingLevel", text(thinking)));
         fields.push(entry("_textDeltas", Value::Array(self.text_deltas)));
         fields.push(entry("_streamUsage", initial));
         Ok(Value::Object(fields))
