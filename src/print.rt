@@ -9,6 +9,7 @@ use crate::session_file::{self, Journal, SessionMatch};
 use crate::{context_files, models, provider, settings as config, skill_resources, storage, tools};
 use std::{env, fs, io};
 use std::collections::VecDeque;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::string::{String, ToString};
 use std::sync::mpsc::{self, Receiver};
@@ -17,12 +18,25 @@ use std::vec::Vec;
 
 pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut trusted: bool) -> Result<u8, &'static str> {
     let rpc = args.value("--mode") == Some("rpc");
-    if !rpc && args.messages.is_empty() && args.files.is_empty() { return Ok(0); }
-    if rpc && args.messages.len() > 1 { return Err("Only one initial RPC prompt is supported"); }
-    let prompt = args.messages.first().copied().unwrap_or("");
     if !args.files.is_empty() || args.has("--resume") {
         return Err("Attachments and session selection are not supported in this mode");
     }
+    let mut stdin = Vec::new();
+    if !rpc && !io::stdin().is_terminal() {
+        io::stdin().read_to_end(&mut stdin).map_err(|_| "Could not read standard input")?;
+    }
+    let input = String::from_utf8_lossy(&stdin);
+    let mut first = String::from(input.trim());
+    if !rpc {
+        if let Some(prompt) = args.messages.first() { first.push_str(prompt); }
+        else if first.is_empty() { return Ok(0); }
+    }
+    let mut prompts = Vec::new();
+    if !rpc {
+        prompts.push(first.as_str());
+        prompts.extend(args.messages.iter().skip(1).copied());
+    }
+    let prompt = first.as_str();
     let mut saved = if args.has("--no-session") { None } else {
         match open_saved_session(args, agent_dir, &settings)? {
             Ok(saved) => Some(saved),
@@ -91,9 +105,9 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
             path, &mut journal, settings, trusted);
     }
     let answer = if agent_api {
-        run_agent(args, agent_dir, params, &settings, json_output, saved.as_mut().map(|(_, journal)| journal), trusted)?
+        run_agent(args, agent_dir, params, &settings, &prompts, json_output, saved.as_mut().map(|(_, journal)| journal), trusted)?
     } else {
-        if args.messages.len() != 1 { return Err("Only one prompt is supported for this provider API"); }
+        if prompts.len() != 1 { return Err("Only one prompt is supported for this provider API"); }
         if prompt.starts_with('/') {
             let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
             let expanded = PromptResources::discover(args, agent_dir, &cwd, trusted)?.expand(prompt)?;
@@ -665,7 +679,7 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
     system_sections(args, agent_dir, &transport.params, &transport.active_tools, &extensions)
 }
 
-fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, json_output: bool,
+fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompts: &[&str], json_output: bool,
              journal: Option<&mut Journal>, trusted: bool) -> Result<Value, &'static str> {
     let (mut session, model, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted)?;
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
@@ -687,7 +701,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     let state = (|| {
         let mut resources = None;
         let mut state = Value::Null;
-        for &prompt in &args.messages {
+        for &prompt in prompts {
             let prompt = if prompt.starts_with('/') {
                 if resources.is_none() { resources = Some(PromptResources::discover(args, agent_dir, &cwd, trusted)?); }
                 resources.as_ref().unwrap().expand(prompt)?

@@ -238,6 +238,15 @@ try {
         ["first prompt", "second prompt"]);
     }
     requests.length = 0;
+    for (const prompt of [[], [" with a suffix"]]) {
+        const pipedArgs = ["--model", "mock-openai/demo", "--no-session", "--no-tools", "--thinking", "off", ...prompt];
+        const input = "  piped héllo\n";
+        assert.deepEqual(await execute(candidate, pipedArgs, options, input),
+            await execute(process.execPath, [upstream, ...pipedArgs], options, input));
+        for (const { body } of requests.splice(0)) {
+            assert.equal(body.messages.at(-1).content.map(({ text }) => text).join(""), "piped héllo" + (prompt[0] ?? ""));
+        }
+    }
     const authPath = join(agent, "auth.json");
     await writeFile(authPath, JSON.stringify({
         "mock-openai": { type: "api_key", key: "$FIXTURE_KEY", env: { FIXTURE_KEY: "stored-fixture" } },
