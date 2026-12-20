@@ -165,6 +165,9 @@ sed -i -E 's/expect\(harness\.session\.getContextUsage\(\)\?\./expect((await har
     "$suite/"{agent-session-boundaries,virtual-models}.test.ts
 sed -i -E 's/expect\(runtime\.(getProviderAuthStatus|hasConfiguredAuth)\(/expect(await runtime.\1(/' \
     "$suite/regressions/12164-stored-command-key-auth-status.test.ts"
+sed -i -e 's/const continueSpy = vi.spyOn(harness.session.agent, "continue");/const runsBeforePrompt = harness.eventsOfType("agent_start").length;/' \
+    -e 's/expect(continueSpy).not.toHaveBeenCalled();/expect(harness.eventsOfType("agent_start")).toHaveLength(runsBeforePrompt + 1);/' \
+    "$suite/regressions/pre-prompt-compaction-no-continue.test.ts"
 sed -i '/globals: true,/a\            setupFiles: [fileURLToPath(new URL("./test/suite/simulation-setup.ts", import.meta.url))],' \
     "$copy/packages/coding-agent/vitest.config.ts"
 cd "$copy"

@@ -163,6 +163,7 @@ certify("7048-compaction-truncated-summary.test.ts", "session.summarize");
 certify("3982-message-end-cost-override.test.ts", "session.prompt");
 certify("tree-during-streaming.test.ts", ["session.prompt", "session.checkTreeNavigation"]);
 certify("11227-recovery-omits-tool-results.test.ts", ["session.appendMessage", "session.prompt"]);
+certify("pre-prompt-compaction-no-continue.test.ts", ["session.appendMessage", "session.prompt"]);
 certify("6363-agent-settled-event.test.ts", "session.prompt", [
     "emits one agent_settled event after automatic retry finishes",
     "settles only after follow-ups queued by agent_end handlers run",
