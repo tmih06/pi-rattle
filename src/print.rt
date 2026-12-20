@@ -270,7 +270,7 @@ impl RpcInput {
         self.deferred.pop_front().or_else(|| self.lines.recv().ok()).transpose()
     }
 
-    fn poll(&mut self) -> Result<bool, &'static str> {
+    fn poll(&mut self, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<bool, &'static str> {
         while self.deferred.len() < 64 {
             let Ok(line) = self.lines.try_recv() else { break; };
             let request = line.as_ref().ok().and_then(|line| json::parse_record(line.as_str()).ok());
@@ -284,18 +284,66 @@ impl RpcInput {
                     self.aborts.push(id);
                     return Ok(false);
                 }
+                Some(command @ ("prompt" | "steer" | "follow_up" | "clear_queue")) => {
+                    let request = request.as_ref().unwrap();
+                    let id = json::get(request, "id");
+                    if command == "clear_queue" {
+                        let Value::Object(mut fields) = crate::agent::queue_event(steer, follow_up) else { unreachable!(); };
+                        fields.remove(0);
+                        steer.clear();
+                        follow_up.clear();
+                        self.queue_changed(steer, follow_up)?;
+                        rpc_response(id, command, Ok(Some(Value::Object(fields))))?;
+                        continue;
+                    }
+                    let Some(prompt) = field(request, "message") else {
+                        rpc_response(id, command, Err("Expected a prompt message"))?;
+                        continue;
+                    };
+                    if matches!(json::get(request, "images"), Some(Value::Array(images)) if !images.is_empty()) {
+                        rpc_response(id, command, Err("RPC images are not supported"))?;
+                        continue;
+                    }
+                    let mode = match command {
+                        "steer" => Some("steer"),
+                        "follow_up" => Some("followUp"),
+                        _ => field(request, "streamingBehavior"),
+                    };
+                    let queue = match mode {
+                        Some("steer") => &mut *steer,
+                        Some("followUp") => &mut *follow_up,
+                        _ => {
+                            rpc_response(id, command, Err("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."))?;
+                            continue;
+                        }
+                    };
+                    queue.push_back(crate::agent::user_message(prompt, Some(&object([("textBlock", Value::Bool(true))]))));
+                    self.queue_changed(steer, follow_up)?;
+                    rpc_response(id, command, Ok(Some(object([("disposition", text("queued"))]))))?;
+                }
                 _ => self.deferred.push_back(line),
             }
         }
         Ok(true)
     }
+
+    fn pending(&mut self, count: usize) {
+        if let Some(Value::Object(fields)) = self.state.as_mut() {
+            json::set_entry(fields, String::from("pendingMessageCount"), Value::Number(count.to_string()));
+        }
+    }
+
+    fn queue_changed(&mut self, steer: &VecDeque<Value>, follow_up: &VecDeque<Value>) -> Result<(), &'static str> {
+        self.pending(steer.len() + follow_up.len());
+        write_json(&crate::agent::queue_event(steer, follow_up))
+    }
 }
 
 impl LiveTransport for PrintTransport {
-    fn complete(&mut self, messages: &[Value]) -> Result<Value, &'static str> {
+    fn complete(&mut self, messages: &[Value], steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<Value, &'static str> {
         let mut failure = None;
         let result = provider::chat_turn(&self.params, messages, &self.tools, &mut || {
-            match self.rpc.as_mut().map(RpcInput::poll).transpose() {
+            match self.rpc.as_mut().map(|rpc| rpc.poll(steer, follow_up)).transpose() {
                 Ok(result) => result.unwrap_or(true),
                 Err(error) => { failure = Some(error); false }
             }
@@ -305,6 +353,15 @@ impl LiveTransport for PrintTransport {
     }
 
     fn event(&mut self, event: Value) -> Result<(), &'static str> {
+        if field(&event, "type") == Some("queue_update") {
+            if let Some(rpc) = self.rpc.as_mut() {
+                let count = ["steering", "followUp"].iter().map(|key| match json::get(&event, key) {
+                    Some(Value::Array(queue)) => queue.len(),
+                    _ => 0,
+                }).sum();
+                rpc.pending(count);
+            }
+        }
         if field(&event, "type") == Some("message_end") {
             if let Some(Value::Object(state)) = self.rpc.as_mut().and_then(|rpc| rpc.state.as_mut()) {
                 if let Some((_, Value::Number(count))) = state.iter_mut().find(|(name, _)| name.as_str() == "messageCount") {

@@ -51,6 +51,7 @@ const work = await mkdtemp(join(tmpdir(), "pi-release-print-"));
 const agent = join(work, "agent");
 const requests = [];
 let onAbortFixture;
+let onQueueFixture;
 const openai = (delta, finish_reason = null) => ({
     id: "chatcmpl-fixture", object: "chat.completion.chunk", created: 74, model: "demo",
     choices: [{ index: 0, delta, finish_reason }],
@@ -79,6 +80,10 @@ const server = createServer(async (request, response) => {
             response.flushHeaders();
             onAbortFixture();
             return;
+        }
+        if (messages.at(-1).content?.[0]?.text === "queue fixture") {
+            response.flushHeaders();
+            await onQueueFixture();
         }
         if (messages.at(-1).content === "read fixture" ||
             messages.at(-1).content?.[0]?.text === "read fixture") {
@@ -284,6 +289,45 @@ try {
         return normalize({ stdout: records.filter(({ type }) => type === "response").map(JSON.stringify).join("\n"), stderr: "" });
     };
     assert.deepEqual(await abortExchange(candidate, []), await abortExchange(process.execPath, [upstream]));
+    const queueExchange = async (file, prefix) => {
+        requests.length = 0;
+        const child = spawn(file, [...prefix, "--model", "mock-openai/demo", "--no-session", "--no-tools",
+            "--thinking", "off", "--mode", "rpc"], options);
+        const send = (id, type, fields = {}) => child.stdin.write(JSON.stringify({ id, type, ...fields }) + "\n");
+        const records = [];
+        let release;
+        onQueueFixture = () => {
+            send("discard", "steer", { message: "discarded" });
+            return new Promise((resolve) => { release = resolve; });
+        };
+        createInterface({ input: child.stdout }).on("line", (line) => {
+            const record = JSON.parse(line);
+            records.push(record);
+            if (record.id === "discard") send("clear", "clear_queue");
+            if (record.id === "clear") send("follow", "follow_up", { message: "follow" });
+            if (record.id === "follow") send("steering", "steer", { message: "steering" });
+            if (record.id === "steering") send("queued", "prompt", { message: "also steering", streamingBehavior: "steer" });
+            if (record.id === "queued") send("busy", "prompt", { message: "not queued" });
+            if (record.id === "busy") send("pending", "get_state");
+            if (record.id === "pending") release();
+            if (record.type === "agent_settled") child.stdin.end();
+        });
+        send("start", "prompt", { message: "queue fixture" });
+        const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+        try {
+            assert.equal(await new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); }), 0);
+        } finally {
+            clearTimeout(timer);
+            release?.();
+            onQueueFixture = undefined;
+        }
+        const pending = records.find(({ id }) => id === "pending");
+        assert.equal(pending.data.pendingMessageCount, 3);
+        assert.deepEqual(requests.map(({ body }) => body.messages.at(-1).content[0].text), ["queue fixture", "also steering", "follow"]);
+        assert.deepEqual(requests[1].body.messages.slice(-2).map(({ content }) => content[0].text), ["steering", "also steering"]);
+        return normalize({ stdout: records.filter(({ type }) => type === "response").map(JSON.stringify).join("\n"), stderr: "" });
+    };
+    assert.deepEqual(await queueExchange(candidate, []), await queueExchange(process.execPath, [upstream]));
     const sessionPath = join(work, "resume.jsonl");
     const sessionHeader = { type: "session", version: 3, id: "saved-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: work };
     const sessionSeed = [
