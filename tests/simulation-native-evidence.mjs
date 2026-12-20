@@ -1,0 +1,60 @@
+const cases = new Map();
+
+function certify(file, method, titles) {
+    cases.set(file, { method, titles: titles && new Set(titles) });
+}
+
+// File-wide entries are restricted to suites whose assertions all exercise
+// the same native entry point; mixed suites require individual case titles.
+certify("3302-find-path-glob.test.ts", "tool.run");
+certify("3303-find-nested-gitignore.test.ts", "tool.run");
+certify("12066-find-ancestor-glob.test.ts", "tool.run");
+certify("6104-find-root-relativization.test.ts", "find.relativize", [
+    "preserves the first segment and emits one trailing slash for fd directory output",
+    "handles fd output that uses forward slashes under a drive root",
+    "keeps deeper search paths unchanged",
+    "does not relativize a sibling directory that shares a name prefix",
+    "normalizes relative custom-glob results without corrupting them",
+    "preserves the first segment for files under /",
+    "preserves the first segment and one trailing slash for directories under /",
+    "preserves backslashes in POSIX filenames",
+    "falls back to path.relative when the absolute paths do not share a prefix",
+    "keeps a trailing slash on directories resolved through path.relative",
+]);
+
+certify("agent-session-prompt.test.ts", "session.prompt", [
+    "prompts while idle and records a single text response",
+    "handles a tool call turn and waits for the follow-up LLM response",
+    "executes multiple tool calls from one response and continues with a single follow-up response",
+    "preserves image attachments in the provider context",
+    "throws when prompted during streaming without a streamingBehavior",
+    "queues the second prompt into the run the first one started",
+    "rejects the second prompt without a streamingBehavior and keeps the first run",
+    "throws when prompted during manual compaction",
+    "throws when prompting without a model",
+    "throws when prompting without configured auth",
+]);
+certify("agent-session-retry-events.test.ts", "session.prompt", [
+    "retries after a transient error and succeeds",
+    "retries multiple transient failures and succeeds on the final attempt",
+    "finalizes retry state when abort is requested after a retry attempt fails",
+    "exhausts max retries and emits a failure event",
+    "does not retry when retry is disabled",
+    "does not retry non-retryable errors",
+    "waits for the full loop when retry recovery produces tool calls",
+    "emits the expected event order for a single prompt",
+    "emits the expected event order for a tool call turn",
+    "emits streaming deltas for text, thinking, and tool calls in message_update events",
+    "emits agent_end for error responses",
+    "emits agent_end for aborted runs and persists the aborted assistant message",
+]);
+certify("12124-websocket-connection-limit-retry.test.ts", "session.prompt");
+certify("3317-network-connection-lost-retry.test.ts", "session.prompt");
+certify("6019-explicit-provider-retry-message.test.ts", "session.prompt");
+certify("6904-dns-transport-retry.test.ts", "session.prompt");
+certify("7925-toolcall-start-metadata.test.ts", "session.prompt");
+
+export function nativeEvidence(file, title) {
+    const rule = cases.get(file);
+    return rule && (!rule.titles || rule.titles.has(title)) ? rule.method : undefined;
+}

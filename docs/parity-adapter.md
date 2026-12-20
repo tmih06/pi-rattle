@@ -1,5 +1,31 @@
 # Coding-agent simulation parity
 
+## Native evidence audit
+
+The former 318/569 figure counted green Vitest cases with any completed native
+operation. It did not show that the behavior being asserted ran natively.
+`tests/simulation-native-evidence.mjs` now lists reviewed cases and the native
+wire operation each must exercise. The runner preserves the raw report and
+writes the full names of all uncredited green cases to
+`build/simulation-uncredited.json`. Lack of evidence is not an upstream skip.
+
+Known sources of false credit in the legacy run:
+
+| Cases to withhold | Where the behavior actually runs |
+|---|---|
+| All 17 green `agent-session-codemode` cases; the 53 green `agent-session-mcp`, 9 green `agent-session-mcp-oauth`, and 1 green `10285-mcp-tool-renderers` cases | Pinned Pi's codemode, tool-search and MCP extensions/runtime run in Node, with harness-managed registration and loadout. Nested dispatch uses Pi's `NestedToolCallRunner` and `runToolCall`; native persistence of the result is not native orchestration. |
+| Skill and prompt-template expansion in `agent-session-prompt` | The harness selects and reads a skill, strips its frontmatter and invokes Pi's template expander before sending prompt text. |
+| RPC, print/TUI wiring, and CLI parsing tests using upstream mode/parser imports (including #5868, #9068, #5943, #7150, #7269, #7290) | Pinned Pi receives/parses the command, drives mode lifecycle or serializes the event. A downstream session method or snapshot cannot certify that behavior. |
+| Settings and model extension cases asserting JS policy (including thinking-level cycling, extension input processing and bind/reload in `agent-session-model-extension`) | The harness maintains settings/model mirrors, chooses a thinking level, validates overrides, dispatches hooks and performs lifecycle transitions. Native settings reads/writes alone do not certify those assertions. |
+| Session name events/newline filtering, tree preflight/selection and reload guards (#3686, #5996, #3688, #12576, #9154, #9178, #9221) | Harness code sanitizes names, emits notifications, selects branches, prepares history or applies concurrency guards. The journal and the later summary generation can still be native. |
+| Custom bash operation and output processing cases in `agent-session-bash-persistence` | The harness can call the Pi Bash executor, tracks active operations, buffers pending results, and strips ANSI from native chunks in JS. |
+| Queue, context, boundary and tool-loadout cases not yet certified | The harness synthesizes input/context events, rebuilds system-prompt sections and filters active/callable tools. Native persistence/streaming can coexist with JS behavior under assertion. |
+
+This is a conservative lower bound: uncredited cases include both known
+TypeScript implementations and other cases not yet verified assertion by
+assertion. Giving credit to a new case requires checking the source of its
+asserted behavior, not just adding a native call to the test.
+
 Scope: Pi's AI, agent, coding-agent, TUI, MCP, codemode, and schema packages on Linux x86-64. Chord, Durable, P2, P4, and desktop apps are out of scope.
 
 `./build.sh --simulation` builds a test-only binary with version negotiation, initialization, and shutdown over JSONL. `./tests/simulation-parity.sh` runs all 119 pinned files in a disposable checkout and writes individual results to `build/simulation-results.json`. Each active case probes the native binary. Files without a replaceable harness fail explicitly rather than running against Pi and inflating the native count. The replacement harness supports literal and callback-generated faux responses, image attachments, live lifecycle events and deltas, queued prompts, cancellation, and custom tool callbacks. The fixture driver acknowledges live events so subscribers can send control requests before the native loop continues; the driver also supplies the retry delay at these checkpoints. Stream options, deferred responses, and custom extension, resource and session fixtures are not implemented yet. The rest of this document describes the target adapter contract.

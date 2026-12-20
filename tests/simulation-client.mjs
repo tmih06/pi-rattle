@@ -16,6 +16,7 @@ export class NativeSimulation {
     #retryAck;
     #toolSignals = new Map();
     operations = 0;
+    replies = new Set();
     callbacks = new Map();
     onEvent = (_event) => {};
     onTool = ({ name }, _signal, _update) => { throw new Error(`Tool ${name} not found`); };
@@ -65,6 +66,7 @@ export class NativeSimulation {
                 }
                 this.#pending.delete(response.id);
                 cancelDeadline(request.timer);
+                this.replies.add(request.method);
                 if (response.error) {
                     const { code, message } = response.error;
                     if (code === "AUTH" && ["session.setModel", "session.prompt"].includes(request.method)) this.operations++;

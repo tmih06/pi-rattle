@@ -1,8 +1,9 @@
 import { beforeEach, afterEach } from "vitest";
 import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NativeSimulation } from "./simulation-client.mjs";
+import { nativeEvidence } from "./simulation-native-evidence.mjs";
 
 const key = Symbol.for("pi-rattle.simulation.case");
 const replacements = new Set(["./harness.ts", "./simulation-find.ts"].map((path) =>
@@ -23,7 +24,7 @@ beforeEach(async ({ task }) => {
     Reflect.set(globalThis, key, { sessions: [], cleanups: [] });
 });
 
-afterEach(async () => {
+afterEach(async ({ task }) => {
     const state = Reflect.get(globalThis, key);
     Reflect.deleteProperty(globalThis, key);
     if (!state) return;
@@ -35,6 +36,10 @@ afterEach(async () => {
         }
         if (!state.sessions.some((native: NativeSimulation) => native.operations > 0)) {
             throw new Error("Unsupported native simulation: no native operation completed");
+        }
+        const method = nativeEvidence(basename(task.file.filepath), task.name);
+        if (method && !state.sessions.some((native: NativeSimulation) => native.replies.has(method))) {
+            throw new Error(`Native evidence missing: ${method} did not receive a reply`);
         }
     }
 });

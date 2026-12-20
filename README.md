@@ -6,7 +6,7 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 | --- | --- |
 | CLI | Argument parsing, help, version, and selected input diagnostics; no agent execution. |
 | Data and settings | JSON/JSONL codec, scoped settings reads and writes with Pi-compatible lock directories, selected legacy migrations, and persisted project trust with ancestor lookup. CLI approval flags remain session-only; interactive trust prompts are not implemented. |
-| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 318/569 passed, 250 failed, 1 upstream skip (119 files). |
+| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 53/569 credited, 265 uncredited Vitest passes, 250 failed, 1 upstream skip (119 files). |
 | Providers | Faux model registry, literal and callback-based response FIFO, SSE decoding, and libcurl HTTP/TLS transport. The simulation binary streams text deltas from OpenAI-compatible, Anthropic, and Google SSE endpoints. No release CLI integration. |
 | Agent | Live faux text, thinking, and tool-call deltas, steer/follow-up queueing, abortable faux streams and retries, and tool dispatch with results and subsequent agent turns. |
 | Built-in tools | Initial native text read/write/edit, directory listing, ripgrep search, fd find, and bash execution in the simulation binary. Output/UI parity, image reads and interactive subprocess cancellation are incomplete. |
@@ -32,7 +32,7 @@ The pinned compiler completed bootstrap with byte-identical Stage 4 and 5 binari
 
 The CLI test needs a built [pinned Pi checkout](docs/parity-adapter.md), by default in `../pi`. While the full compiler is bootstrapping, `./tests/rust-preflight.sh` checks source behavior with Rust's standard library; it does not verify native Rattle compilation. Set `RATTLE_BOOTSTRAP_LIB_DIR` to Rattle's `build/stage2` after its standard library artifacts are available to build the CLI with the Stage 1 compiler, without optimization.
 
-Run `./build.sh --simulation && ./tests/simulation-parity.sh` to measure the upstream suite against the separate native test binary. The runner exits 1 for simulation failures and writes the full report to `build/simulation-results.json`.
+Run `./build.sh --simulation && ./tests/simulation-parity.sh` to measure the upstream suite against the separate native test binary. The runner exits 1 for simulation failures or uncredited passes. It writes the full report to `build/simulation-results.json` and the uncredited case inventory to `build/simulation-uncredited.json`.
 
 The simulation build needs libcurl development headers and a linkable libcurl (on Ubuntu, `libcurl4-openssl-dev`); `CURL_CFLAGS` and `CURL_LIBS` override the compiler and linker flags. With that binary, `node tests/faux-parity.mjs` checks the faux registry and queue, `node tests/sse-parity.mjs` compares the decoder to pinned Pi, and `node tests/http-parity.mjs` and `node tests/provider-parity.mjs` run loopback HTTP/SSE fixtures. `node tests/tools-parity.mjs` exercises the built-ins and requires bash, ripgrep (`rg`) and `fd` on PATH.
 
