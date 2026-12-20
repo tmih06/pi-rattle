@@ -2,10 +2,11 @@
 
 use crate::http;
 use crate::json::{self, Value};
+use crate::sse::Event;
 use std::string::String;
 use std::vec::Vec;
 
-pub fn text_completion(params: &Value) -> Result<Value, &'static str> {
+pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Result<Value, &'static str> {
     let api = field(params, "api")?;
     let base = field(params, "baseUrl")?.trim_end_matches('/');
     let model = field(params, "model")?;
@@ -50,19 +51,31 @@ pub fn text_completion(params: &Value) -> Result<Value, &'static str> {
         _ => return Err("unsupported provider API"),
     }
     headers.push_str(key);
-    let (status, events) = http::post_sse(url.as_str(), headers.as_str(), json::stringify(&Value::Object(body)).as_str())
-        .map_err(|_| "transfer failed")?;
+    let mut output = String::new();
+    let mut stream_error = None;
+    let mut done = false;
+    let status = http::post_sse_with(url.as_str(), headers.as_str(), json::stringify(&Value::Object(body)).as_str(),
+        &mut |status, event| {
+            if done || !(200..300).contains(&status) { return true; }
+            if api == "openai-completions" && event.data.as_str() == "[DONE]" {
+                done = true;
+                return true;
+            }
+            match decode_text(api, &event, &mut output, emit) {
+                Ok(()) => true,
+                Err(error) => { stream_error = Some(error); false }
+            }
+        });
+    if let Some(error) = stream_error { return Err(error); }
+    let status = status.map_err(|_| "transfer failed")?;
     if !(200..300).contains(&status) {
         return Err("provider rejected request");
     }
-    let mut output = String::new();
-    for event in events {
-        if event.data.is_empty() {
-            continue;
-        }
-        if api == "openai-completions" && event.data.as_str() == "[DONE]" {
-            break;
-        }
+    Ok(Value::Text(output))
+}
+
+fn decode_text(api: &str, event: &Event, output: &mut String, emit: &mut dyn FnMut(&str) -> bool) -> Result<(), &'static str> {
+        if event.data.is_empty() { return Ok(()); }
         let payload = json::parse(event.data.as_str()).map_err(|_| "invalid provider SSE payload")?;
         if json::get(&payload, "error").is_some() || event.event.as_ref().map(|name| name.as_str()) == Some("error") {
             return Err("provider stream returned an error");
@@ -70,19 +83,19 @@ pub fn text_completion(params: &Value) -> Result<Value, &'static str> {
         match api {
             "openai-completions" => {
                 if let Some(delta) = first(&payload, "choices").and_then(|choice| json::get(choice, "delta")) {
-                    append(&mut output, delta, "content");
+                    append(output, delta, "content", emit)?;
                 }
             }
             "anthropic-messages" => {
                 match json::get(&payload, "type").and_then(json::text) {
                     Some("content_block_start") => {
                         if let Some(block) = json::get(&payload, "content_block") {
-                            append(&mut output, block, "text");
+                            append(output, block, "text", emit)?;
                         }
                     }
                     Some("content_block_delta") => {
                         if let Some(delta) = json::get(&payload, "delta") {
-                            append(&mut output, delta, "text");
+                            append(output, delta, "text", emit)?;
                         }
                     }
                     _ => (),
@@ -93,14 +106,13 @@ pub fn text_completion(params: &Value) -> Result<Value, &'static str> {
                     .and_then(|candidate| json::get(candidate, "content")).and_then(|content| json::get(content, "parts")) {
                     for part in parts {
                         if !matches!(json::get(part, "thought"), Some(Value::Bool(true))) {
-                            append(&mut output, part, "text");
+                            append(output, part, "text", emit)?;
                         }
                     }
                 }
             }
         }
-    }
-    Ok(Value::Text(output))
+    Ok(())
 }
 
 fn field<'a>(params: &'a Value, name: &str) -> Result<&'a str, &'static str> {
@@ -114,10 +126,12 @@ fn first<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
-fn append(output: &mut String, value: &Value, key: &str) {
+fn append(output: &mut String, value: &Value, key: &str, emit: &mut dyn FnMut(&str) -> bool) -> Result<(), &'static str> {
     if let Some(delta) = json::get(value, key).and_then(json::text) {
+        if !delta.is_empty() && !emit(delta) { return Err("provider event write failed"); }
         output.push_str(delta);
     }
+    Ok(())
 }
 
 fn text(value: &str) -> Value {

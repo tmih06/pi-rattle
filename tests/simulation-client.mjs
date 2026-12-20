@@ -14,9 +14,11 @@ export class NativeSimulation {
     #fault;
     #stderr = "";
     #retryAck;
+    #toolSignals = new Map();
     operations = 0;
     callbacks = new Map();
     onEvent = (_event) => {};
+    onTool = ({ name }, _signal, _update) => { throw new Error(`Tool ${name} not found`); };
 
     constructor(binary, cwd) {
         this.#child = spawn(binary, [], { cwd, stdio: ["pipe", "pipe", "pipe"] });
@@ -31,6 +33,10 @@ export class NativeSimulation {
                 const response = JSON.parse(line);
                 if (response.kind === "callback") {
                     void this.#answerCallback(response);
+                    return;
+                }
+                if (response.kind === "tool") {
+                    void this.#answerTool(response);
                     return;
                 }
                 if (response.kind === "event") {
@@ -93,9 +99,32 @@ export class NativeSimulation {
         if (!this.#fault) this.#child.stdin.write(reply + "\n");
     }
 
+    async #answerTool({ callback, toolCall }) {
+        const controller = new AbortController();
+        this.#toolSignals.set(callback, controller);
+        const send = (frame) => {
+            if (!this.#fault && !controller.signal.aborted && this.#toolSignals.has(callback)) {
+                this.#child.stdin.write(JSON.stringify({ callback, ...frame }) + "\n");
+            }
+        };
+        try {
+            const result = await this.onTool(toolCall, controller.signal, (partialResult) => send({
+                update: { type: "tool_execution_update", toolCallId: toolCall.id, toolName: toolCall.name,
+                    args: toolCall.arguments, partialResult },
+            }));
+            send({ result });
+        } catch (error) {
+            send({ error: error instanceof Error ? error.message : String(error) });
+        } finally {
+            this.#toolSignals.delete(callback);
+        }
+    }
+
     #fail(error) {
         this.#fault ??= error;
         this.#retryAck?.();
+        for (const controller of this.#toolSignals.values()) controller.abort();
+        this.#toolSignals.clear();
         for (const request of this.#pending.values()) {
             cancelDeadline(request.timer);
             request.reject(this.#fault);
@@ -114,6 +143,9 @@ export class NativeSimulation {
             }, 3000);
             this.#pending.set(id, { method, resolve, reject, timer });
             this.#child.stdin.write(line);
+            if (method === "session.abort") {
+                for (const controller of this.#toolSignals.values()) controller.abort();
+            }
             if (method === "session.abort" || method === "session.abortRetry") this.#retryAck?.();
         });
     }

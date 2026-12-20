@@ -42,19 +42,20 @@ for (const options of [{}, {
         assert.equal(await native.request("faux.calls"), 3);
 
         let callbackArgs;
+        let pending;
         const events = [];
         native.onEvent = (event) => events.push(event);
         native.callbacks.set(1, async (...args) => {
             callbackArgs = args;
+            pending = await native.request("faux.pending");
             return third;
         });
         await native.request("faux.setResponses", [{ callback: 1 }]);
         const prompt = native.request("session.prompt", ["describe", {
             images: [{ type: "image", mimeType: "image/png", data: "ZmFrZQ==" }],
         }]);
-        const pending = native.request("faux.pending");
         const snapshot = await prompt;
-        assert.equal(await pending, 0);
+        assert.equal(pending, 0);
         const [context, streamOptions, state, model] = callbackArgs;
         assert.deepEqual(context.messages.at(-1).content, [
             { type: "text", text: "describe" },
@@ -87,8 +88,28 @@ for (const options of [{}, {
         await abort;
         assert.equal(aborted.messages.at(-1).stopReason, "aborted");
         assert.equal(aborted.messages.at(-1).content[0].text.length, 256);
+
+        const calls = ["first", "second"].map((id) => ({ type: "toolCall", id, name: "echo", arguments: { id } }));
+        const toolEvents = [];
+        native.onEvent = (event) => toolEvents.push(event);
+        let notifySecond;
+        const secondStarted = new Promise((resolve) => { notifySecond = resolve; });
+        native.onTool = async (call, signal, update) => {
+            assert.equal(signal.aborted, false);
+            if (call.id === "first") await secondStarted;
+            else notifySecond();
+            const result = { content: [{ type: "text", text: call.id }] };
+            update(result);
+            return result;
+        };
+        await native.request("faux.setResponses", [fauxAssistantMessage(calls, { stopReason: "toolUse" }), third]);
+        const tools = await native.request("session.prompt", ["run tools"]);
+        assert.deepEqual(tools.messages.filter(({ role }) => role === "toolResult").map(({ toolCallId }) => toolCallId),
+            ["first", "second"]);
+        assert.equal(toolEvents.filter(({ type }) => type === "tool_execution_update").length, 2);
+        assert.deepEqual(tools.messages.at(-1).content, third.content);
     } finally {
         await native.close();
     }
 }
-console.log("Faux fixtures: model registry, FIFO, response callbacks, live deltas, follow-up, and abort passed");
+console.log("Faux fixtures: model registry, FIFO, callbacks, live deltas, queueing, abort, and parallel tools passed");

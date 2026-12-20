@@ -13,14 +13,26 @@ pub struct Session {
     retries: u64,
     retry_delay: u64,
     max_delay: u64,
+    tool_serial: u64,
+    sequential_tools: Vec<Value>,
+    steering_all: bool,
+    follow_up_all: bool,
 }
 
 impl Session {
     pub fn new() -> Self {
-        Self { messages: Vec::new(), retries: 3, retry_delay: 2000, max_delay: 60000 }
+        Self { messages: Vec::new(), retries: 3, retry_delay: 2000, max_delay: 60000, tool_serial: 0,
+            sequential_tools: Vec::new(), steering_all: false, follow_up_all: false }
     }
 
     pub fn configure(&mut self, params: &Value) {
+        if let Some(Value::Array(tools)) = json::get(params, "sequentialTools") {
+            self.sequential_tools = tools.clone();
+        }
+        if let Some(settings) = json::get(params, "settings") {
+            self.steering_all = json::get(settings, "steeringMode").and_then(json::text) == Some("all");
+            self.follow_up_all = json::get(settings, "followUpMode").and_then(json::text) == Some("all");
+        }
         if let Some(retry) = json::get(params, "settings").and_then(|settings| json::get(settings, "retry")) {
             self.retries = if matches!(json::get(retry, "enabled"), Some(Value::Bool(false))) {
                 0
@@ -30,6 +42,11 @@ impl Session {
             self.retry_delay = setting(retry, "baseDelayMs", self.retry_delay);
             self.max_delay = setting(retry, "maxAgentDelayMs", self.max_delay);
         }
+    }
+
+    pub fn queue_mode(&mut self, method: &str, args: &Value) -> Result<Value, &'static str> {
+        let mode = if method == "session.setSteeringMode" { &mut self.steering_all } else { &mut self.follow_up_all };
+        set_queue_mode(mode, args)
     }
 
     pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
@@ -45,10 +62,11 @@ impl Session {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
         current.push(user_message(prompt, args.get(1)));
-        let mut control = Control::new(deferred);
+        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all);
         let mut attempt = 0u64;
         let mut delay = self.retry_delay.min(self.max_delay);
         let mut additions = Vec::new();
+        let mut run_start = self.messages.len();
         control.emit(object([("type", text("agent_start"))]))?;
         loop {
             control.emit(object([("type", text("turn_start"))]))?;
@@ -58,31 +76,39 @@ impl Session {
                 additions.push(message.clone());
             }
             let assistant = if control.aborted { aborted(Value::Object(Vec::new())) }
-                else { next_response(faux, model, &self.messages, &current, &mut control)? };
+                else { next_response(model, &self.messages, &current, &mut control)? };
             let assistant = stream_assistant(assistant, &mut control)?;
             control.emit_message("message_end", &assistant)?;
             additions.push(assistant.clone());
             let failed = json::get(&assistant, "stopReason").and_then(json::text) == Some("error");
             let error = json::get(&assistant, "errorMessage").and_then(json::text).unwrap_or("Unknown error");
             let will_retry = !control.aborted && failed && attempt < self.retries && transient(error);
-            current.push(assistant.clone());
-            if !failed && attempt > 0 {
+            if !failed && !control.aborted && attempt > 0 {
                 control.emit(object([("type", text("auto_retry_end")), ("success", Value::Bool(true)), ("attempt", number(attempt))]))?;
+                attempt = 0;
             }
-            control.emit(object([("type", text("turn_end")), ("message", assistant.clone()), ("toolResults", Value::Array(Vec::new()))]))?;
+            let (tool_results, terminate) = if json::get(&assistant, "stopReason").and_then(json::text) == Some("toolUse") && !control.aborted {
+                execute_tools(&assistant, &mut self.tool_serial, &self.sequential_tools, &mut control)?
+            } else { (Vec::new(), false) };
+            let continue_tools = !tool_results.is_empty() && !terminate;
+            for result in &tool_results { additions.push(result.clone()); }
+            control.emit(object([("type", text("turn_end")), ("message", assistant.clone()), ("toolResults", Value::Array(tool_results))]))?;
             if !failed && !control.aborted {
-                if let Some(message) = control.steer.pop_front().or_else(|| control.follow_up.pop_front()) {
+                let queued = control.take_queued(continue_tools)?;
+                if continue_tools || !queued.is_empty() {
                     self.messages.append(&mut additions);
-                    current = vec![message];
-                    attempt = 0;
+                    current = queued;
+                    delay = self.retry_delay.min(self.max_delay);
                     continue;
                 }
             }
-            control.emit(object([("type", text("agent_end")), ("messages", Value::Array(current)), ("willRetry", Value::Bool(will_retry))]))?;
+            let run_messages = self.messages[run_start..].iter().chain(additions.iter()).cloned().collect();
+            control.emit(object([("type", text("agent_end")), ("messages", Value::Array(run_messages)), ("willRetry", Value::Bool(will_retry))]))?;
             if !will_retry {
                 if failed && attempt > 0 {
+                    let final_error = if control.aborted { "Retry cancelled" } else { error };
                     control.emit(object([("type", text("auto_retry_end")), ("success", Value::Bool(false)),
-                        ("attempt", number(attempt)), ("finalError", text(error))]))?;
+                        ("attempt", number(attempt)), ("finalError", text(final_error))]))?;
                 }
                 break;
             }
@@ -97,6 +123,7 @@ impl Session {
             delay = delay.saturating_mul(2).min(self.max_delay);
             additions.pop();
             self.messages.append(&mut additions);
+            run_start = self.messages.len();
             current = Vec::new();
             control.emit(object([("type", text("agent_start"))]))?;
         }
@@ -107,21 +134,21 @@ impl Session {
             ("aborted", Value::Bool(control.aborted))]))]))?;
         Ok(object([
             ("messages", Value::Array(self.messages.clone())),
-            ("pending", Value::Number(faux.pending().to_string())),
-            ("calls", Value::Number(faux.calls().to_string())),
+            ("pending", Value::Number(control.faux.pending().to_string())),
+            ("calls", Value::Number(control.faux.calls().to_string())),
         ]))
     }
 }
 
-fn next_response(faux: &mut Provider, model: &Value, prior: &[Value], current: &[Value], control: &mut Control<'_>) -> Result<Value, &'static str> {
-    let mut assistant = match faux.next() {
+fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mut Control<'_>) -> Result<Value, &'static str> {
+    let mut assistant = match control.faux.next() {
         Ok(value) => value,
         Err(error) => object([("role", text("assistant")), ("content", Value::Array(Vec::new())),
             ("stopReason", text("error")), ("errorMessage", text(error))]),
     };
     if let Some(Value::Number(callback)) = json::get(&assistant, "callback") {
         let messages = prior.iter().chain(current.iter()).cloned().collect();
-        assistant = run_callback(callback, model, messages, faux.calls(), control)?;
+        assistant = run_callback(callback, model, messages, control.faux.calls(), control)?;
     }
     let Some(Value::Array(blocks)) = json::get(&assistant, "content") else { return Err("expected assistant content"); };
     if !blocks.iter().all(|block| matches!(json::get(block, "type").and_then(json::text), Some("text" | "thinking" | "toolCall"))) {
@@ -134,6 +161,73 @@ fn next_response(faux: &mut Provider, model: &Value, prior: &[Value], current: &
         }
     }
     Ok(assistant)
+}
+
+fn execute_tools(assistant: &Value, serial: &mut u64, sequential: &[Value], control: &mut Control<'_>) -> Result<(Vec<Value>, bool), &'static str> {
+    let Some(Value::Array(blocks)) = json::get(assistant, "content") else { return Err("expected assistant content"); };
+    let mut messages = Vec::new();
+    let mut terminate = true;
+    let calls: Vec<&Value> = blocks.iter().filter(|block| json::get(block, "type").and_then(json::text) == Some("toolCall")).collect();
+    let sequential = calls.iter().any(|call| {
+        let name = json::get(call, "name").and_then(json::text);
+        sequential.iter().any(|tool| name == json::text(tool))
+    });
+    let mut pending = VecDeque::new();
+    for block in calls {
+        let name = json::get(block, "name").and_then(json::text).ok_or("expected tool name")?;
+        let id = json::get(block, "id").and_then(json::text).ok_or("expected tool call id")?;
+        let args = json::get(block, "arguments").cloned().unwrap_or(Value::Null);
+        control.emit(object([("type", text("tool_execution_start")), ("toolCallId", text(id)),
+            ("toolName", text(name)), ("args", args.clone())]))?;
+        *serial += 1;
+        let callback = Value::Text(serial.to_string());
+        if !control.aborted {
+            write_frame(object([("kind", text("tool")), ("callback", callback.clone()), ("toolCall", block.clone())]))?;
+        }
+        pending.push_back((name, id, callback));
+        if sequential {
+            let (name, id, callback) = pending.pop_front().unwrap();
+            let (message, stops) = finish_tool(name, id, &callback, control)?;
+            messages.push(message);
+            terminate = terminate && stops;
+        }
+    }
+    for (name, id, callback) in pending {
+        let (message, stops) = finish_tool(name, id, &callback, control)?;
+        messages.push(message);
+        terminate = terminate && stops;
+    }
+    let terminate = !messages.is_empty() && terminate;
+    Ok((messages, terminate))
+}
+
+fn finish_tool(name: &str, id: &str, callback: &Value, control: &mut Control<'_>) -> Result<(Value, bool), &'static str> {
+        let reply = if control.aborted { None } else { control.wait(Some(callback))? };
+        let result = reply.as_ref().and_then(|reply| json::get(reply, "result"));
+        let (result, is_error) = match result {
+            Some(result) => (result.clone(), matches!(json::get(result, "isError"), Some(Value::Bool(true)))),
+            None => {
+                let error = if control.aborted { "Operation aborted" } else {
+                    reply.as_ref().and_then(|reply| json::get(reply, "error")).and_then(json::text).unwrap_or("Tool failed")
+                };
+                (object([("content", Value::Array(vec![object([("type", text("text")), ("text", text(error))])])),
+                    ("details", Value::Object(Vec::new()))]), true)
+            }
+        };
+        let terminate = matches!(json::get(&result, "terminate"), Some(Value::Bool(true)));
+        control.emit(object([("type", text("tool_execution_end")), ("toolCallId", text(id)), ("toolName", text(name)),
+            ("isError", Value::Bool(is_error)), ("result", result.clone())]))?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis()).unwrap_or(0);
+        let Value::Object(mut fields) = object([("role", text("toolResult")), ("toolCallId", text(id)),
+            ("toolName", text(name)), ("isError", Value::Bool(is_error)), ("timestamp", Value::Number(now.to_string())),
+            ("content", json::get(&result, "content").cloned().unwrap_or(Value::Array(Vec::new())))]) else { return Err("expected tool result object"); };
+        for key in ["details", "usage"] {
+            if let Some(value) = json::get(&result, key) { fields.push((String::from(key), value.clone())); }
+        }
+        let message = Value::Object(fields);
+        control.emit_message("message_start", &message)?;
+        control.emit_message("message_end", &message)?;
+        Ok((message, terminate))
 }
 
 fn stream_assistant(assistant: Value, control: &mut Control<'_>) -> Result<Value, &'static str> {
@@ -222,7 +316,7 @@ fn run_callback(callback: &String, model: &Value, messages: Vec<Value>, calls: u
     let request = object([("kind", text("callback")), ("callback", Value::Number(callback.clone())),
         ("args", Value::Array(args.into_iter().collect()))]);
     write_frame(request)?;
-    match control.wait(Some(callback))? {
+    match control.wait(Some(&Value::Number(callback.clone())))? {
         Some(reply) => json::get(&reply, "result").cloned().ok_or("simulation callback failed"),
         None => Ok(aborted(Value::Object(Vec::new()))),
     }
@@ -230,15 +324,41 @@ fn run_callback(callback: &String, model: &Value, messages: Vec<Value>, calls: u
 
 struct Control<'a> {
     deferred: &'a mut VecDeque<Value>,
+    faux: &'a mut Provider,
+    steering_all: &'a mut bool,
+    follow_up_all: &'a mut bool,
     steer: VecDeque<Value>,
     follow_up: VecDeque<Value>,
     aborted: bool,
     retry_cancelled: bool,
+    tool_replies: Vec<Value>,
 }
 
 impl<'a> Control<'a> {
- fn new(deferred: &'a mut VecDeque<Value>) -> Self {
-    Self { deferred, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false }
+ fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool) -> Self {
+    Self { deferred, faux, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
+        tool_replies: Vec::new() }
+ }
+
+ fn take_queued(&mut self, continue_tools: bool) -> Result<Vec<Value>, &'static str> {
+    let mut messages = Vec::new();
+    let (queue, all) = if !self.steer.is_empty() { (&mut self.steer, *self.steering_all) }
+        else if !continue_tools { (&mut self.follow_up, *self.follow_up_all) }
+        else { return Ok(messages); };
+    while let Some(message) = queue.pop_front() {
+        messages.push(message);
+        if !all { break; }
+    }
+    if !messages.is_empty() {
+        self.queue_update()?;
+    }
+    Ok(messages)
+ }
+
+ fn queue_update(&self) -> Result<(), &'static str> {
+    write_frame(object([("kind", text("event")), ("event", object([("type", text("queue_update")),
+        ("steering", Value::Array(self.steer.iter().map(queued_text).collect())),
+        ("followUp", Value::Array(self.follow_up.iter().map(queued_text).collect()))]))]))
  }
 
  fn emit_message(&mut self, kind: &str, message: &Value) -> Result<(), &'static str> {
@@ -254,7 +374,10 @@ impl<'a> Control<'a> {
     self.wait(None).map(|_| ())
  }
 
- fn wait(&mut self, callback: Option<&String>) -> Result<Option<Value>, &'static str> {
+ fn wait(&mut self, callback: Option<&Value>) -> Result<Option<Value>, &'static str> {
+    if let Some(index) = self.tool_replies.iter().position(|reply| same_callback(callback, json::get(reply, "callback"))) {
+        return Ok(Some(self.tool_replies.swap_remove(index)));
+    }
     let mut line = String::new();
     loop {
         line.clear();
@@ -264,13 +387,30 @@ impl<'a> Control<'a> {
         }
         let reply = json::parse_record(line.as_str()).map_err(|_| "invalid callback reply")?;
         if json::get(&reply, "kind").and_then(json::text) == Some("ack") && callback.is_none() { return Ok(None); }
-        if let Some(Value::Number(reply_id)) = json::get(&reply, "callback") {
-            if callback == Some(reply_id) { return Ok(Some(reply)); }
+        if let Some(reply_id) = json::get(&reply, "callback") {
+            if let Some(update) = json::get(&reply, "update") {
+                write_frame(object([("kind", text("event")), ("event", update.clone())]))?;
+            } else if same_callback(callback, Some(reply_id)) {
+                return Ok(Some(reply));
+            } else if matches!(reply_id, Value::Text(_)) {
+                self.tool_replies.push(reply);
+            }
             continue;
         }
         let method = json::get(&reply, "method").and_then(json::text);
         let id = json::get(&reply, "id").cloned().unwrap_or(Value::Null);
         match method {
+            Some("faux.setResponses" | "faux.appendResponses") => {
+                let params = json::get(&reply, "params").cloned().unwrap_or(Value::Null);
+                let result = self.faux.enqueue(params, method == Some("faux.setResponses")).map(|_| Value::Null);
+                respond(id, result)?;
+            }
+            Some("faux.pending") => respond(id, Ok(Value::Number(self.faux.pending().to_string())))?,
+            Some("session.setSteeringMode" | "session.setFollowUpMode") => {
+                let mode = if method == Some("session.setSteeringMode") { &mut *self.steering_all } else { &mut *self.follow_up_all };
+                let result = set_queue_mode(mode, json::get(&reply, "params").unwrap_or(&Value::Null));
+                respond(id, result)?;
+            }
             Some("session.abort" | "session.abortRetry") => {
                 if method == Some("session.abort") { self.aborted = true; }
                 self.retry_cancelled = true;
@@ -289,6 +429,7 @@ impl<'a> Control<'a> {
                     Some(())
                 });
                 if queued.is_some() {
+                    self.queue_update()?;
                     write_frame(object([("id", id), ("result", object([("queued", Value::Bool(true))]))]))?;
                 } else {
                     write_frame(object([("id", id), ("error", object([("code", text("BUSY")),
@@ -299,6 +440,39 @@ impl<'a> Control<'a> {
         }
     }
  }
+}
+
+fn queued_text(message: &Value) -> Value {
+    match json::get(message, "content") {
+        Some(Value::Text(text)) => Value::Text(text.clone()),
+        Some(Value::Array(parts)) => parts.first().and_then(|part| json::get(part, "text")).cloned().unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+fn set_queue_mode(mode: &mut bool, args: &Value) -> Result<Value, &'static str> {
+    let Value::Array(args) = args else { return Err("expected queue mode arguments"); };
+    *mode = match args.first().and_then(json::text) {
+        Some("all") => true,
+        Some("one-at-a-time") => false,
+        _ => return Err("invalid queue mode"),
+    };
+    Ok(Value::Null)
+}
+
+fn respond(id: Value, result: Result<Value, &'static str>) -> Result<(), &'static str> {
+    match result {
+        Ok(value) => write_frame(object([("id", id), ("result", value)])),
+        Err(error) => write_frame(object([("id", id), ("error", object([("code", text("PARAMS")), ("message", text(error))]))])),
+    }
+}
+
+fn same_callback(expected: Option<&Value>, actual: Option<&Value>) -> bool {
+    match (expected, actual) {
+        (Some(Value::Number(expected)), Some(Value::Number(actual))) |
+        (Some(Value::Text(expected)), Some(Value::Text(actual))) => expected == actual,
+        _ => false,
+    }
 }
 
 fn user_message(prompt: &str, options: Option<&Value>) -> Value {

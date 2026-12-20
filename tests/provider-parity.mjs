@@ -33,6 +33,7 @@ const fixtures = [
     },
 ];
 const received = [];
+let firstDelta;
 const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -43,7 +44,10 @@ const server = createServer(async (request, response) => {
         return;
     }
     response.writeHead(200, { "Content-Type": "text/event-stream" });
-    for (const frame of fixture.frames) {
+    const closed = new Promise((resolve) => response.once("close", resolve));
+    for (const [index, frame] of fixture.frames.entries()) {
+        if (index === fixture.frames.length - 1) await Promise.race([firstDelta, closed]);
+        if (response.destroyed) return;
         response.write(`data: ${typeof frame === "string" ? frame : JSON.stringify(frame)}\n\n`);
     }
     response.end();
@@ -54,11 +58,20 @@ try {
     await native.hello();
     await native.request("init", {});
     for (const fixture of fixtures) {
+        const deltas = [];
+        firstDelta = new Promise((resolve) => {
+            native.onEvent = (event) => {
+                assert.equal(event.type, "provider_text_delta");
+                deltas.push(event.delta);
+                resolve();
+            };
+        });
         const params = {
             api: fixture.api, baseUrl: `http://127.0.0.1:${server.address().port}/v1/`,
             model: "demo", prompt: "hello", apiKey: "fixture",
         };
         assert.equal(await native.request("provider.text", params), "héllo");
+        assert.deepEqual(deltas, ["hé", "llo"]);
         const request = received.shift();
         assert.equal(request.path, fixture.path);
         assert.equal(request.headers[fixture.auth], fixture.key);
@@ -75,4 +88,4 @@ try {
         await new Promise((done) => server.close(done));
     }
 }
-console.log("Provider fixtures: OpenAI-compatible, Anthropic, and Google text passed; HTTP errors rejected");
+console.log("Provider fixtures: OpenAI-compatible, Anthropic, and Google streamed text passed; HTTP errors rejected");

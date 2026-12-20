@@ -1,6 +1,9 @@
+import { validateToolArguments } from "@earendil-works/pi-ai";
+import type { AgentToolCall, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { PromptOptions } from "../../src/core/agent-session.ts";
 import type { Harness, HarnessOptions } from "./harness-fixtures.ts";
 import { NativeSimulation } from "./simulation-client.mjs";
@@ -41,16 +44,31 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         allowedToolNames: options.allowedToolNames,
         excludedToolNames: options.excludedToolNames,
         withConfiguredAuth: options.withConfiguredAuth,
+        sequentialTools: options.tools?.filter((tool) => tool.executionMode === "sequential").map((tool) => tool.name),
     });
-    if (options.tools || options.extensionFactories || options.resourceLoader || options.sessionManager || options.modelsJson) {
+    if (options.extensionFactories || options.resourceLoader || options.sessionManager || options.modelsJson) {
         throw new Error("Unsupported native simulation: custom harness fixtures");
     }
+    const tools = new Map(options.tools?.map((tool) => [tool.name, tool]));
+    native.onTool = (call: AgentToolCall, signal: AbortSignal, onUpdate: AgentToolUpdateCallback) => {
+        const tool = tools.get(call.name);
+        if (!tool || options.excludedToolNames?.includes(call.name) ||
+            (options.allowedToolNames && !options.allowedToolNames.includes(call.name)) ||
+            (options.initialActiveToolNames && !options.initialActiveToolNames.includes(call.name))) {
+            throw new Error(`Tool ${call.name} not found`);
+        }
+        const prepared = tool.prepareArguments ? { ...call, arguments: tool.prepareArguments(call.arguments) } : call;
+        return tool.execute(call.id, validateToolArguments(tool, prepared), signal, onUpdate);
+    };
     const events: Harness["events"] = [];
     const listeners = new Set<(event: Harness["events"][number]) => void>();
     let messages: Harness["session"]["messages"] = [];
     let pending = 0;
     let isIdle = true;
     let isRetrying = false;
+    let retryAttempt = 0;
+    let steering: readonly string[] = [];
+    let followUp: readonly string[] = [];
     let onStarted: (() => void) | undefined;
     const faux = { state: { callCount: 0 } };
     native.onEvent = (event: Harness["events"][number]) => {
@@ -59,9 +77,19 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             onStarted?.();
             onStarted = undefined;
         }
-        if (event.type === "auto_retry_start") isRetrying = true;
-        if (event.type === "auto_retry_end") isRetrying = false;
+        if (event.type === "auto_retry_start") {
+            isRetrying = true;
+            retryAttempt = event.attempt;
+        }
+        if (event.type === "auto_retry_end") {
+            isRetrying = false;
+            retryAttempt = 0;
+        }
         if (event.type === "agent_settled") isIdle = true;
+        if (event.type === "queue_update") {
+            steering = event.steering;
+            followUp = event.followUp;
+        }
         if (event.type === "message_end") messages = [...messages, event.message];
         events.push(event);
         for (const listener of listeners) listener(event);
@@ -84,7 +112,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         void write.catch(() => {});
     }
     function prompt(input: string, options?: PromptOptions) {
-        const result = write.then(async () => {
+        const result = nextTurn().then(async () => {
+            await write;
             if (isIdle) {
                 isIdle = false;
                 onStarted = () => options?.preflightResult?.("started");
@@ -98,7 +127,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             });
             if (snapshot.queued) {
                 options?.preflightResult?.("queued");
-                return;
+                return "queued";
             }
             messages = snapshot.messages;
             pending = snapshot.pending;
@@ -115,6 +144,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "messages") return messages;
             if (key === "isIdle") return isIdle;
             if (key === "isRetrying") return isRetrying;
+            if (key === "retryAttempt") return retryAttempt;
+            if (key === "steer" || key === "followUp") return (input: string, images: PromptOptions["images"]) =>
+                prompt(input, { images, streamingBehavior: key });
+            if (key === "getSteeringMessages") return () => steering;
+            if (key === "getFollowUpMessages") return () => followUp;
+            if (key === "pendingMessageCount") return steering.length + followUp.length;
+            if (key === "setSteeringMode" || key === "setFollowUpMode") return (mode: string) => {
+                write = write.then(() => native.request(`session.${key}`, [mode]));
+                void write.catch(() => {});
+            };
             if (key === "abortRetry") return () => { void native.request("session.abortRetry").catch(() => {}); };
             if (key === "abort") return () => native.request("session.abort");
             if (key === "subscribe") return (listener: (event: Harness["events"][number]) => void) => {

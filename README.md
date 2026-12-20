@@ -6,9 +6,9 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 | --- | --- |
 | CLI | Argument parsing, help, version, and selected input diagnostics; no agent execution. |
 | Data and settings | JSON/JSONL codec, scoped settings reads and writes with Pi-compatible lock directories, selected legacy migrations, and persisted project trust with ancestor lookup. CLI approval flags remain session-only; interactive trust prompts are not implemented. |
-| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 17/569 passed, 551 failed, 1 upstream skip (119 files). |
-| Providers | Faux model registry, literal and callback-based response FIFO, SSE decoding, libcurl POST transport, and text-only OpenAI-compatible, Anthropic, and Google fixture adapters in the simulation binary. No live provider integration. |
-| Agent | Live faux text, thinking, and tool-call deltas, basic steer/follow-up queueing between turns, and abortable faux streams and retries in the simulation binary. No tool dispatch yet. |
+| Parity | 19 native CLI differential cases against pinned Pi. [Native simulations](docs/parity-adapter.md): 28/569 passed, 540 failed, 1 upstream skip (119 files). |
+| Providers | Faux model registry, literal and callback-based response FIFO, SSE decoding, and libcurl HTTP/TLS transport. The simulation binary streams text deltas from OpenAI-compatible, Anthropic, and Google SSE endpoints. No release CLI integration. |
+| Agent | Live faux text, thinking, and tool-call deltas, steer/follow-up queueing, abortable faux streams and retries, and custom fixture tool dispatch with results and subsequent agent turns. No native built-in tools yet. |
 | RPC, TUI, MCP, codemode | Not implemented. |
 
 ## Build

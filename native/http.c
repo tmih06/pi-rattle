@@ -4,9 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef uint8_t (*pi_http_chunk)(void *, const char *, size_t);
+typedef uint8_t (*pi_http_chunk)(void *, const char *, size_t, int32_t);
 
 struct stream {
+    CURL *curl;
     pi_http_chunk chunk;
     void *context;
 };
@@ -14,7 +15,9 @@ struct stream {
 static size_t write_chunk(char *bytes, size_t size, size_t count, void *context) {
     struct stream *stream = context;
     size_t length = size * count;
-    return stream->chunk(stream->context, bytes, length) ? length : 0;
+    long response = 0;
+    if (curl_easy_getinfo(stream->curl, CURLINFO_RESPONSE_CODE, &response) != CURLE_OK) return 0;
+    return stream->chunk(stream->context, bytes, length, (int32_t)response) ? length : 0;
 }
 
 int32_t pi_http_post(const char *url, size_t url_length, const char *body, size_t body_length,
@@ -29,7 +32,7 @@ int32_t pi_http_post(const char *url, size_t url_length, const char *body, size_
     CURL *curl = curl_easy_init();
     char *target = malloc(url_length + 1);
     struct curl_slist *list = NULL;
-    struct stream receiver = {chunk, context};
+    struct stream receiver = {curl, chunk, context};
     long response = 0;
     if (!curl || !target) {
         result = CURLE_OUT_OF_MEMORY;
