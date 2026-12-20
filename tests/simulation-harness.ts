@@ -164,6 +164,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let projectTrusted: boolean = await native.request("settings.getProjectTrusted");
     const thinkingBudgets = await native.request("settings.getThinkingBudgets");
     const providerRetrySettings = await native.request("settings.getProviderRetrySettings");
+    let compactionSettings = await native.request("settings.getCompaction");
     function setQueueMode(method: "setSteeringMode" | "setFollowUpMode", mode: string) {
         write = write.then(async () => {
             const key = method === "setSteeringMode" ? "steeringMode" : "followUpMode";
@@ -1784,6 +1785,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getTransport: () => transport,
             getThinkingBudgets: () => thinkingBudgets ?? undefined,
             getProviderRetrySettings: () => providerRetrySettings,
+            getCompactionEnabled: () => compactionSettings.enabled,
+            getCompactionReserveTokens: (model?: Model) =>
+                (model && compactionSettings.models[`${model.provider}/${model.id}`]?.reserveTokens) ?? compactionSettings.reserveTokens,
+            getCompactionKeepRecentTokens: (model?: Model) =>
+                (model && compactionSettings.models[`${model.provider}/${model.id}`]?.keepRecentTokens) ?? compactionSettings.keepRecentTokens,
             setTransport(value: typeof transport) {
                 write = write.then(async () => { transport = await native.request("settings.setTransport", value); });
                 void write.catch(() => {});
@@ -1805,7 +1811,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 mutateModelThinkingLevels("settings.removeModelThinkingLevel", provider, id),
             applyOverrides: (overrides: Parameters<Harness["settingsManager"]["applyOverrides"]>[0]) => {
                 for (const [key, value] of Object.entries(overrides)) {
-                    const fields = key === "compaction" ? ["enabled", "reserveTokens", "keepRecentTokens"] :
+                    const fields = key === "compaction" ? ["enabled", "reserveTokens", "keepRecentTokens", "modelOverrides"] :
                         key === "retry" ? ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs"] :
                         key === "codemode" ? ["mode", "inlineBudget"] : undefined;
                     if (!fields || !value || typeof value !== "object" ||
@@ -1817,7 +1823,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     modelSettings = { ...modelSettings, codemode: { ...modelSettings.codemode, ...overrides.codemode } };
                     if (extensionTools.size > 0) applyToolLoadout();
                 }
-                write = write.then(() => native.request("session.applySettings", overrides));
+                write = write.then(async () => { compactionSettings = await native.request("session.applySettings", overrides); });
                 void write.catch(() => {});
             },
         }, {

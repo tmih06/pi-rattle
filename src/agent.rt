@@ -22,6 +22,7 @@ pub struct Session {
     compact_enabled: bool,
     compact_reserve: u64,
     compact_keep: u64,
+    compact_overrides: Vec<(String, Value)>,
     overflow_recovery_attempted: bool,
     compaction_hooks: Value,
     message_end_hook: Value,
@@ -47,7 +48,8 @@ impl Session {
             sequential_tools: Vec::new(), steering_all: false, follow_up_all: false,
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
             tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, overflow_recovery_attempted: false,
-            compaction_hooks: Value::Null, message_end_hook: Value::Null, before_start_hook: Value::Null, next_turn_custom: Vec::new() }
+            compact_overrides: Vec::new(), compaction_hooks: Value::Null, message_end_hook: Value::Null,
+            before_start_hook: Value::Null, next_turn_custom: Vec::new() }
     }
 
     pub fn set_tool_loadout(&mut self, params: &Value) -> Result<Value, &'static str> {
@@ -91,6 +93,20 @@ impl Session {
             if let Some(Value::Bool(enabled)) = json::get(compaction, "enabled") { self.compact_enabled = *enabled; }
             self.compact_reserve = setting(compaction, "reserveTokens", self.compact_reserve);
             self.compact_keep = setting(compaction, "keepRecentTokens", self.compact_keep);
+            if let Some(Value::Object(overrides)) = json::get(compaction, "modelOverrides") {
+                for (key, entry) in overrides {
+                    let mut fields = match self.compact_overrides.iter().find(|(name, _)| name == key) {
+                        Some((_, Value::Object(fields))) => fields.clone(),
+                        _ => Vec::new(),
+                    };
+                    if let Value::Object(override_fields) = entry {
+                        for (name, value) in override_fields {
+                            json::set_entry(&mut fields, name.clone(), value.clone());
+                        }
+                        json::set_entry(&mut self.compact_overrides, key.clone(), Value::Object(fields));
+                    }
+                }
+            }
         }
         if let Some(retry) = json::get(settings, "retry") {
             if let Some(Value::Bool(enabled)) = json::get(retry, "enabled") { self.retry.enabled = *enabled; }
@@ -98,6 +114,16 @@ impl Session {
             self.retry.delay = setting(retry, "baseDelayMs", self.retry.delay);
             self.retry.max_delay = setting(retry, "maxAgentDelayMs", self.retry.max_delay);
         }
+    }
+
+    pub fn compaction_snapshot(&self) -> Value {
+        let mut models = Vec::new();
+        for (key, overrides) in &self.compact_overrides {
+            let (reserve, keep) = compaction_tokens(Some(overrides), self.compact_reserve, self.compact_keep);
+            models.push((key.clone(), object([("reserveTokens", number(reserve)), ("keepRecentTokens", number(keep))])));
+        }
+        object([("enabled", Value::Bool(self.compact_enabled)), ("reserveTokens", number(self.compact_reserve)),
+            ("keepRecentTokens", number(self.compact_keep)), ("models", Value::Object(models))])
     }
 
     pub fn check_compaction(&mut self, params: &Value, model: Option<&Value>, cutoff: u64) -> Result<Value, &'static str> {
@@ -139,7 +165,8 @@ impl Session {
             let Some(tokens) = estimate_context(self.messages.iter().rev(), cutoff) else { return Ok(Value::Null); };
             tokens
         } else { direct };
-        Ok(if window > 0 && tokens > window.saturating_sub(self.compact_reserve) {
+        let (reserve, _) = model_compaction_tokens(&self.compact_overrides, model, self.compact_reserve, self.compact_keep);
+        Ok(if window > 0 && tokens > window.saturating_sub(reserve) {
             object([("reason", text("threshold")), ("willRetry", Value::Bool(false))])
         } else { Value::Null })
     }
@@ -219,7 +246,8 @@ impl Session {
     pub fn summarize(&mut self, journal: &mut Journal, model: &Value, faux: &mut Provider,
                      deferred: &mut VecDeque<Value>, instructions: Option<&str>, reason: &str, will_retry: bool,
                      params: &Value) -> Result<Value, String> {
-        let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) else {
+        let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, model, self.compact_reserve, self.compact_keep);
+        let Some((keep_from, history, split)) = journal.prepare_compaction(keep) else {
             return if reason == "manual" { Err(String::from("Nothing to compact (session too small)")) } else { Ok(Value::Null) };
         };
         let tokens = self.messages.iter().map(session_file::estimate).sum();
@@ -229,7 +257,7 @@ impl Session {
         control.summary_callback = json::get(params, "callback").cloned();
         control.compaction_aborted = matches!(json::get(params, "aborted"), Some(Value::Bool(true)));
         let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, reason, instructions, &self.retry,
-            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), will_retry, &mut control)?;
+            (split, self.compact_enabled, reserve, keep), will_retry, &mut control)?;
         let result = match result {
             Ok(result) => result,
             Err(error) if reason == "manual" => return Err(error),
@@ -319,6 +347,23 @@ impl Session {
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_end_hook, &mut self.tool_loadout);
         control.transport = transport;
+        let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, model, self.compact_reserve, self.compact_keep);
+        let virtual_request = json::get(model, "api").and_then(json::text) == Some("pi-virtual");
+        if self.compact_enabled && !virtual_request {
+            if let Some(journal) = journal.as_deref_mut() {
+                let cutoff = journal.last_compaction_time();
+                let tokens = estimate_context(self.messages.iter().rev(), cutoff).unwrap_or(0);
+                let window = setting(model, "contextWindow", 0);
+                if window > 0 && tokens > window.saturating_sub(reserve) {
+                    if let Some((keep_from, history, split)) = journal.prepare_compaction(keep) {
+                        if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry,
+                            (split, self.compact_enabled, reserve, keep), false, &mut control)?.is_ok() {
+                            self.messages = journal.messages();
+                        }
+                    }
+                }
+            }
+        }
         if let callback @ Value::Number(_) = self.before_start_hook.clone() {
             let event = if let Some(message) = custom {
                 object([("type", text("before_agent_start")), ("messageType", text("custom")), ("message", message)])
@@ -411,8 +456,8 @@ impl Session {
                 }
             }
             let routed_window = setting(&routed, "contextWindow", 0);
-            let routed_reserve = physical_reserve(routed_window, self.compact_reserve);
-            let virtual_request = json::get(model, "api").and_then(json::text) == Some("pi-virtual");
+            let (routed_reserve, routed_keep) = model_compaction_tokens(&self.compact_overrides, &routed, reserve, keep);
+            let routed_reserve = physical_reserve(routed_window, routed_reserve);
             if virtual_request && routing_error.is_none() && self.compact_enabled && !control.aborted &&
                 routed_window > 0 && estimate_context(self.messages.iter().chain(current.iter()).rev(), 0).unwrap_or(0) >
                     routed_window.saturating_sub(routed_reserve) {
@@ -420,10 +465,10 @@ impl Session {
                     journal.append(&self.messages[previous..])?;
                     journal.append(&current)?;
                     previous = self.messages.len().saturating_add(current.len());
-                    if let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) {
+                    if let Some((keep_from, history, split)) = journal.prepare_compaction(routed_keep) {
                         let tokens = estimate_context(self.messages.iter().chain(current.iter()).rev(), 0).unwrap_or(0);
                         if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry,
-                            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), false, &mut control)?.is_ok() {
+                            (split, self.compact_enabled, routed_reserve, routed_keep), false, &mut control)?.is_ok() {
                             self.messages = journal.messages();
                             previous = self.messages.len();
                             run_start = run_start.min(previous);
@@ -523,12 +568,12 @@ impl Session {
                     self.messages.append(&mut additions);
                     journal.append(&self.messages[previous..])?;
                     previous = self.messages.len();
-                    if let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) {
+                    if let Some((keep_from, history, split)) = journal.prepare_compaction(keep) {
                         if let Some(id) = persisted_assistant.as_ref() { journal.omit_message(id.clone())?; }
                         else { journal.omit_leaf_message()?; }
                         let tokens = self.messages.iter().map(session_file::estimate).sum();
                         let retry = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "overflow", None, &self.retry,
-                            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), true, &mut control)?;
+                            (split, self.compact_enabled, reserve, keep), true, &mut control)?;
                         self.messages = journal.messages();
                         previous = self.messages.len();
                         if retry.is_ok() && !control.aborted {
@@ -650,13 +695,12 @@ impl Session {
             journal.append(&self.messages[previous..])?;
             if self.compact_enabled && !control.aborted {
                 let window = setting(&last_model, "contextWindow", 0);
-                let reserve = if json::get(model, "api").and_then(json::text) == Some("pi-virtual") {
-                    physical_reserve(window, self.compact_reserve)
-                } else { self.compact_reserve };
+                let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, &last_model, reserve, keep);
+                let reserve = if virtual_request { physical_reserve(window, reserve) } else { reserve };
                 if let Some(tokens) = threshold_tokens(&self.messages, &last_model, reserve) {
-                    if let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) {
+                    if let Some((keep_from, history, split)) = journal.prepare_compaction(keep) {
                         if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry,
-                            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), false, &mut control)?.is_ok() {
+                            (split, self.compact_enabled, reserve, keep), false, &mut control)?.is_ok() {
                             self.messages = journal.messages();
                         }
                     }
@@ -675,6 +719,20 @@ impl Session {
             ("session", journal_snapshot),
         ]))
     }
+}
+
+fn model_compaction_tokens(overrides: &[(String, Value)], model: &Value, reserve: u64, keep: u64) -> (u64, u64) {
+    let entry = json::get(model, "provider").and_then(json::text).zip(json::get(model, "id").and_then(json::text))
+        .and_then(|(provider, id)| {
+            let key = format!("{}/{}", provider, id);
+            overrides.iter().find(|(name, _)| name == &key).map(|(_, value)| value)
+        });
+    compaction_tokens(entry, reserve, keep)
+}
+
+fn compaction_tokens(entry: Option<&Value>, reserve: u64, keep: u64) -> (u64, u64) {
+    entry.map(|value| (setting(value, "reserveTokens", reserve), setting(value, "keepRecentTokens", keep)))
+        .unwrap_or((reserve, keep))
 }
 
 fn threshold_tokens(messages: &[Value], model: &Value, reserve: u64) -> Option<u64> {

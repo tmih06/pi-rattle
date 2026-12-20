@@ -10,6 +10,12 @@ certify("3302-find-path-glob.test.ts", "tool.run");
 certify("2781-skill-collision-precedence.test.ts", "resources.reload");
 certify("7187-malformed-package-manifest.test.ts", "resources.resolvePackages");
 certify("8328-zero-usage-auto-compaction.test.ts", "session.checkCompaction");
+certify("agent-session-compaction-model-overrides.test.ts", "session.prompt", [
+    "uses model token settings for pre-prompt compaction and extension preparation",
+    "uses model token settings for post-run compaction and extension preparation",
+    "uses model token settings for overflow compaction and extension preparation",
+    "uses the newly selected model without changing ordinary settings",
+]);
 certify("agent-session-compaction.test.ts", "session.summarize", [
     "throws when compacting without a model",
     "manually compacts with a custom streamFn when registry auth is absent",
@@ -115,6 +121,8 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-compaction-model-overrides.test.ts" &&
+        title === "uses model token settings for manual compaction and extension preparation") return "session.summarize";
     if (file === "lax-message-content.test.ts" && [
         "normalizes null or missing content when loading session message entries",
         "normalizes null content when loading custom message entries",
