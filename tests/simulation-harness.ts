@@ -1,5 +1,6 @@
 import { clampThinkingLevel, getSupportedThinkingLevels, validateToolArguments } from "@earendil-works/pi-ai";
 import type { AgentToolCall, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { mcpNamespace } from "@earendil-works/pi-mcp";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,11 +8,13 @@ import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
-import type { PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
+import type { ExtensionCommandContext, ExtensionError, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
+import { createToolNameMatcher, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
 import { wrapToolDefinition } from "../../src/core/tools/tool-definition-wrapper.ts";
 import type { Harness, HarnessOptions } from "./harness-fixtures.ts";
+import { createTestUiContext } from "./harness-fixtures.ts";
 import { NativeSimulation } from "./simulation-client.mjs";
 
 export {
@@ -106,8 +109,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const extensionTools = new Map<string, Parameters<ExtensionAPI["registerTool"]>[0]>();
     const builtins = new Map([...allToolNames].filter((name) => name !== "powershell")
         .map((name) => [name as string, createToolDefinition(name, tempDir)]));
-    const enabled = (name: string) =>
-        !options.excludedToolNames?.includes(name) && (!options.allowedToolNames || options.allowedToolNames.includes(name));
+    const excluded = createToolNameMatcher(options.excludedToolNames ?? []);
+    const allowed = options.allowedToolNames && createToolNameMatcher(options.allowedToolNames);
+    const enabled = (name: string) => !excluded(name) && (!allowed || allowed(name));
     let activeToolNames = (options.initialActiveToolNames ?? options.settings?.defaultTools ??
         (options.tools ? options.tools.map((tool) => tool.name) : ["read", "bash", "edit", "write"])).filter(enabled);
     let systemPrompt = "";
@@ -118,6 +122,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let emitLifecycle: (event: SessionStartEvent | SessionShutdownEvent) => Promise<void> = async () => {};
     const toolRenderers: ToolRendererResolver[] = [];
     const pendingNamespaces = new Map<string, PendingNamespace>();
+    const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
+    const mcpServers = new Map<string, RegisteredMcpServer>();
+    const reportedMcpServers = new Set<string>();
+    const noUi = createTestUiContext();
+    let runCommand: (name: string, args: string) => Promise<boolean> = async () => false;
     let runner = createRunner();
     function createRunner() {
         const current = {
@@ -169,14 +178,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             getPromptGuidelines: (name) => extensionTools.get(name)?.promptGuidelines ?? [],
         };
     }
-    const extensionErrorListeners = new Set<(error: { event: string; error: string }) => void>();
+    const extensionErrorListeners = new Set<(error: ExtensionError) => void>();
     const getAllTools = () => registeredTools().map((tool) => ({
         ...tool, exposure: getExposure(tool.name), namespace: extensionTools.get(tool.name)?.namespace,
         promptGuidelines: extensionTools.get(tool.name)?.promptGuidelines,
     }));
-    function reportExtensionError(event: string, cause: unknown) {
+    function reportExtensionError(event: string, cause: unknown, extensionPath = "<inline>") {
         const error = cause instanceof Error ? cause.message : String(cause);
-        for (const listener of extensionErrorListeners) listener({ event, error });
+        const detail = { event, error, extensionPath };
+        extensionBindings?.onError?.(detail);
+        for (const listener of extensionErrorListeners) listener(detail);
     }
     const promptOptions = () => normalizeBuildSystemPromptOptions({
         cwd: tempDir,
@@ -327,13 +338,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const toolCalls = new Set<ToolCallHandler>();
         const toolResults = new Set<ToolResultHandler>();
         const turnStarts = new Set<Handler<TurnStartEvent, void>>();
+        const mcpChanges = new Set<Handler<McpServersChangeEvent, void>>();
         const sessionStarts = new Set<Handler<SessionStartEvent, void>>();
         const sessionShutdowns = new Set<Handler<SessionShutdownEvent, void>>();
         const hookContext = new Proxy({
             cwd: tempDir,
             get model() { return model; },
             get hasUI() { return extensionBindings?.uiContext !== undefined; },
-            get ui() { return extensionBindings?.uiContext; },
+            get ui() { return extensionBindings?.uiContext ?? noUi; },
+            get mode() { return extensionBindings?.mode ?? "print"; },
+            get modelRegistry() { return fixtureModelRegistry; },
             get signal() { return promptSignal?.signal; },
             abort() {
                 void native.request("session.abort").catch(() => {});
@@ -345,12 +359,47 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 throw new Error(`Unsupported native simulation: extension context ${String(key)}`);
             },
         });
+        const fixtureModelRegistry = new Proxy({}, {
+            get(_target, key) {
+                throw new Error(`Unsupported native simulation: extension model registry ${String(key)}`);
+            },
+        });
+        function notifyMcpServers() {
+            if (!extensionBindings) return;
+            if (mcpChanges.size === 0) {
+                for (const server of mcpServers.values()) {
+                    if (reportedMcpServers.has(server.name)) continue;
+                    reportedMcpServers.add(server.name);
+                    reportExtensionError("register_mcp_server",
+                        `MCP server "${server.name}" is registered, but no loaded extension connects MCP servers; another extension may have replaced the built-in MCP support`,
+                        server.extensionPath);
+                }
+                return;
+            }
+            const event: McpServersChangeEvent = { type: "mcp_servers_change", servers: [...mcpServers.values()] };
+            for (const handler of [...mcpChanges]) {
+                void Promise.resolve().then(() => handler(event, hookContext))
+                    .catch((error) => reportExtensionError(event.type, error));
+            }
+        }
+        let extensionsInstalled = false;
         emitLifecycle = async (event) => {
             if (event.type === "session_start") {
                 for (const handler of [...sessionStarts]) await handler(event, hookContext);
+                if (mcpChanges.size === 0) notifyMcpServers();
             } else {
                 for (const handler of [...sessionShutdowns]) await handler(event, hookContext);
             }
+        };
+        runCommand = async (name, args) => {
+            const command = commands.get(name);
+            if (!command) return false;
+            try {
+                await command.handler(args, hookContext as unknown as ExtensionCommandContext);
+            } catch (error) {
+                reportExtensionError("command", error, `command:${name}`);
+            }
+            return true;
         };
         const fixtureAPI = new Proxy({
             registerTool(tool: Parameters<ExtensionAPI["registerTool"]>[0]) {
@@ -359,11 +408,20 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 const exposure = getExposure(tool.name);
                 if (enabled(tool.name) && tool.defaultActive !== false && (exposure === "direct" || exposure === "model-only") &&
                     !activeToolNames.includes(tool.name)) activeToolNames.push(tool.name);
+                if (extensionsInstalled) applyToolLoadout();
             },
             setActiveTools,
             getActiveTools: () => [...activeToolNames],
             getAllTools,
             getSettings: () => structuredClone(modelSettings),
+            registerCommand(name: string, command: Parameters<ExtensionAPI["registerCommand"]>[1]) {
+                if (!name || typeof command?.handler !== "function") throw new Error("Invalid extension command");
+                if (!commands.has(name)) commands.set(name, command);
+            },
+            getMcpServers: () => [...mcpServers.values()],
+            sendUserMessage(content: Parameters<ExtensionAPI["sendUserMessage"]>[0], options?: Parameters<ExtensionAPI["sendUserMessage"]>[1]) {
+                void session.sendUserMessage(content, options).catch((error) => reportExtensionError("sendUserMessage", error));
+            },
             registerToolRenderer(resolver: ToolRendererResolver) {
                 toolRenderers.push(resolver);
             },
@@ -376,7 +434,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 void entry.ready.then(finish, finish);
             },
             getPendingNamespaces: () => [...pendingNamespaces.values()],
-            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void>) {
+            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void>) {
                 if (event === "session_start") {
                     const registered = handler as Handler<SessionStartEvent, void>;
                     sessionStarts.add(registered);
@@ -412,6 +470,11 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     turnStarts.add(registered);
                     return () => { turnStarts.delete(registered); };
                 }
+                if (event === "mcp_servers_change") {
+                    const registered = handler as Handler<McpServersChangeEvent, void>;
+                    mcpChanges.add(registered);
+                    return () => { mcpChanges.delete(registered); };
+                }
                 throw new Error(`Unsupported native simulation: extension hook ${event}`);
             },
         }, {
@@ -420,9 +483,35 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 throw new Error(`Unsupported native simulation: extension API ${String(key)}`);
             },
         }) as unknown as ExtensionAPI;
-        for (const input of options.extensionFactories) {
-            await (typeof input === "function" ? input : input.factory)(fixtureAPI);
+        for (const [index, input] of options.extensionFactories.entries()) {
+            const extensionPath = typeof input === "function" ? `<inline:${index + 1}>`
+                : "name" in input ? `<inline:${input.name}>` : input.path ?? `<inline:${index + 1}>`;
+            const api = new Proxy(fixtureAPI, {
+                get(target, key) {
+                    if (key === "registerMcpServer") return (name: string, config: RegisteredMcpServer["config"]) => {
+                        const validated = validateMcpServerConfig(name, config);
+                        if (typeof validated === "string") throw new Error(`Invalid MCP server registered by extension "${extensionPath}": ${validated}`);
+                        const owner = mcpServers.get(name)?.extensionPath;
+                        if (owner !== undefined && owner !== extensionPath) throw new Error(`MCP server "${name}" is already registered by extension "${owner}"`);
+                        for (const server of mcpServers.values()) {
+                            if (server.name !== name && mcpNamespace(server.name) === mcpNamespace(name)) {
+                                throw new Error(`MCP server "${name}" conflicts with registered server "${server.name}"`);
+                            }
+                        }
+                        mcpServers.set(name, { name, config: structuredClone(validated), extensionPath });
+                        if (extensionsInstalled) notifyMcpServers();
+                    };
+                    if (key === "unregisterMcpServer") return (name: string) => {
+                        if (mcpServers.get(name)?.extensionPath !== extensionPath) return;
+                        mcpServers.delete(name);
+                        if (extensionsInstalled) notifyMcpServers();
+                    };
+                    return Reflect.get(target, key);
+                },
+            });
+            await (typeof input === "function" ? input : input.factory)(api);
         }
+        extensionsInstalled = true;
         if (options.allowedToolNames) {
             for (const { name } of registeredTools()) {
                 const exposure = getExposure(name);
@@ -580,6 +669,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     function prompt(input: string, options?: PromptOptions) {
         const result = nextTurn().then(async () => {
             await write;
+            if (options?.expandPromptTemplates !== false && input.startsWith("/")) {
+                const space = input.indexOf(" ");
+                const name = space === -1 ? input.slice(1) : input.slice(1, space);
+                if (await runCommand(name, space === -1 ? "" : input.slice(space + 1))) {
+                    options?.preflightResult?.("handled");
+                    return;
+                }
+            }
             if (!isStreaming) {
                 isStreaming = true;
                 onStarted = () => options?.preflightResult?.("started");
@@ -657,6 +754,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 extensionTools.clear();
                 toolRenderers.length = 0;
                 pendingNamespaces.clear();
+                commands.clear();
+                mcpServers.clear();
+                reportedMcpServers.clear();
                 await installExtensions(true);
                 if (extensionBindings) {
                     await options?.beforeSessionStart?.();
