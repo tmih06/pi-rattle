@@ -9,12 +9,13 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
 import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventResult, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
+import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult, SessionTreeEvent } from "../../src/core/extensions/types.ts";
 import { createToolNameMatcher, type RegisteredMcpServer, validateMcpServerConfig } from "../../src/core/mcp-servers.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import { allToolNames, createToolDefinition } from "../../src/core/tools/index.ts";
 import { wrapToolDefinition } from "../../src/core/tools/tool-definition-wrapper.ts";
 import type { Harness, HarnessOptions } from "./harness-fixtures.ts";
-import { createTestUiContext } from "./harness-fixtures.ts";
+import { createTestUiContext, getMessageText } from "./harness-fixtures.ts";
 import { NativeSimulation } from "./simulation-client.mjs";
 
 export {
@@ -128,6 +129,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     const noUi = createTestUiContext();
     let runCommand: (name: string, args: string) => Promise<boolean> = async () => false;
     let prepareInput: ((event: InputEvent) => Promise<{ text: string; images: InputEvent["images"] } | undefined>) | undefined;
+    let preflightCount = 0;
+    let navigation: AbortController | undefined;
+    let beforeTree: ((event: SessionBeforeTreeEvent) => Promise<SessionBeforeTreeResult | undefined>) | undefined;
+    let afterTree: ((event: SessionTreeEvent) => Promise<void>) | undefined;
+    let afterSettled: ((event: AgentSettledEvent) => Promise<void>) | undefined;
+    let settledEvent: AgentSettledEvent | undefined;
     let runner = createRunner();
     function createRunner() {
         const current = {
@@ -307,6 +314,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             retryAttempt = 0;
         }
         if (event.type === "agent_settled") {
+            settledEvent = event;
             isStreaming = false;
             promptSignal = undefined;
             runSystemPrompt = undefined;
@@ -343,6 +351,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         const turnStarts = new Set<Handler<TurnStartEvent, void>>();
         const mcpChanges = new Set<Handler<McpServersChangeEvent, void>>();
         const inputHandlers = new Set<Handler<InputEvent, InputEventResult>>();
+        const treePreflights = new Set<Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult>>();
+        const treeHandlers = new Set<Handler<SessionTreeEvent, void>>();
+        const settledHandlers = new Set<Handler<AgentSettledEvent, void>>();
         const sessionStarts = new Set<Handler<SessionStartEvent, void>>();
         const sessionShutdowns = new Set<Handler<SessionShutdownEvent, void>>();
         const hookContext = new Proxy({
@@ -445,7 +456,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 void entry.ready.then(finish, finish);
             },
             getPendingNamespaces: () => [...pendingNamespaces.values()],
-            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void> | Handler<InputEvent, InputEventResult>) {
+            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void> | Handler<InputEvent, InputEventResult> | Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult> | Handler<SessionTreeEvent, void> | Handler<AgentSettledEvent, void>) {
                 if (event === "session_start") {
                     const registered = handler as Handler<SessionStartEvent, void>;
                     sessionStarts.add(registered);
@@ -491,6 +502,21 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     inputHandlers.add(registered);
                     return () => { inputHandlers.delete(registered); };
                 }
+                if (event === "session_before_tree") {
+                    const registered = handler as Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult>;
+                    treePreflights.add(registered);
+                    return () => { treePreflights.delete(registered); };
+                }
+                if (event === "session_tree") {
+                    const registered = handler as Handler<SessionTreeEvent, void>;
+                    treeHandlers.add(registered);
+                    return () => { treeHandlers.delete(registered); };
+                }
+                if (event === "agent_settled") {
+                    const registered = handler as Handler<AgentSettledEvent, void>;
+                    settledHandlers.add(registered);
+                    return () => { settledHandlers.delete(registered); };
+                }
                 throw new Error(`Unsupported native simulation: extension hook ${event}`);
             },
         }, {
@@ -528,6 +554,27 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             await (typeof input === "function" ? input : input.factory)(api);
         }
         extensionsInstalled = true;
+        async function emit<Event extends { type: string }>(handlers: Set<Handler<Event, void>>, event: Event) {
+            for (const handler of [...handlers]) {
+                try { await handler(event, hookContext); }
+                catch (error) { reportExtensionError(event.type, error); }
+            }
+        }
+        beforeTree = async (event) => {
+            let result: SessionBeforeTreeResult | undefined;
+            for (const handler of [...treePreflights]) {
+                try {
+                    const update = await handler(event, hookContext);
+                    if (update?.cancel) return update;
+                    if (update) result = { ...result, ...update };
+                } catch (error) {
+                    reportExtensionError(event.type, error);
+                }
+            }
+            return result;
+        };
+        afterTree = (event) => emit(treeHandlers, event);
+        afterSettled = (event) => emit(settledHandlers, event);
         prepareInput = inputHandlers.size > 0 ? async (event) => {
             let { text, images } = event;
             for (const handler of [...inputHandlers]) {
@@ -712,16 +759,22 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                     return;
                 }
             }
-            if (prepareInput) {
-                const prepared = await prepareInput({ type: "input", text: input, images: options?.images,
-                    source: options?.source ?? "interactive",
-                    streamingBehavior: isStreaming || directQueue ? options?.streamingBehavior : undefined });
-                if (!prepared) {
-                    options?.preflightResult?.("handled");
-                    return "handled";
+            if (navigation) throw new Error("Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.");
+            preflightCount++;
+            try {
+                if (prepareInput) {
+                    const prepared = await prepareInput({ type: "input", text: input, images: options?.images,
+                        source: options?.source ?? "interactive",
+                        streamingBehavior: isStreaming || directQueue ? options?.streamingBehavior : undefined });
+                    if (!prepared) {
+                        options?.preflightResult?.("handled");
+                        return "handled";
+                    }
+                    input = prepared.text;
+                    options = { ...options, images: prepared.images };
                 }
-                input = prepared.text;
-                options = { ...options, images: prepared.images };
+            } finally {
+                preflightCount--;
             }
             if (!isStreaming) {
                 isStreaming = true;
@@ -746,15 +799,61 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             pending = snapshot.pending;
             faux.state.callCount = snapshot.calls;
             lastAssistantText = snapshot.lastAssistantText ?? undefined;
+            const settled = settledEvent;
+            settledEvent = undefined;
+            if (settled) await afterSettled?.(settled);
         });
         void result.catch(() => {});
         return result;
+    }
+    async function navigateTree(targetId: string, options: NonNullable<Parameters<Harness["session"]["navigateTree"]>[1]> = {}) {
+        if (isStreaming || preflightCount > 0) throw new Error("Wait for the current response to finish before navigating the session tree.");
+        if (isCompacting || navigation) throw new Error("Wait for the current compaction or tree navigation to finish before navigating the session tree.");
+        const controller = new AbortController();
+        navigation = controller;
+        try {
+            await write;
+            const target = entries().find((entry: SessionEntry) => entry.id === targetId);
+            if (!target) throw new Error(`Entry ${targetId} not found`);
+            const editable = (target.type === "message" && target.message.role === "user") || target.type === "custom_message";
+            const editorText = editable ? getMessageText(target.type === "message" ? target.message : target) : undefined;
+            const newLeafId = editable ? target.parentId : targetId;
+            const oldLeafId = leafId() ?? null;
+            if (targetId === oldLeafId && newLeafId === targetId) return { cancelled: false };
+            if (options.summarize && !model) throw new Error("No model available for summarization");
+            const oldBranch = oldLeafId === null ? [] : getBranch(oldLeafId);
+            const oldIds = new Set(oldBranch.map(({ id }) => id));
+            const commonAncestorId = newLeafId === null ? null : getBranch(newLeafId).findLast(({ id }) => oldIds.has(id))?.id ?? null;
+            const entriesToSummarize = oldBranch.slice(oldBranch.findIndex(({ id }) => id === commonAncestorId) + 1);
+            const result = await beforeTree?.({
+                type: "session_before_tree", signal: controller.signal,
+                preparation: { ...options, targetId, oldLeafId, commonAncestorId, entriesToSummarize, userWantsSummary: options.summarize ?? false },
+            });
+            if (controller.signal.aborted) return { cancelled: true, aborted: true };
+            if (result?.cancel) return { cancelled: true };
+            const summary = options.summarize ? result?.summary : undefined;
+            if (options.summarize && !summary && entriesToSummarize.length > 0) {
+                throw new Error("Unsupported native simulation: provider-generated branch summary");
+            }
+            if (result?.label ?? options.label) throw new Error("Unsupported native simulation: branch labels");
+            journal = await native.request("session.branch", { entryId: newLeafId, summary });
+            messages = journal.messages;
+            lastAssistantText = [...messages].reverse().find((message) => message.role === "assistant")?.content
+                .filter((part) => part.type === "text").map(({ text }) => text).join("\n");
+            const summaryEntry = summary ? journal.entries.find((entry: SessionEntry) => entry.id === journal.leafId) : undefined;
+            navigation = undefined;
+            await afterTree?.({ type: "session_tree", newLeafId: journal.leafId, oldLeafId, summaryEntry, fromExtension: summary ? true : undefined });
+            return { editorText, cancelled: false, summaryEntry };
+        } finally {
+            if (navigation === controller) navigation = undefined;
+        }
     }
     const session = new Proxy({ get model() { return model; } }, {
         get(target, key) {
             if (typeof key !== "string") return undefined;
             if (key === "then") return undefined;
             if (key === "prompt") return prompt;
+            if (key === "navigateTree") return navigateTree;
             if (key === "sendUserMessage") return async (
                 content: Parameters<Harness["session"]["sendUserMessage"]>[0],
                 options?: Parameters<Harness["session"]["sendUserMessage"]>[1],
@@ -905,8 +1004,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 }
             };
             if (key === "isStreaming") return isStreaming;
-            if (key === "isCompacting") return isCompacting;
-            if (key === "isIdle") return !isStreaming && !isCompacting;
+            if (key === "isCompacting") return isCompacting || navigation !== undefined;
+            if (key === "isIdle") return !isStreaming && !isCompacting && !navigation;
             if (key === "isRetrying") return isRetrying;
             if (key === "retryAttempt") return retryAttempt;
             if (key === "steer" || key === "followUp") return (input: string, images: PromptOptions["images"],
@@ -927,6 +1026,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             if (key === "abort") return async () => {
                 const pendingCompaction = compactionRun;
                 const abort = native.request("session.abort");
+                navigation?.abort();
                 promptSignal?.abort();
                 compactionSignal?.abort();
                 await abort;

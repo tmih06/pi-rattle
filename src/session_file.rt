@@ -190,9 +190,24 @@ impl Journal {
         self.index(entry)
     }
 
-    pub fn branch(&mut self, target: &str) -> Result<(), &'static str> {
-        self.leaf = Some(*self.by_id.get(target).ok_or("session entry not found")?);
+    pub fn branch(&mut self, target: Option<&str>) -> Result<(), &'static str> {
+        self.leaf = match target {
+            Some(target) => Some(*self.by_id.get(target).ok_or("session entry not found")?),
+            None => None,
+        };
         Ok(())
+    }
+
+    pub fn append_branch_summary(&mut self, from_id: Value, summary: &Value) -> Result<(), &'static str> {
+        let content = json::get(summary, "summary").and_then(json::text).ok_or("expected branch summary")?;
+        let millis = now();
+        let mut fields = vec![(String::from("summary"), text(content)),
+            (String::from("fromId"), from_id), (String::from("fromHook"), Value::Bool(true)),
+            (String::from("createdAtMs"), number(millis))];
+        for key in ["details", "usage"] {
+            if let Some(value) = json::get(summary, key) { fields.push((String::from(key), value.clone())); }
+        }
+        self.append_entry("branch_summary", fields, millis)
     }
 
     pub fn fork(&self, target: &str, path: &str) -> Result<Journal, &'static str> {
@@ -345,6 +360,11 @@ fn context_edits<'a>(branch: &[&'a Value]) -> HashMap<&'a str, &'a Value> {
 }
 
 fn visible_message(entry: &Value, edits: &HashMap<&str, &Value>) -> Option<Value> {
+    if field(entry, "type") == Some("branch_summary") {
+        return Some(object([("role", text("branchSummary")),
+            ("summary", json::get(entry, "summary")?.clone()), ("fromId", json::get(entry, "fromId")?.clone()),
+            ("timestamp", json::get(entry, "createdAtMs").cloned().unwrap_or(number(0)))]));
+    }
     let mut message = json::get(entry, "message")?.clone();
     match field(entry, "id").and_then(|id| edits.get(id)).copied() {
         Some(Value::Null) => return None,
