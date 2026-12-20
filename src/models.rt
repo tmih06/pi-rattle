@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use std::string::String;
+use std::vec::Vec;
+
+pub struct Registry {
+    models: Vec<Model>,
+}
+
+struct Model {
+    provider: String,
+    id: String,
+    fields: Value,
+}
+
+impl Registry {
+    pub fn faux(config: &Value) -> Result<Self, &'static str> {
+        let provider = json::get(config, "provider").and_then(json::text).unwrap_or("faux");
+        let mut registry = Self { models: Vec::new() };
+        match json::get(config, "models") {
+            None | Some(Value::Null) => registry.add_default(provider)?,
+            Some(Value::Array(definitions)) if definitions.is_empty() => registry.add_default(provider)?,
+            Some(Value::Array(definitions)) => {
+                for definition in definitions {
+                    let Some(id) = json::get(definition, "id").and_then(json::text) else {
+                        return Err("model id is required");
+                    };
+                    registry.add_faux(provider, id, id, definition)?;
+                }
+            }
+            _ => return Err("models must be an array"),
+        }
+        Ok(registry)
+    }
+
+    pub fn list(&self) -> Value {
+        Value::Array(self.models.iter().map(|model| model.fields.clone()).collect())
+    }
+
+    pub fn get(&self, provider: &str, id: &str) -> Option<&Value> {
+        self.models.iter().find(|model| model.provider.as_str() == provider && model.id.as_str() == id)
+            .map(|model| &model.fields)
+    }
+
+    fn add_default(&mut self, provider: &str) -> Result<(), &'static str> {
+        self.add_faux(provider, "faux-1", "Faux Model", &Value::Null)
+    }
+
+    fn add_faux(&mut self, provider: &str, id: &str, name: &str, options: &Value) -> Result<(), &'static str> {
+        let mut fields = Vec::new();
+        for (key, value) in [
+            ("id", text(id)), ("name", text(name)), ("api", text("faux")), ("provider", text(provider)),
+            ("baseUrl", text("http://localhost:0")), ("reasoning", Value::Bool(false)),
+            ("input", Value::Array([text("text"), text("image")].into_iter().collect())),
+            ("contextWindow", number("128000")), ("maxTokens", number("16384")),
+            ("cost", Value::Object(["input", "output", "cacheRead", "cacheWrite"].into_iter()
+                .map(|key| (String::from(key), number("0"))).collect())),
+        ] {
+            fields.push((String::from(key), value));
+        }
+        for key in ["name", "reasoning", "input", "inputLimits", "cost", "contextWindow", "maxTokens", "rank", "label"] {
+            if let Some(value) = json::get(options, key) {
+                json::set_entry(&mut fields, String::from(key), value.clone());
+            }
+        }
+        self.models.push(Model { provider: String::from(provider), id: String::from(id), fields: Value::Object(fields) });
+        Ok(())
+    }
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(String::from(value))
+}
+
+fn number(value: &str) -> Value {
+    Value::Number(String::from(value))
+}

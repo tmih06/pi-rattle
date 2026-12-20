@@ -1,15 +1,21 @@
 #![dialect(Rust)]
 
+mod faux;
 mod json;
+mod models;
+mod sse;
 
 use json::Value;
 use std::io;
 use std::string::String;
+use std::string::ToString;
 use std::vec::Vec;
 
 fn main() -> u8 {
-    let mut initialized = false;
+    let mut registry = None;
     let mut greeted = false;
+    let mut sse_decoder = sse::Decoder::new();
+    let mut faux = faux::Provider::new();
     let mut line = String::new();
     loop {
         line.clear();
@@ -42,12 +48,24 @@ fn main() -> u8 {
             }
             "hello" => Err(("PROTOCOL", "expected protocol version 1")),
             _ if !greeted => Err(("PROTOCOL", "hello must be the first request")),
-            "init" if !initialized && matches!(&params, Value::Object(_)) => {
-                initialized = true;
-                Ok(Value::Null)
-            }
+            "init" if registry.is_none() && matches!(&params, Value::Object(_)) => models::Registry::faux(&params)
+                .map(|models| { registry = Some(models); Value::Null })
+                .map_err(|message| ("PARAMS", message)),
             "close" => Ok(Value::Null),
-            _ if !initialized => Err(("PROTOCOL", "session is not initialized")),
+            _ if registry.is_none() => Err(("PROTOCOL", "session is not initialized")),
+            "models.list" => Ok(registry.as_ref().unwrap().list()),
+            "models.get" => {
+                let provider = json::get(&params, "provider").and_then(json::text).unwrap_or("faux");
+                let id = json::get(&params, "id").and_then(json::text).unwrap_or("");
+                Ok(registry.as_ref().unwrap().get(provider, id).cloned().unwrap_or(Value::Null))
+            }
+            "faux.setResponses" | "faux.appendResponses" => faux.enqueue(params, method == "faux.setResponses")
+                .map(|_| Value::Null).map_err(|message| ("PARAMS", message)),
+            "faux.next" => faux.next().map_err(|message| ("FAUX", message)),
+            "faux.pending" => Ok(Value::Number(faux.pending().to_string())),
+            "faux.calls" => Ok(Value::Number(faux.calls().to_string())),
+            "sse.push" => decode_sse_chunk(&mut sse_decoder, params).map_err(|message| ("PARAMS", message)),
+            "sse.end" => Ok(sse_events(sse_decoder.end())),
             _ => Err(("UNSUPPORTED", method)),
         };
         let mut reply = Vec::new();
@@ -66,4 +84,27 @@ fn main() -> u8 {
         }
         if method == "close" && greeted { return 0; }
     }
+}
+
+fn decode_sse_chunk(decoder: &mut sse::Decoder, chunk: Value) -> Result<Value, &'static str> {
+    let Value::Array(values) = chunk else { return Err("expected an array of bytes"); };
+    let mut bytes = Vec::new();
+    for value in values {
+        let Value::Number(value) = value else { return Err("expected an array of bytes"); };
+        let byte = value.as_str().parse::<u8>().map_err(|_| "expected an array of bytes")?;
+        bytes.push(byte);
+    }
+    Ok(sse_events(decoder.push(bytes.as_slice())))
+}
+
+fn sse_events(events: Vec<sse::Event>) -> Value {
+    let mut values = Vec::new();
+    for event in events {
+        let mut fields = Vec::new();
+        fields.push((String::from("event"), event.event.map(Value::Text).unwrap_or(Value::Null)));
+        fields.push((String::from("data"), Value::Text(event.data)));
+        fields.push((String::from("raw"), Value::Array(event.raw.into_iter().map(Value::Text).collect())));
+        values.push(Value::Object(fields));
+    }
+    Value::Array(values)
 }
