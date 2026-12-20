@@ -52,6 +52,27 @@ try {
         return prompted.session;
     }, { path: seededPath });
     await useSession((_native, opened) => assert.deepEqual(opened, seeded), { path: seededPath });
+    await useSession(async (native) => {
+        const turn = await addTurn(native, "single question", "retained answer");
+        await native.request("extension.setCompactionHooks", { session_before_compact: 1 });
+        native.callbacks.set(1, ({ reason, preparation, branchEntries }) => {
+            assert.equal(reason, "manual");
+            assert.equal(preparation.isSplitTurn, true);
+            assert.equal(preparation.turnPrefixMessages[0].content, "single question");
+            assert.equal(preparation.firstKeptEntryId, turn.leafId);
+            assert.deepEqual(branchEntries, turn.entries);
+            return {
+                compaction: { firstKeptEntryId: preparation.firstKeptEntryId, summary: "fixture checkpoint",
+                    tokensBefore: preparation.tokensBefore, details: { source: "fixture" } },
+            };
+        });
+        const summarized = await native.request("session.summarize");
+        assert.equal(summarized.result.summary, "fixture checkpoint");
+        assert.equal(summarized.calls, 1);
+        assert.deepEqual(summarized.result.details, { source: "fixture" });
+        assert.equal(summarized.session.entries.at(-1).fromExtension, true);
+        assert.equal(summarized.session.messages.at(-1).content[0].text, "retained answer");
+    }, { path: join(directory, "fixture-compaction.jsonl"), settings: { compaction: { keepRecentTokens: 1 } } });
     const original = await useSession(async (native, opened) => {
         assert.equal(opened.header.version, 3);
         assert.equal(opened.header.type, "session");

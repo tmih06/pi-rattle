@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { PromptOptions } from "../../src/core/agent-session.ts";
+import type { ExtensionAPI, SessionBeforeCompactEvent, SessionBeforeCompactResult } from "../../src/core/extensions/types.ts";
 import type { Harness, HarnessOptions } from "./harness-fixtures.ts";
 import { NativeSimulation } from "./simulation-client.mjs";
 
@@ -48,8 +49,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         customTools: options.tools !== undefined,
         sequentialTools: options.tools?.filter((tool) => tool.executionMode === "sequential").map((tool) => tool.name),
     });
-    if (options.extensionFactories || options.resourceLoader || options.sessionManager || options.modelsJson) {
-        const kinds = ["extensionFactories", "resourceLoader", "sessionManager", "modelsJson"] as const;
+    if (options.resourceLoader || options.sessionManager || options.modelsJson) {
+        const kinds = ["resourceLoader", "sessionManager", "modelsJson"] as const;
         throw new Error(`Unsupported native simulation: custom harness fixtures (${kinds.filter((kind) => options[kind] !== undefined).join(", ")})`);
     }
     let journal = await native.request("session.open", { path: join(tempDir, "session.jsonl") });
@@ -92,6 +93,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     let pending = 0;
     let isStreaming = false;
     let isCompacting = false;
+    let compactionSignal: AbortController | undefined;
+    let compactionRun: Promise<unknown> | undefined;
     let isRetrying = false;
     let retryAttempt = 0;
     let steering: readonly string[] = [];
@@ -113,8 +116,14 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             retryAttempt = 0;
         }
         if (event.type === "agent_settled") isStreaming = false;
-        if (event.type === "compaction_start") isCompacting = true;
-        if (event.type === "compaction_end") isCompacting = false;
+        if (event.type === "compaction_start") {
+            isCompacting = true;
+            compactionSignal = new AbortController();
+        }
+        if (event.type === "compaction_end") {
+            isCompacting = false;
+            compactionSignal = undefined;
+        }
         if (event.type === "queue_update") {
             steering = event.steering;
             followUp = event.followUp;
@@ -124,6 +133,47 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
         for (const listener of listeners) listener(event);
     };
     let nextCallback = 0;
+    if (options.extensionFactories) {
+        type Handler = (event: SessionBeforeCompactEvent, context: unknown) =>
+            SessionBeforeCompactResult | undefined | Promise<SessionBeforeCompactResult | undefined>;
+        const handlers = new Set<Handler>();
+        const fixtureAPI = new Proxy({
+            on(event: string, handler: Handler) {
+                if (event !== "session_before_compact") throw new Error(`Unsupported native simulation: extension hook ${event}`);
+                handlers.add(handler);
+                return () => { handlers.delete(handler); };
+            },
+        }, {
+            get(target, key) {
+                if (key in target) return Reflect.get(target, key);
+                throw new Error(`Unsupported native simulation: extension API ${String(key)}`);
+            },
+        }) as unknown as ExtensionAPI;
+        for (const input of options.extensionFactories) {
+            await (typeof input === "function" ? input : input.factory)(fixtureAPI);
+        }
+        if (handlers.size > 0) {
+            const id = ++nextCallback;
+            native.callbacks.set(id, async (input: Omit<SessionBeforeCompactEvent, "signal">) => {
+                const signal = compactionSignal?.signal;
+                if (!signal || signal.aborted) return { cancel: true };
+                const event = { ...input, customInstructions: input.customInstructions ?? undefined, signal };
+                const context = new Proxy({}, {
+                    get(_target, key) {
+                        throw new Error(`Unsupported native simulation: extension context ${String(key)}`);
+                    },
+                });
+                let result: SessionBeforeCompactResult | null = null;
+                for (const handler of [...handlers]) {
+                    const returned = await handler(event, context);
+                    if (returned?.cancel) return returned;
+                    if (returned) result = returned;
+                }
+                return result;
+            });
+            await native.request("extension.setCompactionHooks", { session_before_compact: id });
+        }
+    }
     function enqueue(method: string, responses: Parameters<Harness["setResponses"]>[0]) {
         const steps = responses.map((response) => {
             if (typeof response !== "function") return response;
@@ -210,7 +260,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 await write;
                 if (isStreaming) await native.request("session.abort");
                 try {
-                    const snapshot = await native.request("session.summarize", { instructions });
+                    const run = native.request("session.summarize", { instructions });
+                    compactionRun = run;
+                    const snapshot = await run;
                     journal = snapshot.session;
                     messages = journal.messages;
                     pending = snapshot.pending;
@@ -222,6 +274,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                         throw new Error(`No API key found for ${model.provider}.`);
                     }
                     throw error;
+                } finally {
+                    compactionRun = undefined;
                 }
             };
             if (key === "executeBash") return async (
@@ -266,7 +320,17 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
                 void write.catch(() => {});
             };
             if (key === "abortRetry") return () => { void native.request("session.abortRetry").catch(() => {}); };
-            if (key === "abort") return () => native.request("session.abort");
+            if (key === "abortCompaction") return () => {
+                void native.request("session.abortCompaction").catch(() => {});
+                compactionSignal?.abort();
+            };
+            if (key === "abort") return async () => {
+                const pendingCompaction = compactionRun;
+                const abort = native.request("session.abort");
+                compactionSignal?.abort();
+                await abort;
+                await pendingCompaction?.catch(() => {});
+            };
             if (key === "subscribe") return (listener: (event: Harness["events"][number]) => void) => {
                 listeners.add(listener);
                 return () => { listeners.delete(listener); };

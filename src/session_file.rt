@@ -206,27 +206,40 @@ impl Journal {
             branch.iter().rev().filter(|entry| field(entry, "type") == Some("message")).take(keep).last()
             .and_then(|entry| field(entry, "id")).map(text)
         } else { None };
-        self.append_compaction(summary, first_kept, tokens_before)
+        self.append_compaction(summary, first_kept, tokens_before, None, None, false)
     }
 
-    pub fn append_generated_compaction(&mut self, summary: &str, keep_from: &str, tokens_before: u64) -> Result<Value, &'static str> {
-        self.append_compaction(summary, Some(text(keep_from)), tokens_before)?;
-        Ok(object([("summary", text(summary)), ("firstKeptEntryId", text(keep_from)),
+    pub fn append_generated_compaction(&mut self, summary: &str, keep_from: &str, tokens_before: u64,
+                                       details: Option<&Value>, usage: Option<&Value>, from_extension: bool) -> Result<Value, &'static str> {
+        if !self.branch_entries().iter().any(|entry| field(entry, "id") == Some(keep_from)) {
+            return Err("unknown compaction boundary");
+        }
+        self.append_compaction(summary, Some(text(keep_from)), tokens_before, details, usage, from_extension)?;
+        let mut result = object([("summary", text(summary)), ("firstKeptEntryId", text(keep_from)),
             ("tokensBefore", number(tokens_before)),
-            ("estimatedTokensAfter", number(self.messages().iter().map(estimate).sum()))]))
+            ("estimatedTokensAfter", number(self.messages().iter().map(estimate).sum()))]);
+        if let Value::Object(fields) = &mut result {
+            if let Some(details) = details { fields.push((String::from("details"), details.clone())); }
+            if let Some(usage) = usage { fields.push((String::from("usage"), usage.clone())); }
+        }
+        Ok(result)
     }
 
-    fn append_compaction(&mut self, summary: &str, first_kept: Option<Value>, tokens_before: u64) -> Result<(), &'static str> {
+    fn append_compaction(&mut self, summary: &str, first_kept: Option<Value>, tokens_before: u64,
+                         details: Option<&Value>, usage: Option<&Value>, from_extension: bool) -> Result<(), &'static str> {
         let system = self.messages().into_iter().rev().find(|message| field(message, "role") == Some("system"));
         let millis = now();
         let mut fields = vec![(String::from("summary"), text(summary)), (String::from("tokensBefore"), number(tokens_before)),
             (String::from("createdAtMs"), number(millis))];
         if let Some(first_kept) = first_kept { fields.push((String::from("firstKeptEntryId"), first_kept)); }
         if let Some(system) = system { fields.push((String::from("systemMessage"), system)); }
+        if let Some(details) = details { fields.push((String::from("details"), details.clone())); }
+        if let Some(usage) = usage { fields.push((String::from("usage"), usage.clone())); }
+        if from_extension { fields.push((String::from("fromExtension"), Value::Bool(true))); }
         self.append_entry("compaction", fields, millis)
     }
 
-    pub fn prepare_compaction(&self, keep_tokens: u64) -> Option<(String, Vec<Value>)> {
+    pub fn prepare_compaction(&self, keep_tokens: u64) -> Option<(String, Vec<Value>, bool)> {
         let branch = self.branch_entries();
         let omitted = omissions(&branch);
         if field(branch.last()?, "type") == Some("compaction") { return None; }
@@ -245,15 +258,25 @@ impl Journal {
                 if count >= keep_tokens { break; }
             }
         }
-        let cut = cut?;
+        let mut cut = cut?;
+        let original_cut = cut;
+        if !branch[start..cut].iter().any(|entry| visible_message(entry, &omitted)
+            .is_some_and(|message| field(message, "role") != Some("system"))) {
+            cut = (cut + 1..branch.len()).find(|&index| visible_message(branch[index], &omitted)
+                .is_some_and(|message| field(message, "role") == Some("assistant")))?;
+        }
         let messages: Vec<Value> = branch[start..cut].iter().filter_map(|entry| visible_message(entry, &omitted))
             .filter(|message| field(message, "role") != Some("system")).cloned().collect();
         if messages.is_empty() { return None; }
-        Some((String::from(field(branch[cut], "id")?), messages))
+        Some((String::from(field(branch[cut], "id")?), messages, cut != original_cut))
     }
 
     fn leaf_id(&self) -> Value {
         self.leaf.and_then(|index| json::get(&self.entries[index], "id")).cloned().unwrap_or(Value::Null)
+    }
+
+    pub fn branch_values(&self) -> Value {
+        Value::Array(self.branch_entries().into_iter().cloned().collect())
     }
 
     fn branch_entries(&self) -> Vec<&Value> {

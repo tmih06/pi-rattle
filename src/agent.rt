@@ -21,6 +21,7 @@ pub struct Session {
     compact_enabled: bool,
     compact_reserve: u64,
     compact_keep: u64,
+    compaction_hooks: Value,
 }
 
 struct Retry {
@@ -35,7 +36,7 @@ impl Session {
         Self { messages: Vec::new(), retry: Retry { enabled: true, attempts: 3, delay: 2000, max_delay: 60000 }, tool_serial: 0,
             sequential_tools: Vec::new(), steering_all: false, follow_up_all: false,
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
-            compact_enabled: true, compact_reserve: 16384, compact_keep: 20000 }
+            compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, compaction_hooks: Value::Null }
     }
 
     pub fn configure(&mut self, params: &Value) {
@@ -76,6 +77,10 @@ impl Session {
         }
     }
 
+    pub fn set_compaction_hooks(&mut self, hooks: Value) {
+        self.compaction_hooks = hooks;
+    }
+
     pub fn queue_mode(&mut self, method: &str, args: &Value) -> Result<Value, &'static str> {
         let mode = if method == "session.setSteeringMode" { &mut self.steering_all } else { &mut self.follow_up_all };
         set_queue_mode(mode, args)
@@ -113,11 +118,13 @@ impl Session {
 
     pub fn summarize(&mut self, journal: &mut Journal, model: &Value, faux: &mut Provider,
                      deferred: &mut VecDeque<Value>, instructions: Option<&str>) -> Result<Value, &'static str> {
-        let (keep_from, history) = journal.prepare_compaction(self.compact_keep)
+        let (keep_from, history, split) = journal.prepare_compaction(self.compact_keep)
             .ok_or("Nothing to compact (session too small)")?;
         let tokens = self.messages.iter().map(session_file::estimate).sum();
-        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all);
-        let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "manual", instructions, &self.retry, &mut control)??;
+        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks);
+        control.compaction_only = true;
+        let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "manual", instructions, &self.retry,
+            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), &mut control)??;
         self.messages = journal.messages();
         Ok(object([("result", result), ("session", journal.state()), ("lastAssistantText", Self::last_assistant_text(&self.messages)),
             ("calls", number(control.faux.calls() as u64)), ("pending", number(control.faux.pending() as u64))]))
@@ -136,7 +143,7 @@ impl Session {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
         current.push(user_message(prompt, args.get(1)));
-        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all);
+        let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks);
         let mut attempt = 0u64;
         let mut delay = self.retry.delay.min(self.retry.max_delay);
         let mut additions = Vec::new();
@@ -186,10 +193,11 @@ impl Session {
                     self.messages.append(&mut additions);
                     journal.append(&self.messages[previous..])?;
                     previous = self.messages.len();
-                    if let Some((keep_from, history)) = journal.prepare_compaction(self.compact_keep) {
+                    if let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) {
                         journal.omit_leaf_message()?;
                         let tokens = self.messages.iter().map(session_file::estimate).sum();
-                        let retry = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "overflow", None, &self.retry, &mut control)?;
+                        let retry = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "overflow", None, &self.retry,
+                            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), &mut control)?;
                         self.messages = journal.messages();
                         previous = self.messages.len();
                         if retry.is_ok() && !control.aborted {
@@ -232,8 +240,9 @@ impl Session {
             journal.append(&self.messages[previous..])?;
             if self.compact_enabled && !control.aborted {
                 if let Some(tokens) = threshold_tokens(&self.messages, model, self.compact_reserve) {
-                    if let Some((keep_from, history)) = journal.prepare_compaction(self.compact_keep) {
-                        if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry, &mut control)?.is_ok() {
+                    if let Some((keep_from, history, split)) = journal.prepare_compaction(self.compact_keep) {
+                        if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry,
+                            (split, self.compact_enabled, self.compact_reserve, self.compact_keep), &mut control)?.is_ok() {
                             self.messages = journal.messages();
                         }
                     }
@@ -268,8 +277,67 @@ fn threshold_tokens(messages: &[Value], model: &Value, reserve: u64) -> Option<u
 }
 
 fn generate_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
-                       reason: &str, instructions: Option<&str>, retry: &Retry, control: &mut Control<'_>) -> Result<Result<Value, &'static str>, &'static str> {
+                       reason: &str, instructions: Option<&str>, retry: &Retry, settings: (bool, bool, u64, u64),
+                       control: &mut Control<'_>) -> Result<Result<Value, &'static str>, &'static str> {
+    control.compacting = true;
+    let result = compact_with_hooks(journal, model, keep_from, history, tokens, reason, instructions, retry, settings, control);
+    control.compacting = false;
+    control.compaction_aborted = false;
+    result
+}
+
+fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
+                      reason: &str, instructions: Option<&str>, retry: &Retry, settings: (bool, bool, u64, u64),
+                      control: &mut Control<'_>) -> Result<Result<Value, &'static str>, &'static str> {
     control.emit(object([("type", text("compaction_start")), ("reason", text(reason))]))?;
+    let (split, enabled, reserve, keep) = settings;
+    let before = if control.compaction_cancelled() || json::get(control.compaction_hooks, "session_before_compact").is_none() {
+        Ok(Value::Null)
+    } else {
+        let event = object([("type", text("session_before_compact")), ("reason", text(reason)),
+            ("willRetry", Value::Bool(reason == "overflow")), ("branchEntries", journal.branch_values()),
+            ("customInstructions", instructions.map(text).unwrap_or(Value::Null)),
+            ("preparation", object([("firstKeptEntryId", text(keep_from)), ("tokensBefore", number(tokens)),
+                ("messagesToSummarize", Value::Array(if split { Vec::new() } else { history.to_vec() })),
+                ("turnPrefixMessages", Value::Array(if split { history.to_vec() } else { Vec::new() })),
+                ("isSplitTurn", Value::Bool(split)), ("settings", object([("enabled", Value::Bool(enabled)),
+                    ("reserveTokens", number(reserve)), ("keepRecentTokens", number(keep))]))]))]);
+        control.compaction_hook("session_before_compact", event)
+    };
+    let cancelled = control.compaction_cancelled()
+        || matches!(before.as_ref().ok().and_then(|result| json::get(result, "cancel")), Some(Value::Bool(true)));
+    let (completed, aborted) = if cancelled {
+        (Err("Compaction cancelled"), true)
+    } else if let Err(error) = before {
+        (Err(error), false)
+    } else if let Some(result) = before.as_ref().ok().and_then(|result| json::get(result, "compaction")) {
+        let summary = json::get(result, "summary").and_then(json::text);
+        let boundary = json::get(result, "firstKeptEntryId").and_then(json::text);
+        let saved = match (summary, boundary) {
+            (Some(summary), Some(boundary)) => journal.append_generated_compaction(summary, boundary,
+                setting(result, "tokensBefore", tokens), json::get(result, "details"), json::get(result, "usage"), true),
+            _ => Err("expected extension compaction summary and boundary"),
+        };
+        (saved, false)
+    } else {
+        summarize_compaction(journal, model, keep_from, history, tokens, reason, instructions, retry, control)?
+    };
+    let mut fields = vec![(String::from("type"), text("compaction_end")), (String::from("reason"), text(reason)),
+        (String::from("aborted"), Value::Bool(aborted))];
+    match &completed {
+        Ok(result) => fields.push((String::from("result"), result.clone())),
+        Err(error) if !aborted => fields.push((String::from("errorMessage"), text(error))),
+        Err(_) => (),
+    }
+    fields.push((String::from("willRetry"), Value::Bool(completed.is_ok() && reason == "overflow")));
+    control.compacting = false;
+    control.emit(Value::Object(fields))?;
+    Ok(completed)
+}
+
+fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
+                        reason: &str, instructions: Option<&str>, retry: &Retry,
+                        control: &mut Control<'_>) -> Result<(Result<Value, &'static str>, bool), &'static str> {
     let mut conversation = String::from("<conversation>\n");
     for message in history {
         let speaker = match json::get(message, "role").and_then(json::text) {
@@ -294,26 +362,24 @@ fn generate_compaction(journal: &mut Journal, model: &Value, keep_from: &str, hi
     let mut attempt = 0;
     let mut delay = retry.delay.min(retry.max_delay);
     let response = loop {
-        if control.aborted { break Ok(aborted(Value::Object(Vec::new()))); }
+        if control.compaction_cancelled() { break Ok(aborted(Value::Object(Vec::new()))); }
         let response = next_response(model, &[], &prompt, control);
         let error = response.as_ref().ok()
             .filter(|message| json::get(message, "stopReason").and_then(json::text) == Some("error"))
             .and_then(|message| json::get(message, "errorMessage").and_then(json::text));
         let Some(error) = error else { break response; };
-        if control.aborted || !retry.enabled || attempt >= retry.attempts || !transient(error) { break response; }
+        if control.compaction_cancelled() || !retry.enabled || attempt >= retry.attempts || !transient(error) { break response; }
         attempt += 1;
         control.emit_delay(object([("type", text("summarization_retry_scheduled")), ("attempt", number(attempt)),
             ("maxAttempts", number(retry.attempts)), ("delayMs", number(delay)), ("errorMessage", text(error))]), delay)?;
-        if control.aborted { break response; }
+        if control.compaction_cancelled() { break response; }
         control.emit(object([("type", text("summarization_retry_attempt_start")),
             ("source", text("compaction")), ("reason", text(reason))]))?;
         delay = delay.saturating_mul(2).min(retry.max_delay);
     };
     if attempt > 0 { control.emit(object([("type", text("summarization_retry_finished"))]))?; }
     let stop = response.as_ref().ok().and_then(|message| json::get(message, "stopReason")).and_then(json::text);
-    let cancelled = control.aborted || stop == Some("aborted");
-    let mut fields = vec![(String::from("type"), text("compaction_end")), (String::from("reason"), text(reason)),
-        (String::from("aborted"), Value::Bool(cancelled))];
+    let cancelled = control.compaction_cancelled() || stop == Some("aborted");
     let completed = match response {
         _ if cancelled => Err("Compaction cancelled"),
         Ok(response) if stop == Some("stop") => {
@@ -321,20 +387,13 @@ fn generate_compaction(journal: &mut Journal, model: &Value, keep_from: &str, hi
             if summary.is_empty() {
                 Err("Compaction failed: summary is empty")
             } else {
-                Ok(journal.append_generated_compaction(summary.as_str(), keep_from, tokens)?)
+                journal.append_generated_compaction(summary.as_str(), keep_from, tokens, None, json::get(&response, "usage"), false)
             }
         }
         _ if stop == Some("length") => Err("Compaction failed: generation hit the token cap and the summary is incomplete"),
         _ => Err("Compaction failed: summarization failed"),
     };
-    match &completed {
-        Ok(result) => fields.push((String::from("result"), result.clone())),
-        Err(error) if !cancelled => fields.push((String::from("errorMessage"), text(error))),
-        Err(_) => (),
-    }
-    fields.push((String::from("willRetry"), Value::Bool(completed.is_ok() && reason == "overflow")));
-    control.emit(Value::Object(fields))?;
-    Ok(completed)
+    Ok((completed, cancelled))
 }
 
 fn message_text(message: &Value) -> String {
@@ -581,13 +640,31 @@ struct Control<'a> {
     follow_up: VecDeque<Value>,
     aborted: bool,
     retry_cancelled: bool,
+    compaction_hooks: &'a Value,
+    compacting: bool,
+    compaction_only: bool,
+    compaction_aborted: bool,
     tool_replies: Vec<Value>,
 }
 
 impl<'a> Control<'a> {
- fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool) -> Self {
+ fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
+        compaction_hooks: &'a Value) -> Self {
     Self { deferred, faux, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
-        tool_replies: Vec::new() }
+        compaction_hooks, compacting: false, compaction_only: false, compaction_aborted: false, tool_replies: Vec::new() }
+ }
+
+ fn compaction_cancelled(&self) -> bool {
+    self.aborted || self.compaction_aborted
+ }
+
+ fn compaction_hook(&mut self, kind: &str, event: Value) -> Result<Value, &'static str> {
+    let Some(callback @ Value::Number(_)) = json::get(self.compaction_hooks, kind).cloned() else { return Ok(Value::Null); };
+    write_frame(object([("kind", text("callback")), ("callback", callback.clone()), ("args", Value::Array(vec![event]))]))?;
+    match self.wait(Some(&callback))? {
+        Some(reply) => json::get(&reply, "result").cloned().ok_or("simulation extension callback failed"),
+        None => Ok(Value::Null),
+    }
  }
 
  fn take_queued(&mut self, continue_tools: bool) -> Result<Vec<Value>, &'static str> {
@@ -667,6 +744,12 @@ impl<'a> Control<'a> {
                 write_frame(object([("id", id), ("result", Value::Null)]))?;
                 if callback.is_some() && self.aborted { return Ok(None); }
             }
+            Some("session.abortCompaction") => {
+                if self.compacting { self.compaction_aborted = true; }
+                respond(id, Ok(Value::Null))?;
+                if callback.is_some() && self.compaction_aborted { return Ok(None); }
+            }
+            Some("session.prompt") if self.compaction_only => self.deferred.push_back(reply),
             Some("session.prompt") => {
                 let queued = json::get(&reply, "params").and_then(|params| match params {
                     Value::Array(args) => Some(args),

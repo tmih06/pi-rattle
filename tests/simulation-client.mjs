@@ -148,7 +148,7 @@ export class NativeSimulation {
             if (method === "session.abort") {
                 for (const controller of this.#toolSignals.values()) controller.abort();
             }
-            if (method === "session.abort" || method === "session.abortRetry") this.#retryAck?.();
+            if (method === "session.abort" || method === "session.abortRetry" || method === "session.abortCompaction") this.#retryAck?.();
         });
     }
 
