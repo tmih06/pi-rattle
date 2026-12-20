@@ -8,6 +8,7 @@ import { NativeSimulation } from "./simulation-client.mjs";
 const pi = process.env.PI_ROOT ?? "../pi";
 const { fauxAssistantMessage } = await import(pathToFileURL(resolve(pi, "packages/ai/src/providers/faux.ts")));
 const { SessionManager } = await import(pathToFileURL(resolve(pi, "packages/coding-agent/src/core/session-manager.ts")));
+const { estimateTokens } = await import(pathToFileURL(resolve(pi, "packages/coding-agent/src/core/compaction/compaction.ts")));
 const directory = mkdtempSync(join(tmpdir(), "pi-rattle-session-"));
 const binary = realpathSync(process.env.PI_SIMULATION_BINARY ?? "build/pi-simulation");
 const path = join(directory, "session.jsonl");
@@ -123,6 +124,8 @@ try {
         assert.deepEqual(summarized.result.details, { source: "fixture" });
         assert.equal(summarized.session.entries.at(-1).fromExtension, true);
         assert.equal(summarized.session.messages.at(-1).content[0].text, "retained answer");
+        assert.equal(summarized.result.estimatedTokensAfter,
+            summarized.session.messages.reduce((total, message) => total + estimateTokens(message), 0));
     }, { path: join(directory, "fixture-compaction.jsonl"), settings: { compaction: { keepRecentTokens: 1 } } });
     const original = await useSession(async (native, opened) => {
         assert.equal(opened.header.version, 3);

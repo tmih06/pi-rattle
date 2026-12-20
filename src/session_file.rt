@@ -597,19 +597,51 @@ fn visible_message(entry: &Value, edits: &HashMap<&str, &Value>) -> Option<Value
 }
 
 pub fn estimate(message: &Value) -> u64 {
-    let Some(content) = json::get(message, "content").or_else(|| json::get(message, "summary")) else { return 0; };
-    let characters = match content {
-        Value::Text(text) => text.as_str().chars().count(),
-        Value::Array(blocks) => blocks.iter().map(|block| {
-            match field(block, "type") {
-                Some("image") => 4800,
-                Some("toolCall") => json::stringify(block).len(),
-                _ => field(block, "text").or_else(|| field(block, "thinking")).map(|text| text.chars().count()).unwrap_or(0),
-            }
-        }).sum(),
+    let content = json::get(message, "content");
+    let characters = match field(message, "role") {
+        Some("system") => {
+            let sections = match json::get(message, "sections") {
+                Some(Value::Object(fields)) => fields.iter().filter_map(|(_, value)| json::text(value)).map(text_len).sum::<u64>(),
+                _ => 0,
+            };
+            let tools = json::get(message, "toolsAdded").filter(|value| !matches!(value, Value::Null))
+                .map(|value| text_len(json::stringify(value).as_str())).unwrap_or(0);
+            content_len(content) + sections + tools
+        }
+        Some("user" | "custom" | "toolResult") => content_len(content),
+        Some("assistant") => match content {
+            Some(Value::Array(blocks)) => blocks.iter().map(|block| match field(block, "type") {
+                Some("text") => field(block, "text").map(text_len).unwrap_or(0),
+                Some("thinking") => field(block, "thinking").map(text_len).unwrap_or(0),
+                Some("toolCall") => field(block, "name").map(text_len).unwrap_or(0) +
+                    json::get(block, "arguments").map(|args| text_len(json::stringify(args).as_str())).unwrap_or(0),
+                _ => 0,
+            }).sum(),
+            Some(Value::Text(value)) => text_len(value.as_str()),
+            _ => 0,
+        },
+        Some("bashExecution") if !matches!(json::get(message, "excludeFromContext"), Some(Value::Bool(true))) =>
+            field(message, "command").map(text_len).unwrap_or(0) + field(message, "output").map(text_len).unwrap_or(0),
+        Some("branchSummary" | "compactionSummary") => field(message, "summary").map(text_len).unwrap_or(0),
         _ => 0,
     };
-    (characters as u64).saturating_add(3) / 4
+    characters.saturating_add(3) / 4
+}
+
+fn text_len(value: &str) -> u64 {
+    value.chars().map(|ch| if ch as u32 > 0xffff { 2u64 } else { 1u64 }).sum()
+}
+
+fn content_len(content: Option<&Value>) -> u64 {
+    match content {
+        Some(Value::Text(value)) => text_len(value.as_str()),
+        Some(Value::Array(blocks)) => blocks.iter().map(|block| match field(block, "type") {
+            Some("image") => 4800,
+            Some("text") => field(block, "text").map(text_len).unwrap_or(0),
+            _ => 0,
+        }).sum(),
+        _ => 0,
+    }
 }
 
 fn now() -> u64 {
