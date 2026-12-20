@@ -55,7 +55,7 @@ for (const options of [{}, {
         });
         assert.deepEqual(registered.available.at(-1), { ...external, provider: "custom" });
         assert.deepEqual(await native.request("models.getAuth", { provider: "custom" }), {
-            auth: { apiKey: "custom-test-key", headers: { Authorization: "Bearer custom-test-key" } }, source: "configured provider",
+            auth: { apiKey: "custom-test-key", headers: { Authorization: "Bearer custom-test-key" } }, source: "configured API key",
         });
         await assert.rejects(native.request("models.registerProvider", {
             provider: "custom", config: { models: [{ id: "broken" }] },
@@ -66,6 +66,23 @@ for (const options of [{}, {
         assert.deepEqual(updated.available, registered.available);
         assert.deepEqual((await native.request("models.unregisterProvider", "custom")).models, models);
         assert.equal(await native.request("models.getAuth", { provider: "custom" }), null);
+        await native.request("models.registerProvider", { provider: "custom", config: {
+            apiKey: "$FIXTURE_NATIVE_AUTH_KEY", authHeader: true,
+            headers: { "X-Provider": "$FIXTURE_NATIVE_AUTH_HEADER", "X-Shared": "provider" },
+            models: [{ ...external, headers: { "x-shared": "model" } }],
+        } });
+        const env = { FIXTURE_NATIVE_AUTH_KEY: "ambient", FIXTURE_NATIVE_AUTH_HEADER: "header" };
+        assert.deepEqual(await native.request("models.getAuth", { provider: "custom", env }), {
+            auth: { apiKey: "ambient", headers: { Authorization: "Bearer ambient", "X-Provider": "header", "X-Shared": "provider" } },
+            source: "configured API key",
+        });
+        assert.deepEqual(await native.request("models.getAuth", {
+            provider: "custom", model: { id: external.id }, apiKey: "explicit", env,
+        }), {
+            auth: { apiKey: "explicit", headers: { Authorization: "Bearer explicit", "X-Provider": "header", "x-shared": "model" } },
+            source: "stored credential", env,
+        });
+        await native.request("models.unregisterProvider", "custom");
         await native.request("faux.setResponses", [third]);
         await assert.rejects(native.request("faux.setResponses", {}), /responses must be an array/);
         assert.equal(await native.request("faux.pending"), 1);

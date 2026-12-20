@@ -74,29 +74,44 @@ impl Registry {
     }
 
     pub fn auth(&self, provider: &str) -> Value {
+        self.resolve_auth(provider, &Value::Null).unwrap_or(Value::Null)
+    }
+
+    pub fn resolve_auth(&self, provider: &str, request: &Value) -> Result<Value, &'static str> {
         let config = self.extension(provider);
         let stored = provider == self.faux_provider.as_str() && self.faux_auth;
-        let key = if stored { Some(text("faux-key")) } else {
-            config.and_then(|config| field(config, "apiKey")).and_then(crate::credentials::resolve_key)
-                .filter(|key| !key.is_empty()).map(Value::Text)
+        if config.is_none() && provider != self.faux_provider.as_str() { return Ok(Value::Null); }
+        let explicit = field(request, "apiKey");
+        let env = json::get(request, "env");
+        let (key, source) = if let Some(key) = explicit {
+            (Some(text(key)), "stored credential")
+        } else if stored { (Some(text("faux-key")), "stored credential") } else {
+            (config.and_then(|config| field(config, "apiKey"))
+                .and_then(|value| crate::credentials::resolve_key_with_env(value, env)).map(Value::Text), "configured API key")
         };
-        let Some(key) = key else { return Value::Null; };
+        let Some(key) = key.filter(|value| json::text(value).is_some_and(|key| !key.is_empty())) else { return Ok(Value::Null); };
         let mut fields = vec![(String::from("apiKey"), key.clone())];
         let configured_headers = config.and_then(|config| json::get(config, "headers"));
-        let mut headers = match configured_headers {
-            Some(Value::Object(headers)) => headers.iter().filter_map(|(name, value)| {
-                let configured = crate::credentials::resolve_key(json::text(value)?)?;
-                Some((name.clone(), Value::Text(configured)))
-            }).collect(),
-            _ => Vec::new(),
-        };
+        let mut headers = Vec::new();
+        resolve_headers(configured_headers, env, &mut headers, false)?;
         if matches!(config.and_then(|config| json::get(config, "authHeader")), Some(Value::Bool(true))) {
             let mut authorization = String::from("Bearer ");
             authorization.push_str(json::text(&key).unwrap_or(""));
             json::set_entry(&mut headers, String::from("Authorization"), Value::Text(authorization));
         }
+        if let Some(model) = json::get(request, "model") {
+            if let Some(Value::Array(models)) = config.and_then(|value| json::get(value, "models")) {
+                let definition = models.iter().rev().find(|definition| field(definition, "id") == field(model, "id")
+                    && field(definition, "type").unwrap_or("chat") == field(model, "type").unwrap_or("chat"));
+                resolve_headers(definition.and_then(|value| json::get(value, "headers")), env, &mut headers, true)?;
+            }
+        }
         if !headers.is_empty() { fields.push((String::from("headers"), Value::Object(headers))); }
-        object([("auth", Value::Object(fields)), ("source", text(if stored { "stored credential" } else { "configured provider" }))])
+        let mut result = vec![(String::from("auth"), Value::Object(fields)), (String::from("source"), text(source))];
+        if explicit.is_some() {
+            if let Some(env) = env { result.push((String::from("env"), env.clone())); }
+        }
+        Ok(Value::Object(result))
     }
 
     pub fn snapshot(&self) -> Value {
@@ -236,6 +251,19 @@ impl Registry {
         self.models.push(Model { provider: String::from(provider), id: String::from(id), fields: Value::Object(fields) });
         Ok(())
     }
+}
+
+fn resolve_headers(value: Option<&Value>, env: Option<&Value>, headers: &mut Vec<(String, Value)>,
+                   case_insensitive: bool) -> Result<(), &'static str> {
+    if let Some(Value::Object(entries)) = value {
+        for (name, value) in entries {
+            let value = json::text(value).and_then(|value| crate::credentials::resolve_key_with_env(value, env))
+                .ok_or("could not resolve configured auth header")?;
+            if case_insensitive { headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name)); }
+            json::set_entry(headers, name.clone(), Value::Text(value));
+        }
+    }
+    Ok(())
 }
 
 const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];

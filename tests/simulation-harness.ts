@@ -146,9 +146,16 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
             write = write.then(async () => { catalog = await native.request("models.unregisterProvider", provider); });
             void write.catch(() => {});
         },
-        async getAuth(target: string | Model, options?: { signal?: AbortSignal }) {
+        async getAuth(target: string | Model, options?: { signal?: AbortSignal; apiKey?: string; env?: Record<string, string> }) {
             options?.signal?.throwIfAborted();
-            return (await native.request("models.getAuth", { provider: typeof target === "string" ? target : target.provider })) ?? undefined;
+            await write;
+            options?.signal?.throwIfAborted();
+            const model = typeof target === "string" ? undefined : target;
+            return (await native.request("models.getAuth", {
+                provider: typeof target === "string" ? target : target.provider,
+                model: model && { id: model.id, type: "type" in model ? model.type : undefined },
+                apiKey: options?.apiKey, env: options?.env,
+            })) ?? undefined;
         },
         async refresh(options?: { signal?: AbortSignal }) {
             if (!options?.signal?.aborted) catalog = await native.request("models.snapshot");
