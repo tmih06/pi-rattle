@@ -12,6 +12,21 @@ use std::vec::Vec;
 type Receive = extern "C" fn(&mut Vec<u8>, *const u8, usize);
 type Thinking = extern "C" fn(*const u8, usize, *const u8, usize) -> i32;
 type ReplaceSession = extern "C" fn(&mut CommandHost<'_>, *const u8, usize) -> i32;
+type BashChunk = extern "C" fn(&mut BashHost<'_>, *const u8, usize);
+type BashCancel = extern "C" fn(&mut BashHost<'_>) -> i32;
+
+pub enum UserBash {
+    Local,
+    Result(Value),
+    Operations(usize),
+}
+
+struct BashHost<'a> {
+    output: crate::tools::BashOutput,
+    on_chunk: &'a mut dyn FnMut(&str),
+    should_cancel: &'a mut dyn FnMut() -> bool,
+    cancelled: bool,
+}
 
 struct CommandHost<'a> {
     replace: &'a mut dyn FnMut(&Value) -> Result<bool, &'static str>,
@@ -23,6 +38,9 @@ unsafe extern "C" {
     fn pi_extension_load(source: *const u8, length: usize, thinking: Thinking) -> usize;
     fn pi_extension_free(handle: usize);
     fn pi_extension_event(handle: usize, event: *const u8, length: usize, receive: Receive, output: &mut Vec<u8>) -> i32;
+    fn pi_extension_bash(handle: usize, command: *const u8, command_size: usize, cwd: *const u8,
+        cwd_size: usize, chunk: BashChunk, cancel: BashCancel, host: &mut BashHost<'_>,
+        receive: Receive, output: &mut Vec<u8>) -> i32;
     fn pi_extension_tools(handle: usize, receive: Receive, output: &mut Vec<u8>) -> i32;
     fn pi_extension_command(handle: usize, name: *const u8, args: *const u8, replace: ReplaceSession,
         host: &mut CommandHost<'_>) -> i32;
@@ -38,6 +56,17 @@ impl Drop for Extension {
 
 extern "C" fn receive(output: &mut Vec<u8>, bytes: *const u8, count: usize) {
     output.extend_from_slice(unsafe { slice::from_raw_parts(bytes, count) });
+}
+
+extern "C" fn bash_chunk(host: &mut BashHost<'_>, bytes: *const u8, count: usize) {
+    let delta = host.output.push(unsafe { slice::from_raw_parts(bytes, count) });
+    if !delta.is_empty() { (host.on_chunk)(delta.as_str()); }
+    bash_cancel(host);
+}
+
+extern "C" fn bash_cancel(host: &mut BashHost<'_>) -> i32 {
+    host.cancelled |= (host.should_cancel)();
+    if host.cancelled { 1 } else { 0 }
 }
 
 extern "C" fn replace_session(host: &mut CommandHost<'_>, bytes: *const u8, count: usize) -> i32 {
@@ -200,12 +229,12 @@ impl Extensions {
         Ok(Self(extensions))
     }
 
-    pub fn user_bash(&self, event: &Value) -> Result<(Vec<Value>, Option<Value>), String> {
+    pub fn user_bash(&self, event: &Value) -> Result<(Vec<Value>, UserBash), String> {
         let mut encoded = json::stringify_record(event);
         let length = encoded.len();
         encoded.push('\0');
         let mut actions = Vec::new();
-        for extension in &self.0 {
+        for (index, extension) in self.0.iter().enumerate() {
             let mut output = Vec::new();
             let status = unsafe { pi_extension_event(extension.0, encoded.as_bytes().as_ptr(), length, receive, &mut output) };
             let failed = || String::from("Extension event handler failed");
@@ -214,6 +243,9 @@ impl Extensions {
                 .and_then(|output| json::parse_record(output).map_err(|_| failed()))?;
             if let Some(error) = models::field(&reply, "error") { return Err(String::from(error)); }
             if let Some(Value::Array(entries)) = json::get(&reply, "actions") { actions.extend(entries.iter().cloned()); }
+            if matches!(json::get(&reply, "hasOperations"), Some(Value::Bool(true))) {
+                return Ok((actions, UserBash::Operations(index)));
+            }
             let Some(decision) = json::get(&reply, "decision") else { continue; };
             if let (None, Some(result @ Value::Object(_))) = (json::get(decision, "operations"), json::get(decision, "result")) {
                 if models::field(result, "output").is_some() &&
@@ -221,12 +253,38 @@ impl Extensions {
                     matches!(json::get(result, "cancelled"), Some(Value::Bool(_))) &&
                     matches!(json::get(result, "truncated"), Some(Value::Bool(_))) &&
                     ["fullOutputPath", "fullOutputError"].into_iter().all(|key| matches!(json::get(result, key), None | Some(Value::Text(_)))) {
-                    return Ok((actions, Some(result.clone())));
+                    return Ok((actions, UserBash::Result(result.clone())));
                 }
             }
             return Err(String::from("Invalid user_bash handler result: return undefined for local execution or exactly one valid { operations } or { result } object"));
         }
-        Ok((actions, None))
+        Ok((actions, UserBash::Local))
+    }
+
+    pub fn run_bash_operations(&self, index: usize, command: &str, cwd: &str, on_chunk: &mut dyn FnMut(&str),
+        should_cancel: &mut dyn FnMut() -> bool) -> Result<Value, String> {
+        let mut host = BashHost { output: crate::tools::BashOutput::default(), on_chunk, should_cancel, cancelled: false };
+        let mut result = Vec::new();
+        let status = unsafe { pi_extension_bash(self.0[index].0, command.as_bytes().as_ptr(), command.len(),
+            cwd.as_bytes().as_ptr(), cwd.len(), bash_chunk, bash_cancel, &mut host, receive, &mut result) };
+        let code = if host.cancelled {
+            None
+        } else {
+            let failed = || String::from("Extension Bash operation failed");
+            if status < 0 { return Err(failed()); }
+            let result = std::str::from_utf8(&result).map_err(|_| failed())
+                .and_then(|result| json::parse_record(result).map_err(|_| failed()))?;
+            if let Some(error) = models::field(&result, "error") { return Err(String::from(error)); }
+            let invalid = || String::from("Expected an integer or null Bash exit code");
+            match json::get(&result, "exitCode") {
+                Some(Value::Number(code)) => Some(code.as_str().parse::<i32>().map_err(|_| invalid())?),
+                Some(Value::Null) => None,
+                _ => return Err(invalid()),
+            }
+        };
+        let delta = host.output.finish();
+        if !delta.is_empty() { (host.on_chunk)(delta.as_str()); }
+        Ok(host.output.result(code, host.cancelled))
     }
 
     pub fn event(&self, event: &Value, cancellable: bool) -> Result<(Vec<Value>, bool), &'static str> {

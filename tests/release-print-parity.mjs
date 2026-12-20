@@ -1170,6 +1170,40 @@ try {
     const printText = await execute(candidate, [...lifecycleArgs, "-p", "hello"], options);
     assert.equal(printText.stdout, "héllo\n");
     console.log("Native print extensions: JSON startup entries and clean text output passed");
+    const bashExtension = join(work, "bash-operations.ts");
+    await writeFile(bashExtension, `
+        export default (pi: { on: Function }) => pi.on("user_bash", ({ cwd }: { cwd: string }) => ({
+            operations: { async exec(command: string, directory: string,
+                { onData, signal }: { onData: (data: Uint8Array) => void; signal: { aborted: boolean } }) {
+                if (cwd !== directory || signal.aborted) throw new Error("invalid bash options");
+                if (command.endsWith("failed")) throw new Error("fixture operation failed");
+                onData(new Uint8Array([0, 0x1b, 0x5b, 0x33, 0]).subarray(1, 4));
+                await Promise.resolve();
+                onData(new Uint8Array([0x31, 0x6d, 0xc3]));
+                onData(new Uint8Array([0xa9]));
+                return { exitCode: 7 };
+            } },
+        }));
+    `);
+    const bashCommands = [
+        { id: "ops", type: "bash", command: "touch unexpected-success" },
+        { id: "failed", type: "bash", command: "touch unexpected-failed" },
+        { id: "messages", type: "get_messages" },
+    ];
+    const bashOperations = await execute(candidate, [...modelArgs, "--mode", "rpc", "--no-session",
+        "--no-extensions", "--extension", bashExtension], options,
+        bashCommands.map((command) => JSON.stringify(command)).join("\n") + "\n");
+    const operationEvents = bashOperations.stdout.trim().split("\n").map(JSON.parse);
+    assert.deepEqual(operationEvents.filter(({ type }) => type === "bash_execution_update").map(({ delta }) => delta), ["é"]);
+    const operationReplies = new Map(operationEvents.filter(({ type }) => type === "response").map((event) => [event.id, event]));
+    assert.deepEqual(operationReplies.get("ops").data, { output: "é", exitCode: 7, cancelled: false, truncated: false });
+    assert.equal(operationReplies.get("failed").success, false);
+    assert.match(operationReplies.get("failed").error, /fixture operation failed/);
+    const operationMessages = operationReplies.get("messages").data.messages;
+    assert.equal(operationMessages.length, 1);
+    assert.equal(operationMessages[0].output, "é");
+    assert.ok(!(await readdir(work)).some((name) => name.startsWith("unexpected-")));
+    console.log("Native extension Bash operations: streamed bytes, completion, transcript, and failure without local execution passed");
     const stdioFixture = join(work, "mcp-stdio-fixture.mjs");
     await mkdir(join(work, "mcp-cwd"));
     await writeFile(stdioFixture, `import { createInterface } from "node:readline";

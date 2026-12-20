@@ -1095,22 +1095,8 @@ fn emit_bash_delta(token: &Value, delta: &str) -> Result<(), &'static str> {
 struct CustomBash {
     command: String,
     exclude: bool,
-    decoder: bash_output::Decoder,
-    output: String,
-    truncated: bool,
+    output: tools::BashOutput,
     cancelled: bool,
-}
-
-impl CustomBash {
-    fn append(&mut self, delta: &str) {
-        self.output.push_str(delta);
-        if self.output.len() > 1024 * 1024 {
-            let mut start = self.output.len() - 1024 * 1024;
-            while !self.output.is_char_boundary(start) { start += 1; }
-            self.output = String::from(&self.output[start..]);
-            self.truncated = true;
-        }
-    }
 }
 
 fn session_custom_bash(method: &str, params: &Value, runs: &mut BTreeMap<usize, CustomBash>,
@@ -1130,7 +1116,7 @@ fn session_custom_bash(method: &str, params: &Value, runs: &mut BTreeMap<usize, 
         let command = field(params, "command").ok_or("expected bash command")?;
         if runs.contains_key(&key) { return Err("duplicate Bash stream token"); }
         runs.insert(key, CustomBash { command: String::from(command), exclude: is_true(params, "excludeFromContext"),
-            decoder: bash_output::Decoder::default(), output: String::new(), truncated: false, cancelled: false });
+            output: tools::BashOutput::default(), cancelled: false });
         return Ok(Value::Null);
     }
     if method == "session.customBashChunk" {
@@ -1141,8 +1127,7 @@ fn session_custom_bash(method: &str, params: &Value, runs: &mut BTreeMap<usize, 
             let Value::Number(byte) = byte else { return Err("invalid Bash output byte"); };
             bytes.push(byte.as_str().parse::<u8>().map_err(|_| "invalid Bash output byte")?);
         }
-        let delta = run.decoder.push(&bytes);
-        run.append(delta.as_str());
+        let delta = run.output.push(&bytes);
         emit_bash_delta(token, delta.as_str())?;
         return Ok(Value::Null);
     }
@@ -1152,10 +1137,9 @@ fn session_custom_bash(method: &str, params: &Value, runs: &mut BTreeMap<usize, 
         Some(Value::Number(code)) => Some(code.as_str().parse::<i32>().map_err(|_| "invalid Bash exit code")?),
         _ => None,
     };
-    let delta = run.decoder.finish();
-    run.append(delta.as_str());
+    let delta = run.output.finish();
     emit_bash_delta(token, delta.as_str())?;
-    let result = tools::session_bash_result(code, run.cancelled, run.output.as_str(), run.truncated);
+    let result = run.output.result(code, run.cancelled);
     record_bash(session, journal, run.command.as_str(), result, run.exclude)
 }
 

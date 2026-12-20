@@ -155,7 +155,42 @@ pub fn run_session_bash(command: &str, settings: &Value, mut on_chunk: Option<&m
     Ok(session_bash_result(code, code.is_none(), output.as_str(), truncated))
 }
 
-pub fn session_bash_result(code: Option<i32>, cancelled: bool, output: &str, truncated: bool) -> Value {
+#[derive(Default)]
+pub struct BashOutput {
+    decoder: crate::bash_output::Decoder,
+    output: String,
+    truncated: bool,
+}
+
+impl BashOutput {
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        let delta = self.decoder.push(bytes);
+        self.append(delta.as_str());
+        delta
+    }
+
+    pub fn finish(&mut self) -> String {
+        let delta = self.decoder.finish();
+        self.append(delta.as_str());
+        delta
+    }
+
+    fn append(&mut self, delta: &str) {
+        self.output.push_str(delta);
+        if self.output.len() > 1024 * 1024 {
+            let mut start = self.output.len() - 1024 * 1024;
+            while !self.output.is_char_boundary(start) { start += 1; }
+            self.output = String::from(&self.output[start..]);
+            self.truncated = true;
+        }
+    }
+
+    pub fn result(self, code: Option<i32>, cancelled: bool) -> Value {
+        session_bash_result(code, cancelled, self.output.as_str(), self.truncated)
+    }
+}
+
+fn session_bash_result(code: Option<i32>, cancelled: bool, output: &str, truncated: bool) -> Value {
     let tail = bash_tail(output);
     let mut result = vec![
         (String::from("output"), Value::Text(String::from(tail))),

@@ -22,7 +22,7 @@ Release RPC supports manual compaction with a native provider request and JSONL 
 
 The simulation model registry reloads local `models.json` catalogs on refresh and preserves extension overrides. This does not implement provider-driven refresh, concurrent availability refresh, or the interactive model selector.
 
-Native stored API-key resolution supports `!command` values and reports a failed command as stored but not configured. Release RPC can serve state and command discovery while a Bash command runs.
+Native stored API-key resolution supports `!command` values and reports a failed command as stored but not configured. Release RPC can serve state and command discovery while a Bash command runs. A `user_bash` extension can supply an `operations.exec` callback; native RPC decodes its byte chunks, streams output, and records the result.
 
 Release RPC passes inline image attachments through prompts, steering, and follow-up queues. OpenAI Chat Completions image delivery is covered by the differential; image conversion, resizing, and Responses image requests are not implemented.
 
