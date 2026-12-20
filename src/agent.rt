@@ -520,6 +520,7 @@ impl Session {
                 }
             }
             for message in &mut current {
+                if json::get(message, "role").and_then(json::text) == Some("user") { recovered = false; }
                 control.emit_message("message_start", message)?;
                 control.close_message(message)?;
                 additions.push(message.clone());
@@ -601,6 +602,7 @@ impl Session {
             additions.push(assistant.clone());
             let stop = json::get(&assistant, "stopReason").and_then(json::text).unwrap_or("");
             let failed = stop == "error";
+            if !matches!(stop, "error" | "length") { recovered = false; }
             let error = json::get(&assistant, "errorMessage").and_then(json::text).unwrap_or("Unknown error");
             let overflow = (failed && context_overflow(error)) || (stop == "length" && setting(
                 json::get(&assistant, "usage").unwrap_or(&Value::Null), "output", 0) < setting(&routed, "maxTokens", 0));
@@ -696,16 +698,31 @@ impl Session {
                     self.messages.append(&mut additions);
                     journal.append(&self.messages[previous..])?;
                     previous = self.messages.len();
-                    if let Some((keep_from, history, split)) = journal.prepare_compaction(keep) {
-                        if let Some(id) = persisted_assistant.as_ref() { journal.omit_message(id.clone())?; }
-                        else { journal.omit_leaf_message()?; }
-                        let tokens = self.messages.iter().map(session_file::estimate).sum();
+                    let tokens = self.messages.iter().map(session_file::estimate).sum();
+                    let preparation = if stop == "length" {
+                        journal.omit_last_truncated_attempt(&routed)?;
+                        journal.prepare_length_recovery(keep)
+                    } else {
+                        let preparation = journal.prepare_compaction(keep);
+                        if preparation.is_some() {
+                            if let Some(id) = persisted_assistant.as_ref().or_else(|| journal.leaf_entry().and_then(|entry| json::get(entry, "id"))).cloned() {
+                                journal.omit_message(id)?;
+                            }
+                        }
+                        preparation
+                    };
+                    if stop == "length" || preparation.is_some() {
+                        self.messages = journal.messages();
+                        previous = self.messages.len();
+                        run_start = run_start.min(previous);
+                        recovered = true;
+                    }
+                    if let Some((keep_from, history, split)) = preparation {
                         let retry = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "overflow", None, &self.retry,
                             (split, self.compact_enabled, reserve, keep), true, &mut control)?;
                         self.messages = journal.messages();
                         previous = self.messages.len();
                         if retry.is_ok() && !control.aborted {
-                            recovered = true;
                             failed_route = assistant.clone();
                             route_reason = "retry";
                             current = Vec::new();

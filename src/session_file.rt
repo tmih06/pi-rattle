@@ -407,11 +407,6 @@ impl Journal {
         })
     }
 
-    pub fn omit_leaf_message(&mut self) -> Result<(), &'static str> {
-        let leaf = self.leaf_id();
-        self.omit_message(leaf)
-    }
-
     pub fn omit_message(&mut self, id: Value) -> Result<(), &'static str> {
         self.append_entry("context_edit", vec![(String::from("targetId"), id),
             (String::from("replacement"), Value::Null)], now())
@@ -947,6 +942,14 @@ impl Journal {
     }
 
     pub fn prepare_compaction(&self, keep_tokens: u64) -> Option<(String, Vec<Value>, bool)> {
+        self.prepare_compaction_cut(keep_tokens, false)
+    }
+
+    pub fn prepare_length_recovery(&self, keep_tokens: u64) -> Option<(String, Vec<Value>, bool)> {
+        self.prepare_compaction_cut(keep_tokens, true)
+    }
+
+    fn prepare_compaction_cut(&self, keep_tokens: u64, length_recovery: bool) -> Option<(String, Vec<Value>, bool)> {
         let branch = self.branch_entries();
         if field(branch.last()?, "type") == Some("compaction") { return None; }
         let start = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"))
@@ -955,17 +958,25 @@ impl Journal {
                 branch.iter().position(|entry| field(entry, "id") == kept).unwrap_or(index)
             }).unwrap_or(0);
         let edits = context_edits(&branch[start..]);
+        let visible: Vec<Option<Value>> = branch[start..].iter().map(|entry| visible_message(entry, &edits)).collect();
+        let role = |index: usize| visible[index - start].as_ref().and_then(|message| field(message, "role"));
+        let candidates: Vec<usize> = (start..branch.len()).filter(|&index| match role(index) {
+            Some("user") => true,
+            Some("assistant" | "bashExecution" | "custom" | "branchSummary" | "compactionSummary") => length_recovery,
+            _ => false,
+        }).collect();
+        let mut cut = *candidates.first()?;
         let mut count = 0u64;
-        let mut cut = None;
-        for (index, entry) in branch.iter().enumerate().skip(start).rev() {
-            let Some(message) = visible_message(entry, &edits) else { continue; };
-            count = count.saturating_add(estimate(&message));
-            if field(&message, "role") == Some("user") {
-                cut = Some(index);
-                if count >= keep_tokens { break; }
+        for (offset, message) in visible.iter().enumerate().rev() {
+            let tokens = message.as_ref().map_or(0, estimate);
+            if tokens == 0 { continue; }
+            count = count.saturating_add(tokens);
+            if count >= keep_tokens && (length_recovery || role(start + offset) == Some("user")) {
+                cut = candidates.iter().copied().find(|&candidate| candidate >= start + offset)
+                    .unwrap_or(*candidates.last()?);
+                break;
             }
         }
-        let mut cut = cut?;
         let original_cut = cut;
         let suffix = &branch[cut + 1..];
         let omitted = |entry: &Value| field(entry, "id").and_then(|id| edits.get(id)).is_some_and(|value| matches!(value, Value::Null));
@@ -979,15 +990,20 @@ impl Journal {
         }) {
             cut += 1;
         }
-        if !branch[start..cut].iter().any(|entry| visible_message(entry, &edits)
-            .is_some_and(|message| field(&message, "role") != Some("system"))) {
-            cut = (cut + 1..branch.len()).find(|&index| visible_message(branch[index], &edits)
-                .is_some_and(|message| field(&message, "role") == Some("assistant")))?;
+        while length_recovery && cut > start && field(branch[cut - 1], "type") != Some("compaction") && visible[cut - 1 - start].is_none() {
+            cut -= 1;
         }
+        if !length_recovery && !(start..cut).any(|index| role(index).is_some_and(|role| role != "system")) {
+            cut = (cut + 1..branch.len()).find(|&index| role(index) == Some("assistant"))?;
+        }
+        let split = if length_recovery {
+            !matches!(role(cut), Some("user" | "bashExecution" | "custom" | "branchSummary" | "compactionSummary"))
+                && (start..cut).any(|index| matches!(role(index), Some("user" | "bashExecution" | "custom" | "branchSummary" | "compactionSummary")))
+        } else { cut != original_cut };
         let messages: Vec<Value> = branch[start..cut].iter().filter_map(|entry| visible_message(entry, &edits))
             .filter(|message| field(message, "role") != Some("system")).collect();
         if messages.is_empty() { return None; }
-        Some((String::from(field(branch[cut], "id")?), messages, cut != original_cut))
+        Some((String::from(field(branch[cut], "id")?), messages, split))
     }
 
     fn leaf_id(&self) -> Value {

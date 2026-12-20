@@ -217,6 +217,8 @@ export function nativeEvidence(file, title) {
         "finishes retry bookkeeping when a retry receives a nonretryable error",
         "marks the exhausted retry run as final",
         "keeps truncated tool attempts in context for the natural next turn",
+        "resets length recovery after a successful intermediate assistant turn",
+        "gives a distinct queued follow-up its own length-recovery budget",
     ].includes(title)) return "session.prompt";
     if (file === "agent-session-boundaries.test.ts") {
         if (title === "does not treat retained pre-compaction assistant usage as post-compaction usage") {
