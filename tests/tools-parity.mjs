@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NativeSimulation } from "./simulation-client.mjs";
@@ -16,12 +16,18 @@ try {
     assert.equal(content(write), "Successfully wrote to src/note.txt");
     const read = await run("read", { path, offset: 2, limit: 1 });
     assert.equal(content(read), "beta\n\n[1 more lines in file. Use offset=3 to continue.]");
+    assert.equal(read.structuredContent, content(read));
+    writeFileSync(join(directory, "src", "invalid.log"), Uint8Array.of(0x61, 0xff, 0x62));
+    const invalid = await run("read", { path: "src/invalid.log" });
+    assert.equal(content(invalid), "a\uFFFDb");
+    assert.equal(invalid.structuredContent, content(invalid));
     const long = "é".repeat(26 * 1024);
     await run("write", { path: "oversize.log", content: long });
     const oversized = await run("read", { path: "oversize.log" });
     assert.equal(content(oversized), "[Line 1 is 52.0KB, exceeds 50.0KB limit. Use bash: sed -n '1p' oversize.log | head -c 51200]");
     assert.equal(oversized.details.truncation.outputLines, 0);
     assert.equal(oversized.details.truncation.totalBytes, 52 * 1024);
+    assert.equal(oversized.structuredContent, content(oversized));
     await run("write", { path: "line-limit.log", content: "x\n".repeat(2000) });
     assert.equal(content(await run("read", { path: "line-limit.log" })), "x\n".repeat(2000));
     const byteBound = "x".repeat(51 * 1024 - 1024) + "\n";

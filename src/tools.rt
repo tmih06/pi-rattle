@@ -155,8 +155,10 @@ fn append_line(output: &mut String, line: &str) -> bool {
 fn read(args: &Value) -> Result<Value, String> {
     let spelling = required(args, "path")?;
     let path = resolve(spelling);
-    let data = file_text(&path)?;
-    let data = data.as_str();
+    check_text_file(&path)?;
+    let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+    let decoded = String::from_utf8_lossy(&bytes);
+    let data: &str = &decoded;
     let start = quantity(args, "offset", 1).saturating_sub(1);
     let limit = quantity(args, "limit", usize::MAX);
     let mut total = 0usize;
@@ -215,7 +217,7 @@ fn read(args: &Value) -> Result<Value, String> {
             out.push_str(format!("\n\n[Showing lines {}-{} of {}{}. Use offset={} to continue.]",
                 start + 1, start + count, total, cap, start + count + 1).as_str());
         }
-        return Ok(result(out, Some(details)));
+        return Ok(read_result(out, Some(details)));
     }
     out.push_str(selected);
     let count = (total - start).min(limit);
@@ -223,7 +225,16 @@ fn read(args: &Value) -> Result<Value, String> {
         out.push_str(format!("\n\n[{} more lines in file. Use offset={} to continue.]",
             total - start - count, start + count + 1).as_str());
     }
-    Ok(result(out, None))
+    Ok(read_result(out, None))
+}
+
+fn read_result(output: String, details: Option<Value>) -> Value {
+    let structured = Value::Text(output.clone());
+    let mut response = result(output, details);
+    if let Value::Object(fields) = &mut response {
+        fields.push((String::from("structuredContent"), structured));
+    }
+    response
 }
 
 fn format_size(bytes: usize) -> String {
@@ -306,9 +317,14 @@ fn list(args: &Value) -> Result<Value, String> {
 }
 
 fn file_text(path: &PathBuf) -> Result<String, String> {
+    check_text_file(path)?;
+    fs::read_to_string(path).map_err(|error| error.to_string())
+}
+
+fn check_text_file(path: &PathBuf) -> Result<(), String> {
     let stat = fs::metadata(path).map_err(|error| error.to_string())?;
     if !stat.is_file() || stat.len() > MAX_INPUT { return Err(String::from("expected a regular text file of at most 16 MiB")); }
-    fs::read_to_string(path).map_err(|error| error.to_string())
+    Ok(())
 }
 
 fn resolve(path: &str) -> PathBuf {
