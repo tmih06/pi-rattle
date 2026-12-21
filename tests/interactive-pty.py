@@ -597,6 +597,12 @@ try:
         ])
         assert Provider.prompts[start:] == ["color fixture"], Provider.prompts[start:]
         print("Native terminal color replies: delayed OSC fragments did not reach the editor")
+        start = len(Provider.prompts)
+        run([str(candidate)], directory, env, "regular", script=[
+            (b"ab\x1b]4;1;rgb:eaea/6c\x1b", b""), b"[Dx\x1b]11;rgb:0000\x18y\x1b]11;rgb:0000\x1az\r",
+        ])
+        assert Provider.prompts[start:] == ["axyzb"], Provider.prompts[start:]
+        print("Native terminal color replies: cancel bytes and a new escape preserved editor input")
         shutdown_extension = pathlib.Path(directory, "shutdown.js")
         shutdown_extension.write_text('export default pi => pi.on("session_shutdown", () => { throw new Error("shutdown-order-marker"); });')
         shutdown_session = pathlib.Path(directory, "shutdown session.jsonl")

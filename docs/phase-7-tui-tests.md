@@ -38,7 +38,7 @@ The table records file-level status, not the number of native assertions. “Par
 | select-list | 6/6 — `select_list_cases` |
 | settings-list | 5/5 — `settings_list_cases` |
 | slice-graphemes | 4/4 — `grapheme_slice_cases` |
-| stdin-buffer | Partial — `bracketed_paste_buffer` covers complete and fragmented paste payloads, newlines, and Unicode; `kitty_printable_echo_cases` covers duplicate Kitty printable input. Styled multiline paste, fragmented paste, and Kitty printable echo scenarios are in `tests/interactive-pty.py` |
+| stdin-buffer | Partial — `bracketed_paste_buffer` covers complete and fragmented paste payloads, newlines, and Unicode; `kitty_printable_echo_cases` covers duplicate Kitty printable input; `interrupted_terminal_color_replies` covers canceled and interrupted OSC color replies. Paste, Kitty echo, and OSC recovery are also exercised in `tests/interactive-pty.py` |
 | suspend-signal | Unmapped |
 | tab-width | 6/6 — `tab_width_cases`, `grapheme_slice_cases` |
 | terminal-colors | 6/6 — `terminal_color_reports`, `terminal_color_queries`; delayed-fragment handling also exercised in `tests/interactive-pty.py`. Color queries are not yet requested by the interactive theme logic. |
