@@ -1774,6 +1774,10 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 return await native.request("session.getContextUsage") ?? undefined;
             };
             if (key === "getActiveToolNames") return () => [...(nativeMcpTools?.active ?? activeToolNames)];
+            if (key === "refreshMcpTools" && nativeMcpTools) return async () => {
+                await write;
+                nativeMcpTools = await native.request("session.refreshMcpTools");
+            };
             if (key === "getCallableToolNames") return () => nativeMcpTools?.callable ?? getToolLoadout().callable.map(({ name }) => name);
             if (key === "getAllTools") return getAllTools;
             if (key === "getToolDefinition") return (name: string) => extensionTools.get(name) ?? builtins.get(name);
