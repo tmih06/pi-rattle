@@ -92,11 +92,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 
 def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
-        verify_redraw=False, editor_keys=False, kitty=False, rows=28, quit_command=False):
+        verify_redraw=False, editor_keys=False, kitty=False, rows=28, quit_command=False,
+        session=None):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (rows, 100))
     original = termios.tcgetattr(slave)
-    child = subprocess.Popen([*command, "--model", "fixture/demo", "--no-session", "--no-extensions",
+    session_args = ["--no-session"] if session is None else ["--session", str(session)]
+    child = subprocess.Popen([*command, "--model", "fixture/demo", *session_args, "--no-extensions",
                               "--tui-mode", mode, *([] if login else ["--no-mcp"])],
                              stdin=slave, stdout=slave, stderr=slave,
                              cwd=cwd, env=env)
@@ -147,7 +149,7 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
         elif script is not None:
             read_until(b"Press ctrl+o to show full startup help")
             idle_frame()
-            frames = []
+            frames = [bytes(output)] if not script else []
             for keys in script:
                 keys, marker = keys if isinstance(keys, tuple) else (keys, b"fixture reply")
                 start = len(output)
@@ -446,6 +448,33 @@ try:
                         failures.extend(differences)
                     else:
                         print(f"Interactive PTY differential: {scenario} matched in {mode} mode ({len(keys)} frames)")
+                summary_path = pathlib.Path(directory, "summaries.jsonl")
+                timestamp = "2026-01-01T00:00:00.000Z"
+                seed = [
+                    {"type": "session", "version": 3, "id": "saved-summaries", "cwd": directory, "timestamp": timestamp},
+                    {"type": "branch_summary", "id": "branch", "parentId": None, "fromId": "lost",
+                     "summary": "Earlier branch context", "timestamp": timestamp},
+                    {"type": "compaction", "id": "compact", "parentId": "branch", "firstKeptEntryId": "branch",
+                     "summary": "Compacted history", "tokensBefore": 1234, "timestamp": timestamp},
+                ]
+                for scenario, fixture, marker in [
+                    ("branch summary", seed[:2], b"Branch summary"),
+                    ("compaction summary", [seed[0], {**seed[2], "parentId": None, "firstKeptEntryId": "compact"}],
+                     b"Compacted from 1,234 tokens"),
+                ]:
+                    serialized = "".join(json.dumps(entry) + "\n" for entry in fixture)
+                    summary_path.write_text(serialized)
+                    left, = run(["node", str(upstream)], directory, env, mode, script=[], session=summary_path)
+                    summary_path.write_text(serialized)
+                    right, = run([str(candidate)], directory, env, mode, script=[], session=summary_path)
+                    assert marker in left and marker in right, (scenario, left[-800:], right[-800:])
+                    diff = "".join(difflib.unified_diff(rendered_screen(left, pi_root),
+                        rendered_screen(right, pi_root), fromfile=f"Pinned Pi ({mode}, {scenario})",
+                        tofile=f"Native Rattle ({mode}, {scenario})"))
+                    if diff:
+                        failures.append(diff)
+                    else:
+                        print(f"Interactive PTY differential: {scenario} matched in {mode} mode (1 frame)")
             assert not failures, "\n" + "\n".join(failures)
 finally:
     server.shutdown()

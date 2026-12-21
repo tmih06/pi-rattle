@@ -40,6 +40,7 @@ enum TranscriptEntry {
     User(String),
     Assistant(String),
     Bash { command: String, excluded: bool, result: Value },
+    Summary { tokens_before: Option<String> },
 }
 
 #[derive(Clone, Copy)]
@@ -240,13 +241,26 @@ impl Component for Transcript<'_> {
                     render_bash(command, *excluded, result, width, self.pad, lines);
                     continue;
                 }
+                TranscriptEntry::Summary { tokens_before } => {
+                    lines.push(String::new());
+                    let (label, description) = if let Some(tokens) = tokens_before {
+                        ("compaction", format!("Compacted from {} tokens", tokens))
+                    } else { ("branch", String::from("Branch summary")) };
+                    let label = format!("\x1b[35m\x1b[1m[{}]\x1b[22;39m", label);
+                    let description = format!("\x1b[2m{} (ctrl+o to expand)\x1b[22m", description);
+                    let label = Text::new(&label, 0, 0);
+                    let description = Text::new(&description, 0, 0);
+                    Box { children: Container { children: vec![&label, &Spacer(1), &description] },
+                        padding_x: self.pad, padding_y: 1, background: None }.render(width, lines);
+                    continue;
+                }
                 TranscriptEntry::User(text) | TranscriptEntry::Assistant(text) => text.trim(),
             };
             if text.is_empty() { continue; }
             let user = matches!(entry, TranscriptEntry::User(_));
             if user && index > 0 && matches!(self.entries[index - 1],
                 TranscriptEntry::User(_) | TranscriptEntry::Assistant(_) | TranscriptEntry::Status(_, _) |
-                TranscriptEntry::NewSession | TranscriptEntry::Bash { .. }) {
+                TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. }) {
                 lines.push(String::new());
             }
             let text = safe_text(text);
@@ -367,6 +381,20 @@ impl Terminal {
 
     pub fn bash(&mut self, command: &str, excluded: bool, result: Value) -> Result<(), &'static str> {
         self.transcript.push(TranscriptEntry::Bash { command: String::from(command), excluded, result });
+        self.render(None)
+    }
+
+    pub fn summary(&mut self, tokens_before: Option<u64>) -> Result<(), &'static str> {
+        let tokens_before = tokens_before.map(|count| {
+            let digits = format!("{}", count);
+            let mut grouped = String::new();
+            for (index, digit) in digits.chars().enumerate() {
+                if index != 0 && (digits.len() - index) % 3 == 0 { grouped.push(','); }
+                grouped.push(digit);
+            }
+            grouped
+        });
+        self.transcript.push(TranscriptEntry::Summary { tokens_before });
         self.render(None)
     }
 
