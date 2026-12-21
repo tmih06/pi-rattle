@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use crate::tui::{Component, Text};
+use crate::wrap;
 use std::string::String;
 use std::vec::Vec;
 
@@ -28,7 +29,8 @@ impl Component for Markdown<'_> {
         let mut pending_space = false;
         let mut previous_block = false;
         let mut fence: Option<(u8, usize)> = None;
-        for line in source.split('\n') {
+        let mut lines = source.split('\n').peekable();
+        while let Some(line) = lines.next() {
             if let Some((byte, length)) = fence {
                 let trimmed = line.trim_start();
                 let count = trimmed.as_bytes().iter().take_while(|&&c| c == byte).count();
@@ -54,12 +56,30 @@ impl Component for Markdown<'_> {
             let divider = matches!(first, b'-' | b'*' | b'_') &&
                 trimmed.bytes().filter(|&c| c == first).count() >= 3 &&
                 trimmed.bytes().all(|c| c == first || c == b' ');
-            if !rows.is_empty() && (pending_space || previous_block || heading || fence_start || divider) {
+            let quote = quote_content(line);
+            if !rows.is_empty() && (pending_space || previous_block || heading || fence_start || divider || quote.is_some()) {
                 rows.push(String::new());
             }
             pending_space = false;
             previous_block = heading || divider;
-            if heading {
+            if let Some(quote) = quote {
+                let mut quoted = String::from(quote.trim());
+                while let Some(next) = lines.peek().and_then(|line| quote_content(line)) {
+                    quoted.push(' ');
+                    quoted.push_str(next.trim());
+                    lines.next();
+                }
+                let style = "\x1b[2m\x1b[3m";
+                let body = inline(&quoted, style, self.preserve_escapes, 0);
+                if content_width < 3 {
+                    rows.push(body);
+                } else {
+                    let styled = format!("{}{}\x1b[0m", style, body);
+                    rows.extend(wrap::wrap(&styled, content_width - 2).into_iter()
+                        .map(|line| format!("\x1b[2m│ \x1b[22m{}\x1b[0m", line)));
+                }
+                previous_block = true;
+            } else if heading {
                 let body = trimmed[run..].trim();
                 let body = body.trim_end_matches('#').trim_end();
                 let body = if run >= 3 { format!("{} {}", "#".repeat(run), body) } else { String::from(body) };
@@ -83,6 +103,13 @@ impl Component for Markdown<'_> {
         if fence.is_some() { rows.push(String::from("\x1b[2m```\x1b[22m")); }
         Text::new(&rows.join("\n"), self.padding_x, self.padding_y).render(width, output);
     }
+}
+
+fn quote_content(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 { return None; }
+    let body = trimmed.strip_prefix('>')?;
+    Some(body.strip_prefix(' ').unwrap_or(body))
 }
 
 fn inline(text: &str, style: &str, preserve_escapes: bool, depth: u8) -> String {

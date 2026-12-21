@@ -77,7 +77,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        reply = "**bold** and *italic* fixture reply" if content == "markdown fixture" else "fixture reply"
+        reply = {"markdown fixture": "**bold** and *italic* fixture reply",
+                 "blockquote fixture": "> Quoted fixture reply"}.get(content, "fixture reply")
         for delta, reason in [({"role": "assistant", "content": reply}, None), ({}, "stop")]:
             chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
                      "model": "demo", "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
@@ -433,6 +434,7 @@ try:
                 ("word-wrapped user message", [b"\x1b[200~" + wrapped_prompt.encode() + b"\x1b[201~\r"],
                  [wrapped_prompt]),
                 ("assistant Markdown", [b"markdown fixture\r"], ["markdown fixture"]),
+                ("assistant Markdown blockquote", [b"blockquote fixture\r"], ["blockquote fixture"]),
                 ("thinking command and selector", [(b"/thinking off\r", b"Thinking level: off"),
                  (b"/thinking\r", b"Thinking Level"), (b"off\x1b[D", b""), b"\rhello\r"], ["hello"]),
                 ("session name command", [(b"/name\r", b"Usage: /name <name>"),
