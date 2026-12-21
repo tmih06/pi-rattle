@@ -240,8 +240,11 @@ try:
             "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "api": "openai-completions",
             "apiKey": "fixture-key", "models": [{"id": "demo"}],
         }}}))
-        run([str(candidate)], directory, env, "regular")
+        screen = run([str(candidate)], directory, env, "regular")
         assert Provider.prompts == ["hello", "two\nlines"], Provider.prompts
+        for line in [b" hello", b" two", b" lines", b" fixture reply"]:
+            assert line + b"\x1b[0m" in screen, screen
+        print("Native transcript: padded user and assistant messages, including multiline prompts")
         screen = run([str(candidate)], directory, env, "fullscreen", signal.SIGTERM)
         assert b"ctrl+o to show full startup help and loaded resources" in screen, screen
         print("Native interactive PTY: edited and pasted prompts reached the mock provider; raw mode restored on EOF key and SIGTERM")

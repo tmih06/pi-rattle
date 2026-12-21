@@ -113,7 +113,8 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
     if interactive {
         if !agent_api { return Err("Interactive mode is not supported for this provider API"); }
         let fullscreen = args.value("--tui-mode").or_else(|| field(&settings, "tuiMode")) != Some("regular");
-        let terminal = Terminal::start(fullscreen)?;
+        let output_pad = usize::from(!matches!(json::get(&settings, "outputPad"), Some(Value::Number(value)) if value == "0"));
+        let terminal = Terminal::start(fullscreen, output_pad)?;
         let result = run_agent(args, agent_dir, params, &settings, &prompts, images, false,
             saved.as_mut().map(|(_, journal)| journal), trusted, Some(terminal));
         let signal = Terminal::signal();
@@ -812,15 +813,14 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 terminal.line(startup_header(details).as_str())?;
             }
             for message in journal.messages() {
-                if matches!(field(&message, "role"), Some("assistant" | "user")) {
-                    terminal.line(crate::agent::message_text(&message).as_str())?;
+                if let Some(role @ ("assistant" | "user")) = field(&message, "role") {
+                    terminal.message(crate::agent::message_text(&message).as_str(), role == "user")?;
                 }
             }
         }
         loop {
             let owned;
             let prompt = if let Some(&prompt) = initial.next() {
-                if let Some(terminal) = terminal.as_mut() { terminal.line(format!("> {}", prompt).as_str())?; }
                 prompt
             } else if let Some(terminal) = terminal.as_mut() {
                 let Some(input) = terminal.input()? else { break; };
@@ -875,6 +875,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 if resources.is_none() { resources = Some(PromptResources::discover(args, agent_dir, &cwd, trusted)?); }
                 resources.as_ref().unwrap().expand(prompt)?
             } else { String::from(prompt) };
+            if let Some(terminal) = terminal.as_mut() { terminal.message(prompt.as_str(), true)?; }
             let options = object([("textBlock", Value::Bool(true)), ("systemSections", sections.clone()),
                 ("images", Value::Array(std::mem::take(&mut images)))]);
             state = session.live_prompt(&Value::Array(vec![Value::Text(prompt), options]),
@@ -885,7 +886,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         let message = if field(last, "stopReason") == Some("error") {
                             String::from(field(last, "errorMessage").unwrap_or("Provider request failed"))
                         } else { crate::agent::message_text(last) };
-                        if !message.is_empty() { terminal.line(message.as_str())?; }
+                        terminal.message(message.as_str(), false)?;
                     }
                 }
             }
@@ -905,7 +906,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
 
 fn startup_header(details: bool) -> String {
     format!("\n ▀▀█  v1.10.0\n █▀ █ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more\n \
-        Press ctrl+o to show full startup help{}.\n\n Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.",
+        Press ctrl+o to show full startup help{}.\n\n Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.\n",
         if details { " and loaded resources" } else { "" })
 }
 

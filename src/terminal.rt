@@ -21,7 +21,8 @@ pub fn char_width(ch: char) -> usize {
 pub struct Terminal {
     fullscreen: bool,
     tui: Tui,
-    transcript: String,
+    transcript: Vec<TranscriptEntry>,
+    output_pad: usize,
     size: u32,
     editor: Editor,
     escape: Vec<u8>,
@@ -29,10 +30,45 @@ pub struct Terminal {
     keyboard_pushed: bool,
 }
 
+enum TranscriptEntry {
+    Notice(String),
+    User(String),
+    Assistant(String),
+}
+
+struct Transcript<'a> {
+    entries: &'a [TranscriptEntry],
+    pad: usize,
+}
+
+impl Component for Transcript<'_> {
+    fn render(&self, width: usize, lines: &mut Vec<String>) {
+        for (index, entry) in self.entries.iter().enumerate() {
+            let text = match entry {
+                TranscriptEntry::Notice(text) => { Text(text.as_str()).render(width, lines); continue; }
+                TranscriptEntry::User(text) | TranscriptEntry::Assistant(text) => text.trim(),
+            };
+            if text.is_empty() { continue; }
+            let user = matches!(entry, TranscriptEntry::User(_));
+            if user && index > 0 && !matches!(self.entries[index - 1], TranscriptEntry::Notice(_)) {
+                lines.push(String::new());
+            }
+            lines.push(String::new());
+            let pad = self.pad.min(width.saturating_sub(1) / 2);
+            let start = lines.len();
+            Text(text).render(width.saturating_sub(pad * 2), lines);
+            if pad != 0 {
+                for line in &mut lines[start..] { line.insert(0, ' '); }
+            }
+            if user { lines.push(String::new()); }
+        }
+    }
+}
+
 impl Terminal {
-    pub fn start(fullscreen: bool) -> Result<Self, &'static str> {
+    pub fn start(fullscreen: bool, output_pad: usize) -> Result<Self, &'static str> {
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
-        let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: String::new(), size: 0,
+        let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, size: 0,
             editor: Editor::new(), escape: Vec::new(), pasted: false, keyboard_pushed: false };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
@@ -52,12 +88,12 @@ impl Terminal {
         self.size = size;
         let columns = (size & 0xffff) as usize;
         let rows = (size >> 16) as usize;
-        let transcript = Text(self.transcript.strip_suffix('\n').unwrap_or(self.transcript.as_str()));
+        let transcript = Transcript { entries: &self.transcript, pad: self.output_pad };
         let separator = Spacer(1);
         let columns = if columns == 0 { 80 } else { columns };
         let input = Text(editor.map_or("", |(text, _)| text));
         let mut root = Container { children: Vec::new() };
-        if !transcript.0.is_empty() { root.children.push(&transcript); }
+        if !self.transcript.is_empty() { root.children.push(&transcript); }
         if editor.is_some() {
             if !root.children.is_empty() { root.children.push(&separator); }
             root.children.push(&input);
@@ -74,8 +110,14 @@ impl Terminal {
     }
 
     pub fn line(&mut self, text: &str) -> Result<(), &'static str> {
-        self.transcript.push_str(text);
-        self.transcript.push('\n');
+        self.transcript.push(TranscriptEntry::Notice(String::from(text)));
+        self.render(None)
+    }
+
+    pub fn message(&mut self, text: &str, user: bool) -> Result<(), &'static str> {
+        if text.trim().is_empty() { return Ok(()); }
+        let text = String::from(text);
+        self.transcript.push(if user { TranscriptEntry::User(text) } else { TranscriptEntry::Assistant(text) });
         self.render(None)
     }
 
@@ -152,7 +194,7 @@ impl Terminal {
 
     fn submit(&mut self) -> Result<Option<String>, &'static str> {
         let input = self.editor.take();
-        self.line(format!("> {}", input).as_str())?;
+        self.render(None)?;
         Ok(Some(input))
     }
 }
