@@ -515,7 +515,8 @@ export function nativeEvidence(file, title) {
         return "session.configureMcpTools";
     }
     if (file === "agent-session-mcp.test.ts") {
-        if (title === "activates tool_search for deferred MCP tools and keeps loaded tools declared on the branch") {
+        if (title === "activates tool_search for deferred MCP tools and keeps loaded tools declared on the branch" ||
+            title === "does not declare unnamed MCP tools restored from the transcript") {
             return ["session.configureMcpTools", "session.prompt", "session.branch", "session.restoreMcpToolLoads"];
         }
         if (title === "tells scripts what directly exposed MCP tools resolve to") {

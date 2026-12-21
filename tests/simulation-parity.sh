@@ -46,6 +46,7 @@ sed -i \
     -e '1i import { serveMcpFixture } from "./simulation-mcp-http.ts";' \
     -e '/^[[:space:]]*it("removes MCP tools with --no-tools"/,/^[[:space:]]*});/s/await setup("direct", undefined, {/await setupNativeDirect({/' \
     -e '/^[[:space:]]*it("declares directly exposed MCP tools to the model"/,/^[[:space:]]*});/s/await setup("direct")/await setupNativeDirect()/' \
+    -e '/^[[:space:]]*it("does not declare unnamed MCP tools restored from the transcript"/,+10{ s/await setup("direct")/await setupNativeDirect()/; s/await setup("direct", undefined, {/await setupNativeDirect({/; }' \
     -e '/^[[:space:]]*it("rejects direct model calls to codemode-only MCP tools,/,+1s/await setup("codemode")/await setupNativeDirect({}, "codemode")/' \
     -e '/^[[:space:]]*it("keeps codemode-only MCP tools callable across tree navigation"/,/^[[:space:]]*});/s/await setup("codemode")/await setupNativeDirect({}, "codemode")/' \
     -e '/^[[:space:]]*it("exposes codemode-only MCP tools through codemode and hides them from the model"/,+1s/await setup("codemode")/await setupNativeDirect({}, "codemode")/' \
@@ -81,6 +82,8 @@ sed -i '/function setupNativeDirect/,/function declaredToolNames/{
     s/nativeMcpServers: { docs:/nativeMcpAutoEnableCodemode: options.autoEnableCodemode, nativeMcpServers: { docs:/
     s/options.allowedToolNames?.filter((name) => name === "codemode")/options.allowedToolNames/
     s/initialActiveToolNames: options.allowedToolNames ?? \[\]/initialActiveToolNames: options.allowedToolNames ?? options.builtInTools ?? []/
+    s/allowedToolNames: options.allowedToolNames, excludedToolNames: options.excludedToolNames,/allowedToolNames: options.allowedToolNames, excludedToolNames: options.excludedToolNames, sessionManager: options.sessionManager,/
+    s/description?: string; builtInTools/description?: string; sessionManager?: Harness["sessionManager"]; builtInTools/
     s/nativeMcpAutoEnableCodemode: options.autoEnableCodemode,/nativeMcpAllowSearch: !options.withoutToolSearch, nativeMcpAutoEnableCodemode: options.autoEnableCodemode,/
     s/docs: { toolExposure:/docs: { description: options.description, toolExposure:/
     s/return { harness, servers, calls };/const notifications: string[] = [];\n        await harness.session.bindExtensions({ uiContext: createTestUiContext({ notify: (message) => notifications.push(message) }) });\n        return { harness, servers, calls, notifications };/

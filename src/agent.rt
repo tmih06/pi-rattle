@@ -20,6 +20,7 @@ pub struct Session {
     steering_all: bool,
     follow_up_all: bool,
     native_tools: Vec<Value>,
+    configured_mcp_builtins: Vec<Value>,
     mcp_tools: crate::mcp::DirectTools,
     tool_loadout: Option<Value>,
     compact_enabled: bool,
@@ -69,7 +70,8 @@ impl Session {
     pub fn new() -> Self {
         Self { messages: Vec::new(), retry: Retry { enabled: true, attempts: 3, delay: 2000, max_delay: 60000 }, tool_serial: 0,
             sequential_tools: Vec::new(), fixture_tools: Vec::new(), steering_all: false, follow_up_all: false,
-            native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(), mcp_tools: crate::mcp::DirectTools::default(),
+            native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
+            configured_mcp_builtins: Vec::new(), mcp_tools: crate::mcp::DirectTools::default(),
             tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, overflow_recovery_attempted: false,
             compact_overrides: Vec::new(), compaction_hooks: Value::Null, message_end_hook: Value::Null,
             before_start_hook: Value::Null, next_turn_custom: Vec::new(), routing_models: Vec::new(), prompt_preflights: 0 }
@@ -111,6 +113,7 @@ impl Session {
             !self.native_tools.iter().any(|tool| json::text(tool) == Some("tool_search")) {
             self.native_tools.push(text("tool_search"));
         }
+        self.configured_mcp_builtins = self.native_tools.clone();
         self.mcp_tools = tools;
         self.mcp_tools.restore_search_loads(&transcript_tools(&self.messages));
         self.mcp_tool_loadout()
@@ -291,8 +294,16 @@ impl Session {
         self.messages = messages;
     }
 
-    pub fn restore_mcp_tool_loads(&mut self) -> Result<Value, &'static str> {
-        self.mcp_tools.restore_search_loads(&transcript_tools(&self.messages));
+    pub fn restore_mcp_tool_loads(&mut self, branch: bool) -> Result<Value, &'static str> {
+        let declarations = transcript_tools(&self.messages);
+        if branch && self.messages.iter().any(is_system) {
+            self.native_tools = declarations.iter().filter_map(|tool| {
+                let name = json::get(tool, "name")?;
+                self.configured_mcp_builtins.iter().any(|allowed| json::text(allowed) == json::text(name)).then(|| name.clone())
+            }).collect();
+            self.mcp_tools.restore_direct_loads(&declarations, &self.messages);
+        }
+        self.mcp_tools.restore_search_loads(&declarations);
         self.mcp_tool_loadout()
     }
 
@@ -1557,7 +1568,7 @@ fn apply_tool_deltas(tools: &mut Vec<Value>, message: &Value) {
     }
 }
 
-pub fn transcript_tools(messages: &[Value]) -> Vec<Value> {
+fn transcript_tools(messages: &[Value]) -> Vec<Value> {
     let mut tools = Vec::new();
     for message in messages.iter().filter(|message| is_system(message)) {
         apply_tool_deltas(&mut tools, message);

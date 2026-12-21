@@ -1664,7 +1664,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             }
             journal = await native.request("session.branch", { entryId: newLeafId, summary });
             messages = journal.messages;
-            if (nativeMcpTools) nativeMcpTools = await native.request("session.restoreMcpToolLoads");
+            if (nativeMcpTools) nativeMcpTools = await native.request("session.restoreMcpToolLoads", { branch: true });
             lastAssistantText = [...messages].reverse().find((message) => message.role === "assistant")?.content
                 .filter((part) => part.type === "text").map(({ text }) => text).join("\n");
             const summaryEntry = summary ? journal.entries.find((entry: SessionEntry) => entry.id === journal.leafId) : undefined;
