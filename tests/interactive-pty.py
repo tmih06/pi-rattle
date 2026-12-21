@@ -129,9 +129,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
         verify_redraw=False, editor_keys=False, kitty=False, rows=28, quit_command=False,
-        session=None, shutdown_extension=None, tools=None, cell_size_report=None, status_reply=None):
+        session=None, shutdown_extension=None, tools=None, cell_size_report=None, status_reply=None, columns=100):
     master, slave = pty.openpty()
-    termios.tcsetwinsize(slave, (rows, 100))
+    termios.tcsetwinsize(slave, (rows, columns))
     original = termios.tcgetattr(slave)
     session_args = ["--no-session"] if session is None else ["--session", str(session)]
     extensions = ["--no-extensions"] if shutdown_extension is None else ["--extension", str(shutdown_extension)]
@@ -383,6 +383,11 @@ try:
         screen = run([str(candidate)], directory, env, "fullscreen", signal.SIGTERM)
         assert b"ctrl+o to show full startup help and loaded resources" in screen, screen
         print("Native interactive PTY: edited and pasted prompts reached the mock provider; raw mode restored on EOF key and SIGTERM")
+        screen, = run([str(candidate)], directory, {**env, "COLUMNS": "123", "LINES": "4"},
+                      "regular", script=[(b"dimension fixture\r", b"fixture reply")], rows=0, columns=0)
+        assert b" dimension fixture".ljust(123) + b"\x1b[0m" in screen, screen
+        assert b"/128k (auto)" not in screen, screen
+        print("Native terminal dimensions: COLUMNS and LINES used when the PTY reports zero")
         shutdown_extension = pathlib.Path(directory, "shutdown.js")
         shutdown_extension.write_text('export default pi => pi.on("session_shutdown", () => { throw new Error("shutdown-order-marker"); });')
         shutdown_session = pathlib.Path(directory, "shutdown session.jsonl")

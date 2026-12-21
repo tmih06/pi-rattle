@@ -124,6 +124,15 @@ pub fn safe_text(text: &str) -> String {
     text.chars().filter(|&ch| matches!(ch, '\t' | '\r' | '\n') || !ch.is_control()).collect()
 }
 
+fn terminal_dimensions(size: u32) -> (usize, usize) {
+    let dimension = |reported: u32, variable: &str, fallback: usize| {
+        if reported != 0 { return reported as usize; }
+        env::var(variable).ok().and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value != 0).unwrap_or(fallback)
+    };
+    (dimension(size & 0xffff, "COLUMNS", 80), dimension(size >> 16, "LINES", 24))
+}
+
 #[derive(Default)]
 struct Footer {
     cwd: String,
@@ -1024,14 +1033,11 @@ impl Terminal {
     fn render_controls(&mut self, editor: Option<(&str, usize)>, selector: Option<&dyn Component>) -> Result<(), &'static str> {
         let size = unsafe { pi_terminal_size() };
         self.size = size;
-        let columns = (size & 0xffff) as usize;
-        let rows = (size >> 16) as usize;
+        let (columns, rows) = terminal_dimensions(size);
         let transcript = Transcript { entries: &self.transcript, pad: self.output_pad, expanded: self.expanded,
             hyperlinks: self.capabilities.hyperlinks, true_color: self.capabilities.true_color,
             images: if self.show_images { self.capabilities.images } else { None }, image_width: self.image_width,
             cell_dimensions: self.cell_dimensions };
-        let columns = if columns == 0 { 80 } else { columns };
-        let rows = if rows == 0 { 24 } else { rows };
         let editor = editor.map(|(text, offset)| {
             let (mut editor, (mut from_end, column)) = EditorRows::layout(text, offset, columns, rows, &mut self.editor_viewport);
             if let Some(menu) = self.slash_menu.as_ref() {
@@ -1511,10 +1517,7 @@ impl Terminal {
                                 Some(Sequence::Tab) => self.tab_complete(),
                                 Some(Sequence::Edit(key)) => { self.editor.edit(key); self.refresh_slash_menu(); }
                                 Some(Sequence::Page(up, control)) if control || !self.fullscreen => {
-                                    let columns = (self.size & 0xffff) as usize;
-                                    let rows = (self.size >> 16) as usize;
-                                    let columns = if columns == 0 { 80 } else { columns };
-                                    let rows = if rows == 0 { 24 } else { rows };
+                                    let (columns, rows) = terminal_dimensions(self.size);
                                     self.editor.page(up, columns.saturating_sub(1).max(1), (rows * 3 / 10).max(5));
                                 }
                                 Some(Sequence::Text(ch)) => {
