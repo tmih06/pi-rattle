@@ -1,3 +1,4 @@
+import difflib
 import http.server
 import json
 import os
@@ -82,7 +83,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def run(command, cwd, env, mode, exit_signal=None, login=False):
+def run(command, cwd, env, mode, exit_signal=None, login=False, differential=False, upstream=False):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (28, 100))
     original = termios.tcgetattr(slave)
@@ -92,12 +93,12 @@ def run(command, cwd, env, mode, exit_signal=None, login=False):
                              cwd=cwd, env=env)
     output = bytearray()
 
-    def read_until(marker):
+    def read_until(marker, start=0):
         deadline = time.monotonic() + 10
-        while marker not in output:
+        while marker not in output[start:]:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
-                raise AssertionError(f"Missing {marker!r}: {output!r}")
+                raise AssertionError(f"Missing {marker!r}: {output[-800:]!r}")
             output.extend(os.read(master, 8192))
 
     try:
@@ -124,14 +125,26 @@ def run(command, cwd, env, mode, exit_signal=None, login=False):
         elif exit_signal is not None:
             child.send_signal(exit_signal)
         else:
-            os.write(master, b"hexx\x7f\x7fllo\r")
-            read_until(b"fixture reply")
-            os.write(master, b"\x1b[200~two\nlines\x1b[201~\r")
+            if upstream:
+                read_until(b"Press ctrl+o to show full startup help")
+                start = len(output)
+                os.write(master, b"hexx\x7f\x7fllo")
+                read_until(b"hello", start)
+                start = len(output)
+                os.write(master, b"\r")
+            else:
+                start = len(output)
+                os.write(master, b"hexx\x7f\x7fllo\r")
+            read_until(b"fixture reply", start)
             first_end = len(output)
-            # Do not reuse the first turn's reply as the readiness signal for the second.
-            while b"fixture reply" not in output[first_end:]:
-                assert select.select([master], [], [], 10)[0], output
-                output.extend(os.read(master, 8192))
+            os.write(master, b"\x1b[200~two\nlines\x1b[201~\r")
+            read_until(b"fixture reply", first_end)
+            if differential:
+                frame = bytes(output)
+                child.send_signal(signal.SIGTERM)
+                read_until(b"\x1b[?2004l")
+                child.wait(timeout=10)
+                return frame
             os.write(master, b"\x04")
         read_until(b"\x1b[?2004l")
         assert child.wait(timeout=10) == (128 + exit_signal if exit_signal is not None else 0), output
@@ -150,6 +163,26 @@ def run(command, cwd, env, mode, exit_signal=None, login=False):
 
 root = pathlib.Path(__file__).resolve().parents[1]
 candidate = pathlib.Path(os.environ.get("PI_CANDIDATE", root / "build/pi")).resolve()
+
+
+def rendered_screen(transcript, pi_root):
+    return subprocess.check_output(
+        ["node", "-e", """
+const { Terminal } = require(require.resolve("@xterm/headless", {paths: [process.argv[1]]}));
+const terminal = new Terminal({cols: 100, rows: 28, allowProposedApi: true});
+const chunks = [];
+process.stdin.on("data", chunk => chunks.push(chunk));
+process.stdin.on("end", () => terminal.write(Buffer.concat(chunks), () => {
+    const buffer = terminal.buffer.active;
+    for (let row = 0; row < terminal.rows; row++) {
+        console.log(buffer.getLine(buffer.viewportY + row)?.translateToString(true) ?? "");
+    }
+    terminal.dispose();
+}));
+""", str(pi_root / "packages/tui")], input=transcript, text=False,
+    ).decode().splitlines(keepends=True)
+
+
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 try:
@@ -186,6 +219,20 @@ try:
         saved = json.loads((agent / "mcp-auth.json").read_text())
         assert next(iter(saved.values()))["tokens"]["access_token"] == "fixture-token"
         print("Native interactive MCP: browser callback persisted credentials; SIGTERM cancelled discovery and token exchange")
+        if os.environ.get("PI_PTY_DIFFERENTIAL") == "1":
+            pi_root = pathlib.Path(os.environ.get("PI_ROOT", root.parent / "pi")).resolve()
+            upstream = pi_root / "packages/coding-agent/dist/cli.js"
+            revision = subprocess.check_output(["git", "-C", pi_root, "rev-parse", "HEAD"], text=True).strip()
+            assert revision == "0d3807b86c1c1a1f2fd97c91e79192ce8fe3a327", revision
+            env["PI_PACKAGE_DIR"] = str(upstream.parent.parent)
+            start = len(Provider.prompts)
+            expected = run(["node", str(upstream)], directory, env, "regular", differential=True, upstream=True)
+            actual = run([str(candidate)], directory, env, "regular", differential=True)
+            assert Provider.prompts[start:] == ["hello", "two\nlines"] * 2, Provider.prompts[start:]
+            diff = "".join(difflib.unified_diff(rendered_screen(expected, pi_root), rendered_screen(actual, pi_root),
+                                                fromfile="Pinned Pi", tofile="Native Rattle"))
+            assert not diff, "\n" + diff
+            print("Interactive PTY differential: edited and pasted prompts produced matching screens")
 finally:
     server.shutdown()
     server.server_close()
