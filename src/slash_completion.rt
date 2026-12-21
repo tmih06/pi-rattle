@@ -1,0 +1,50 @@
+#![dialect(Rust)]
+
+use crate::fuzzy::FuzzyQuery;
+use std::string::String;
+use std::vec::Vec;
+
+pub struct Suggestions<'a> {
+    pub prefix: &'a str,
+    pub items: Vec<&'a str>,
+}
+
+pub fn suggest<'a>(before_cursor: &'a str, commands: &[&'a str],
+    arguments: impl FnOnce(&str, &str) -> Vec<&'a str>) -> Option<Suggestions<'a>> {
+    let text = before_cursor.trim_start_matches(whitespace);
+    let command = text.strip_prefix('/')?;
+    let (prefix, items) = if let Some((name, arguments_prefix)) = command.split_once(' ') {
+        if !commands.contains(&name) { return None; }
+        (arguments_prefix, arguments(name, arguments_prefix))
+    } else {
+        let query = FuzzyQuery::new(command);
+        let bare: Vec<_> = commands.iter().map(|name| name.strip_prefix("skill:").unwrap_or(name)).collect();
+        let indices = query.filter(&bare, None);
+        let mut matched = vec![false; commands.len()];
+        let mut items = Vec::new();
+        for index in indices {
+            matched[index] = true;
+            items.push(commands[index]);
+        }
+        let remaining: Vec<_> = commands.iter().enumerate().filter_map(|(index, &name)|
+            (!matched[index] && name.starts_with("skill:")).then_some(name)).collect();
+        items.extend(query.filter(&remaining, None).into_iter().map(|index| remaining[index]));
+        (text, items)
+    };
+    if items.is_empty() { None } else { Some(Suggestions { prefix, items }) }
+}
+
+pub fn apply(line: &str, cursor: usize, prefix: &str, value: &str) -> Option<(String, usize)> {
+    let start = cursor.checked_sub(prefix.len())?;
+    let before = line.get(..start)?;
+    if line.get(start..cursor)? != prefix { return None; }
+    let after = line.get(cursor..)?;
+    let command = prefix.strip_prefix('/').is_some_and(|name| !name.contains('/'))
+        && before.chars().all(whitespace);
+    let replacement = if command { format!("/{} ", value) } else { String::from(value) };
+    Some((format!("{}{}{}", before, replacement, after), start + replacement.len()))
+}
+
+fn whitespace(ch: char) -> bool {
+    ch == '\u{feff}' || (ch != '\u{85}' && ch.is_whitespace())
+}
