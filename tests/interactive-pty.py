@@ -715,6 +715,8 @@ try:
                 ("prompt history", [b"hello\r", b"\x1b[A\r"], ["hello", "hello"]),
                 ("Kitty keypad editing", [b"\x1b[57400u\x1b[57415u\x1b[57401u\x1b[57423u"
                     b"\x1b[57418u\x1b[57426u\x1b[57424u\x1b[57417u\x1b[57413u\x1b[57414u"], ["1+2"]),
+                ("Kitty printable echo", [((b"\x1b[224u", 0.18, "à\x1b[97ub\x1b[64;3u@\r".encode()),
+                                           b"fixture reply")], ["àab@"]),
                 ("configured prompt history", [
                     b"older prompt\r", b"\x1b[200~newer\nmultiline prompt\x1b[201~\r",
                     (b"draft\x1b[D\x1b[D\x10", b"multiline prompt"),
