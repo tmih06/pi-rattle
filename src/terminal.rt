@@ -49,6 +49,7 @@ enum TranscriptEntry {
     User(String),
     Assistant(String),
     Custom { label: String, body: String },
+    Skill { name: String, body: String },
     Bash { command: String, excluded: bool, result: Value },
     Summary { tokens_before: Option<String>, body: String },
     CompactedHistory(String),
@@ -335,6 +336,22 @@ impl Component for Transcript<'_> {
                     Box::new(vec![&label, &Spacer::new(1), &content], self.pad, 1, None).render(width, lines);
                     continue;
                 }
+                TranscriptEntry::Skill { name, body } => {
+                    if index > 0 && !matches!(self.entries[index - 1], TranscriptEntry::Header(_)) {
+                        lines.push(String::new());
+                    }
+                    if self.expanded {
+                        let label = Text::new("\x1b[35m\x1b[1m[skill]\x1b[22m\x1b[39m", 0, 0);
+                        let source = format!("**{}**\n\n{}", name, body);
+                        let content = Markdown { text_style: "\x1b[2m", hyperlinks: self.hyperlinks,
+                            ..Markdown::new(&source, 0, 0) };
+                        Box::new(vec![&label, &content], self.pad, 1, None).render(width, lines);
+                    } else {
+                        let row = format!("\x1b[35m\x1b[1m[skill]\x1b[22m \x1b[39m\x1b[2m{}\x1b[22m\x1b[2m (ctrl+o to expand)\x1b[22m", name);
+                        Box::new(vec![&Text::new(&row, 0, 0)], self.pad, 1, None).render(width, lines);
+                    }
+                    continue;
+                }
                 TranscriptEntry::Bash { command, excluded, result } => {
                     render_bash(command, *excluded, result, width, self.pad, self.expanded, lines);
                     continue;
@@ -374,7 +391,7 @@ impl Component for Transcript<'_> {
             if user && index > 0 && matches!(self.entries[index - 1],
                 TranscriptEntry::User(_) | TranscriptEntry::Assistant(_) | TranscriptEntry::Status(_, _) |
                 TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. } |
-                TranscriptEntry::CompactedHistory(_) | TranscriptEntry::Custom { .. }) {
+                TranscriptEntry::CompactedHistory(_) | TranscriptEntry::Custom { .. } | TranscriptEntry::Skill { .. }) {
                 lines.push(String::new());
             }
             let text = safe_text(text);
@@ -719,6 +736,13 @@ impl Terminal {
 
     pub fn message(&mut self, text: &str, user: bool) -> Result<(), &'static str> {
         if text.trim().is_empty() { return Ok(()); }
+        if user {
+            if let Some((name, body, rest)) = skill_block(text) {
+                self.transcript.push(TranscriptEntry::Skill { name: safe_text(name), body: safe_text(body) });
+                if !rest.is_empty() { self.transcript.push(TranscriptEntry::User(String::from(rest))); }
+                return self.render(None);
+            }
+        }
         let text = String::from(text);
         self.transcript.push(if user { TranscriptEntry::User(text) } else { TranscriptEntry::Assistant(text) });
         self.render(None)
@@ -867,6 +891,20 @@ impl Terminal {
         self.render(None)?;
         Ok(Some(input))
     }
+}
+
+fn skill_block(text: &str) -> Option<(&str, &str, &str)> {
+    let (name, block) = text.strip_prefix("<skill name=\"")?.split_once("\" location=\"")?;
+    let (location, block) = block.split_once("\">\n")?;
+    if name.is_empty() || location.is_empty() || name.contains('"') || location.contains('"') { return None; }
+    for (end, _) in block.match_indices("\n</skill>") {
+        let tail = &block[end + "\n</skill>".len()..];
+        if tail.is_empty() { return Some((name, &block[..end], "")); }
+        if let Some(rest) = tail.strip_prefix("\n\n").filter(|rest| !rest.is_empty()) {
+            return Some((name, &block[..end], rest.trim()));
+        }
+    }
+    None
 }
 
 impl Drop for Terminal {

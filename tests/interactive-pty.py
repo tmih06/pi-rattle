@@ -578,6 +578,27 @@ try:
                      "summary": "Compacted `history` here", "tokensBefore": 1234, "timestamp": timestamp},
                 ]
                 custom_path = pathlib.Path(directory, "custom-messages.jsonl")
+                skill_path = pathlib.Path(directory, "skill-message.jsonl")
+                skill_message = '<skill name="fixture-skill" location="/fixture/SKILL.md">\nFixture **instructions**\n</skill>\n\nUser question'
+                skill_entries = [
+                    {**seed[0], "id": "skill-message"},
+                    {"type": "message", "id": "skill", "parentId": None, "timestamp": timestamp,
+                     "message": {"role": "user", "content": [{"type": "text", "text": skill_message}],
+                                 "timestamp": 1767225600000}},
+                ]
+                skill_frames = []
+                for launch in (["node", str(upstream)], [str(candidate)]):
+                    skill_path.write_text("".join(json.dumps(entry) + "\n" for entry in skill_entries))
+                    skill_frames.append(run(launch, directory, env, mode, session=skill_path,
+                                            script=[(b"", b""), (b"\x0f", b"instructions")]))
+                for index, (left, right) in enumerate(zip(*skill_frames, strict=True), 1):
+                    diff = "".join(difflib.unified_diff(rendered_screen(left, pi_root), rendered_screen(right, pi_root),
+                                                        fromfile=f"Pinned Pi ({mode}, skill, {index})",
+                                                        tofile=f"Native Rattle ({mode}, skill, {index})"))
+                    if diff:
+                        failures.append(diff)
+                    else:
+                        print(f"Interactive PTY differential: skill invocation frame {index} matched in {mode} mode (1 frame)")
                 custom_entries = [
                     {**seed[0], "id": "custom-messages"},
                     {"type": "custom_message", "id": "visible", "parentId": None, "timestamp": timestamp,
