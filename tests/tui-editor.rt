@@ -588,7 +588,7 @@ fn terminal_images() {
     }
     let mut image = Image { data: "AAAA", mime_type: "image/png", dimensions: (10, 100),
         cell_dimensions: (10, 20), protocol: Some(ImageProtocol::Kitty { id: Some(42) }),
-        max_width: 10, max_height: None };
+        max_width: 10, max_height: None, filename: None, home: None, hyperlinks: false, fallback_style: None };
     let mut lines = Vec::new();
     image.render(12, &mut lines);
     assert_eq!(lines.len(), 5);
@@ -618,7 +618,8 @@ fn terminal_image_sizing() {
         ((10, 10), (10, 100), 10, Some(5), 1, 5),
     ] {
         let image = Image { data: "AAAA", mime_type: "image/png", dimensions,
-            cell_dimensions: cells, protocol: Some(ImageProtocol::Kitty { id: Some(42) }), max_width, max_height };
+            cell_dimensions: cells, protocol: Some(ImageProtocol::Kitty { id: Some(42) }), max_width, max_height,
+            filename: None, home: None, hyperlinks: false, fallback_style: None };
         let mut lines = Vec::new();
         image.render(max_width + 2, &mut lines);
         assert_eq!(lines.len(), rows);
@@ -630,13 +631,42 @@ fn terminal_image_sizing() {
         ((14, 28), (400, 900), 30, Some(15), 14, 15),
     ] {
         let image = Image { data: "AAAA", mime_type: "image/png", dimensions,
-            cell_dimensions: cells, protocol: Some(ImageProtocol::ITerm2), max_width, max_height };
+            cell_dimensions: cells, protocol: Some(ImageProtocol::ITerm2), max_width, max_height,
+            filename: None, home: None, hyperlinks: false, fallback_style: None };
         let mut lines = Vec::new();
         image.render(max_width + 2, &mut lines);
         assert_eq!(lines.len(), rows);
         assert!(lines[..rows - 1].iter().all(|line| line.is_empty()));
         assert_eq!(lines[rows - 1], format!("\x1b[{}A\x1b]1337;File=inline=1;size=3;width={};height=auto:AAAA\x07", rows - 1, columns));
     }
+}
+
+fn terminal_image_fallback() {
+    let home = Some("/home/user");
+    let path = Some("/home/user/.pi/agent/shot.png");
+    assert_eq!(terminal_image::image_fallback("image/png", Some((1280, 720)), path, home, false),
+        "[Image: ~/.pi/agent/shot.png [image/png] 1280x720]");
+    assert_eq!(terminal_image::image_fallback("image/png", Some((10, 10)), path, home, true),
+        "[Image: \x1b]8;;file:///home/user/.pi/agent/shot.png\x1b\\~/.pi/agent/shot.png\x1b]8;;\x1b\\ [image/png] 10x10]");
+    assert_eq!(terminal_image::image_fallback("image/png", Some((1, 1)), Some("clankolas.png"), home, true),
+        "[Image: clankolas.png [image/png] 1x1]");
+    assert_eq!(terminal_image::image_fallback("image/png", Some((8, 6)), None, home, false),
+        "[Image: [image/png] 8x6]");
+    assert!(terminal_image::image_fallback("image/png", None, Some("/home/user/screens #1.png"), home, true)
+        .contains("file:///home/user/screens%20%231.png"));
+    for (label, url) in [("click me", "https://example.com"), ("\x1b[4m\x1b[34mclick me\x1b[0m", "https://example.com"),
+        ("", "https://example.com"), ("README.md", "file:///home/user/README.md")] {
+        assert_eq!(terminal_image::hyperlink(label, url), format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", url, label));
+    }
+    let path = format!("/home/user/images/{}.png", "generated-image-with-a-very-long-absolute-path".repeat(4));
+    let style = |label: &str| format!("\x1b[33m{}\x1b[0m", label);
+    let image = Image { data: "AAAA", mime_type: "image/png", dimensions: (1280, 720),
+        cell_dimensions: (9, 18), protocol: None, max_width: 40, max_height: None,
+        filename: Some(&path), home, hyperlinks: false, fallback_style: Some(&style) };
+    let mut lines = Vec::new();
+    image.render(40, &mut lines);
+    assert_eq!(lines.len(), 1);
+    assert!(width::visible(&lines[0]) <= 40 && lines[0].contains("~/") && lines[0].contains("..."));
 }
 
 fn fuzzy_cases() {
@@ -898,6 +928,8 @@ fn main() {
     println!("Rattle Image: Kitty and iTerm2 framing, placement and text fallback passed");
     terminal_image_sizing();
     println!("Rattle Image: upstream Kitty and iTerm2 cell sizing and reserved rows passed");
+    terminal_image_fallback();
+    println!("Rattle Image: upstream fallback labels, filename links and width clipping passed");
     image_line_regressions();
     println!("Rattle Image: upstream image-line detection and negative cases passed");
     loader_cases();

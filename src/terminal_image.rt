@@ -8,6 +8,35 @@ const KITTY: &str = "\x1b_G";
 const ITERM2: &str = "\x1b]1337;File=";
 const ST: &str = "\x1b\\";
 
+pub fn hyperlink(text: &str, url: &str) -> String {
+    if url.encode_utf16().count() > 8192 || url.chars().any(char::is_control) { return String::from(text); }
+    format!("\x1b]8;;{}{}{}\x1b]8;;{}", url, ST, text, ST)
+}
+
+pub fn image_fallback(mime_type: &str, dimensions: Option<(u32, u32)>, filename: Option<&str>,
+    home: Option<&str>, hyperlinks: bool) -> String {
+    let mut label = String::from("[Image: ");
+    if let Some(filename) = filename.filter(|filename| !filename.is_empty()) {
+        let display = home.filter(|home| !home.is_empty()).and_then(|home| filename.strip_prefix(home))
+            .filter(|suffix| suffix.is_empty() || suffix.starts_with('/') || suffix.starts_with('\\'))
+            .map_or_else(|| String::from(filename), |suffix| format!("~{}", suffix));
+        let display: String = display.chars().filter(|ch| !ch.is_control()).collect();
+        if hyperlinks && filename.starts_with('/') {
+            let mut url = String::from("file://");
+            for byte in filename.bytes() {
+                if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) { url.push(byte as char); }
+                else { url.push_str(&format!("%{:02X}", byte)); }
+            }
+            label.push_str(&hyperlink(&display, &url));
+        } else { label.push_str(&display); }
+        label.push(' ');
+    }
+    label.push_str(&format!("[{}]", mime_type));
+    if let Some((width, height)) = dimensions { label.push_str(&format!(" {}x{}", width, height)); }
+    label.push(']');
+    label
+}
+
 pub fn is_image_line(line: &str) -> bool {
     line.contains(KITTY) || line.contains(ITERM2)
 }
@@ -86,6 +115,10 @@ pub struct Image<'a> {
     pub protocol: Option<ImageProtocol>,
     pub max_width: usize,
     pub max_height: Option<usize>,
+    pub filename: Option<&'a str>,
+    pub home: Option<&'a str>,
+    pub hyperlinks: bool,
+    pub fallback_style: Option<&'a dyn Fn(&str) -> String>,
 }
 
 fn least_distorted(upper: usize, ideal: f64) -> usize {
@@ -139,7 +172,8 @@ impl Component for Image<'_> {
                 _ => (),
             }
         }
-        let label = format!("[Image: [{}] {}x{}]", self.mime_type, self.dimensions.0, self.dimensions.1);
-        lines.push(String::from(width::fit(&label, columns)));
+        let label = image_fallback(self.mime_type, Some(self.dimensions), self.filename, self.home, self.hyperlinks);
+        let label = if let Some(style) = self.fallback_style { style(&label) } else { label };
+        lines.push(width::truncate(&label, columns, "...", false));
     }
 }
