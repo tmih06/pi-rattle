@@ -40,7 +40,7 @@ The table records file-level status, not the number of native assertions. “Par
 | slice-graphemes | Partial — `grapheme_slice_cases` |
 | stdin-buffer | Unmapped |
 | suspend-signal | Unmapped |
-| tab-width | Partial — `tab_width_cases`, `visible_width_cases` |
+| tab-width | 6/6 — `tab_width_cases`, `grapheme_slice_cases` |
 | terminal-colors | Partial — `terminal_color_reports` |
 | terminal-image | Partial — `terminal_images`, `terminal_image_sizing`, `terminal_capabilities`, `terminal_image_dimensions`, `terminal_image_fallback` |
 | terminal | Unmapped in unit suite |
@@ -49,7 +49,7 @@ The table records file-level status, not the number of native assertions. “Par
 | truncated-text | 9/9 — `truncated_text_cases` |
 | tui-alt-screen | Unmapped in unit suite |
 | tui-cell-size-input | Unmapped |
-| tui-overlay-style-leak | Partial — `overlay_line_cases` |
+| tui-overlay-style-leak | 2/2 — `overlay_italic_does_not_leak` |
 | tui-render | Partial — native TUI renderer cases |
 | tui-shrink | 1/1 — `shrinking_tui_clears_previous_rows` |
 | undo-stack | 2/2 — `undo_stack_cases` |
@@ -58,4 +58,4 @@ The table records file-level status, not the number of native assertions. “Par
 | word-navigation | Partial — `word_navigation_boundaries` |
 | wrap-ansi | Partial — `ansi_wrapping_cases` |
 
-Audited full-file mappings: **8/51 files, 35/1,252 cases**. Partial matches are not included in this count.
+Audited full-file mappings: **10/51 files, 43/1,252 cases**. Partial matches are not included in this count.
