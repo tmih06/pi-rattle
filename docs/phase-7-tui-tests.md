@@ -59,3 +59,5 @@ The table records file-level status, not the number of native assertions. “Par
 | wrap-ansi | 25/25 — `ansi_wrapping_cases` |
 
 Audited full-file mappings: **25/51 files, 162/1,252 cases**. Partial matches are not included in this count.
+
+Parked: multiline blockquotes with explicit and lazy continuation. Native unit coverage passed, but pinned Pi dims the trailing blank cells on continuation rows and the native styled PTY differential still failed in both modes. The unmerged patch and second comparison log are in `build/phase7-multiline-quote-parked.patch` and `build/phase7-quote-pty-attempt2.log`.
