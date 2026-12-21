@@ -26,6 +26,7 @@ struct Client {
     session: Option<String>,
     next: u64,
     resources: bool,
+    instructions: String,
 }
 
 enum Transport { Http { url: String, headers: String, oauth: Option<OAuth> }, Stdio(Duplex) }
@@ -367,12 +368,14 @@ fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>)
         }
         _ => return Err("Expected exactly one MCP server URL or command"),
     };
-    let mut client = Client { transport, version: String::from(VERSION), session: None, next: 1, resources: false };
+    let mut client = Client { transport, version: String::from(VERSION), session: None, next: 1,
+        resources: false, instructions: String::new() };
     let hello = client.send("initialize", object([("protocolVersion", text(VERSION)),
         ("capabilities", object([])), ("clientInfo", object([("name", text("pi-rattle")), ("version", text("1.10.0"))]))]), false)?;
     let version = field(&hello, "protocolVersion").ok_or("Missing MCP protocol version")?;
     if !matches!(version, "2025-11-25" | "2025-06-18" | "2025-03-26") { return Err("Unsupported MCP protocol version"); }
     client.version = String::from(version);
+    client.instructions = String::from(field(&hello, "instructions").unwrap_or(""));
     client.resources = matches!(json::get(&hello, "capabilities").and_then(|caps| json::get(caps, "resources")), Some(Value::Object(_)));
     client.send("notifications/initialized", object([]), true)?;
     Ok(client)
@@ -426,6 +429,7 @@ pub struct DirectTools {
     pub definitions: Vec<DirectTool>,
     connections: Vec<Client>,
     resources: Vec<(String, usize)>,
+    namespaces: Vec<(String, String)>,
     pub disable_auto_codemode: bool,
 }
 
@@ -607,12 +611,28 @@ impl DirectTools {
         }
         let resources = client.resources && matches!(default, None | Some("direct" | "codemode" | "deferred"));
         if resources {
-            direct.resources.push((server, connection));
+            direct.resources.push((server.clone(), connection));
             if default == Some("direct") { resource_exposure = Some("direct"); }
             else if default != Some("deferred") && resource_exposure != Some("direct") { resource_exposure = Some("codemode"); }
             else if resource_exposure.is_none() { resource_exposure = Some("deferred"); }
         }
-        if direct.definitions.len() != start || resources { direct.connections.push(client); }
+        if direct.definitions.len() != start || resources {
+            let source = field(&config, "description").map(str::trim).filter(|description| !description.is_empty())
+                .unwrap_or(client.instructions.trim());
+            let summary = source.lines().map(str::trim).find(|line| !line.is_empty() && !line.ends_with(':'))
+                .or_else(|| source.lines().next()).unwrap_or("");
+            let description: String = if summary.encode_utf16().count() > 250 {
+                let mut units = 0;
+                let mut text: String = summary.chars().take_while(|ch| {
+                    units += ch.len_utf16();
+                    units < 250
+                }).collect();
+                text.push('…');
+                text
+            } else { String::from(summary) };
+            direct.namespaces.push((server, description));
+            direct.connections.push(client);
+        }
     }
     if let Some(exposure) = resource_exposure {
         direct.resources.sort_by(|left, right| left.0.cmp(&right.0));
@@ -653,6 +673,23 @@ impl DirectTools {
                 fields.push((String::from("namespace"), Value::Text(format!("mcp__{}", tool.server.replace('-', "_")))));
             }
             Value::Object(fields)
+        }).collect()
+    }
+
+    pub fn nested_namespaces(&self) -> Vec<Value> {
+        self.namespaces.iter().zip(self.connections.iter()).filter_map(|((server, description), client)| {
+            let tools: Vec<Value> = self.definitions.iter()
+                .filter(|tool| &tool.server == server && tool.callable_from_script())
+                .map(|tool| text(tool.name.as_str())).collect();
+            if tools.is_empty() { return None; }
+            let mut namespace = vec![
+                (String::from("name"), Value::Text(format!("mcp__{}", server.replace('-', "_")))),
+                (String::from("alias"), text(server.as_str())),
+                (String::from("tools"), Value::Array(tools)),
+            ];
+            if !description.is_empty() { namespace.push((String::from("description"), text(description.as_str()))); }
+            if !client.instructions.is_empty() { namespace.push((String::from("instructions"), text(client.instructions.as_str()))); }
+            Some(Value::Object(namespace))
         }).collect()
     }
 

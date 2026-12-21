@@ -16,6 +16,7 @@ type ScriptCall = extern "C" fn(&mut ScriptHost<'_>, *const u8, usize, *const u8
 struct ScriptHost<'a> {
     call: Option<&'a mut dyn FnMut(&str, &str, &Value) -> Result<Value, String>>,
     catalog: &'a [Value],
+    namespaces: &'a [Value],
     parent: &'a str,
     calls: Vec<Value>,
 }
@@ -39,6 +40,7 @@ extern "C" fn script_call(host: &mut ScriptHost<'_>, name: *const u8, name_size:
         match name {
             "#searchTools" => search_tools(host.catalog, &args).map(Some),
             "#describeTool" => describe_tool(host.catalog, &args),
+            "#describeNamespace" => describe_namespace(host.namespaces, &args),
             _ => {
                 let call = host.call.as_deref_mut().ok_or_else(|| String::from("Tools are unavailable"))?;
                 let id = format!("{}/{}", host.parent, host.calls.len() + 1);
@@ -73,6 +75,19 @@ fn describe_tool(catalog: &[Value], args: &Value) -> Result<Option<Value>, Strin
     let Value::Array(args) = args else { return Err(String::from("Expected discovery arguments")); };
     let name = args.first().and_then(json::text).ok_or_else(|| String::from("describeTool() expects a tool name"))?;
     Ok(catalog.iter().find(|tool| field(tool, "name") == Some(name)).map(|tool| Value::Text(tool_sample(tool))))
+}
+
+fn describe_namespace(namespaces: &[Value], args: &Value) -> Result<Option<Value>, String> {
+    let Value::Array(args) = args else { return Err(String::from("Expected discovery arguments")); };
+    let name = args.first().and_then(json::text)
+        .ok_or_else(|| String::from("describeNamespace() expects a namespace name"))?;
+    let name = name.replace('-', "_");
+    Ok(namespaces.iter().find(|namespace| field(namespace, "name") == Some(name.as_str())
+        || field(namespace, "alias").is_some_and(|alias| alias.replace('-', "_") == name))
+        .and_then(|namespace| {
+            let Value::Object(fields) = namespace else { return None; };
+            Some(Value::Object(fields.iter().filter(|(key, _)| key != "alias").cloned().collect()))
+        }))
 }
 
 fn search_terms(text: &str) -> Vec<String> {
@@ -411,13 +426,13 @@ fn add_content(content: &mut Vec<Value>, output: &str) {
 }
 
 pub fn run(code: &str, journal: Option<&mut Journal>) -> Result<(Value, Vec<Value>), &'static str> {
-    run_script(code, journal, false, &[], "", None)
+    run_script(code, journal, false, &[], &[], "", None)
 }
 
-pub fn run_tool(args: &Value, journal: Option<&mut Journal>, catalog: &[Value], parent: &str,
+pub fn run_tool(args: &Value, journal: Option<&mut Journal>, catalog: &[Value], namespaces: &[Value], parent: &str,
     call: &mut dyn FnMut(&str, &str, &Value) -> Result<Value, String>) -> Result<(Value, Vec<Value>), &'static str> {
     let code = field(args, "code").ok_or("Expected codemode source")?;
-    let (mut result, entries) = run_script(code, journal, true, catalog, parent, Some(call))?;
+    let (mut result, entries) = run_script(code, journal, true, catalog, namespaces, parent, Some(call))?;
     if let Some(error) = field(&result, "error") {
         let content = Value::Array(vec![object([("type", text("text")), ("text", text(error))])]);
         if let Value::Object(fields) = &mut result {
@@ -432,7 +447,7 @@ pub fn run_tool(args: &Value, journal: Option<&mut Journal>, catalog: &[Value], 
     Ok((result, entries))
 }
 
-fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog: &'a [Value], parent: &'a str,
+fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog: &'a [Value], namespaces: &'a [Value], parent: &'a str,
     call: Option<&'a mut dyn FnMut(&str, &str, &Value) -> Result<Value, String>>) -> Result<(Value, Vec<Value>), &'static str> {
     let started = std::time::Instant::now();
     let sessionless = journal.is_none();
@@ -441,7 +456,7 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
         Ok(options) => options,
         Err(error) => return Ok((object([("isError", Value::Bool(true)), ("error", Value::Text(error))]), Vec::new())),
     };
-    let mut source = format!("(async function(load, store, text, console, image, tools, ALL_TOOLS, searchTools, describeTool) {{{}\n}})", code);
+    let mut source = format!("(async function(load, store, text, console, image, tools, ALL_TOOLS, searchTools, describeTool, describeNamespace) {{{}\n}})", code);
     let mut state = match journal.as_ref().map(|journal| store_state(journal.branch_values())) {
         Some(Value::Object(state)) => json::stringify(&Value::Object(state.into_iter()
             .map(|(key, value)| (key, text(&json::stringify(&value)))).collect())),
@@ -454,7 +469,7 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
     let mut names = json::stringify(&Value::Array(catalog.iter().map(tool_listing).collect()));
     let names_size = names.len();
     names.push('\0');
-    let mut host = ScriptHost { call, catalog, parent, calls: Vec::new() };
+    let mut host = ScriptHost { call, catalog, namespaces, parent, calls: Vec::new() };
     let status = unsafe { pi_script_run(source.as_bytes().as_ptr(), size, state.as_bytes().as_ptr(), state_size,
         timeout, receive, &mut output, names.as_bytes().as_ptr(), names_size, script_call, &mut host) };
     let failure = if status == 0 { None } else {

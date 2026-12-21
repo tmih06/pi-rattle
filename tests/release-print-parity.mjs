@@ -112,7 +112,8 @@ const server = createServer(async (request, response) => {
             return;
         }
         const result = body.method === "initialize"
-            ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+            ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" },
+                instructions: "Search before reading.\nFurther fixture guidance." }
             : body.method === "tools/list"
                 ? { tools: [{ name: "echo", inputSchema: { type: "object", properties: { value: { type: "string" } } } }] }
                 : { content: [{ type: "text", text: "http:" + body.params.arguments.value }],
@@ -149,7 +150,7 @@ const server = createServer(async (request, response) => {
         }
         const prompt = messages.at(-1).content?.[0]?.text ?? messages.at(-1).content;
         if (prompt === "MCP codemode failure fixture" && tools?.some(({ function: definition }) => definition.name === "codemode")) {
-            const code = 'text("partial");\nconsole.log("log");\nconst result = await tools.mcp__http__echo({ value: "sample" }); if (result._meta !== undefined || result.structuredContent.value !== "sample") throw new Error("unexpected MCP result");\nthrow new Error("boom");';
+            const code = 'text("partial");\nconsole.log("log");\nconst result = await tools.mcp__http__echo({ value: "sample" }); if (result._meta !== undefined || result.structuredContent.value !== "sample") throw new Error("unexpected MCP result"); const ns = describeNamespace("http"); if (ns.name !== "mcp__http" || ns.description !== "Fixture tools" || ns.instructions !== "Search before reading.\\nFurther fixture guidance." || ns.tools.join() !== "mcp__http__echo" || JSON.stringify(describeNamespace("mcp__http")) !== JSON.stringify(ns) || describeNamespace("missing") !== undefined) throw new Error("unexpected MCP namespace");\nthrow new Error("boom");';
             const chunks = [
                 openai({ role: "assistant", tool_calls: [{ index: 0, id: "codemode-fixture", type: "function",
                     function: { name: "codemode", arguments: JSON.stringify({ code }) } }] }),
@@ -1297,7 +1298,7 @@ try {
     assert.ok(!requests.at(-1).body.tools?.length);
     console.log("Native direct MCP: authenticated HTTP handles JSON and open SSE replies; configured stdio reuses its process; --no-mcp disables connections");
     await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
-        http: { url: origin + "/mcp-fixture", exposure: "codemode", headers: { Authorization: "Bearer ${FIXTURE_KEY}" } },
+        http: { url: origin + "/mcp-fixture", exposure: "codemode", description: "Fixture tools", headers: { Authorization: "Bearer ${FIXTURE_KEY}" } },
     } }));
     const codemodeMcpStart = mcpRequests.length;
     const failure = await execute(candidate, ["--mode", "json", ...mcpArgs, "MCP codemode failure fixture"], options);
@@ -1312,7 +1313,7 @@ try {
         { id: "codemode-fixture/1", name: "mcp__http__echo", args: { value: "sample" }, status: "ok" },
     ]);
     assert.equal(mcpRequests.slice(codemodeMcpStart).filter(({ method }) => method === "tools/call").length, 1);
-    console.log("Native codemode failure: kept partial text, console output, stack and completed MCP call");
+    console.log("Native codemode failure: MCP namespace aliases and instructions, partial output, stack, and completed call passed");
     const oauthUrl = origin + "/mcp-oauth-fixture";
     const oauthPath = join(agent, "mcp-auth.json");
     const oauthKey = `mcp__http|${oauthUrl}`;
