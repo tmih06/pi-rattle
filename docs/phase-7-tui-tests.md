@@ -6,7 +6,7 @@ The table records file-level status, not the number of native assertions. “Par
 
 | Upstream file (suffix `.test.ts` omitted) | Native coverage |
 |---|---|
-| autocomplete-skill-slash | 7/7 — `skill_slash_completion_cases`; interactive menu not wired |
+| autocomplete-skill-slash | 7/7 — `skill_slash_completion_cases`; interactive slash-name menu exercised by the changelog completion PTY scenario |
 | autocomplete | Unmapped |
 | bug-regression-isimageline-startswith-bug | 11/11 — `image_line_regressions` |
 | colors | Unmapped |

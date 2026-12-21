@@ -490,6 +490,8 @@ try:
                 "## [1.2.0]\n\nNewer entry with [guide](docs/guide.md#intro).\n\n"
                 "## 1.1.0\n\nOlder entry with [examples](examples/).\n")
             scenarios = [
+                ("slash command autocomplete", [(b"/changelog", b"Show changelog entries"),
+                 (b"\t", b"/changelog "), (b"\r", b"What's New")], []),
                 ("backspace and multiline paste", [b"hexx\x7f\x7fllo\r", b"\x1b[200~two\nlines\x1b[201~\r"],
                  ["hello", "two\nlines"]),
                 ("cursor insertion and multibyte backspace", [b"heo\x1b[Dll\r", "caféx\x7f\x7fé\r".encode()],
@@ -595,7 +597,7 @@ try:
                         scenario_env = {**env, "PI_IMAGE_PROTOCOL": "kitty"}
                     if edit_fixture:
                         scenario_env = {**env, "PI_HYPERLINKS": "1"}
-                    if scenario == "changelog command":
+                    if scenario in {"changelog command", "slash command autocomplete"}:
                         scenario_env = {**env, "PI_PACKAGE_DIR": str(changelog_package), "PI_HYPERLINKS": "1"}
                         (agent / "settings.json").write_text(json.dumps({"lastChangelogVersion": "1.10.0"}))
                     if scenario in {"copy command", "copy to desktop clipboard"}:
@@ -676,15 +678,15 @@ try:
                     if scenario == "assistant Markdown hyperlink":
                         assert all(b"\x1b]8;;https://example.com\x1b\\" in frames[0]
                                    for frames in (expected, actual)), (expected[0], actual[0])
-                    if scenario == "changelog command":
+                    if scenario in {"changelog command", "slash command autocomplete"}:
                         (agent / "settings.json").unlink()
                         for implementation, frames in (("Pi", expected), ("Rattle", actual)):
-                            screen = rendered_screen(frames[0], pi_root)
+                            screen = rendered_screen(frames[-1], pi_root)
                             visible = "\n".join(screen)
                             assert "Not yet released." not in visible, (mode, implementation, screen)
                             assert 0 <= visible.find("Older entry") < visible.find("Newer entry"), (mode, implementation, screen)
-                            assert b"/blob/v1.2.0/packages/coding-agent/docs/guide.md#intro" in frames[0], (mode, implementation)
-                            assert b"/tree/v1.1.0/packages/coding-agent/examples/" in frames[0], (mode, implementation)
+                            assert b"/blob/v1.2.0/packages/coding-agent/docs/guide.md#intro" in frames[-1], (mode, implementation)
+                            assert b"/tree/v1.1.0/packages/coding-agent/examples/" in frames[-1], (mode, implementation)
                     if scenario == "session export command":
                         assert export_snapshot(exported) == expected_export
                     if scenario == "project trust command and selector":

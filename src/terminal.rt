@@ -8,6 +8,7 @@ use crate::model_selector::ModelSelector;
 use crate::models::field;
 use crate::program_status;
 use crate::select_list::{Item, SelectList, Style};
+use crate::slash_completion;
 use crate::terminal_image::{self, ImageProtocol, TerminalCapabilities};
 use crate::tui::{editor_border, Box, Component, Container, EditorViewport, Input, Spacer, Text, Tui};
 use crate::{width, wrap};
@@ -45,6 +46,10 @@ pub struct Terminal {
     show_images: bool,
     image_width: usize,
     cell_dimensions: (u32, u32),
+    slash_commands: Vec<Item>,
+    slash_menu: Option<SelectList<'static>>,
+    slash_cancelled: bool,
+    autocomplete_max_visible: usize,
     pub program_status: Rc<RefCell<ProgramStatus>>,
 }
 
@@ -924,6 +929,11 @@ fn render_bash(command: &str, excluded: bool, result: &Value, columns: usize,
 
 impl Terminal {
     pub fn start(fullscreen: bool, output_pad: usize, settings: &Value) -> Result<Self, &'static str> {
+        let autocomplete_max_visible = match json::get(settings, "autocompleteMaxVisible") {
+            Some(Value::Number(value)) => value.parse::<f64>().ok().filter(|value| value.is_finite())
+                .map_or(5, |value| (value as usize).clamp(3, 20)),
+            _ => 5,
+        };
         let settings = json::get(settings, "terminal").unwrap_or(&Value::Null);
         let hyperlinks = json::get(settings, "hyperlinks");
         let mut capabilities = terminal_image::detect_capabilities(|name| env::var(name).ok(), || {
@@ -956,6 +966,7 @@ impl Terminal {
             editor: Editor::new(), editor_viewport: EditorViewport::default(),
             escape: Vec::new(), pasted: false, keyboard_pushed: false, expanded: false, lost: false,
             capabilities, show_images, image_width, cell_dimensions: (9, 18),
+            slash_commands: Vec::new(), slash_menu: None, slash_cancelled: false, autocomplete_max_visible,
             program_status: Rc::new(RefCell::new(ProgramStatus {
                 supported: status_override.as_deref() == Some("1"), pending: status_pending, latest: String::new(),
             })) };
@@ -1020,7 +1031,19 @@ impl Terminal {
             cell_dimensions: self.cell_dimensions };
         let columns = if columns == 0 { 80 } else { columns };
         let rows = if rows == 0 { 24 } else { rows };
-        let editor = editor.map(|(text, offset)| EditorRows::layout(text, offset, columns, rows, &mut self.editor_viewport));
+        let editor = editor.map(|(text, offset)| {
+            let (mut editor, (mut from_end, column)) = EditorRows::layout(text, offset, columns, rows, &mut self.editor_viewport);
+            if let Some(menu) = self.slash_menu.as_ref() {
+                let previous = editor.0.len();
+                menu.render(columns, &mut editor.0);
+                for row in &mut editor.0[previous..] {
+                    let padding = columns.saturating_sub(width::visible(row));
+                    row.push_str(&" ".repeat(padding));
+                }
+                from_end += editor.0.len() - previous;
+            }
+            (editor, (from_end, column))
+        });
         let mut controls = Container::new(Vec::new());
         let widget_spacer = Spacer::new(1);
         if let Some(input) = selector.or_else(|| editor.as_ref().map(|(input, _)| input as &dyn Component)) {
@@ -1376,6 +1399,8 @@ impl Terminal {
     }
 
     pub fn set_draft(&mut self, text: String) {
+        self.slash_menu = None;
+        self.slash_cancelled = false;
         self.editor.bytes = text.into_bytes();
         self.editor.cursor = self.editor.bytes.len();
     }
@@ -1394,6 +1419,43 @@ impl Terminal {
         self.render(Some((buffer.as_str(), cursor)))
     }
 
+    pub fn set_slash_commands(&mut self, commands: Vec<Item>) {
+        self.slash_commands = commands;
+    }
+
+    fn refresh_slash_menu(&mut self) {
+        self.slash_menu = None;
+        if self.slash_cancelled { return; }
+        let Ok(before) = std::str::from_utf8(&self.editor.bytes[..self.editor.cursor]) else { return; };
+        if before.contains('\n') { return; }
+        let names: Vec<_> = self.slash_commands.iter().map(|item| item.value.as_str()).collect();
+        let Some(suggestions) = slash_completion::suggest(before, &names, |_, _| Vec::new()) else { return; };
+        let items: Vec<_> = suggestions.items.iter().filter_map(|name| {
+            let item = self.slash_commands.iter().find(|item| item.value.as_str() == *name)?;
+            Some(Item { value: item.value.clone(), label: item.label.clone(), description: item.description.clone() })
+        }).collect();
+        let query = suggestions.prefix.strip_prefix('/').unwrap_or(suggestions.prefix);
+        let selected = items.iter().position(|item| item.value.as_str() == query)
+            .or_else(|| items.iter().position(|item| item.value.starts_with(query)))
+            .unwrap_or(0);
+        let mut menu = SelectList::new(items, self.autocomplete_max_visible);
+        menu.bounds = (12, 32);
+        menu.paint = Some(&slash_menu_style);
+        menu.select(selected);
+        self.slash_menu = Some(menu);
+    }
+
+    fn complete_slash(&mut self) -> bool {
+        let Some(menu) = self.slash_menu.take() else { return false; };
+        let Some(item) = menu.selected() else { return false; };
+        let Ok(line) = std::str::from_utf8(&self.editor.bytes) else { return false; };
+        let prefix = line[..self.editor.cursor].trim_start();
+        let Some((text, cursor)) = slash_completion::apply(line, self.editor.cursor, prefix, &item.value) else { return false; };
+        self.editor.replace_completion(text, cursor);
+        self.slash_cancelled = true;
+        true
+    }
+
     pub fn input(&mut self) -> Result<Option<String>, &'static str> {
         if self.lost { return Ok(None); }
         self.draw_editor()?;
@@ -1401,6 +1463,10 @@ impl Terminal {
             let mut byte = 0;
             match unsafe { pi_terminal_read(&mut byte) } {
                 0 => {
+                    if self.escape.as_slice() == b"\x1b" && self.slash_menu.take().is_some() {
+                        self.slash_cancelled = true;
+                        self.draw_editor()?;
+                    }
                     self.escape.clear();
                     if self.size != unsafe { pi_terminal_size() } { self.draw_editor()?; }
                     continue;
@@ -1415,7 +1481,11 @@ impl Terminal {
                 if escape_complete(&self.escape, byte) {
                     if !self.pasted { self.program_status.borrow_mut().receive(&self.escape)?; }
                     match self.escape.as_slice() {
-                        b"\x1b[200~" if !self.pasted => { self.pasted = true; self.editor.start_paste(); }
+                        b"\x1b[200~" if !self.pasted => {
+                            self.pasted = true;
+                            self.slash_menu = None;
+                            self.editor.start_paste();
+                        }
                         b"\x1b[201~" if self.pasted => { self.pasted = false; self.editor.end_paste(); }
                         sequence if !self.pasted => {
                             if let Some(size) = terminal_image::cell_size_response(sequence) {
@@ -1423,7 +1493,18 @@ impl Terminal {
                             }
                             let key = kitty_key(sequence).or_else(|| escape_key(sequence).map(Sequence::Edit));
                             match key {
-                                Some(Sequence::Edit(key)) => self.editor.edit(key),
+                                Some(Sequence::Edit(Key::Up)) if self.slash_menu.is_some() => {
+                                    self.slash_menu.as_mut().unwrap().navigate("\x1b[A");
+                                }
+                                Some(Sequence::Edit(Key::Down)) if self.slash_menu.is_some() => {
+                                    self.slash_menu.as_mut().unwrap().navigate("\x1b[B");
+                                }
+                                Some(Sequence::Page(up, _)) if self.slash_menu.is_some() => {
+                                    self.slash_menu.as_mut().unwrap().navigate(if up { "\x1b[5~" } else { "\x1b[6~" });
+                                }
+                                Some(Sequence::Cancel) if self.slash_menu.take().is_some() => self.slash_cancelled = true,
+                                Some(Sequence::Tab) => self.tab_complete(),
+                                Some(Sequence::Edit(key)) => { self.editor.edit(key); self.refresh_slash_menu(); }
                                 Some(Sequence::Page(up, control)) if control || !self.fullscreen => {
                                     let columns = (self.size & 0xffff) as usize;
                                     let rows = (self.size >> 16) as usize;
@@ -1434,12 +1515,18 @@ impl Terminal {
                                 Some(Sequence::Text(ch)) => {
                                     let mut bytes = [0; 4];
                                     for &byte in ch.encode_utf8(&mut bytes).as_bytes() { self.editor.insert(byte, false); }
+                                    self.refresh_slash_menu();
                                 }
                                 Some(Sequence::Submit) if !self.editor.backslash_newline() => {
+                                    self.complete_slash();
                                     self.escape.clear(); return self.submit();
                                 }
                                 Some(Sequence::Clear) if self.editor.bytes.is_empty() => break,
-                                Some(Sequence::Clear) => self.editor.clear(),
+                                Some(Sequence::Clear) => {
+                                    self.editor.clear();
+                                    self.slash_menu = None;
+                                    self.slash_cancelled = false;
+                                }
                                 Some(Sequence::Eof) if self.editor.bytes.is_empty() => break,
                                 Some(Sequence::Eof) => self.editor.edit(Key::Delete),
                                 Some(Sequence::Expand) => self.toggle_expansion(),
@@ -1456,14 +1543,22 @@ impl Terminal {
             match byte {
                 b'\n' => self.editor.insert(b'\n', self.pasted),
                 b'\r' if self.pasted => self.editor.insert(b'\n', true),
-                b'\r' if !self.editor.backslash_newline() => return self.submit(),
+                b'\r' if !self.editor.backslash_newline() => { self.complete_slash(); return self.submit(); }
                 b'\r' => (),
                 3 | 4 if !self.pasted && self.editor.bytes.is_empty() => break,
-                3 if !self.pasted => self.editor.clear(),
+                3 if !self.pasted => { self.editor.clear(); self.slash_menu = None; self.slash_cancelled = false; }
                 15 if !self.pasted => self.toggle_expansion(),
-                32..=126 | 128..=255 => self.editor.insert(byte, self.pasted),
+                9 if !self.pasted => self.tab_complete(),
+                32..=126 | 128..=255 => {
+                    let empty = self.editor.bytes.is_empty();
+                    self.editor.insert(byte, self.pasted);
+                    if !self.pasted {
+                        if empty { self.slash_cancelled = false; }
+                        self.refresh_slash_menu();
+                    }
+                }
                 _ if !self.pasted => {
-                    if let Some(key) = control_key(byte) { self.editor.edit(key); }
+                    if let Some(key) = control_key(byte) { self.editor.edit(key); self.refresh_slash_menu(); }
                     else { continue; }
                 }
                 _ => continue,
@@ -1487,11 +1582,25 @@ impl Terminal {
     pub fn lost(&self) -> bool { self.lost || unsafe { pi_terminal_disconnected() != 0 } }
 
     fn submit(&mut self) -> Result<Option<String>, &'static str> {
+        self.slash_menu = None;
+        self.slash_cancelled = false;
         let input = self.editor.take();
         self.editor_viewport = EditorViewport::default();
         self.add_history(input.as_str());
         self.render(None)?;
         Ok(Some(input))
+    }
+
+    fn tab_complete(&mut self) {
+        if self.slash_menu.is_some() { self.complete_slash(); }
+        else { self.slash_cancelled = false; self.refresh_slash_menu(); }
+    }
+}
+
+fn slash_menu_style(style: Style, text: &str) -> String {
+    match style {
+        Style::Selected => format!("\x1b[35m{}\x1b[39m", text),
+        _ => format!("\x1b[2m{}\x1b[22m", text),
     }
 }
 
@@ -1528,7 +1637,7 @@ impl Drop for Terminal {
 }
 
 enum Sequence {
-    Edit(Key), Page(bool, bool), Text(char), Submit, Clear, Eof, Save, Cancel, Expand,
+    Edit(Key), Page(bool, bool), Text(char), Tab, Submit, Clear, Eof, Save, Cancel, Expand,
 }
 
 pub fn group_tokens(count: u64) -> String {
@@ -1585,6 +1694,7 @@ fn kitty_key(bytes: &[u8]) -> Option<Sequence> {
             return Some(Sequence::Page(code == 5, modifiers == 4));
         }
         b'u' => match (if modifiers & !1 == 0 { code } else { base.unwrap_or(code) }, modifiers) {
+            (9 | 57415, 0) => return Some(Sequence::Tab),
             (13 | 57414, 0) => return Some(Sequence::Submit),
             (13 | 57414, 1) | (106, 4) => return Some(Sequence::Text('\n')),
             (99, 4) => return Some(Sequence::Clear),
