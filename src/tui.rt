@@ -1,0 +1,108 @@
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+const BEGIN: &str = "\x1b[?2026h";
+const END: &str = "\x1b[?2026l";
+const RESET: &str = "\x1b[0m\x1b]8;;\x07";
+
+pub trait Component {
+    fn render(&self, width: usize, lines: &mut Vec<String>);
+}
+
+pub struct Container<'a> {
+    pub children: Vec<&'a dyn Component>,
+}
+
+impl Component for Container<'_> {
+    fn render(&self, width: usize, lines: &mut Vec<String>) {
+        for child in &self.children { child.render(width, lines); }
+    }
+}
+
+pub struct Spacer(pub usize);
+
+impl Component for Spacer {
+    fn render(&self, _width: usize, lines: &mut Vec<String>) {
+        lines.resize(lines.len() + self.0, String::new());
+    }
+}
+
+pub struct Text<'a>(pub &'a str);
+
+impl Component for Text<'_> {
+    fn render(&self, width: usize, lines: &mut Vec<String>) {
+        if width == 0 { return; }
+        for logical in self.0.split('\n') {
+            let mut line = String::new();
+            let mut columns = 0;
+            for ch in logical.chars() {
+                let cell_width = if ch == '\t' { 3 } else if ch.is_control() { continue; }
+                    else { crate::terminal::char_width(ch) };
+                if columns > 0 && columns + cell_width > width {
+                    lines.push(std::mem::take(&mut line));
+                    columns = 0;
+                }
+                if cell_width > width { continue; }
+                if ch == '\t' { line.push_str("   "); } else { line.push(ch); }
+                columns += cell_width;
+            }
+            lines.push(line);
+        }
+    }
+}
+
+pub struct Tui {
+    previous: Vec<String>,
+    width: usize,
+    height: usize,
+    cursor: Option<(usize, usize)>,
+}
+
+impl Tui {
+    pub fn new() -> Self {
+        Self { previous: Vec::new(), width: 0, height: 0, cursor: None }
+    }
+
+    pub fn render(&mut self, width: usize, height: usize, root: &dyn Component, cursor: bool,
+        mut write: impl FnMut(&str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let mut lines = Vec::new();
+        root.render(width, &mut lines);
+        if lines.len() > height { lines.drain(..lines.len() - height); }
+        let resized = (width, height) != (self.width, self.height);
+        let mut out = String::new();
+        if resized { out.push_str("\x1b[2J"); }
+        let count = if resized { lines.len() } else { lines.len().max(self.previous.len()) };
+        for row in 0..count {
+            let next = lines.get(row);
+            if !resized && next == self.previous.get(row) { continue; }
+            out.push_str(format!("\x1b[{};1H", row + 1).as_str());
+            if !resized { out.push_str("\x1b[2K"); }
+            if let Some(line) = next {
+                out.push_str(line);
+                out.push_str(RESET);
+            }
+        }
+        let cursor = if cursor { lines.last().map(|line| {
+            let column = line.chars().map(crate::terminal::char_width).sum::<usize>();
+            (lines.len(), (column + 1).min(width))
+        }) } else { None };
+        if cursor != self.cursor || !out.is_empty() {
+            if let Some((row, column)) = cursor {
+                out.push_str(format!("\x1b[{};{}H\x1b[?25h", row, column).as_str());
+            } else {
+                out.push_str("\x1b[?25l");
+            }
+        }
+        if !out.is_empty() {
+            let output = format!("{}{}{}", BEGIN, out, END);
+            write(output.as_str())?;
+        }
+        self.previous = lines;
+        self.width = width;
+        self.height = height;
+        self.cursor = cursor;
+        Ok(())
+    }
+}

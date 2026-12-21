@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use crate::tui::{Container, Spacer, Text, Tui};
 use std::string::String;
 use std::vec::Vec;
 
@@ -8,19 +9,31 @@ unsafe extern "C" {
     fn pi_terminal_stop();
     fn pi_terminal_signal() -> i32;
     fn pi_terminal_read(byte: &mut u8) -> i32;
+    fn pi_terminal_size() -> u32;
+    fn pi_terminal_char_width(codepoint: u32) -> u32;
+}
+
+pub fn char_width(ch: char) -> usize {
+    unsafe { pi_terminal_char_width(ch as u32) as usize }
 }
 
 pub struct Terminal {
-    fullscreen: bool,
+    fullscreen: Option<Fullscreen>,
     line: Vec<u8>,
     escape: Vec<u8>,
     pasted: bool,
 }
 
+struct Fullscreen {
+    tui: Tui,
+    transcript: String,
+}
+
 impl Terminal {
     pub fn start(fullscreen: bool) -> Result<Self, &'static str> {
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
-        let terminal = Self { fullscreen, line: Vec::new(), escape: Vec::new(), pasted: false };
+        let terminal = Self { fullscreen: fullscreen.then(|| Fullscreen { tui: Tui::new(), transcript: String::new() }),
+            line: Vec::new(), escape: Vec::new(), pasted: false };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
         Ok(terminal)
@@ -29,10 +42,32 @@ impl Terminal {
     pub fn signal() -> u8 { unsafe { pi_terminal_signal() as u8 } }
 
     pub fn write(&self, text: &str) -> Result<(), &'static str> {
-        if crate::write(1, text) { Ok(()) } else { Err("Could not write to terminal") }
+        write(text)
     }
 
-    pub fn line(&self, text: &str) -> Result<(), &'static str> {
+    fn render(&mut self, editor: Option<&str>) -> Result<(), &'static str> {
+        let Some(screen) = self.fullscreen.as_mut() else { return Ok(()); };
+        let size = unsafe { pi_terminal_size() };
+        let columns = (size & 0xffff) as usize;
+        let rows = (size >> 16) as usize;
+        let transcript = Text(screen.transcript.trim_end_matches('\n'));
+        let separator = Spacer(1);
+        let input = Text(editor.unwrap_or(""));
+        let mut root = Container { children: vec![&transcript] };
+        if editor.is_some() {
+            root.children.push(&separator);
+            root.children.push(&input);
+        }
+        screen.tui.render(if columns == 0 { 80 } else { columns }, if rows == 0 { 24 } else { rows },
+            &root, editor.is_some(), write)
+    }
+
+    pub fn line(&mut self, text: &str) -> Result<(), &'static str> {
+        if let Some(screen) = self.fullscreen.as_mut() {
+            screen.transcript.push_str(text);
+            screen.transcript.push('\n');
+            return self.render(None);
+        }
         let mut line = String::new();
         for ch in text.chars() {
             if ch == '\n' { line.push_str("\r\n"); }
@@ -43,15 +78,18 @@ impl Terminal {
         self.write(line.as_str())
     }
 
-    fn draw_editor(&self) -> Result<(), &'static str> {
-        self.write("\r\x1b[K> ")?;
+    fn draw_editor(&mut self) -> Result<(), &'static str> {
         let text = String::from_utf8_lossy(&self.line);
-        let mut buffer = String::new();
+        let mut buffer = String::from("> ");
         for ch in text.chars() {
             if ch == '\n' { buffer.push('↵'); }
             else if !ch.is_control() { buffer.push(ch); }
         }
-        self.write(buffer.as_str())
+        if self.fullscreen.is_some() { self.render(Some(buffer.as_str())) }
+        else {
+            self.write("\r\x1b[K")?;
+            self.write(buffer.as_str())
+        }
     }
 
     pub fn input(&mut self) -> Result<Option<String>, &'static str> {
@@ -59,7 +97,11 @@ impl Terminal {
         while Self::signal() == 0 {
             let mut byte = 0;
             match unsafe { pi_terminal_read(&mut byte) } {
-                0 => { self.escape.clear(); continue; }
+                0 => {
+                    self.escape.clear();
+                    if self.fullscreen.is_some() { self.draw_editor()?; }
+                    continue;
+                }
                 1 => (),
                 _ if Self::signal() != 0 => break,
                 _ => return Err("Could not read from terminal"),
@@ -77,8 +119,10 @@ impl Terminal {
             match byte {
                 b'\r' | b'\n' if self.pasted => self.line.push(b'\n'),
                 b'\r' | b'\n' => {
-                    self.write("\r\n")?;
-                    return Ok(Some(String::from_utf8_lossy(&std::mem::take(&mut self.line)).into_owned()));
+                    let input = String::from_utf8_lossy(&std::mem::take(&mut self.line)).into_owned();
+                    if self.fullscreen.is_some() { self.line(format!("> {}", input).as_str())?; }
+                    else { self.write("\r\n")?; }
+                    return Ok(Some(input));
                 }
                 3 if !self.pasted && self.line.is_empty() => break,
                 3 if !self.pasted => self.line.clear(),
@@ -93,7 +137,7 @@ impl Terminal {
             }
             if !self.pasted { self.draw_editor()?; }
         }
-        self.write("\r\x1b[K")?;
+        if self.fullscreen.is_none() { self.write("\r\x1b[K")?; }
         Ok(None)
     }
 }
@@ -101,7 +145,11 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         let _ = self.write("\x1b[?2004l");
-        if self.fullscreen { let _ = self.write("\x1b[?1049l"); }
+        if self.fullscreen.is_some() { let _ = self.write("\x1b[?1049l\x1b[?25h"); }
         unsafe { pi_terminal_stop(); }
     }
+}
+
+fn write(text: &str) -> Result<(), &'static str> {
+    if crate::write(1, text) { Ok(()) } else { Err("Could not write to terminal") }
 }

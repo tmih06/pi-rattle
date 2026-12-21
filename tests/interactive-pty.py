@@ -83,7 +83,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def run(command, cwd, env, mode, exit_signal=None, login=False, differential=False, upstream=False):
+def run(command, cwd, env, mode, exit_signal=None, login=False, differential=False, upstream=False,
+        verify_redraw=False):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (28, 100))
     original = termios.tcgetattr(slave)
@@ -125,7 +126,23 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
         elif exit_signal is not None:
             child.send_signal(exit_signal)
         else:
-            if upstream:
+            if verify_redraw:
+                read_until(b"\x1b[?2026l")
+                start = len(output)
+                os.write(master, b"hexx\x7f\x7fllo")
+                read_until(b"> hello", start)
+                read_until(b"\x1b[?2026l", output.index(b"> hello", start))
+                edit = output[start:]
+                assert b"\x1b[2K" in edit and b"\x1b[2J" not in edit and b"pi v1.10.0" not in edit, edit
+                termios.tcsetwinsize(slave, (25, 80))
+                start = len(output)
+                read_until(b"\x1b[2J", start)
+                read_until(b"> hello", start)
+                read_until(b"\x1b[?2026l", output.index(b"> hello", start))
+                assert b"pi v1.10.0" in output[start:], output[start:]
+                start = len(output)
+                os.write(master, b"\r")
+            elif upstream:
                 read_until(b"Press ctrl+o to show full startup help")
                 start = len(output)
                 os.write(master, b"hexx\x7f\x7fllo")
@@ -199,6 +216,10 @@ try:
         assert Provider.prompts == ["hello", "two\nlines"], Provider.prompts
         run([str(candidate)], directory, env, "fullscreen", signal.SIGTERM)
         print("Native interactive PTY: edited and pasted prompts reached the mock provider; raw mode restored on EOF key and SIGTERM")
+        start = len(Provider.prompts)
+        run([str(candidate)], directory, env, "fullscreen", verify_redraw=True)
+        assert Provider.prompts[start:] == ["hello", "two\nlines"], Provider.prompts[start:]
+        print("Native fullscreen TUI: editor updates redraw only the changed row; resize redraws the visible frame")
         (agent / "mcp.json").write_text(json.dumps({"mcpServers": {"issues": {
             "url": f"http://127.0.0.1:{server.server_port}/mcp", "exposure": "direct",
             "oauth": {"clientId": "fixture-client"},
