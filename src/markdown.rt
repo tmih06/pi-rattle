@@ -29,9 +29,11 @@ impl Component for Markdown<'_> {
         let mut rows = Vec::new();
         let mut pending_space = false;
         let mut previous_block = false;
+        let mut previous_paragraph = false;
         let mut active_fence: Option<(u8, usize, usize)> = None;
         let mut lines = source.split('\n').peekable();
         while let Some(mut line) = lines.next() {
+            let continuing_paragraph = std::mem::take(&mut previous_paragraph);
             if let Some((byte, length, body_start)) = active_fence {
                 let trimmed = line.trim_start();
                 let count = trimmed.as_bytes().iter().take_while(|&&c| c == byte).count();
@@ -79,7 +81,10 @@ impl Component for Markdown<'_> {
             let quote = quote_content(line);
             let table = !heading && fence.is_none() && !divider && quote.is_none()
                 && lines.peek().is_some_and(|delimiter| table_delimiter(line, delimiter));
-            if !rows.is_empty() && (pending_space || previous_block || heading || fence.is_some() || divider || quote.is_some() || table) {
+            let setext = if (!continuing_paragraph || pending_space) && !table && !table_row_break(line) {
+                setext_heading(lines.clone())
+            } else { None };
+            if !rows.is_empty() && (pending_space || previous_block || heading || fence.is_some() || divider || quote.is_some() || table || setext.is_some()) {
                 rows.push(String::new());
             }
             pending_space = false;
@@ -127,20 +132,28 @@ impl Component for Markdown<'_> {
                         .map(|line| format!("{}{}\x1b[0m", border, line)));
                 }
                 previous_block = true;
+            } else if let Some((level, continuation)) = setext {
+                let mut body = String::from(trimmed);
+                for next in lines.by_ref().take(continuation) {
+                    body.push('\n');
+                    body.push_str(next);
+                }
+                lines.next();
+                render_heading(self, level, body.trim_end(), &mut rows);
+                previous_block = true;
             } else if heading {
                 let body = trimmed[run..].trim_end();
                 let bare = body.trim_end_matches('#');
                 let body = if bare.len() != body.len() && bare.ends_with(' ') { bare.trim() } else { body.trim() };
                 if body.is_empty() && run < 3 { continue; }
-                let style = if run == 1 { "\x1b[33m\x1b[1m\x1b[4m" } else { "\x1b[33m\x1b[1m" };
-                let prefix = if run >= 3 { format!("{} ", "#".repeat(run)) } else { String::new() };
-                rows.push(format!("{}{}{}\x1b[0m", style, prefix, inline(body, style, self, 0)));
+                render_heading(self, run, body, &mut rows);
             } else if let Some((marker, len, lang)) = fence {
                 rows.push(format!("\x1b[2m```{}\x1b[22m", lang));
                 active_fence = Some((marker, len, rows.len()));
             } else if divider {
                 rows.push(format!("\x1b[2m{}\x1b[22m", "─".repeat(content_width.min(80))));
             } else {
+                previous_paragraph = !table_row_break(line);
                 let body = inline(line.trim_end(), self.text_style, self, 0);
                 if self.text_style.is_empty() || body.is_empty() {
                     rows.push(body);
@@ -154,6 +167,34 @@ impl Component for Markdown<'_> {
             rows.push(String::from("\x1b[2m```\x1b[22m"));
         }
         Text::new(&rows.join("\n"), self.padding_x, self.padding_y).render(width, output);
+    }
+}
+
+fn setext_heading<'a>(lines: impl Iterator<Item = &'a str>) -> Option<(usize, usize)> {
+    let mut lines = lines.peekable();
+    let mut continuation = 0;
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() <= 3 {
+            let marker = trimmed.trim_end_matches(' ');
+            if !marker.is_empty() {
+                if marker.bytes().all(|byte| byte == b'=') { return Some((1, continuation)); }
+                if marker.bytes().all(|byte| byte == b'-') { return Some((2, continuation)); }
+            }
+        }
+        if table_row_break(line) || lines.peek().is_some_and(|next| table_delimiter(line, next)) {
+            break;
+        }
+        continuation += 1;
+    }
+    None
+}
+
+fn render_heading(markdown: &Markdown<'_>, level: usize, body: &str, rows: &mut Vec<String>) {
+    let style = if level == 1 { "\x1b[33m\x1b[1m\x1b[4m" } else { "\x1b[33m\x1b[1m" };
+    let prefix = if level >= 3 { format!("{} ", "#".repeat(level)) } else { String::new() };
+    for line in inline(body, style, markdown, 0).split('\n') {
+        rows.push(format!("{}{}{}\x1b[0m", style, prefix, line));
     }
 }
 
