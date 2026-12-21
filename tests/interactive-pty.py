@@ -85,6 +85,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
                  "table fixture": "| Name | Age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |",
                  "strike fixture": "Use ~~strikethrough~~ here and ~single tildes~ literally",
                  "fence fixture": "```\npartial fence body\n``",
+                 "comment fixture": "<!--\nhidden block\n-->\nShown <!-- hidden inline --> text",
                  "blockquote fixture": "> Quoted fixture reply"}.get(content, "fixture reply")
         events = [({"role": "assistant", "content": reply}, None), ({}, "stop")]
         if content in ("read fixture", "read invalid range"):
@@ -688,6 +689,7 @@ try:
                 ("assistant Markdown table", [(b"table fixture\r", "└".encode())], ["table fixture"]),
                 ("assistant Markdown strikethrough", [(b"strike fixture\r", b"literally")], ["strike fixture"]),
                 ("assistant Markdown partial fence", [(b"fence fixture\r", b"partial fence body")], ["fence fixture"]),
+                ("assistant Markdown HTML comments", [(b"comment fixture\r", b"Shown text")], ["comment fixture"]),
                 ("hotkeys command", [(b"/hotkeys\r", b"Run bash command (excluded from context)")], []),
                 ("backspace and multiline paste", [b"hexx\x7f\x7fllo\r", b"\x1b[200~two\nlines\x1b[201~\r"],
                  ["hello", "two\nlines"]),
