@@ -3,20 +3,58 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
 static struct termios original;
+static int active, fullscreen;
 static volatile sig_atomic_t interrupted;
 static const int signals[] = {SIGHUP, SIGINT, SIGTERM};
 static struct sigaction previous[sizeof(signals) / sizeof(*signals)];
 
 static void interrupt(int signal) { interrupted = signal; }
 
-int32_t pi_terminal_start(void) {
-    if (tcgetattr(STDIN_FILENO, &original) < 0) return -1;
+static int terminal_write_bytes(const char *text, size_t left) {
+    while (left) {
+        ssize_t count = write(STDOUT_FILENO, text, left);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return -1;
+        text += count;
+        left -= (size_t)count;
+    }
+    return 0;
+}
+
+static int terminal_write(const char *text) {
+    return terminal_write_bytes(text, strlen(text));
+}
+
+void pi_terminal_stop(int32_t connected, const char *inline_finish, size_t inline_len) {
+    if (!active) return;
+    active = 0;
+    if (connected) {
+        terminal_write("\x1b[<u\x1b[?2004l");
+        if (fullscreen) terminal_write("\x1b[?1049l\x1b[?25h");
+        else if (inline_len) terminal_write_bytes(inline_finish, inline_len);
+        else terminal_write("\x1b[?25h");
+    }
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
+    for (size_t i = 0; i < sizeof(signals) / sizeof(*signals); i++)
+        sigaction(signals[i], &previous[i], NULL);
+}
+
+static void terminal_exit(void) { pi_terminal_stop(1, NULL, 0); }
+
+int32_t pi_terminal_start(int32_t alternate) {
+    static int exit_registered;
+    if (active || tcgetattr(STDIN_FILENO, &original) < 0) return -1;
+    if (!exit_registered) {
+        if (atexit(terminal_exit) != 0) return -1;
+        exit_registered = 1;
+    }
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_handler = interrupt;
@@ -31,19 +69,20 @@ int32_t pi_terminal_start(void) {
         cfmakeraw(&raw);
         raw.c_cc[VMIN] = 0;
         raw.c_cc[VTIME] = 1;
-        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) return 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+            active = 1;
+            fullscreen = alternate != 0;
+            if (terminal_write(fullscreen ? "\x1b[?1049h\x1b[?2004h\x1b[>7u" : "\x1b[?2004h\x1b[>7u") == 0)
+                return 0;
+            pi_terminal_stop(1, NULL, 0);
+            return -1;
+        }
     }
     while (count) {
         count--;
         sigaction(signals[count], &previous[count], NULL);
     }
     return -1;
-}
-
-void pi_terminal_stop(void) {
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
-    for (size_t i = 0; i < sizeof(signals) / sizeof(*signals); i++)
-        sigaction(signals[i], &previous[i], NULL);
 }
 
 int32_t pi_terminal_signal(void) { return interrupted; }

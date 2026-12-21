@@ -7,6 +7,7 @@ import pty
 import re
 import select
 import signal
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -365,10 +366,33 @@ def verify_styled_snapshot(pi_root):
     print("PTY styled snapshot: RGB foreground, bold, and background on a blank cell distinguished")
 
 
+def verify_exit_restore(directory):
+    fixture = pathlib.Path(directory, "terminal-exit")
+    subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    str(root / "native/terminal.c"), str(root / "tests/terminal-exit.c"), "-o", fixture],
+                   check=True)
+    for mode in ("exit", "stop"):
+        master, slave = pty.openpty()
+        try:
+            original = termios.tcgetattr(slave)
+            subprocess.run([fixture, mode], stdin=slave, stdout=slave, check=True, timeout=10)
+            assert termios.tcgetattr(slave) == original
+            output = os.read(master, 4096)
+            for sequence in (b"\x1b[<u", b"\x1b[?2004l", b"\x1b[?1049l", b"\x1b[?25h"):
+                assert output.count(sequence) == 1, (mode, sequence, output)
+            assert output.index(b"\x1b[<u") < output.index(b"\x1b[?1049l"), output
+            assert output.endswith(b"\x1b[?1049l\x1b[?25h"), output
+        finally:
+            os.close(master)
+            os.close(slave)
+    print("Native terminal exit: raw mode, Kitty, bracketed paste, alternate screen and cursor restored once")
+
+
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 try:
     with tempfile.TemporaryDirectory(prefix="interactive-pty-", dir=root / "build") as directory:
+        verify_exit_restore(directory)
         agent = pathlib.Path(directory, "agent")
         agent.mkdir()
         env = {**os.environ, "TERM": "xterm-256color", "NO_COLOR": "1", "PI_OFFLINE": "1",

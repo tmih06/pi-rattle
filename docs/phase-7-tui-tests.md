@@ -13,7 +13,7 @@ The table records file-level status, not the number of native assertions. “Par
 | container | Partial — `container_output_reuse` |
 | editor-history-keybindings | Partial — `prompt_history_restores_draft` |
 | editor | Partial — editor cases in `tests/tui-editor.rt` |
-| exit-restore | Unmapped in unit suite |
+| exit-restore | Partial — `verify_exit_restore` in `tests/interactive-pty.py` exercises both exit paths, including termios restoration; native mouse and focus reporting are not enabled or tested yet |
 | fuzzy | 20/20 — `fuzzy_cases` |
 | input | Partial — `input_layout` |
 | keybindings | 7/7 — `keybinding_cases`; configurable key dispatch is not yet wired |

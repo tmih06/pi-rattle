@@ -20,8 +20,8 @@ use std::string::String;
 use std::vec::Vec;
 
 unsafe extern "C" {
-    fn pi_terminal_start() -> i32;
-    fn pi_terminal_stop();
+    fn pi_terminal_start(alternate: i32) -> i32;
+    fn pi_terminal_stop(connected: i32, inline_finish: *const u8, inline_len: usize);
     fn pi_terminal_signal() -> i32;
     fn pi_terminal_disconnected() -> i32;
     fn pi_terminal_input_pending() -> i32;
@@ -40,7 +40,6 @@ pub struct Terminal {
     editor_viewport: EditorViewport,
     escape: Vec<u8>,
     pasted: bool,
-    keyboard_pushed: bool,
     expanded: bool,
     lost: bool,
     capabilities: TerminalCapabilities,
@@ -996,22 +995,19 @@ impl Terminal {
                 .map_or(60, |width| (width.floor() as usize).max(1)),
             _ => 60,
         };
-        if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
+        if unsafe { pi_terminal_start(fullscreen as i32) } != 0 { return Err("Could not initialize terminal"); }
         let status_override = env::var("PI_PROGRAM_STATUS").ok();
         let status_pending = !matches!(status_override.as_deref(), Some("0" | "1"));
         let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
             editor: Editor::new(), editor_viewport: EditorViewport::default(),
-            escape: Vec::new(), pasted: false, keyboard_pushed: false, expanded: false, lost: false,
+            escape: Vec::new(), pasted: false, expanded: false, lost: false,
             capabilities, show_images, image_width, cell_dimensions: (9, 18),
             slash_commands: Vec::new(), slash_menu: None, slash_cancelled: false, autocomplete_max_visible,
             program_status: Rc::new(RefCell::new(ProgramStatus {
                 supported: status_override.as_deref() == Some("1"), pending: status_pending, latest: String::new(),
             })) };
-        if fullscreen { terminal.write("\x1b[?1049h")?; }
-        terminal.write("\x1b[?2004h")?;
-        terminal.keyboard_pushed = true;
         let status_query = if status_pending { program_status::QUERY } else { "" };
-        terminal.write(&format!("\x1b[>7u\x1b[?u{}\x1b[c", status_query))?;
+        terminal.write(&format!("\x1b[?u{}\x1b[c", status_query))?;
         if terminal.capabilities.images.is_some() { terminal.write("\x1b[16t")?; }
         Ok(terminal)
     }
@@ -1669,18 +1665,15 @@ fn skill_block(text: &str) -> Option<(&str, &str, &str)> {
 impl Drop for Terminal {
     fn drop(&mut self) {
         if self.lost() {
-            unsafe { pi_terminal_stop(); }
+            unsafe { pi_terminal_stop(0, core::ptr::null(), 0); }
             return;
         }
         let status = self.program_status.borrow();
         if status.supported && !status.latest.is_empty() {
             let _ = self.write(&program_status::format_status("clear", "", "", ""));
         }
-        if self.keyboard_pushed { let _ = self.write("\x1b[<u"); }
-        let _ = self.write("\x1b[?2004l");
-        if self.fullscreen { let _ = self.write("\x1b[?1049l\x1b[?25h"); }
-        else { let _ = self.write(self.tui.finish_inline().as_str()); }
-        unsafe { pi_terminal_stop(); }
+        let finish = if self.fullscreen { String::new() } else { self.tui.finish_inline() };
+        unsafe { pi_terminal_stop(1, finish.as_bytes().as_ptr(), finish.len()); }
     }
 }
 
