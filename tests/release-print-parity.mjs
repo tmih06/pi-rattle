@@ -1359,6 +1359,18 @@ try {
     assert.deepEqual(requests.at(-1).body.tools.map(({ function: tool }) => tool.name), ["codemode", "mcp__http__echo"]);
     await writeFile(mcpConfig, previousMcpConfig);
     console.log("Native MCP schema demotion: provider-incompatible tool omitted and reported");
+    const settingsPath = join(agent, "settings.json");
+    const previousMcpSettings = await readFile(settingsPath, "utf8");
+    try {
+        await writeFile(settingsPath, JSON.stringify({ codemode: { mode: "only" } }));
+        await execute(candidate, ["--tools", "codemode,mcp__http__echo", ...mcpArgs, "hello"], options);
+        const { body } = requests.at(-1);
+        assert.deepEqual(body.tools.map(({ function: tool }) => tool.name), ["codemode"]);
+        assert.match(body.messages.find(({ role }) => role === "system").content, /### `mcp__http__echo`/);
+    } finally {
+        await writeFile(settingsPath, previousMcpSettings);
+    }
+    console.log("Native MCP codemode-only: direct tool documented in the system prompt and omitted from provider declarations");
     await execute(candidate, ["--tools", "mcp__*__echo", "--exclude-tools", "mcp__stdio__*", ...mcpArgs, "hello"], options);
     assert.deepEqual(requests.at(-1).body.tools.map(({ function: tool }) => tool.name), ["mcp__http__echo"]);
     const beforeNoTools = mcpRequests.length;

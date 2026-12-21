@@ -366,6 +366,7 @@ struct PrintTransport {
     params: Value,
     tools: Vec<Value>,
     mcp_tools: crate::mcp::DirectTools,
+    codemode_only: bool,
     extensions: Extensions,
     extension_names: Vec<String>,
     all_tools: Vec<Value>,
@@ -667,7 +668,8 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     }
     let mut session = Session::new();
     session.configure(&object([("settings", settings.clone())]));
-    let transport = PrintTransport { params, tools: Vec::new(), mcp_tools, extensions: Extensions::default(),
+    let codemode_only = json::get(settings, "codemode").and_then(|codemode| field(codemode, "mode")) == Some("only");
+    let transport = PrintTransport { params, tools: Vec::new(), mcp_tools, codemode_only, extensions: Extensions::default(),
         extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None };
     Ok((session, model, transport))
 }
@@ -717,6 +719,7 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
         }
     }
     let codemode = builtin.iter().any(|name| json::text(name) == Some("codemode"));
+    let inline = if codemode && transport.codemode_only { transport.mcp_tools.inline_direct_tools() } else { Vec::new() };
     for (name, tool) in &extensions {
         if !enabled(name.as_str()) { continue; }
         let Some(schema) = json::get(tool, "parameters") else { continue; };
@@ -734,7 +737,9 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
         all_tools.push(text(tool.name.as_str()));
         if tool.active {
             active.push(text(tool.name.as_str()));
-            definitions.push(definition(tool.name.as_str(), tool.model_description(codemode).as_str(), tool.schema.clone()));
+            if !inline.contains(&tool.name) {
+                definitions.push(definition(tool.name.as_str(), tool.model_description(codemode).as_str(), tool.schema.clone()));
+            }
         }
     }
     let search = builtin.iter().any(|name| json::text(name) == Some("tool_search"));
@@ -747,7 +752,7 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
     transport.tools = definitions;
     session.configure(&object([("initialActiveToolNames", Value::Array(builtin))]));
     let mut sections = system_sections(args, agent_dir, &transport.params, &transport.active_tools, &extensions)?;
-    if let Some((name, section)) = transport.mcp_tools.prompt_section(codemode, &[]) {
+    if let Some((name, section)) = transport.mcp_tools.prompt_section(codemode, &inline) {
         if let Value::Object(fields) = &mut sections {
             json::set_entry(fields, String::from(name), section);
         }
