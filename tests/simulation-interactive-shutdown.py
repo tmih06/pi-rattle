@@ -23,7 +23,9 @@ def run(binary, shutdown):
             "apiKey": "offline-test", "models": [{"id": "demo"}],
         }}}))
         extension = root / "fixture.js"
-        extension.write_text('export default pi => pi.on("session_shutdown", () => { throw new Error("shutdown"); });')
+        extension.write_text('export default pi => pi.on("session_shutdown", () => pi.appendEntry("shutdown", {}));'
+                             if shutdown == "lost" else
+                             'export default pi => pi.on("session_shutdown", () => { throw new Error("shutdown"); });')
         master, slave = pty.openpty()
         try:
             env = {**os.environ, "TERM": "xterm-256color", "PI_OFFLINE": "1", "NO_COLOR": "1"}
@@ -43,9 +45,17 @@ def run(binary, shutdown):
                     if not sent and b"Press ctrl+o to show full startup help" in transcript:
                         if shutdown == "signal":
                             child.send_signal(signal.SIGTERM)
+                        elif shutdown == "lost":
+                            os.close(master)
+                            master = None
                         else:
                             os.write(master, b"/quit\r")
                         sent = True
+                        if shutdown == "lost":
+                            if child.wait(timeout=8) != 129:
+                                raise RuntimeError(f"Lost terminal exit: {child.returncode}")
+                            return {"crashes": json.loads((root / "crashes.json").read_text()),
+                                    "entries": [json.loads(line) for line in session.read_text().splitlines()]}
                 if not sent or child.returncode != (143 if shutdown == "signal" else 0):
                     raise RuntimeError((child.returncode, bytes(transcript[-1000:])))
                 return transcript.decode("utf-8", "replace")
@@ -54,7 +64,8 @@ def run(binary, shutdown):
                     child.kill()
                     child.wait()
         finally:
-            os.close(master)
+            if master is not None:
+                os.close(master)
             os.close(slave)
 
 

@@ -8,6 +8,7 @@ import re
 import select
 import signal
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -355,6 +356,11 @@ try:
         assert signal_output.index(marker) < signal_output.index(b"\x1b[?1049l"), signal_output
         assert b"To resume this session:" not in signal_output, signal_output
         print("Native interactive shutdown: terminal restoration precedes quit hooks and follows signal hooks; persisted resume hint only on quit")
+        lost = json.loads(subprocess.check_output([sys.executable, str(root / "tests/simulation-interactive-shutdown.py"),
+                                                  str(candidate), "lost"]))
+        assert [crash["kind"] for crash in lost["crashes"]] == ["terminal_lost"], lost
+        assert len([entry for entry in lost["entries"] if entry.get("customType") == "shutdown"]) == 1, lost
+        print("Native terminal loss: exits 129, records incident, and dispatches shutdown once")
         for quiet in [True, "header"]:
             (agent / "settings.json").write_text(json.dumps({"quietStartup": quiet}))
             screen = run([str(candidate)], directory, env, "regular", signal.SIGTERM)

@@ -118,7 +118,9 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
         let result = run_agent(args, agent_dir, params, &settings, &prompts, images, false,
             saved.as_mut().map(|(_, journal)| journal), trusted, Some((terminal, rpc_model)));
         let signal = Terminal::signal();
-        return if signal != 0 { Ok(128 + signal) } else { result.map(|_| 0) };
+        return if signal != 0 { Ok(128 + signal) }
+            else if matches!(&result, Err("Terminal lost")) { Ok(129) }
+            else { result.map(|_| 0) };
     }
     let answer = if agent_api {
         run_agent(args, agent_dir, params, &settings, &prompts, images, json_output, saved.as_mut().map(|(_, journal)| journal), trusted, None)?
@@ -1052,9 +1054,12 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         }
         Ok(state)
     })();
-    let interactive_quit = terminal.is_some() && Terminal::signal() == 0 && state.is_ok();
+    let terminal_lost = terminal.as_ref().is_some_and(|terminal| terminal.lost());
+    if terminal_lost { record_terminal_loss(agent_dir, journal, &cwd); }
+    let interactive_quit = terminal.is_some() && !terminal_lost && Terminal::signal() == 0 && state.is_ok();
     if interactive_quit { drop(terminal.take()); }
     let shutdown = extension_session_event(&transport.extensions, journal, "session_shutdown", "quit", None, json_output);
+    if terminal_lost { return Err("Terminal lost"); }
     let state: Value = state?;
     shutdown?;
     if interactive_quit {
@@ -1203,6 +1208,26 @@ fn session_id(args: &Args<'_>) -> Result<String, &'static str> {
         Some(id) => Ok(String::from(id)),
         None => fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID"),
     }
+}
+
+fn record_terminal_loss(agent_dir: &PathBuf, journal: &Journal, cwd: &PathBuf) {
+    let Ok(timestamp) = session_file::current_timestamp() else { return; };
+    let path = agent_dir.join("crashes.json");
+    let mut records = match fs::read_to_string(&path).ok().and_then(|text| json::parse(&text).ok()) {
+        Some(Value::Array(mut records)) => {
+            records.retain(|record| field(record, "timestamp").is_some() && field(record, "message").is_some());
+            records
+        }
+        _ => Vec::new(),
+    };
+    records.push(object([("timestamp", timestamp), ("version", text("1.10.0")),
+        ("kind", text("terminal_lost")), ("message", text("Could not read from terminal")),
+        ("cwd", text(field(journal.header(), "cwd").or_else(|| cwd.to_str()).unwrap_or(""))),
+        ("stack", Value::Null), ("sessionFile", journal.path().to_str().filter(|path| !path.is_empty())
+            .map(text).unwrap_or(Value::Null))]));
+    if records.len() > 5 { records.drain(..records.len() - 5); }
+    let _ = fs::create_dir_all(agent_dir);
+    let _ = storage::replace(&path, &format!("{}\n", json::stringify(&Value::Array(records))));
 }
 
 fn interactive_resume_command(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal: &Journal, cwd: &PathBuf)

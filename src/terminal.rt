@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn pi_terminal_start() -> i32;
     fn pi_terminal_stop();
     fn pi_terminal_signal() -> i32;
+    fn pi_terminal_disconnected() -> i32;
     fn pi_terminal_read(byte: &mut u8) -> i32;
     fn pi_terminal_size() -> u32;
 }
@@ -32,6 +33,7 @@ pub struct Terminal {
     pasted: bool,
     keyboard_pushed: bool,
     expanded: bool,
+    lost: bool,
 }
 
 enum TranscriptEntry {
@@ -361,7 +363,7 @@ impl Terminal {
     pub fn start(fullscreen: bool, output_pad: usize) -> Result<Self, &'static str> {
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
         let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
-            editor: Editor::new(), escape: Vec::new(), pasted: false, keyboard_pushed: false, expanded: false };
+            editor: Editor::new(), escape: Vec::new(), pasted: false, keyboard_pushed: false, expanded: false, lost: false };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
         terminal.keyboard_pushed = true;
@@ -506,6 +508,7 @@ impl Terminal {
                 0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); break; }
                 0 => continue,
                 1 => (),
+                -2 => { self.lost = true; break; }
                 _ if Self::signal() != 0 => break,
                 _ => return Err("Could not read from terminal"),
             }
@@ -566,6 +569,7 @@ impl Terminal {
     }
 
     pub fn input(&mut self) -> Result<Option<String>, &'static str> {
+        if self.lost { return Ok(None); }
         self.draw_editor()?;
         while Self::signal() == 0 {
             let mut byte = 0;
@@ -576,6 +580,7 @@ impl Terminal {
                     continue;
                 }
                 1 => (),
+                -2 => { self.lost = true; break; }
                 _ if Self::signal() != 0 => break,
                 _ => return Err("Could not read from terminal"),
             }
@@ -628,9 +633,11 @@ impl Terminal {
             }
             if !self.pasted { self.draw_editor()?; }
         }
-        if Self::signal() == 0 { self.render(None)?; }
+        if Self::signal() == 0 && !self.lost { self.render(None)?; }
         Ok(None)
     }
+
+    pub fn lost(&self) -> bool { self.lost || unsafe { pi_terminal_disconnected() != 0 } }
 
     fn submit(&mut self) -> Result<Option<String>, &'static str> {
         let input = self.editor.take();
@@ -642,6 +649,10 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        if self.lost() {
+            unsafe { pi_terminal_stop(); }
+            return;
+        }
         if self.keyboard_pushed { let _ = self.write("\x1b[<u"); }
         let _ = self.write("\x1b[?2004l");
         if self.fullscreen { let _ = self.write("\x1b[?1049l\x1b[?25h"); }

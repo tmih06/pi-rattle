@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <errno.h>
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
@@ -46,6 +47,12 @@ void pi_terminal_stop(void) {
 
 int32_t pi_terminal_signal(void) { return interrupted; }
 
+int32_t pi_terminal_disconnected(void) {
+    struct termios current;
+    return tcgetattr(STDIN_FILENO, &current) < 0 &&
+        (errno == EIO || errno == ENOTTY || errno == ENOTCONN);
+}
+
 uint32_t pi_terminal_size(void) {
     struct winsize size;
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) < 0) return 0;
@@ -54,6 +61,9 @@ uint32_t pi_terminal_size(void) {
 
 int32_t pi_terminal_read(uint8_t *byte) {
     struct termios current;
-    if (interrupted || tcgetattr(STDIN_FILENO, &current) < 0) return -1;
-    return (int32_t)read(STDIN_FILENO, byte, 1);
+    if (interrupted) return -1;
+    ssize_t result = tcgetattr(STDIN_FILENO, &current);
+    if (result == 0) result = read(STDIN_FILENO, byte, 1);
+    if (result < 0 && (errno == EIO || errno == ENOTTY || errno == ENOTCONN)) return -2;
+    return (int32_t)result;
 }
