@@ -634,6 +634,35 @@ try:
                     failures.append(diff)
                 else:
                     print(f"Interactive PTY differential: custom message matched in {mode} mode (1 frame)")
+                image_path = pathlib.Path(directory, "image-result.jsonl")
+                pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
+                image_entries = [
+                    {**seed[0], "id": "image-result"},
+                    {"type": "message", "id": "call", "parentId": None, "timestamp": timestamp,
+                     "message": {"role": "assistant", "api": "openai-completions", "provider": "fixture",
+                                 "model": "demo", "stopReason": "toolUse", "timestamp": 1767225600000,
+                                 "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                                           "totalTokens": 0, "cost": {"total": 0}},
+                                 "content": [{"type": "toolCall", "id": "pixel-call", "name": "read",
+                                              "arguments": {"path": "pixel.png"}}]}},
+                    {"type": "message", "id": "image", "parentId": "call", "timestamp": timestamp,
+                     "message": {"role": "toolResult", "toolCallId": "pixel-call", "toolName": "read",
+                                 "isError": False, "timestamp": 1767225600000,
+                                 "content": [{"type": "text", "text": "Read image file pixel.png [image/png]"},
+                                             {"type": "image", "mimeType": "image/png", "data": pixel}]}},
+                ]
+                frames = []
+                for launch in (["node", str(upstream)], [str(candidate)]):
+                    image_path.write_text("".join(json.dumps(entry) + "\n" for entry in image_entries))
+                    frame, = run(launch, directory, {**env, "PI_IMAGE_PROTOCOL": "none"}, mode, session=image_path,
+                                 script=[(b"\x0f", b"[Image: [image/png] 1x1]")])
+                    frames.append(rendered_screen(frame, pi_root))
+                diff = "".join(difflib.unified_diff(*frames, fromfile=f"Pinned Pi ({mode}, read image fallback)",
+                                                   tofile=f"Native Rattle ({mode}, read image fallback)"))
+                if diff:
+                    failures.append(diff)
+                else:
+                    print(f"Interactive PTY differential: read image fallback matched in {mode} mode (1 frame)")
                 for scenario, fixture, marker in [
                     ("branch summary", seed[:2], b"Branch summary"),
                     ("compaction summary", [seed[0], {**seed[2], "parentId": None, "firstKeptEntryId": "compact"}],

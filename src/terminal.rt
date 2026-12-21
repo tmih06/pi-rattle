@@ -38,6 +38,8 @@ pub struct Terminal {
     expanded: bool,
     lost: bool,
     capabilities: TerminalCapabilities,
+    show_images: bool,
+    image_width: usize,
 }
 
 enum TranscriptEntry {
@@ -65,6 +67,8 @@ struct Transcript<'a> {
     true_color: bool,
     expanded: bool,
     hyperlinks: bool,
+    images: Option<ImageProtocol>,
+    image_width: usize,
 }
 
 pub fn safe_text(text: &str) -> String {
@@ -364,25 +368,53 @@ impl Component for Transcript<'_> {
                     let title = format!("\x1b[1mread\x1b[22m {}\x1b[33m{}\x1b[39m", path, range);
                     let title = Text::new(&title, 0, 0);
                     let error = result.as_ref().is_some_and(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))));
-                    let output = result.as_ref().filter(|_| self.expanded || error)
-                        .and_then(|value| json::get(value, "content")).and_then(|value| match value {
-                            Value::Array(blocks) => Some(blocks.iter().filter_map(|block| field(block, "text"))
-                                .collect::<Vec<_>>().join("\n")),
-                            _ => None,
-                        }).unwrap_or_default();
-                    let mut decoder = crate::bash_output::Decoder::default();
-                    let mut output = decoder.push(output.as_bytes());
-                    output.push_str(&decoder.finish());
+                    let blocks = match result.as_ref().and_then(|value| json::get(value, "content")) {
+                        Some(Value::Array(blocks)) => blocks.as_slice(),
+                        _ => &[],
+                    };
+                    let images = blocks.iter().filter(|block| field(block, "type") == Some("image"));
+                    let mut output = String::new();
+                    if self.expanded || error {
+                        let text = blocks.iter().filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n");
+                        let mut decoder = crate::bash_output::Decoder::default();
+                        output = decoder.push(text.as_bytes());
+                        output.push_str(&decoder.finish());
+                        if self.images.is_none() {
+                            for image in images.clone() {
+                                let mime = field(image, "mimeType").unwrap_or("image/unknown");
+                                let dimensions = field(image, "data").and_then(|data| terminal_image::image_dimensions(data, mime));
+                                if !output.is_empty() { output.push('\n'); }
+                                output.push_str(&terminal_image::image_fallback(mime, dimensions, None, None, false));
+                            }
+                        }
+                    }
                     let output = output.trim_end_matches('\n').split('\n').take(if self.expanded { usize::MAX } else { 10 })
                         .map(|line| format!("\x1b[2m{}\x1b[22m", safe_text(line))).collect::<Vec<_>>().join("\n");
                     let gap = Spacer::new(1);
                     let body = Text::new(&output, 0, 0);
                     let mut children: Vec<&dyn Component> = vec![&title];
-                    if self.expanded || error {
+                    if !output.is_empty() && (self.expanded || error) {
                         children.push(&gap);
                         children.push(&body);
                     }
                     Box::new(children, self.pad, 1, None).render(width, lines);
+                    if let Some(protocol) = self.images {
+                        for (image_index, image) in images.enumerate() {
+                            let (Some(data), Some(mime_type)) = (field(image, "data"), field(image, "mimeType")) else { continue; };
+                            let protocol = match protocol {
+                                ImageProtocol::Kitty { .. } => ImageProtocol::Kitty {
+                                    id: Some((index as u32).wrapping_mul(65537).wrapping_add(image_index as u32 + 1)),
+                                },
+                                protocol => protocol,
+                            };
+                            lines.push(String::new());
+                            terminal_image::Image { data, mime_type, dimensions: None, cell_dimensions: (9, 18),
+                                protocol: Some(protocol), max_width: self.image_width, max_height: None,
+                                filename: None, home: None, hyperlinks: false,
+                                fallback_style: Some(&|value| format!("\x1b[2m{}\x1b[22m", value)),
+                            }.render(width, lines);
+                        }
+                    }
                     continue;
                 }
                 TranscriptEntry::Summary { .. } | TranscriptEntry::CompactedHistory(_) => {
@@ -513,11 +545,17 @@ impl Terminal {
             Some(Value::Text(name)) if name == "iterm2" => Some(ImageProtocol::ITerm2),
             _ => capabilities.images,
         };
+        let show_images = !matches!(json::get(settings, "showImages"), Some(Value::Bool(false)));
+        let image_width = match json::get(settings, "imageWidthCells") {
+            Some(Value::Number(value)) => value.parse::<f64>().ok().filter(|width| width.is_finite())
+                .map_or(60, |width| (width.floor() as usize).max(1)),
+            _ => 60,
+        };
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
         let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
             editor: Editor::new(), editor_viewport: EditorViewport::default(),
             escape: Vec::new(), pasted: false, keyboard_pushed: false, expanded: false, lost: false,
-            capabilities };
+            capabilities, show_images, image_width };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
         terminal.keyboard_pushed = true;
@@ -572,7 +610,8 @@ impl Terminal {
         let columns = (size & 0xffff) as usize;
         let rows = (size >> 16) as usize;
         let transcript = Transcript { entries: &self.transcript, pad: self.output_pad, expanded: self.expanded,
-            hyperlinks: self.capabilities.hyperlinks, true_color: self.capabilities.true_color };
+            hyperlinks: self.capabilities.hyperlinks, true_color: self.capabilities.true_color,
+            images: if self.show_images { self.capabilities.images } else { None }, image_width: self.image_width };
         let columns = if columns == 0 { 80 } else { columns };
         let rows = if rows == 0 { 24 } else { rows };
         let editor = editor.map(|(text, offset)| EditorRows::layout(text, offset, columns, rows, &mut self.editor_viewport));
