@@ -555,6 +555,11 @@ export function nativeEvidence(file, title) {
             return ["session.configureMcpTools", "session.prompt", "session.setActiveMcpTools"];
         }
     }
+    if (file === "agent-session-mcp-oauth.test.ts" && (title === "registers with the configured client name" ||
+        title === "adds the listening port to a callback URL without one" ||
+        title === "gives up on pi mcp login after --timeout, also while the authorization server hangs")) {
+        return "cli.mcpLogin";
+    }
     const rule = cases.get(file);
     return rule && (!rule.titles || rule.titles.has(title)) ? rule.method : undefined;
 }

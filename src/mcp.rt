@@ -4,6 +4,8 @@ use crate::{http, json, process::Duplex, storage, trust};
 use crate::json::Value;
 use crate::models::field;
 use std::env;
+use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+use std::net::TcpListener;
 use std::string::{String, ToString};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
@@ -21,6 +23,7 @@ const RESOURCE_TOOLS: [(&str, &str); 3] = [
 
 unsafe extern "C" {
     fn SHA256(bytes: *const u8, len: usize, digest: *mut u8) -> *mut u8;
+    fn RAND_bytes(bytes: *mut u8, len: i32) -> i32;
 }
 
 struct Client {
@@ -69,6 +72,22 @@ impl OAuth {
 
     fn state<'a>(&self, states: &'a Value) -> Option<&'a Value> {
         json::get(states, self.key.as_str()).or_else(|| json::get(states, self.url.as_str()))
+    }
+
+    fn save_sign_in(&self, client: Value, discovery: Value, tokens: Value) -> Result<(), &'static str> {
+        let expiry = timestamp(&tokens, "expires_in").map(|seconds| now_ms().saturating_add(seconds.saturating_mul(1000)));
+        let mut state = vec![(String::from("serverUrl"), text(self.url.as_str())),
+            (String::from("clientInformation"), client), (String::from("discovery"), discovery),
+            (String::from("tokens"), tokens)];
+        if let Some(expiry) = expiry {
+            state.push((String::from("tokensExpireAt"), Value::Number(expiry.to_string())));
+        }
+        storage::locked(&self.agent, AUTH_FILE, true, |path| {
+            let mut states = storage::read(path, true)?;
+            states.retain(|(key, _)| key != &self.url);
+            json::set_entry(&mut states, self.key.clone(), Value::Object(state));
+            storage::replace_private(path, &Value::Object(states))
+        })
     }
 
     fn token(&self) -> Result<Option<String>, &'static str> {
@@ -177,6 +196,281 @@ fn secure_oauth_endpoint(url: &str) -> bool {
 
 fn valid_bearer(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
+}
+
+const SIGN_IN_TIMEOUT: &str = "MCP OAuth sign-in timed out";
+
+fn url_parts(url: &str) -> Option<(&str, &str)> {
+    if !secure_oauth_endpoint(url) || url.contains('#') { return None; }
+    let (_, rest) = url.split_once("://")?;
+    let end = url.len() - rest.len() + rest.find(['/', '?']).unwrap_or(rest.len());
+    Some((&url[..end], url.get(end..)?.split('?').next().unwrap_or("")))
+}
+
+fn oauth_metadata(url: &str, deadline: &Instant) -> Result<Option<Value>, &'static str> {
+    if url_parts(url).is_none() { return Err("Invalid MCP OAuth metadata URL"); }
+    let headers = format!("Accept: application/json\nMCP-Protocol-Version: {}", VERSION);
+    let response = http::get(url, headers.as_str(), &mut || Instant::now() < *deadline)
+        .map_err(|_| if Instant::now() >= *deadline { SIGN_IN_TIMEOUT } else { "MCP OAuth discovery failed" })?;
+    if Instant::now() >= *deadline { return Err(SIGN_IN_TIMEOUT); }
+    if (400..500).contains(&response.status) || response.status == 502 { return Ok(None); }
+    oauth_json(&response).map(Some)
+}
+
+fn oauth_json(response: &http::Response) -> Result<Value, &'static str> {
+    if !(200..300).contains(&response.status) { return Err("MCP OAuth request was rejected"); }
+    let body = std::str::from_utf8(&response.body).map_err(|_| "Invalid MCP OAuth response")?;
+    json::parse(body).map_err(|_| "Invalid MCP OAuth response")
+}
+
+fn oauth_post(url: &str, headers: &str, body: &str, deadline: &Instant) -> Result<Value, &'static str> {
+    if url_parts(url).is_none() { return Err("Invalid MCP OAuth endpoint"); }
+    let response = http::cancellable_exchange(url, headers, body, &mut |_| false, &mut || Instant::now() < *deadline)
+        .map_err(|_| if Instant::now() >= *deadline { SIGN_IN_TIMEOUT } else { "MCP OAuth transfer failed" })?;
+    if Instant::now() >= *deadline { return Err(SIGN_IN_TIMEOUT); }
+    oauth_json(&response)
+}
+
+fn challenge_field(header: &str, name: &str) -> Option<String> {
+    let (scheme, mut params) = header.trim_start().split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("Bearer") && !scheme.eq_ignore_ascii_case("DPoP") { return None; }
+    while let Some((key, value)) = params.trim_start_matches([',', ' ', '\t']).split_once('=') {
+        let (value, rest) = if let Some(quoted) = value.strip_prefix('"') {
+            quoted.split_once('"')?
+        } else {
+            let end = value.find([',', ' ', '\t']).unwrap_or(value.len());
+            (&value[..end], &value[end..])
+        };
+        if key.eq_ignore_ascii_case(name) && !value.is_empty() { return Some(String::from(value)); }
+        params = rest;
+    }
+    None
+}
+
+fn oauth_discovery(url: &str, config: &Value, challenge: &str, deadline: &Instant) -> Result<Value, &'static str> {
+    let (origin, path) = url_parts(url).ok_or("Invalid MCP OAuth resource URL")?;
+    let path = path.trim_end_matches('/');
+    let resource_url = format!("{}/.well-known/oauth-protected-resource", origin);
+    let resource = if let Some(metadata) = challenge_field(challenge, "resource_metadata").filter(|url| url_parts(url).is_some()) {
+        oauth_metadata(metadata.as_str(), deadline)?
+    } else {
+        let mut resource = oauth_metadata(format!("{}{}", resource_url, path).as_str(), deadline)?;
+        if resource.is_none() && !path.is_empty() { resource = oauth_metadata(resource_url.as_str(), deadline)?; }
+        resource
+    };
+    let issuer = match resource.as_ref().and_then(|value| json::get(value, "authorization_servers")) {
+        Some(Value::Array(servers)) => servers.first().and_then(json::text).unwrap_or(origin),
+        _ => origin,
+    };
+    let metadata = if let Some(url) = field(config, "authServerMetadataUrl") {
+        oauth_metadata(url, deadline)?
+    } else {
+        let (base, path) = url_parts(issuer).ok_or("Invalid MCP OAuth issuer")?;
+        let path = path.trim_end_matches('/');
+        let mut found = None;
+        let mut candidates = vec![format!("{}/.well-known/oauth-authorization-server{}", base, path),
+            format!("{}/.well-known/openid-configuration{}", base, path)];
+        if !path.is_empty() { candidates.push(format!("{}{}/.well-known/openid-configuration", base, path)); }
+        for candidate in candidates {
+            found = oauth_metadata(candidate.as_str(), deadline)?;
+            if found.is_some() { break; }
+        }
+        if found.as_ref().is_some_and(|metadata| field(metadata, "issuer").map(|url| url.trim_end_matches('/')) != Some(issuer.trim_end_matches('/'))) {
+            return Err("MCP OAuth issuer mismatch");
+        }
+        found
+    }.ok_or("MCP authorization server metadata not found")?;
+    let issuer = field(&metadata, "issuer").filter(|url| url_parts(url).is_some()).ok_or("Invalid MCP OAuth issuer")?;
+    if let Some(reported) = resource.as_ref().and_then(|resource| field(resource, "resource")) {
+        if reported.trim_end_matches('/') != url.trim_end_matches('/') { return Err("MCP OAuth resource mismatch"); }
+    }
+    Ok(object([("authorizationServerUrl", text(issuer)), ("authorizationServerMetadata", metadata),
+        ("resourceMetadata", resource.unwrap_or(Value::Null))]))
+}
+
+fn base64url(bytes: &[u8]) -> String {
+    base64(bytes).trim_end_matches('=').replace('+', "-").replace('/', "_")
+}
+
+fn oauth_random() -> Result<String, &'static str> {
+    let mut bytes = [0u8; 32];
+    if unsafe { RAND_bytes(bytes.as_mut_ptr(), 32) } != 1 { return Err("Could not generate MCP OAuth randomness"); }
+    Ok(base64url(&bytes))
+}
+
+fn oauth_listener(config: &Value) -> Result<(TcpListener, String, String), &'static str> {
+    let url = field(config, "callbackUrl").unwrap_or("http://127.0.0.1/callback");
+    let (base, path) = url_parts(url).ok_or("Invalid MCP OAuth callback URL")?;
+    let authority = base.strip_prefix("http://").ok_or("Expected a loopback HTTP callback URL")?;
+    let (host, bind) = [("localhost", "127.0.0.1"), ("127.0.0.1", "127.0.0.1"), ("[::1]", "::1")]
+        .into_iter().find(|(host, _)| authority == *host || authority.strip_prefix(host).is_some_and(|suffix| suffix.starts_with(':')))
+        .ok_or("Expected a loopback HTTP callback URL")?;
+    if url.contains('?') { return Err("Unexpected query in MCP OAuth callback URL"); }
+    let fixed = authority.strip_prefix(host).and_then(|value| value.strip_prefix(':'));
+    let port = if let Some(port) = fixed { port.parse::<u16>().map_err(|_| "Invalid MCP OAuth callback port")? }
+        else { timestamp(config, "callbackPort").map(|port| u16::try_from(port).map_err(|_| "Invalid MCP OAuth callback port")).transpose()?.unwrap_or(0) };
+    let listener = TcpListener::bind((bind, port)).map_err(|_| "Could not listen for MCP OAuth callback")?;
+    listener.set_nonblocking(true).map_err(|_| "Could not configure MCP OAuth callback")?;
+    let port = listener.local_addr().map_err(|_| "Could not read MCP OAuth callback port")?.port();
+    let path = if path.is_empty() { "/" } else { path };
+    Ok((listener, format!("http://{}:{}{}", host, port, path), String::from(path)))
+}
+
+fn oauth_param(query: &str, name: &str) -> Option<String> {
+    let data = query.split('&').filter_map(|pair| pair.split_once('=')).find(|(key, _)| *key == name)?.1;
+    let mut bytes = Vec::new();
+    let mut source = data.bytes();
+    while let Some(byte) = source.next() {
+        bytes.push(match byte {
+            b'+' => b' ',
+            b'%' => {
+                let high = (source.next()? as char).to_digit(16)?;
+                let low = (source.next()? as char).to_digit(16)?;
+                (high * 16 + low) as u8
+            }
+            byte => byte,
+        });
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn oauth_callback(target: &str, path: &str, state: &str, metadata: &Value) -> Result<String, &'static str> {
+    let (request_path, query) = target.split_once('?').ok_or("Missing MCP OAuth callback parameters")?;
+    if request_path != path || oauth_param(query, "state").as_deref() != Some(state) {
+        return Err("Invalid MCP OAuth callback state or path");
+    }
+    let issuer = oauth_param(query, "iss");
+    if (issuer.is_some() || matches!(json::get(metadata, "authorization_response_iss_parameter_supported"), Some(Value::Bool(true)))) &&
+        issuer.as_deref() != field(metadata, "issuer") { return Err("MCP OAuth issuer mismatch"); }
+    if oauth_param(query, "error").is_some() { return Err("MCP OAuth authorization was rejected"); }
+    oauth_param(query, "code").filter(|code| !code.is_empty()).ok_or("Missing MCP OAuth authorization code")
+}
+
+fn oauth_wait(listener: &TcpListener, redirect: &str, path: &str, state: &str, metadata: &Value,
+    pasted: Option<mpsc::Receiver<Option<String>>>, deadline: &Instant)
+    -> Result<String, &'static str> {
+    while Instant::now() < *deadline {
+        if let Some(pasted) = &pasted {
+            if let Ok(input) = pasted.try_recv() {
+                let input = input.as_deref().map(str::trim).filter(|input| !input.is_empty()).ok_or(SIGN_IN_TIMEOUT)?;
+                let (origin, _) = url_parts(redirect).ok_or("Invalid MCP OAuth callback URL")?;
+                let target = input.strip_prefix(origin).filter(|target| target.starts_with('/'))
+                    .ok_or("The redirect URL does not match this sign-in's redirect URI")?;
+                return oauth_callback(target, path, state, metadata);
+            }
+        }
+        let (mut stream, _) = match listener.accept() {
+            Ok(socket) => socket,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(_) => return Err("Could not accept MCP OAuth callback"),
+        };
+        let timeout = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100));
+        if timeout.is_zero() { break; }
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let mut request = Vec::new();
+        let mut bytes = [0u8; 1024];
+        while request.len() < 8192 && Instant::now() < *deadline {
+            let count = stream.read(&mut bytes).unwrap_or(0);
+            if count == 0 { break; }
+            request.extend_from_slice(&bytes[..count]);
+            if request.contains(&b'\n') { break; }
+        }
+        let target = std::str::from_utf8(&request).ok().and_then(|request| request.lines().next())
+            .and_then(|line| line.strip_prefix("GET ")).and_then(|line| line.split_once(' ')).map(|(target, _)| target);
+        let Some(target) = target else { continue; };
+        let result = oauth_callback(target, path, state, metadata);
+        let (status, message) = if result.is_ok() { ("200 OK", "Sign-in complete. You can close this window.") }
+            else { ("400 Bad Request", "Invalid authorization response.") };
+        let response = format!("HTTP/1.1 {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, message.len(), message);
+        let _ = stream.write_all(response.as_bytes());
+        if result.is_ok() || target.split_once('?').is_some_and(|(request_path, query)|
+            request_path == path && oauth_param(query, "state").as_deref() == Some(state)) {
+            return result;
+        }
+    }
+    Err(SIGN_IN_TIMEOUT)
+}
+
+fn oauth_browser_sign_in(oauth: &OAuth, config: &Value, challenge: &str, deadline: &Instant,
+    open: &mut dyn FnMut(&str) -> Option<mpsc::Receiver<Option<String>>>)
+    -> Result<(), &'static str> {
+    let (listener, redirect, path) = oauth_listener(config)?;
+    let discovery = oauth_discovery(oauth.url.as_str(), config, challenge, deadline)?;
+    let metadata = json::get(&discovery, "authorizationServerMetadata").unwrap();
+    let authorization = field(metadata, "authorization_endpoint").filter(|url| url_parts(url).is_some())
+        .ok_or("Invalid MCP OAuth authorization endpoint")?;
+    let token_url = field(metadata, "token_endpoint").filter(|url| url_parts(url).is_some())
+        .ok_or("Invalid MCP OAuth token endpoint")?;
+    if matches!(json::get(metadata, "code_challenge_methods_supported"), Some(Value::Array(methods))
+        if !methods.iter().any(|method| json::text(method) == Some("S256"))) {
+        return Err("MCP OAuth server does not support S256 PKCE");
+    }
+    let client = if let Some(id) = field(config, "clientId") {
+        let mut client = vec![(String::from("client_id"), text(id))];
+        if let Some(secret) = field(config, "clientSecret") {
+            let secret = crate::credentials::resolve_stored_key(secret, None).ok_or("Could not resolve MCP OAuth client secret")?;
+            client.push((String::from("client_secret"), Value::Text(secret)));
+        }
+        Value::Object(client)
+    } else {
+        if field(config, "clientRegistration") == Some("cimd") { return Err("MCP OAuth client metadata documents are not supported"); }
+        let endpoint = field(metadata, "registration_endpoint").ok_or("Missing MCP OAuth client registration endpoint")?;
+        let registration = object([("client_name", text(field(config, "clientName").unwrap_or("pi"))),
+            ("application_type", text("native")), ("redirect_uris", Value::Array(vec![text(redirect.as_str())])),
+            ("grant_types", Value::Array(vec![text("authorization_code"), text("refresh_token")])),
+            ("response_types", Value::Array(vec![text("code")])), ("token_endpoint_auth_method", text("none"))]);
+        oauth_post(endpoint, "Accept: application/json\nContent-Type: application/json",
+            json::stringify(&registration).as_str(), deadline)?
+    };
+    let id = field(&client, "client_id").filter(|id| !id.is_empty()).ok_or("Missing MCP OAuth client ID")?;
+    let scope = field(config, "scope").map(String::from).or_else(|| challenge_field(challenge, "scope")).or_else(|| {
+        let Value::Array(scopes) = json::get(metadata, "scopes_supported")? else { return None; };
+        Some(scopes.iter().filter_map(json::text).collect::<Vec<_>>().join(" "))
+    });
+    let resource = json::get(&discovery, "resourceMetadata").and_then(|resource| field(resource, "resource"));
+    let state = oauth_random()?;
+    let verifier = oauth_random()?;
+    let mut digest = [0u8; 32];
+    unsafe { SHA256(verifier.as_bytes().as_ptr(), verifier.len(), digest.as_mut_ptr()); }
+    let mut query = String::from("response_type=code");
+    form_field(&mut query, "client_id", id);
+    form_field(&mut query, "redirect_uri", redirect.as_str());
+    form_field(&mut query, "state", state.as_str());
+    form_field(&mut query, "code_challenge", base64url(&digest).as_str());
+    form_field(&mut query, "code_challenge_method", "S256");
+    if let Some(scope) = scope.as_deref() { form_field(&mut query, "scope", scope); }
+    if let Some(resource) = resource { form_field(&mut query, "resource", resource); }
+    let url = format!("{}{}{}", authorization, if authorization.contains('?') { "&" } else { "?" }, query);
+    let pasted = open(url.as_str());
+    let code = oauth_wait(&listener, redirect.as_str(), path.as_str(), state.as_str(), metadata, pasted, deadline)?;
+    let mut form = String::from("grant_type=authorization_code");
+    form_field(&mut form, "code", code.as_str());
+    form_field(&mut form, "redirect_uri", redirect.as_str());
+    form_field(&mut form, "code_verifier", verifier.as_str());
+    if let Some(resource) = resource { form_field(&mut form, "resource", resource); }
+    let mut headers = String::from("Accept: application/json\nContent-Type: application/x-www-form-urlencoded");
+    let secret = field(&client, "client_secret");
+    let basic = secret.is_some() && field(&client, "token_endpoint_auth_method") != Some("client_secret_post") &&
+        !matches!(json::get(metadata, "token_endpoint_auth_methods_supported"), Some(Value::Array(methods))
+            if !methods.iter().any(|method| json::text(method) == Some("client_secret_basic")));
+    if let Some(secret) = secret.filter(|_| basic) {
+        headers.push_str("\nAuthorization: Basic ");
+        headers.push_str(base64(format!("{}:{}", id, secret).as_bytes()).as_str());
+    } else {
+        form_field(&mut form, "client_id", id);
+        if let Some(secret) = secret { form_field(&mut form, "client_secret", secret); }
+    }
+    let tokens = oauth_post(token_url, headers.as_str(), form.as_str(), deadline)?;
+    if !field(&tokens, "access_token").is_some_and(valid_bearer) ||
+        !field(&tokens, "token_type").is_some_and(|kind| kind.eq_ignore_ascii_case("bearer")) {
+        return Err("Invalid MCP OAuth token response");
+    }
+    if Instant::now() >= *deadline { return Err(SIGN_IN_TIMEOUT); }
+    oauth.save_sign_in(client, discovery, tokens)
 }
 
 fn form_field(form: &mut String, name: &str, value: &str) {
@@ -663,6 +957,104 @@ fn configured_servers(agent: &PathBuf, cwd: &PathBuf, trusted: bool) -> (Vec<(St
         }
     }
     (servers, disabled)
+}
+
+pub fn login(agent: &PathBuf, cwd: &PathBuf, args: &[String], write: &mut dyn FnMut(u32, &str) -> bool) -> u8 {
+    let mut name = None;
+    let mut seconds = 300.0f64;
+    let mut local = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-l" | "--local" => local = true,
+            "--timeout" => {
+                let parsed = args.next().and_then(|value| value.parse::<f64>().ok());
+                let Some(value) = parsed.filter(|value| value.is_finite() && *value > 0.0 && *value < 86400.0) else {
+                    write(2, "--timeout must be a positive number of seconds.\n");
+                    return 1;
+                };
+                seconds = value;
+            }
+            arg if !arg.starts_with('-') && name.is_none() => name = Some(arg),
+            _ => { write(2, "Usage: pi mcp login <server> [-l] [--timeout <seconds>]\n"); return 1; }
+        }
+    }
+    let Some(name) = name else { write(2, "Usage: pi mcp login <server> [-l] [--timeout <seconds>]\n"); return 1; };
+    let trusted = matches!(trust::decision(agent, cwd), Ok(Some(true)));
+    let (servers, _) = configured_servers(agent, cwd, trusted);
+    let Some((_, config)) = servers.iter().find(|(key, _)| key == name) else {
+        let names: Vec<_> = servers.iter().map(|(name, _)| name.as_str()).collect();
+        write(2, format!("No MCP server named \"{}\". Configured: {}.\n", name,
+            if names.is_empty() { String::from("none") } else { names.join(", ") }).as_str());
+        return 1;
+    };
+    if local && !(trusted && storage::read(&cwd.join(".pi").join("mcp.json"), false).ok().is_some_and(|config|
+        json::get(&Value::Object(config), "mcpServers").is_some_and(|servers| json::get(servers, name).is_some()))) {
+        write(2, format!("MCP server \"{}\" is not defined in the project; omit --local.\n", name).as_str());
+        return 1;
+    }
+    let result = (|| {
+        let url = field(config, "url").ok_or("Only HTTP MCP servers without an Authorization header use OAuth")?;
+        let headers = configured_headers(config)?;
+        let oauth = OAuth::configured(agent, name, url, headers.as_str())
+            .ok_or("Only HTTP MCP servers without an Authorization header use OAuth")?;
+        let deadline = Instant::now() + Duration::from_millis((seconds * 1000.0) as u64);
+        let token = oauth.load().ok().and_then(|state| json::get(&state, "tokens").and_then(|tokens| field(tokens, "access_token")).map(String::from));
+        let mut probe = format!("Content-Type: application/json\nAccept: application/json, text/event-stream\nMCP-Protocol-Version: {}{}", VERSION, headers);
+        if let Some(token) = token.as_deref().filter(|token| valid_bearer(token)) {
+            probe.push_str("\nAuthorization: Bearer ");
+            probe.push_str(token);
+        }
+        let initialize = object([("jsonrpc", text("2.0")), ("id", Value::Number(String::from("1"))),
+            ("method", text("initialize")), ("params", object([("protocolVersion", text(VERSION)),
+            ("capabilities", object([])), ("clientInfo", object([("name", text("pi-rattle")), ("version", text("1.10.0"))]))]))]);
+        let reply = http::cancellable_exchange(url, probe.as_str(), json::stringify(&initialize).as_str(),
+            &mut |event| !json::parse(event.data.as_str()).is_ok_and(|message| matches_id(&message, "1")),
+            &mut || Instant::now() < deadline)
+            .map_err(|_| if Instant::now() >= deadline { SIGN_IN_TIMEOUT } else { "MCP connection failed" })?;
+        if Instant::now() >= deadline { return Err(SIGN_IN_TIMEOUT); }
+        if (200..300).contains(&reply.status) {
+            if let Some((_, session)) = reply.headers.iter().find(|(header, value)| header == "mcp-session-id" &&
+                !value.is_empty() && value.bytes().all(|byte| (33..=126).contains(&byte))) {
+                http::delete(url, format!("{}\nMcp-Session-Id: {}", probe, session).as_str());
+            }
+            let mut client = connect(config, cwd, Some((agent, name)), None).map_err(|_| "MCP connection failed")?;
+            return Ok((true, list_tools(&mut client)?.len()));
+        }
+        if reply.status != 401 { return Err("MCP server rejected the HTTP request"); }
+        let settings = json::get(config, "oauth").unwrap_or(&Value::Null);
+        let challenge = reply.headers.iter().find(|(name, _)| name == "www-authenticate").map_or("", |(_, value)| value.as_str());
+        oauth_browser_sign_in(&oauth, settings, challenge, &deadline, &mut |url| {
+            write(1, format!("Sign in to MCP server \"{}\" in your browser:\n{}\n", name, url).as_str());
+            let url = String::from(url);
+            thread::spawn(move || { let _ = crate::process::run(&["xdg-open", url.as_str()], 10000); });
+            if !io::stdin().is_terminal() { return None; }
+            write(2, "If the browser cannot reach this machine, paste the URL it was redirected to: ");
+            let (send, receive) = mpsc::sync_channel(1);
+            thread::spawn(move || {
+                let mut line = String::new();
+                let result = io::stdin().read_line(&mut line).ok().filter(|count| *count > 0).map(|_| line);
+                let _ = send.send(result);
+            });
+            Some(receive)
+        })?;
+        let mut client = connect(config, cwd, Some((agent, name)), None).map_err(|_| "Signed in, but MCP connection failed")?;
+        Ok((false, list_tools(&mut client)?.len()))
+    })();
+    match result {
+        Ok((already, count)) => {
+            write(1, format!("{} MCP server \"{}\" ({} tools).\n", if already { "Already signed in to" } else { "Signed in to" }, name, count).as_str());
+            0
+        }
+        Err(message) => {
+            if message == SIGN_IN_TIMEOUT {
+                write(2, format!("Sign-in to MCP server \"{}\" was cancelled or not completed within {} seconds.\n", name, seconds.round() as u64).as_str());
+            } else {
+                write(2, format!("Sign-in to MCP server \"{}\" failed: {}\n", name, message).as_str());
+            }
+            1
+        }
+    }
 }
 
 pub fn logout(agent: &PathBuf, cwd: &PathBuf, name: &str, local: bool,
