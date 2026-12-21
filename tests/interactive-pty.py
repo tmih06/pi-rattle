@@ -92,7 +92,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 
 def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
-        verify_redraw=False, editor_keys=False, kitty=False, rows=28):
+        verify_redraw=False, editor_keys=False, kitty=False, rows=28, quit_command=False):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (rows, 100))
     original = termios.tcgetattr(slave)
@@ -154,9 +154,16 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
                 os.write(master, keys)
                 read_until(marker, start)
                 frames.append(idle_frame())
-            child.send_signal(signal.SIGTERM)
+            if quit_command:
+                os.write(master, b"/quit\r")
+            else:
+                child.send_signal(signal.SIGTERM)
             read_until(b"\x1b[?2004l")
-            child.wait(timeout=10)
+            status = child.wait(timeout=10)
+            if quit_command:
+                assert status == 0, output
+                if mode == "fullscreen":
+                    read_until(b"\x1b[?1049l")
             assert termios.tcgetattr(slave) == original, "Raw mode was not restored"
             return frames
         else:
@@ -407,16 +414,20 @@ try:
                  (b"/export\r", b"Cannot export in-memory session to HTML")], ["hello"]),
                 ("new session command", [b"before\r", (b"/new\r", b"New session started"), b"after\r"],
                  ["before", "after"]),
+                ("quit command", [b"/exit\r"], ["/exit"]),
             ]
             for mode in ["regular", "fullscreen"]:
                 for scenario, keys, prompts in scenarios:
                     start = len(Provider.prompts)
-                    expected = run(["node", str(upstream)], directory, env, mode, script=keys)
+                    quit_command = scenario == "quit command"
+                    expected = run(["node", str(upstream)], directory, env, mode, script=keys,
+                                   quit_command=quit_command)
                     if scenario == "session export command":
                         exported = pathlib.Path(directory, "exports", "fixture session.jsonl")
                         expected_export = export_snapshot(exported)
                         exported.unlink()
-                    actual = run([str(candidate)], directory, env, mode, script=keys)
+                    actual = run([str(candidate)], directory, env, mode, script=keys,
+                                 quit_command=quit_command)
                     if scenario == "session export command":
                         assert export_snapshot(exported) == expected_export
                     assert Provider.prompts[start:] == prompts * 2, (mode, scenario, Provider.prompts[start:])
