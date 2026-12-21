@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-use crate::tui::{Container, Spacer, Text, Tui};
+use crate::editor::{Editor, Key};
+use crate::tui::{Component, Container, Spacer, Text, Tui};
 use std::string::String;
 use std::vec::Vec;
 
@@ -19,7 +20,7 @@ pub fn char_width(ch: char) -> usize {
 
 pub struct Terminal {
     fullscreen: Option<Fullscreen>,
-    line: Vec<u8>,
+    editor: Editor,
     escape: Vec<u8>,
     pasted: bool,
 }
@@ -33,7 +34,7 @@ impl Terminal {
     pub fn start(fullscreen: bool) -> Result<Self, &'static str> {
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
         let terminal = Self { fullscreen: fullscreen.then(|| Fullscreen { tui: Tui::new(), transcript: String::new() }),
-            line: Vec::new(), escape: Vec::new(), pasted: false };
+            editor: Editor::new(), escape: Vec::new(), pasted: false };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
         Ok(terminal)
@@ -45,21 +46,29 @@ impl Terminal {
         write(text)
     }
 
-    fn render(&mut self, editor: Option<&str>) -> Result<(), &'static str> {
+    fn render(&mut self, editor: Option<(&str, usize)>) -> Result<(), &'static str> {
         let Some(screen) = self.fullscreen.as_mut() else { return Ok(()); };
         let size = unsafe { pi_terminal_size() };
         let columns = (size & 0xffff) as usize;
         let rows = (size >> 16) as usize;
         let transcript = Text(screen.transcript.trim_end_matches('\n'));
         let separator = Spacer(1);
-        let input = Text(editor.unwrap_or(""));
+        let columns = if columns == 0 { 80 } else { columns };
+        let input = Text(editor.map_or("", |(text, _)| text));
         let mut root = Container { children: vec![&transcript] };
         if editor.is_some() {
             root.children.push(&separator);
             root.children.push(&input);
         }
-        screen.tui.render(if columns == 0 { 80 } else { columns }, if rows == 0 { 24 } else { rows },
-            &root, editor.is_some(), write)
+        let cursor = editor.map(|(text, offset)| {
+            let mut lines = Vec::new();
+            input.render(columns, &mut lines);
+            let mut prefix = Vec::new();
+            Text(&text[..offset]).render(columns, &mut prefix);
+            let column = prefix.last().map_or(0, |line| line.chars().map(char_width).sum::<usize>());
+            (lines.len() - prefix.len(), (column + 1).min(columns))
+        });
+        screen.tui.render(columns, if rows == 0 { 24 } else { rows }, &root, cursor, write)
     }
 
     pub fn line(&mut self, text: &str) -> Result<(), &'static str> {
@@ -79,16 +88,16 @@ impl Terminal {
     }
 
     fn draw_editor(&mut self) -> Result<(), &'static str> {
-        let text = String::from_utf8_lossy(&self.line);
         let mut buffer = String::from("> ");
-        for ch in text.chars() {
-            if ch == '\n' { buffer.push('↵'); }
-            else if !ch.is_control() { buffer.push(ch); }
-        }
-        if self.fullscreen.is_some() { self.render(Some(buffer.as_str())) }
+        editor_display(&mut buffer, &self.editor.bytes[..self.editor.cursor]);
+        let cursor = buffer.len();
+        editor_display(&mut buffer, &self.editor.bytes[self.editor.cursor..]);
+        if self.fullscreen.is_some() { self.render(Some((buffer.as_str(), cursor))) }
         else {
-            self.write("\r\x1b[K")?;
-            self.write(buffer.as_str())
+            let suffix = buffer[cursor..].chars().map(char_width).sum::<usize>();
+            let mut output = format!("\r\x1b[K{}", buffer);
+            if suffix > 0 { output.push_str(format!("\x1b[{}D", suffix).as_str()); }
+            self.write(output.as_str())
         }
     }
 
@@ -108,31 +117,37 @@ impl Terminal {
             }
             if !self.escape.is_empty() || byte == 27 {
                 self.escape.push(byte);
-                if self.escape.as_slice() == b"\x1b[200~" { self.pasted = true; }
-                else if self.escape.as_slice() == b"\x1b[201~" { self.pasted = false; }
                 if (self.escape.len() == 2 && byte != b'[' && byte != b'O')
                     || (self.escape.len() > 2 && (64..=126).contains(&byte)) || self.escape.len() > 32 {
+                    match self.escape.as_slice() {
+                        b"\x1b[200~" if !self.pasted => { self.pasted = true; self.editor.start_paste(); }
+                        b"\x1b[201~" if self.pasted => { self.pasted = false; self.editor.end_paste(); }
+                        sequence if !self.pasted => {
+                            if let Some(key) = escape_key(sequence) { self.editor.edit(key); }
+                        }
+                        _ => (),
+                    }
                     self.escape.clear();
+                    if !self.pasted { self.draw_editor()?; }
                 }
                 continue;
             }
             match byte {
-                b'\r' | b'\n' if self.pasted => self.line.push(b'\n'),
-                b'\r' | b'\n' => {
-                    let input = String::from_utf8_lossy(&std::mem::take(&mut self.line)).into_owned();
+                b'\n' => self.editor.insert(b'\n', self.pasted),
+                b'\r' if self.pasted => self.editor.insert(b'\n', true),
+                b'\r' => {
+                    let input = self.editor.take();
                     if self.fullscreen.is_some() { self.line(format!("> {}", input).as_str())?; }
                     else { self.write("\r\n")?; }
                     return Ok(Some(input));
                 }
-                3 if !self.pasted && self.line.is_empty() => break,
-                3 if !self.pasted => self.line.clear(),
-                4 if !self.pasted && self.line.is_empty() => break,
-                8 | 127 if !self.pasted => {
-                    if self.line.pop().is_some_and(|byte| (byte & 0xc0) == 0x80) {
-                        while self.line.pop().is_some_and(|byte| (byte & 0xc0) == 0x80) {}
-                    }
+                3 | 4 if !self.pasted && self.editor.bytes.is_empty() => break,
+                3 if !self.pasted => self.editor.clear(),
+                32..=126 | 128..=255 => self.editor.insert(byte, self.pasted),
+                _ if !self.pasted => {
+                    if let Some(key) = control_key(byte) { self.editor.edit(key); }
+                    else { continue; }
                 }
-                32..=126 | 128..=255 => self.line.push(byte),
                 _ => continue,
             }
             if !self.pasted { self.draw_editor()?; }
@@ -148,6 +163,38 @@ impl Drop for Terminal {
         if self.fullscreen.is_some() { let _ = self.write("\x1b[?1049l\x1b[?25h"); }
         unsafe { pi_terminal_stop(); }
     }
+}
+
+fn editor_display(output: &mut String, bytes: &[u8]) {
+    for ch in String::from_utf8_lossy(bytes).chars() {
+        if ch == '\n' { output.push('↵'); }
+        else if !ch.is_control() { output.push(ch); }
+    }
+}
+
+fn control_key(byte: u8) -> Option<Key> {
+    Some(match byte {
+        1 => Key::Home, 2 => Key::Left, 4 => Key::Delete, 5 => Key::End, 6 => Key::Right,
+        8 | 127 => Key::Backspace, 11 => Key::KillEnd, 21 => Key::KillStart,
+        23 => Key::KillWordLeft, 25 => Key::Yank, 31 => Key::Undo,
+        _ => return None,
+    })
+}
+
+fn escape_key(sequence: &[u8]) -> Option<Key> {
+    Some(match sequence {
+        b"\x1b[D" | b"\x1bOD" => Key::Left,
+        b"\x1b[C" | b"\x1bOC" => Key::Right,
+        b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" | b"\x1b[7~" => Key::Home,
+        b"\x1b[F" | b"\x1bOF" | b"\x1b[4~" | b"\x1b[8~" => Key::End,
+        b"\x1b[1;3D" | b"\x1b[1;5D" | b"\x1bb" => Key::WordLeft,
+        b"\x1b[1;3C" | b"\x1b[1;5C" | b"\x1bf" => Key::WordRight,
+        b"\x1b[3~" | b"\x1b[3;2~" => Key::Delete,
+        b"\x1b\x7f" | b"\x1b\x08" => Key::KillWordLeft,
+        b"\x1bd" | b"\x1b[3;3~" => Key::KillWordRight,
+        b"\x1by" => Key::YankPop,
+        _ => return None,
+    })
 }
 
 fn write(text: &str) -> Result<(), &'static str> {

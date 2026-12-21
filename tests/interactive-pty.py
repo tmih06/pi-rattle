@@ -84,7 +84,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 
 def run(command, cwd, env, mode, exit_signal=None, login=False, differential=False, upstream=False,
-        verify_redraw=False):
+        verify_redraw=False, editor_keys=False):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (28, 100))
     original = termios.tcgetattr(slave)
@@ -126,7 +126,15 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
         elif exit_signal is not None:
             child.send_signal(exit_signal)
         else:
-            if verify_redraw:
+            if editor_keys:
+                start = len(output)
+                os.write(master, b"heo\x1b[Dll\r")
+                read_until(b"fixture reply", start)
+                start = len(output)
+                os.write(master, b"abc\x01\x0b\x19\x1f\x1f\x05\nworld\r")
+                read_until(b"fixture reply", start)
+                os.write(master, b"\x04")
+            elif verify_redraw:
                 read_until(b"\x1b[?2026l")
                 start = len(output)
                 os.write(master, b"hexx\x7f\x7fllo")
@@ -152,17 +160,18 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
             else:
                 start = len(output)
                 os.write(master, b"hexx\x7f\x7fllo\r")
-            read_until(b"fixture reply", start)
-            first_end = len(output)
-            os.write(master, b"\x1b[200~two\nlines\x1b[201~\r")
-            read_until(b"fixture reply", first_end)
-            if differential:
-                frame = bytes(output)
-                child.send_signal(signal.SIGTERM)
-                read_until(b"\x1b[?2004l")
-                child.wait(timeout=10)
-                return frame
-            os.write(master, b"\x04")
+            if not editor_keys:
+                read_until(b"fixture reply", start)
+                first_end = len(output)
+                os.write(master, b"\x1b[200~two\nlines\x1b[201~\r")
+                read_until(b"fixture reply", first_end)
+                if differential:
+                    frame = bytes(output)
+                    child.send_signal(signal.SIGTERM)
+                    read_until(b"\x1b[?2004l")
+                    child.wait(timeout=10)
+                    return frame
+                os.write(master, b"\x04")
         read_until(b"\x1b[?2004l")
         assert child.wait(timeout=10) == (128 + exit_signal if exit_signal is not None else 0), output
         assert termios.tcgetattr(slave) == original, "Raw mode was not restored"
@@ -220,6 +229,10 @@ try:
         run([str(candidate)], directory, env, "fullscreen", verify_redraw=True)
         assert Provider.prompts[start:] == ["hello", "two\nlines"], Provider.prompts[start:]
         print("Native fullscreen TUI: editor updates redraw only the changed row; resize redraws the visible frame")
+        start = len(Provider.prompts)
+        run([str(candidate)], directory, env, "fullscreen", editor_keys=True)
+        assert Provider.prompts[start:] == ["hello", "abc\nworld"], Provider.prompts[start:]
+        print("Native editor: cursor insertion, line kill/yank, undo and Ctrl+J reached the mock provider")
         (agent / "mcp.json").write_text(json.dumps({"mcpServers": {"issues": {
             "url": f"http://127.0.0.1:{server.server_port}/mcp", "exposure": "direct",
             "oauth": {"clientId": "fixture-client"},

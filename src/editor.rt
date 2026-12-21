@@ -1,0 +1,170 @@
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action { Other, Insert, Kill, Yank }
+
+pub enum Key {
+    Left, Right, Home, End, WordLeft, WordRight, Backspace, Delete,
+    KillStart, KillEnd, KillWordLeft, KillWordRight, Yank, YankPop, Undo,
+}
+
+pub struct Editor {
+    pub bytes: Vec<u8>,
+    pub cursor: usize,
+    undo: Vec<(Vec<u8>, usize)>,
+    kills: Vec<Vec<u8>>,
+    action: Action,
+}
+
+impl Editor {
+    pub fn new() -> Self {
+        Self { bytes: Vec::new(), cursor: 0, undo: Vec::new(), kills: Vec::new(), action: Action::Other }
+    }
+
+    pub fn take(&mut self) -> String {
+        self.cursor = 0;
+        self.undo.clear();
+        self.action = Action::Other;
+        String::from_utf8_lossy(&std::mem::take(&mut self.bytes)).into_owned()
+    }
+
+    pub fn clear(&mut self) {
+        self.snapshot();
+        self.bytes.clear();
+        self.cursor = 0;
+        self.action = Action::Other;
+    }
+
+    pub fn start_paste(&mut self) {
+        self.snapshot();
+        self.action = Action::Insert;
+    }
+
+    pub fn end_paste(&mut self) { self.action = Action::Other; }
+
+    pub fn insert(&mut self, byte: u8, pasted: bool) {
+        if !pasted && (self.action != Action::Insert || byte.is_ascii_whitespace()) { self.snapshot(); }
+        if self.cursor == self.bytes.len() { self.bytes.push(byte); }
+        else { self.bytes.insert(self.cursor, byte); }
+        self.cursor += 1;
+        self.action = Action::Insert;
+    }
+
+    fn snapshot(&mut self) {
+        if self.undo.len() == 1000 { self.undo.remove(0); }
+        self.undo.push((self.bytes.clone(), self.cursor));
+    }
+
+    fn prev(&self, at: usize) -> usize {
+        let mut index = at.saturating_sub(1);
+        while index > 0 && self.bytes[index] & 0xc0 == 0x80 { index -= 1; }
+        index
+    }
+
+    fn next(&self, at: usize) -> usize {
+        let mut index = (at + 1).min(self.bytes.len());
+        while index < self.bytes.len() && self.bytes[index] & 0xc0 == 0x80 { index += 1; }
+        index
+    }
+
+    fn home(&self) -> usize {
+        self.bytes[..self.cursor].iter().rposition(|&byte| byte == b'\n').map_or(0, |index| index + 1)
+    }
+
+    fn end(&self) -> usize {
+        self.bytes[self.cursor..].iter().position(|&byte| byte == b'\n')
+            .map_or(self.bytes.len(), |index| self.cursor + index)
+    }
+
+    fn word_class(&self, start: usize) -> u8 {
+        let end = self.next(start);
+        let ch = std::str::from_utf8(&self.bytes[start..end]).ok().and_then(|text| text.chars().next()).unwrap_or('\u{fffd}');
+        if ch.is_whitespace() { 0 } else if ch.is_alphanumeric() || ch == '_' { 1 } else { 2 }
+    }
+
+    fn word_left(&self) -> usize {
+        let mut at = self.cursor;
+        while at > 0 && self.word_class(self.prev(at)) == 0 { at = self.prev(at); }
+        if at == 0 { return 0; }
+        let class = self.word_class(self.prev(at));
+        while at > 0 && self.word_class(self.prev(at)) == class { at = self.prev(at); }
+        at
+    }
+
+    fn word_right(&self) -> usize {
+        let mut at = self.cursor;
+        while at < self.bytes.len() && self.word_class(at) == 0 { at = self.next(at); }
+        if at == self.bytes.len() { return at; }
+        let class = self.word_class(at);
+        while at < self.bytes.len() && self.word_class(at) == class { at = self.next(at); }
+        at
+    }
+
+    fn remove(&mut self, start: usize, end: usize, kill: bool) {
+        if start == end { return; }
+        self.snapshot();
+        if kill {
+            let mut removed = self.bytes[start..end].to_vec();
+            if self.action == Action::Kill {
+                if let Some(mut previous) = self.kills.pop() {
+                    if start < self.cursor { removed.append(&mut previous); }
+                    else { previous.append(&mut removed); removed = previous; }
+                }
+            }
+            self.kills.push(removed);
+        }
+        self.bytes.drain(start..end);
+        self.cursor = start;
+        self.action = if kill { Action::Kill } else { Action::Other };
+    }
+
+    fn yank(&mut self, rotate: bool) {
+        let Some(last) = self.kills.last() else { return; };
+        let len = last.len();
+        if rotate && (self.action != Action::Yank || self.kills.len() < 2) { return; }
+        self.snapshot();
+        if rotate {
+            self.bytes.drain(self.cursor - len..self.cursor);
+            self.cursor -= len;
+            let last = self.kills.pop().unwrap();
+            self.kills.insert(0, last);
+        }
+        for &byte in self.kills.last().unwrap() {
+            self.bytes.insert(self.cursor, byte);
+            self.cursor += 1;
+        }
+        self.action = Action::Yank;
+    }
+
+    pub fn edit(&mut self, key: Key) {
+        match key {
+            Key::Backspace => self.remove(self.prev(self.cursor), self.cursor, false),
+            Key::Delete => self.remove(self.cursor, self.next(self.cursor), false),
+            Key::KillStart => self.remove(if self.home() == self.cursor { self.prev(self.cursor) } else { self.home() }, self.cursor, true),
+            Key::KillEnd => self.remove(self.cursor, if self.end() == self.cursor { self.next(self.cursor) } else { self.end() }, true),
+            Key::KillWordLeft => self.remove(self.word_left(), self.cursor, true),
+            Key::KillWordRight => self.remove(self.cursor, self.word_right(), true),
+            Key::Yank => self.yank(false),
+            Key::YankPop => self.yank(true),
+            Key::Undo => {
+                if let Some((bytes, cursor)) = self.undo.pop() { self.bytes = bytes; self.cursor = cursor; }
+                self.action = Action::Other;
+            }
+            key => {
+                self.action = Action::Other;
+                self.cursor = match key {
+                    Key::Left => self.prev(self.cursor),
+                    Key::Right => self.next(self.cursor),
+                    Key::Home => self.home(),
+                    Key::End => self.end(),
+                    Key::WordLeft => self.word_left(),
+                    Key::WordRight => self.word_right(),
+                    _ => self.cursor,
+                };
+            }
+        }
+    }
+}
