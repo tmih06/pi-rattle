@@ -10,13 +10,61 @@ import tempfile
 import termios
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
     prompts = []
+    stall_path = None
+    stalled = threading.Event()
+    disconnected = threading.Event()
+
+    def send_json(self, payload):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload).encode())
+
+    def stall(self):
+        self.stalled.set()
+        self.connection.settimeout(5)
+        if not self.connection.recv(1):
+            self.disconnected.set()
+
+    def do_GET(self):
+        if self.path == self.stall_path:
+            self.stall()
+        elif self.path == "/.well-known/oauth-authorization-server":
+            origin = f"http://127.0.0.1:{self.server.server_port}"
+            self.send_json({"issuer": origin, "authorization_endpoint": f"{origin}/authorize",
+                            "token_endpoint": f"{origin}/token"})
+        else:
+            self.send_error(404)
 
     def do_POST(self):
-        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == self.stall_path:
+            self.stall()
+            return
+        if self.path == "/token":
+            assert urllib.parse.parse_qs(body.decode())["code"] == ["fixture-code"]
+            self.send_json({"access_token": "fixture-token", "token_type": "Bearer"})
+            return
+        request = json.loads(body)
+        if self.path == "/mcp":
+            if self.headers.get("Authorization") != "Bearer fixture-token":
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", "Bearer")
+                self.end_headers()
+            elif "id" not in request:
+                self.send_response(202)
+                self.end_headers()
+            else:
+                results = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {}},
+                           "tools/list": {"tools": []}}
+                self.send_json({"jsonrpc": "2.0", "id": request["id"], "result": results[request["method"]]})
+            return
         content = request["messages"][-1]["content"]
         if isinstance(content, list):
             content = "".join(block.get("text", "") for block in content)
@@ -34,12 +82,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def run(command, cwd, env, mode, exit_signal=None):
+def run(command, cwd, env, mode, exit_signal=None, login=False):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (28, 100))
     original = termios.tcgetattr(slave)
     child = subprocess.Popen([*command, "--model", "fixture/demo", "--no-session", "--no-extensions",
-                              "--no-mcp", "--tui-mode", mode], stdin=slave, stdout=slave, stderr=slave,
+                              "--tui-mode", mode, *([] if login else ["--no-mcp"])],
+                             stdin=slave, stdout=slave, stderr=slave,
                              cwd=cwd, env=env)
     output = bytearray()
 
@@ -53,7 +102,26 @@ def run(command, cwd, env, mode, exit_signal=None):
 
     try:
         read_until(b"\x1b[?2004h")
-        if exit_signal is not None:
+        if login:
+            os.write(master, b"/mcp login issues\r")
+            if Provider.stall_path != "/.well-known/oauth-authorization-server":
+                read_until(b"/authorize?")
+                read_until(b"code_challenge_method=S256\r\n")
+                authorization = next(line for line in output.decode().splitlines() if "/authorize?" in line)
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(authorization).query)
+                redirect = query["redirect_uri"][0] + "?" + urllib.parse.urlencode({
+                    "code": "fixture-code", "state": query["state"][0],
+                })
+                with urllib.request.urlopen(redirect, timeout=5) as response:
+                    assert response.status == 200
+            if exit_signal is None:
+                read_until(b'Signed in to MCP server "issues" (0 tools).')
+                os.write(master, b"\x04")
+            else:
+                assert Provider.stalled.wait(5), output
+                child.send_signal(exit_signal)
+                assert Provider.disconnected.wait(3), output
+        elif exit_signal is not None:
             child.send_signal(exit_signal)
         else:
             os.write(master, b"hexx\x7f\x7fllo\r")
@@ -98,6 +166,26 @@ try:
         assert Provider.prompts == ["hello", "two\nlines"], Provider.prompts
         run([str(candidate)], directory, env, "fullscreen", signal.SIGTERM)
         print("Native interactive PTY: edited and pasted prompts reached the mock provider; raw mode restored on EOF key and SIGTERM")
+        (agent / "mcp.json").write_text(json.dumps({"mcpServers": {"issues": {
+            "url": f"http://127.0.0.1:{server.server_port}/mcp", "exposure": "direct",
+            "oauth": {"clientId": "fixture-client"},
+        }}}))
+        opener = pathlib.Path(directory, "xdg-open")
+        opener.write_text("#!/bin/sh\nexit 0\n")
+        opener.chmod(0o700)
+        env["PATH"] = f"{directory}:{env['PATH']}"
+        for path in ["/.well-known/oauth-authorization-server", "/token"]:
+            Provider.stall_path = path
+            Provider.stalled.clear()
+            Provider.disconnected.clear()
+            output = run([str(candidate)], directory, env, "regular", signal.SIGTERM, login=True)
+            assert b"Sign-in to MCP server" not in output, output
+            assert not (agent / "mcp-auth.json").exists()
+        Provider.stall_path = None
+        run([str(candidate)], directory, env, "regular", login=True)
+        saved = json.loads((agent / "mcp-auth.json").read_text())
+        assert next(iter(saved.values()))["tokens"]["access_token"] == "fixture-token"
+        print("Native interactive MCP: browser callback persisted credentials; SIGTERM cancelled discovery and token exchange")
 finally:
     server.shutdown()
     server.server_close()
