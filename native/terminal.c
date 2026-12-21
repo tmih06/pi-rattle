@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
@@ -57,6 +58,11 @@ uint32_t pi_terminal_size(void) {
     struct winsize size;
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) < 0) return 0;
     return ((uint32_t)size.ws_row << 16) | size.ws_col;
+}
+
+int32_t pi_terminal_input_pending(void) {
+    struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+    return poll(&input, 1, 0) > 0 && (input.revents & POLLIN) != 0;
 }
 
 int32_t pi_terminal_read(uint8_t *byte) {

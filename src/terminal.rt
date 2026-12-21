@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn pi_terminal_stop();
     fn pi_terminal_signal() -> i32;
     fn pi_terminal_disconnected() -> i32;
+    fn pi_terminal_input_pending() -> i32;
     fn pi_terminal_read(byte: &mut u8) -> i32;
     fn pi_terminal_size() -> u32;
 }
@@ -1459,6 +1460,7 @@ impl Terminal {
     pub fn input(&mut self) -> Result<Option<String>, &'static str> {
         if self.lost { return Ok(None); }
         self.draw_editor()?;
+        let mut redraw_pending = false;
         while Self::signal() == 0 {
             let mut byte = 0;
             match unsafe { pi_terminal_read(&mut byte) } {
@@ -1468,7 +1470,10 @@ impl Terminal {
                         self.draw_editor()?;
                     }
                     self.escape.clear();
-                    if self.size != unsafe { pi_terminal_size() } { self.draw_editor()?; }
+                    if redraw_pending || self.size != unsafe { pi_terminal_size() } {
+                        self.draw_editor()?;
+                        redraw_pending = false;
+                    }
                     continue;
                 }
                 1 => (),
@@ -1536,7 +1541,7 @@ impl Terminal {
                         _ => (),
                     }
                     self.escape.clear();
-                    if !self.pasted { self.draw_editor()?; }
+                    if !self.pasted { self.draw_input_frame(&mut redraw_pending)?; }
                 }
                 continue;
             }
@@ -1563,10 +1568,20 @@ impl Terminal {
                 }
                 _ => continue,
             }
-            if !self.pasted { self.draw_editor()?; }
+            if !self.pasted { self.draw_input_frame(&mut redraw_pending)?; }
         }
         if Self::signal() == 0 && !self.lost { self.render(None)?; }
         Ok(None)
+    }
+
+    fn draw_input_frame(&mut self, pending: &mut bool) -> Result<(), &'static str> {
+        if self.slash_menu.is_some() && unsafe { pi_terminal_input_pending() } != 0 {
+            *pending = true;
+        } else {
+            self.draw_editor()?;
+            *pending = false;
+        }
+        Ok(())
     }
 
     fn take_selector_sequence(&mut self) -> Result<Option<Sequence>, &'static str> {
