@@ -93,7 +93,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
                  "escaped strike fixture": r"~~escaped \~~ sign~~ and ~~~word~~~ fixture reply",
                  "fence fixture": "```\npartial fence body\n``",
                  "comment fixture": "<!--\nhidden block\n-->\nShown <!-- hidden inline --> text",
-                 "blockquote fixture": "> Quoted fixture reply"}.get(content, "fixture reply")
+                 "blockquote fixture": "> Quoted fixture reply",
+                 "nested quote fixture": "> > > Nested quote fixture reply"}.get(content, "fixture reply")
         events = [({"role": "assistant", "content": reply}, None), ({}, "stop")]
         if content in ("read fixture", "read invalid range"):
             args = {"path": "fixture.txt", "offset": 2, "limit": 2} if content == "read fixture" else {
@@ -730,6 +731,7 @@ try:
                 ("assistant Markdown code spans", [b"code span fixture\r"], ["code span fixture"]),
                 ("assistant Markdown heading hashes", [(b"heading fixture\r", b"Heading fixture reply")], ["heading fixture"]),
                 ("assistant Markdown blockquote", [b"blockquote fixture\r"], ["blockquote fixture"]),
+                ("assistant Markdown nested blockquote", [b"nested quote fixture\r"], ["nested quote fixture"]),
                 ("assistant Markdown link", [b"link fixture\r"], ["link fixture"]),
                 ("assistant Markdown hyperlink", [b"link fixture\r"], ["link fixture"]),
                 ("assistant Markdown angle autolink", [b"angle link fixture\r"], ["angle link fixture"]),

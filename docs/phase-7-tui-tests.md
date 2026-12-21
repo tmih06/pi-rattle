@@ -20,7 +20,7 @@ The table records file-level status, not the number of native assertions. “Par
 | keys | Partial — Kitty keypad printable codes in `kitty_keypad_cases`; keypad editing and submission in `tests/interactive-pty.py` |
 | latex | Unmapped |
 | layout | Partial — `text_and_box_layout` |
-| markdown | Partial — `markdown_cases` (including both strikethrough cases), `markdown_table_cases` (including pipe-free single-column rows and delimiters after an orphan math opener), `markdown_streamed_fences`, `markdown_html_comments` (four upstream comment cases; nested case not mapped), `markdown_angle_autolinks`, `markdown_bare_urls`, and `markdown_email_autolinks`; styled scenarios in `tests/interactive-pty.py` |
+| markdown | Partial — `markdown_cases` (including both strikethrough cases and the width-bounded nested blockquote), `markdown_table_cases` (including pipe-free single-column rows and delimiters after an orphan math opener), `markdown_streamed_fences`, `markdown_html_comments` (four upstream comment cases; nested case not mapped), `markdown_angle_autolinks`, `markdown_bare_urls`, and `markdown_email_autolinks`; styled scenarios in `tests/interactive-pty.py` |
 | mouse-components | Unmapped |
 | native-clipboard-linux | Unmapped in unit suite |
 | native-module-path | Unmapped |
