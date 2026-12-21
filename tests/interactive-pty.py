@@ -393,6 +393,12 @@ try:
         assert b" dimension fixture".ljust(123) + b"\x1b[0m" in screen, screen
         assert b"/128k (auto)" not in screen, screen
         print("Native terminal dimensions: COLUMNS and LINES used when the PTY reports zero")
+        start = len(Provider.prompts)
+        run([str(candidate)], directory, env, "regular", script=[
+            (b"\x1b]4;1;rgb:eaea/6c", b""), b"6c/6d6d\x07color fixture\r",
+        ])
+        assert Provider.prompts[start:] == ["color fixture"], Provider.prompts[start:]
+        print("Native terminal color replies: delayed OSC fragments did not reach the editor")
         shutdown_extension = pathlib.Path(directory, "shutdown.js")
         shutdown_extension.write_text('export default pi => pi.on("session_shutdown", () => { throw new Error("shutdown-order-marker"); });')
         shutdown_session = pathlib.Path(directory, "shutdown session.jsonl")

@@ -41,7 +41,7 @@ The table records file-level status, not the number of native assertions. “Par
 | stdin-buffer | Unmapped |
 | suspend-signal | Unmapped |
 | tab-width | 6/6 — `tab_width_cases`, `grapheme_slice_cases` |
-| terminal-colors | 5/6 — `terminal_color_reports`, `terminal_color_queries`; delayed OSC fragments through stdin buffering remain unmapped |
+| terminal-colors | 6/6 — `terminal_color_reports`, `terminal_color_queries`; delayed-fragment handling also exercised in `tests/interactive-pty.py`. Color queries are not yet requested by the interactive theme logic. |
 | terminal-image | Partial — `terminal_images`, `terminal_image_sizing`, `terminal_capabilities`, `terminal_image_dimensions`, `terminal_image_fallback` |
 | terminal | Partial — dimension fallback and program-status negotiation in `tests/interactive-pty.py` |
 | text | 1/1 — `text_cache_identity` |
@@ -58,4 +58,4 @@ The table records file-level status, not the number of native assertions. “Par
 | word-navigation | Partial — `word_navigation_boundaries` |
 | wrap-ansi | 25/25 — `ansi_wrapping_cases` |
 
-Audited full-file mappings: **23/51 files, 155/1,252 cases**. Partial matches are not included in this count.
+Audited full-file mappings: **24/51 files, 161/1,252 cases**. Partial matches are not included in this count.
