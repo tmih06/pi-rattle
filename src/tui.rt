@@ -9,7 +9,46 @@ use std::vec::Vec;
 const BEGIN: &str = "\x1b[?2026h\x1b[?7s\x1b[?7l";
 const END: &str = "\x1b[?7h\x1b[?7r\x1b[?2026l";
 const RESET: &str = "\x1b[0m\x1b]8;;\x07";
+const MAX_RENDER_WRITE_BYTES: usize = 1024 * 1024;
 pub const CURSOR_MARKER: &str = "\x1b_pi:c\x07";
+
+struct FrameWriter<W> {
+    write: W,
+    buffer: String,
+    started: bool,
+}
+
+impl<W: FnMut(&str) -> Result<(), &'static str>> FrameWriter<W> {
+    fn new(write: W) -> Self {
+        Self { write, buffer: String::new(), started: false }
+    }
+
+    fn append(&mut self, mut value: &str) -> Result<(), &'static str> {
+        if value.is_empty() { return Ok(()); }
+        if !self.started {
+            self.buffer.push_str(BEGIN);
+            self.started = true;
+        }
+        while !value.is_empty() {
+            let mut end = value.len().min(MAX_RENDER_WRITE_BYTES - self.buffer.len());
+            while !value.is_char_boundary(end) { end -= 1; }
+            if end == 0 {
+                (self.write)(&self.buffer)?;
+                self.buffer.clear();
+            } else {
+                self.buffer.push_str(&value[..end]);
+                value = &value[end..];
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), &'static str> {
+        if !self.started { return Ok(()); }
+        self.append(END)?;
+        (self.write)(&self.buffer)
+    }
+}
 
 pub fn composite_line(base: &str, overlay: &str, column: usize, overlay_width: usize, columns: usize) -> String {
     if terminal_image::is_image_line(base) { return String::from(base); }
@@ -632,7 +671,7 @@ impl Tui {
     }
 
     fn render_inline(&mut self, width: usize, height: usize, lines: Vec<String>,
-        cursor: Option<(usize, usize)>, mut write: impl FnMut(&str) -> Result<(), &'static str>)
+        cursor: Option<(usize, usize)>, write: impl FnMut(&str) -> Result<(), &'static str>)
         -> Result<(), &'static str> {
         let last_row = lines.len().saturating_sub(1);
         let count = lines.len().max(self.previous.len());
@@ -642,28 +681,31 @@ impl Tui {
         let mutable_end = (0..count).rev().find(|&row| lines.get(row) != self.previous.get(row)).unwrap_or(0);
         let mut row = self.hardware_row;
         let mut top = self.viewport_top;
-        let mut out = removed_images(&self.previous, &lines);
+        let mut out = FrameWriter::new(write);
+        out.append(&removed_images(&self.previous, &lines))?;
+        let mut movement = String::new();
         if reset || self.previous.is_empty() {
-            if reset { out.push_str("\x1b[2J\x1b[H\x1b[3J"); }
+            if reset { out.append("\x1b[2J\x1b[H\x1b[3J")?; }
             for (index, line) in lines.iter().enumerate() {
-                if index > 0 { out.push_str("\r\n"); }
-                write_row(&mut out, line);
+                if index > 0 { out.append("\r\n")?; }
+                emit_row(line, |value| out.append(value))?;
             }
             row = last_row;
             top = lines.len().saturating_sub(height);
         } else if let Some(first) = first {
             let append = first == self.previous.len();
             let target = if append { first - 1 } else { first };
-            move_rows(&mut out, row, target);
-            if append { out.push_str("\r\n"); } else { out.push('\r'); }
+            move_rows(&mut movement, row, target);
+            out.append(&movement)?;
+            movement.clear();
+            out.append(if append { "\r\n" } else { "\r" })?;
             for index in first..=mutable_end {
                 if index != first {
-                    if index < lines.len() { out.push_str("\r\n"); }
-                    else { out.push_str("\x1b[1B\r"); }
+                    out.append(if index < lines.len() { "\r\n" } else { "\x1b[1B\r" })?;
                 }
-                out.push_str("\x1b[2K");
+                out.append("\x1b[2K")?;
                 if let Some(line) = lines.get(index) {
-                    write_row(&mut out, line);
+                    emit_row(line, |value| out.append(value))?;
                 }
             }
             row = mutable_end;
@@ -672,14 +714,15 @@ impl Tui {
         let cursor = cursor.and_then(|(from_end, column)| {
             last_row.checked_sub(from_end).filter(|row| *row >= top).map(|row| (row, column))
         });
-        if !out.is_empty() || cursor != self.cursor {
+        if out.started || cursor != self.cursor {
             if let Some((target, column)) = cursor {
-                move_rows(&mut out, row, target);
+                move_rows(&mut movement, row, target);
+                out.append(&movement)?;
                 row = target;
-                out.push_str(format!("\x1b[{}G\x1b[?25h", column).as_str());
-            } else { out.push_str("\x1b[?25l"); }
+                out.append(&format!("\x1b[{}G\x1b[?25h", column))?;
+            } else { out.append("\x1b[?25l")?; }
         }
-        if !out.is_empty() { write(format!("{}{}{}", BEGIN, out, END).as_str())?; }
+        out.finish()?;
         self.previous = lines;
         self.width = width;
         self.height = height;
@@ -699,17 +742,20 @@ impl Tui {
 }
 
 fn write_row(out: &mut String, line: &str) {
-    let mut line = line;
+    let _: Result<(), ()> = emit_row(line, |value| { out.push_str(value); Ok(()) });
+}
+
+fn emit_row<E>(mut line: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
     while let Some(marker) = line.strip_prefix("\x1b]133;") {
         let Some(marker) = marker.strip_prefix(['A', 'B', 'C']) else { break; };
         let Some(rest) = marker.strip_prefix('\x07').or_else(|| marker.strip_prefix("\x1b\\")) else { break; };
         line = rest;
     }
     if terminal_image::is_image_line(line) {
-        out.push_str(line);
+        emit(line)
     } else {
-        out.push_str(width::normalize_terminal_output(line).as_ref());
-        out.push_str(RESET);
+        emit(width::normalize_terminal_output(line).as_ref())?;
+        emit(RESET)
     }
 }
 

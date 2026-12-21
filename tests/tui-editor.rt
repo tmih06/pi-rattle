@@ -464,6 +464,39 @@ fn cursor_markers_stay_internal() {
     println!("Rattle TUI: duplicate and offscreen cursor markers stay internal in both terminal modes");
 }
 
+fn bounded_inline_writes() {
+    struct Rows(Vec<String>);
+    impl Component for Rows {
+        fn render(&self, _width: usize, lines: &mut Vec<String>) { lines.extend_from_slice(&self.0); }
+    }
+    let empty = Container::new(Vec::new());
+    let image = format!("\x1b_Ga=T,f=100;{}\x1b\\", "🙂".repeat(300_000));
+    for incremental in [false, true] {
+        let mut tui = Tui::new(false);
+        let mut rows = Vec::new();
+        if incremental {
+            let before = Rows(vec![String::from("before")]);
+            tui.render(80, 24, &before, &empty, None, |_| Ok(())).unwrap();
+            rows = before.0;
+        }
+        rows.extend([image.clone(), image.clone()]);
+        let mut output = String::new();
+        let mut writes = 0;
+        tui.render(80, 24, &Rows(rows), &empty, None,
+            |chunk| {
+                assert!(chunk.len() <= 1024 * 1024);
+                writes += 1;
+                output.push_str(chunk);
+                Ok(())
+            }).unwrap();
+        assert!(writes > 2);
+        let content = if incremental { format!("\r\n\x1b[2K{image}\r\n\x1b[2K{image}") }
+            else { format!("{image}\r\n{image}") };
+        assert!(output == format!("\x1b[?2026h\x1b[?7s\x1b[?7l{content}\x1b[?25l\x1b[?7h\x1b[?7r\x1b[?2026l"));
+    }
+    println!("Rattle TUI: large full and differential frames stay byte-identical across bounded UTF-8 writes");
+}
+
 fn overlay_line_cases() {
     let base = "abcd让EFGH";
     let segments = width::extract_segments(base, 5, 9, 11, true);
@@ -1729,6 +1762,7 @@ fn main() {
     kitty_keypad_cases();
     prompt_markers_stay_internal();
     cursor_markers_stay_internal();
+    bounded_inline_writes();
     println!("Rattle terminal input: configured, invalid, SSH and local Escape timeouts passed");
     assert_eq!(title_sequence("pi - work\x07\x1b]52;c;Zm9v\x07\u{009b}2J - repo"),
         "\x1b]0;pi - work ]52;c;Zm9v 2J - repo\x07");
