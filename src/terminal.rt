@@ -41,6 +41,7 @@ enum TranscriptEntry {
     Assistant(String),
     Bash { command: String, excluded: bool, result: Value },
     Summary { tokens_before: Option<String> },
+    CompactedHistory(String),
 }
 
 #[derive(Clone, Copy)]
@@ -241,13 +242,16 @@ impl Component for Transcript<'_> {
                     render_bash(command, *excluded, result, width, self.pad, lines);
                     continue;
                 }
-                TranscriptEntry::Summary { tokens_before } => {
+                TranscriptEntry::Summary { .. } | TranscriptEntry::CompactedHistory(_) => {
                     lines.push(String::new());
-                    let (label, description) = if let Some(tokens) = tokens_before {
-                        ("compaction", format!("Compacted from {} tokens", tokens))
-                    } else { ("branch", String::from("Branch summary")) };
+                    let (label, description) = match entry {
+                        TranscriptEntry::Summary { tokens_before: Some(tokens) } =>
+                            ("compaction", format!("\x1b[2mCompacted from {} tokens (ctrl+o to expand)\x1b[22m", tokens)),
+                        TranscriptEntry::CompactedHistory(tokens) => ("earlier messages compacted",
+                            format!("\x1b[2mMessages before this point ({} tokens) were compacted into the summary below. /tree shows the full history.\x1b[22m", tokens)),
+                        _ => ("branch", String::from("\x1b[2mBranch summary (ctrl+o to expand)\x1b[22m")),
+                    };
                     let label = format!("\x1b[35m\x1b[1m[{}]\x1b[22;39m", label);
-                    let description = format!("\x1b[2m{} (ctrl+o to expand)\x1b[22m", description);
                     let label = Text::new(&label, 0, 0);
                     let description = Text::new(&description, 0, 0);
                     Box { children: Container { children: vec![&label, &Spacer(1), &description] },
@@ -260,7 +264,8 @@ impl Component for Transcript<'_> {
             let user = matches!(entry, TranscriptEntry::User(_));
             if user && index > 0 && matches!(self.entries[index - 1],
                 TranscriptEntry::User(_) | TranscriptEntry::Assistant(_) | TranscriptEntry::Status(_, _) |
-                TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. }) {
+                TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. } |
+                TranscriptEntry::CompactedHistory(_)) {
                 lines.push(String::new());
             }
             let text = safe_text(text);
@@ -385,17 +390,21 @@ impl Terminal {
     }
 
     pub fn summary(&mut self, tokens_before: Option<u64>) -> Result<(), &'static str> {
-        let tokens_before = tokens_before.map(|count| {
-            let digits = format!("{}", count);
-            let mut grouped = String::new();
-            for (index, digit) in digits.chars().enumerate() {
-                if index != 0 && (digits.len() - index) % 3 == 0 { grouped.push(','); }
-                grouped.push(digit);
-            }
-            grouped
-        });
+        let tokens_before = tokens_before.map(group_tokens);
         self.transcript.push(TranscriptEntry::Summary { tokens_before });
         self.render(None)
+    }
+
+    pub fn start_compacted_history(&mut self, tokens: u64) {
+        self.transcript.retain(|entry| matches!(entry, TranscriptEntry::Header(_)));
+        self.transcript.push(TranscriptEntry::CompactedHistory(group_tokens(tokens)));
+    }
+
+    pub fn end_compacted_history(&mut self, tokens: u64) -> Result<(), &'static str> {
+        if matches!(self.transcript.last(), Some(TranscriptEntry::CompactedHistory(_))) {
+            self.transcript.pop();
+        }
+        self.summary(Some(tokens))
     }
 
     pub fn header(&mut self, details: bool) -> Result<(), &'static str> {
@@ -594,6 +603,16 @@ impl Drop for Terminal {
 
 enum Sequence {
     Edit(Key), Text(char), Submit, Clear, Eof, Save, Cancel,
+}
+
+fn group_tokens(count: u64) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index != 0 && (digits.len() - index) % 3 == 0 { grouped.push(','); }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 fn escape_complete(sequence: &[u8], byte: u8) -> bool {

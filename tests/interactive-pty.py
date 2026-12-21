@@ -475,6 +475,42 @@ try:
                         failures.append(diff)
                     else:
                         print(f"Interactive PTY differential: {scenario} matched in {mode} mode (1 frame)")
+                settings_path = agent / "settings.json"
+                settings_path.write_text(json.dumps({"compaction": {"keepRecentTokens": 1}}))
+                compact_seed = [seed[0]]
+                for entry_id, parent, role, content in [
+                    ("previous", None, "user", "previous prompt"),
+                    ("reply", "previous", "assistant", "previous reply"),
+                    ("retained", "reply", "user", "retained prompt"),
+                ]:
+                    message = {"role": role, "content": [{"type": "text", "text": content}], "timestamp": 1}
+                    if role == "assistant":
+                        message.update(api="openai-completions", provider="fixture", model="demo", stopReason="stop",
+                                       usage={"input": 5, "output": 3, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 8,
+                                              "cost": dict.fromkeys(["input", "output", "cacheRead", "cacheWrite", "total"], 0)})
+                    compact_seed.append({"type": "message", "id": entry_id, "parentId": parent,
+                                         "timestamp": timestamp, "message": message})
+                script = [(b"/compact Preserve fixture details.\r", b"earlier messages compacted"),
+                          (b"/compact\r", b"Already compacted")]
+                frames = []
+                for command in [["node", str(upstream)], [str(candidate)]]:
+                    summary_path.write_text("".join(json.dumps(entry) + "\n" for entry in compact_seed))
+                    start = len(Provider.prompts)
+                    frames.append(run(command, directory, env, mode, script=script, session=summary_path))
+                    requests = Provider.prompts[start:]
+                    assert len(requests) == 1 and "Preserve fixture details." in requests[0], requests
+                    entries = [json.loads(line) for line in summary_path.read_text().splitlines()]
+                    compacted, = [entry for entry in entries if entry["type"] == "compaction"]
+                    assert compacted["firstKeptEntryId"] == "retained", compacted
+                settings_path.unlink()
+                differences = ["".join(difflib.unified_diff(rendered_screen(left, pi_root),
+                    rendered_screen(right, pi_root), fromfile=f"Pinned Pi ({mode}, /compact, frame {index})",
+                    tofile=f"Native Rattle ({mode}, /compact, frame {index})"))
+                    for index, (left, right) in enumerate(zip(*frames, strict=True), 1)]
+                if any(differences):
+                    failures.extend(differences)
+                else:
+                    print(f"Interactive PTY differential: manual compaction and rejection matched in {mode} mode (2 frames)")
             assert not failures, "\n" + "\n".join(failures)
 finally:
     server.shutdown()

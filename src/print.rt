@@ -385,6 +385,7 @@ struct PrintTransport {
     json_output: bool,
     rpc: Option<RpcInput>,
     interactive: bool,
+    manual_compaction: bool,
 }
 
 struct RpcInput {
@@ -605,7 +606,7 @@ impl LiveTransport for PrintTransport {
 
     fn complete(&mut self, messages: &[Value], steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<Value, &'static str> {
         let mut failure = None;
-        let compacting = self.rpc.as_ref().and_then(|rpc| rpc.state.as_ref())
+        let compacting = self.manual_compaction || self.rpc.as_ref().and_then(|rpc| rpc.state.as_ref())
             .is_some_and(|state| matches!(json::get(state, "isCompacting"), Some(Value::Bool(true))));
         let tools = if compacting { &[] } else { self.tools.as_slice() };
         let result = provider::chat_turn(&self.params, messages, tools, &mut || {
@@ -691,7 +692,8 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     session.configure(&object([("settings", settings.clone())]));
     let codemode_only = json::get(settings, "codemode").and_then(|codemode| field(codemode, "mode")) == Some("only");
     let transport = PrintTransport { params, tools: Vec::new(), mcp_tools, codemode_only, extensions: Extensions::default(),
-        extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false };
+        extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false,
+        manual_compaction: false };
     Ok((session, model, transport))
 }
 
@@ -819,32 +821,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 terminal.header(details)?;
             }
             for message in journal.messages() {
-                match field(&message, "role") {
-                    Some("compactionSummary") => {
-                        let tokens = match json::get(&message, "tokensBefore") {
-                            Some(Value::Number(value)) => value.as_str().parse::<u64>().unwrap_or(0),
-                            _ => 0,
-                        };
-                        terminal.summary(Some(tokens))?;
-                        continue;
-                    }
-                    Some("branchSummary") => {
-                        terminal.summary(None)?;
-                        continue;
-                    }
-                    _ => (),
-                }
-                if field(&message, "role") == Some("bashExecution") {
-                    let command = String::from(field(&message, "command").unwrap_or(""));
-                    let excluded = matches!(json::get(&message, "excludeFromContext"), Some(Value::Bool(true)));
-                    terminal.bash(&command, excluded, message)?;
-                    continue;
-                }
-                if let Some(role @ ("assistant" | "user")) = field(&message, "role") {
-                    let content = crate::agent::message_text(&message);
-                    if role == "user" { terminal.add_history(content.as_str()); }
-                    terminal.message(content.as_str(), role == "user")?;
-                }
+                render_interactive_message(terminal, message, true)?;
             }
             let count = journal.compaction_count();
             if count != 0 {
@@ -901,6 +878,31 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         }
                         continue;
                     }
+                }
+                if command == "/compact" || command.starts_with("/compact ") {
+                    transport.manual_compaction = true;
+                    let result = session.live_compact(journal, &model, command.strip_prefix("/compact ").map(str::trim),
+                        &mut transport);
+                    transport.manual_compaction = false;
+                    match result {
+                        Ok(result) => {
+                            let tokens = footer_number::<u64>(&result, "tokensBefore").unwrap_or(0);
+                            interactive_footer(terminal, &footer_cwd, journal, &footer_model, thinking.as_str(), settings);
+                            terminal.start_compacted_history(tokens);
+                            for message in journal.messages() {
+                                if field(&message, "role") != Some("compactionSummary") {
+                                    render_interactive_message(terminal, message, false)?;
+                                }
+                            }
+                            terminal.end_compacted_history(tokens)?;
+                        }
+                        Err(error) => {
+                            let error = if error.as_str() == "Compaction cancelled" { error }
+                                else { format!("Compaction failed: {}", error) };
+                            terminal.status(error, StatusKind::Error)?;
+                        }
+                    }
+                    continue;
                 }
                 if command == "/export" || command.starts_with("/export ") {
                     let output = path_command_argument(command, "/export").filter(|path| !path.is_empty());
@@ -1055,6 +1057,24 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         }
     }
     Ok(json::get(&state, "lastAssistantText").cloned().filter(|value| json::text(value).is_some()).unwrap_or_else(|| text("")))
+}
+
+fn render_interactive_message(terminal: &mut Terminal, message: Value, populate_history: bool) -> Result<(), &'static str> {
+    match field(&message, "role") {
+        Some("compactionSummary") => terminal.summary(Some(footer_number::<u64>(&message, "tokensBefore").unwrap_or(0))),
+        Some("branchSummary") => terminal.summary(None),
+        Some("bashExecution") => {
+            let command = String::from(field(&message, "command").unwrap_or(""));
+            let excluded = matches!(json::get(&message, "excludeFromContext"), Some(Value::Bool(true)));
+            terminal.bash(&command, excluded, message)
+        }
+        Some(role @ ("assistant" | "user")) => {
+            let content = crate::agent::message_text(&message);
+            if role == "user" && populate_history { terminal.add_history(content.as_str()); }
+            terminal.message(content.as_str(), role == "user")
+        }
+        _ => Ok(()),
+    }
 }
 
 fn path_command_argument<'a>(text: &'a str, command: &str) -> Option<&'a str> {
