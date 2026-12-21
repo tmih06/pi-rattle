@@ -9,6 +9,9 @@ case ${1:-} in
     --simulation) source=src/simulation.rt; output=build/pi-simulation ;;
     *) printf 'Usage: %s [--simulation]\n' "$0" >&2; exit 2 ;;
 esac
+if [[ ${PI_SANITIZE_FFI:-0} == 1 ]]; then
+    output+=-sanitized
+fi
 
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
     printf 'pi-rattle builds on Linux x86-64 only.\n' >&2
@@ -28,6 +31,10 @@ link_native() {
     local sources=(native/http.c native/process.c native/session.c native/yaml.c)
     local libs=("${curl_libs[@]}" "${yaml_libs[@]}")
     local quickjs_objects=()
+    local sanitizer_flags=()
+    if [[ ${PI_SANITIZE_FFI:-0} == 1 ]]; then
+        sanitizer_flags=(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
+    fi
     local fd=${PI_BUILD_FD:-$(command -v fd || command -v fdfind || true)}
     local rg=${PI_BUILD_RG:-$(command -v rg || true)}
     local asset asset_flags=()
@@ -53,17 +60,17 @@ link_native() {
         exit 1
     fi
     for unit in quickjs dtoa libregexp libunicode; do
-        "${CC:-cc}" -std=c11 -O3 -D_GNU_SOURCE -c "$quickjs/$unit.c" -o "$work/$unit.o"
+        "${CC:-cc}" -std=c11 -O3 "${sanitizer_flags[@]}" -D_GNU_SOURCE -c "$quickjs/$unit.c" -o "$work/$unit.o"
         quickjs_objects+=("$work/$unit.o")
     done
     local extension_flags=()
     if [[ $source == src/main.rt ]]; then extension_flags+=(-DPI_WITH_EXTENSION_STRIPPER); fi
-    "${CC:-cc}" -std=c11 -O3 -D_GNU_SOURCE -Wall -Wextra -Werror -isystem "$quickjs" "${extension_flags[@]}" \
+    "${CC:-cc}" -std=c11 -O3 "${sanitizer_flags[@]}" -D_GNU_SOURCE -Wall -Wextra -Werror -isystem "$quickjs" "${extension_flags[@]}" \
         -c native/extensions.c -o "$work/extensions.o"
     quickjs_objects+=("$work/extensions.o")
     libs+=(-lcrypto -lm -ldl -pthread)
     "${CC:-cc}" -c "${asset_flags[@]}" native/executables.S -o "$work/executables.o"
-    "${CC:-cc}" -std=c11 -O3 -Wall -Wextra -Werror "${curl_cflags[@]}" "${yaml_cflags[@]}" \
+    "${CC:-cc}" -std=c11 -O3 "${sanitizer_flags[@]}" -Wall -Wextra -Werror "${curl_cflags[@]}" "${yaml_cflags[@]}" \
         "$work/imports.o" "${sources[@]}" "$work/executables.o" "${quickjs_objects[@]}" \
         "${libs[@]}" -o "$work/image"
     "$compiler" link --unproved --crate-name pi --library-crates "$library_crates" \

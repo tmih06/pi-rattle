@@ -11,6 +11,9 @@ import { NativeSimulation } from "./simulation-client.mjs";
 const { SseDecoder } = await import(pathToFileURL(resolve(
     process.env.PI_ROOT ?? "../pi", "packages/ai/src/utils/sse.ts",
 )));
+const { fauxAssistantMessage } = await import(pathToFileURL(resolve(
+    process.env.PI_ROOT ?? "../pi", "packages/ai/src/providers/faux.ts",
+)));
 const chunks = [Buffer.from(": ping\r"), Buffer.from("\nevent: delta\n"), Buffer.from("data: é\n\ndata: tail")];
 const requests = [];
 const mcpRequests = [];
@@ -19,9 +22,14 @@ const notificationGets = [];
 let notificationTools = ["before"];
 let notifyReconnected;
 const reconnected = new Promise((done) => { notifyReconnected = done; });
+const pendingInitializations = new Map();
 const server = createServer(async (request, response) => {
     const payload = [];
     for await (const bytes of request) payload.push(bytes);
+    if (pendingInitializations.has(request.url)) {
+        pendingInitializations.get(request.url)(request.socket);
+        return;
+    }
     if (request.url === "/mcp-notifications") {
         if (request.method === "DELETE") { response.writeHead(204).end(); return; }
         if (request.method === "GET") {
@@ -76,7 +84,8 @@ const server = createServer(async (request, response) => {
     response.end();
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
-const native = new NativeSimulation(realpathSync(process.env.PI_SIMULATION_BINARY ?? "build/pi-simulation"), process.cwd());
+const binary = realpathSync(process.env.PI_SIMULATION_BINARY ?? "build/pi-simulation");
+const native = new NativeSimulation(binary, process.cwd());
 try {
     await native.hello();
     await native.request("init", {});
@@ -151,6 +160,34 @@ try {
     assert.ok(active.includes("mcp__reconnect__after"));
     assert.ok(!active.includes("mcp__reconnect__before"));
     console.log("MCP HTTP notifications: reconnected with Last-Event-ID and refreshed the native tool catalog");
+    const pendingRuns = await Promise.allSettled(Array.from({ length: 8 }, async (_, lane) => {
+        for (let attempt = 0; attempt < 16; attempt++) {
+            const path = `/pending/${lane}/${attempt}`;
+            let timeout;
+            const initialized = new Promise((done) => pendingInitializations.set(path, done));
+            const pending = new NativeSimulation(binary, process.cwd());
+            try {
+                await pending.hello();
+                await pending.request("init", {});
+                await pending.request("session.configureMcpTools", {
+                    servers: { slow: { url: new URL(path, endpoint).href, exposure: "direct" } },
+                    background: true, startupWaitMs: 20,
+                });
+                const socket = await Promise.race([initialized, new Promise((_, reject) => {
+                    timeout = setTimeout(() => reject(new Error("Pending MCP server did not receive initialize")), 3000);
+                })]);
+                await pending.request("faux.setResponses", [fauxAssistantMessage("ready")]);
+                await pending.request("session.prompt", ["start"]);
+                socket.destroy();
+            } finally {
+                clearTimeout(timeout);
+                pendingInitializations.delete(path);
+                await pending.close();
+            }
+        }
+    }));
+    for (const result of pendingRuns) if (result.status === "rejected") throw result.reason;
+    console.log("MCP pending discovery: 128 peer disconnect and shutdown trials passed");
     const agentDir = await mkdtemp(join(process.cwd(), "build", "mcp-list-"));
     try {
         await writeFile(join(agentDir, "mcp.json"), JSON.stringify({

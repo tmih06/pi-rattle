@@ -1,4 +1,5 @@
 #include <curl/curl.h>
+#include <openssl/crypto.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -132,6 +133,8 @@ done:
     curl_easy_cleanup(curl);
     curl_slist_free_all(list);
     free(target);
+    // Rattle's join can return before pthread TLS destructors run.
+    OPENSSL_thread_stop();
     return result;
 }
 
