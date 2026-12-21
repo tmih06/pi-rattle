@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const TUI_DEFAULTS: &[(&str, &[&str])] = &[
+    ("tui.editor.cursorUp", &["up"]),
+    ("tui.editor.cursorDown", &["down"]),
+    ("tui.editor.historyPrevious", &[]),
+    ("tui.editor.historyNext", &[]),
+    ("tui.editor.cursorLeft", &["left", "ctrl+b"]),
+    ("tui.editor.cursorRight", &["right", "ctrl+f"]),
+    ("tui.editor.cursorWordLeft", &["alt+left", "ctrl+left", "alt+b"]),
+    ("tui.editor.cursorWordRight", &["alt+right", "ctrl+right", "alt+f"]),
+    ("tui.editor.cursorLineStart", &["home", "ctrl+a"]),
+    ("tui.editor.cursorLineEnd", &["end", "ctrl+e"]),
+    ("tui.editor.jumpForward", &["ctrl+]"]),
+    ("tui.editor.jumpBackward", &["ctrl+alt+]"]),
+    ("tui.editor.pageUp", &["pageUp", "ctrl+pageUp"]),
+    ("tui.editor.pageDown", &["pageDown", "ctrl+pageDown"]),
+    ("tui.editor.deleteCharBackward", &["backspace", "shift+backspace"]),
+    ("tui.editor.deleteCharForward", &["delete", "shift+delete", "ctrl+d"]),
+    ("tui.editor.deleteWordBackward", &["ctrl+w", "alt+backspace"]),
+    ("tui.editor.deleteWordForward", &["alt+d", "alt+delete"]),
+    ("tui.editor.deleteToLineStart", &["ctrl+u"]),
+    ("tui.editor.deleteToLineEnd", &["ctrl+k"]),
+    ("tui.editor.yank", &["ctrl+y"]),
+    ("tui.editor.yankPop", &["alt+y"]),
+    ("tui.editor.undo", &["ctrl+-"]),
+    ("tui.input.newLine", &["shift+enter", "ctrl+j"]),
+    ("tui.input.submit", &["enter"]),
+    ("tui.input.tab", &["tab"]),
+    ("tui.input.copy", &["ctrl+c"]),
+    ("tui.select.up", &["up"]),
+    ("tui.select.down", &["down"]),
+    ("tui.select.pageUp", &["pageUp"]),
+    ("tui.select.pageDown", &["pageDown"]),
+    ("tui.select.confirm", &["enter"]),
+    ("tui.select.cancel", &["escape", "ctrl+c"]),
+    ("tui.altScreen.pageUp", &["pageUp"]),
+    ("tui.altScreen.pageDown", &["pageDown"]),
+    ("tui.altScreen.halfPageUp", &[]),
+    ("tui.altScreen.halfPageDown", &[]),
+    ("tui.altScreen.lineUp", &[]),
+    ("tui.altScreen.lineDown", &[]),
+    ("tui.altScreen.previousPrompt", &["ctrl+shift+up", "ctrl+up"]),
+    ("tui.altScreen.nextPrompt", &["ctrl+shift+down", "ctrl+down"]),
+    ("tui.altScreen.search", &["ctrl+shift+f"]),
+    ("tui.altScreen.searchNext", &["enter", "ctrl+g"]),
+    ("tui.altScreen.searchPrevious", &["shift+enter", "ctrl+shift+g"]),
+    ("tui.altScreen.searchClose", &["escape"]),
+    ("tui.altScreen.top", &["ctrl+home"]),
+    ("tui.altScreen.bottom", &["ctrl+end"]),
+];
+
+pub struct Keybindings {
+    resolved: Vec<(String, Vec<String>)>,
+    conflicts: Vec<(String, Vec<String>)>,
+}
+
+impl Keybindings {
+    pub fn new(defaults: &[(&str, &[&str])], overrides: &[(&str, &[&str])]) -> Self {
+        let mut claims: Vec<(String, Vec<String>)> = Vec::new();
+        for &(action, keys) in overrides {
+            if !defaults.iter().any(|definition| definition.0 == action) { continue; }
+            for &key in keys {
+                if let Some((_, actions)) = claims.iter_mut().find(|claim| claim.0 == key) {
+                    if !actions.iter().any(|item| item == action) { actions.push(String::from(action)); }
+                } else {
+                    claims.push((String::from(key), vec![String::from(action)]));
+                }
+            }
+        }
+        claims.retain(|claim| claim.1.len() > 1);
+        let resolved = defaults.iter().map(|&(action, default_keys)| {
+            let keys = overrides.iter().find(|entry| entry.0 == action).map_or(default_keys, |entry| entry.1);
+            let mut unique = Vec::<String>::new();
+            for &key in keys {
+                if !unique.iter().any(|item| item == key) { unique.push(String::from(key)); }
+            }
+            (String::from(action), unique)
+        }).collect();
+        Self { resolved, conflicts: claims }
+    }
+
+    pub fn keys(&self, action: &str) -> &[String] {
+        self.resolved.iter().find(|entry| entry.0 == action).map_or(&[], |entry| entry.1.as_slice())
+    }
+
+    pub fn matches(&self, action: &str, key: &str) -> bool {
+        self.keys(action).iter().any(|configured| configured.as_str() == key)
+    }
+
+    pub fn matches_newline(&self, input: &[u8]) -> bool {
+        let key = match input {
+            b"\n" => "ctrl+j",
+            b"\x1b\r" => "shift+enter",
+            _ => {
+                let Some(report) = std::str::from_utf8(input).ok()
+                    .and_then(|text| text.strip_prefix("\x1b["))
+                    .and_then(|text| text.strip_suffix('u')) else { return false; };
+                let Some((code, modifiers)) = report.split_once(';') else { return false; };
+                let (modifiers, event) = modifiers.split_once(':').unwrap_or((modifiers, "1"));
+                if !matches!(event, "1" | "2") { return false; }
+                let Some(modifiers) = modifiers.parse::<u32>().ok().and_then(|value| value.checked_sub(1)) else {
+                    return false;
+                };
+                let mut codes = code.split(':');
+                let code = codes.next();
+                let base = codes.nth(1).filter(|value| !value.is_empty()).or(code);
+                match (code, base, modifiers & !(64 | 128)) {
+                    (Some("13" | "57414"), _, 1) => "shift+enter",
+                    (_, Some("106"), 4) => "ctrl+j",
+                    _ => return false,
+                }
+            }
+        };
+        self.matches("tui.input.newLine", key)
+    }
+
+    pub fn conflicts(&self) -> &[(String, Vec<String>)] { &self.conflicts }
+}

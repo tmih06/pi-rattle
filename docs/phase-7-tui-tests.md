@@ -16,7 +16,7 @@ The table records file-level status, not the number of native assertions. “Par
 | exit-restore | Unmapped in unit suite |
 | fuzzy | 20/20 — `fuzzy_cases` |
 | input | Partial — `input_layout` |
-| keybindings | Unmapped |
+| keybindings | 7/7 — `keybinding_cases`; configurable key dispatch is not yet wired |
 | keys | Unmapped |
 | latex | Unmapped |
 | layout | Partial — `text_and_box_layout` |
@@ -58,4 +58,4 @@ The table records file-level status, not the number of native assertions. “Par
 | word-navigation | Partial — `word_navigation_boundaries` |
 | wrap-ansi | 25/25 — `ansi_wrapping_cases` |
 
-Audited full-file mappings: **22/51 files, 148/1,252 cases**. Partial matches are not included in this count.
+Audited full-file mappings: **23/51 files, 155/1,252 cases**. Partial matches are not included in this count.
