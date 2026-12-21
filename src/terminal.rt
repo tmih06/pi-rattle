@@ -2,6 +2,7 @@
 
 use crate::editor::{Editor, Key};
 use crate::tui::{Component, Container, Spacer, Text, Tui};
+use std::env;
 use std::string::String;
 use std::vec::Vec;
 
@@ -32,7 +33,7 @@ pub struct Terminal {
 }
 
 enum TranscriptEntry {
-    Header(String),
+    Header(bool),
     Notice(String),
     User(String),
     Assistant(String),
@@ -41,6 +42,7 @@ enum TranscriptEntry {
 struct Transcript<'a> {
     entries: &'a [TranscriptEntry],
     pad: usize,
+    true_color: bool,
 }
 
 #[derive(Default)]
@@ -54,6 +56,48 @@ fn cell_width(text: &str) -> usize { text.chars().map(char_width).sum() }
 
 fn pad_row(row: &mut String, width: usize) {
     for _ in cell_width(row.as_str())..width { row.push(' '); }
+}
+
+fn header_row(spans: &[(&str, &str)], width: usize, lines: &mut Vec<String>) {
+    let mut row = String::new();
+    let mut cells = 0;
+    for &(text, style) in spans {
+        if text.is_empty() { continue; }
+        row.push_str(style);
+        for ch in text.chars() {
+            let size = char_width(ch);
+            if size > width { continue; }
+            if cells + size > width {
+                row.push_str("\x1b[0m");
+                lines.push(std::mem::take(&mut row));
+                cells = 0;
+                row.push_str(style);
+            }
+            row.push(ch);
+            cells += size;
+        }
+        if !style.is_empty() { row.push_str("\x1b[0m"); }
+    }
+    for _ in cells..width { row.push(' '); }
+    lines.push(row);
+}
+
+fn render_header(details: bool, true_color: bool, width: usize, lines: &mut Vec<String>) {
+    let (top, coral, blue, yellow) = if true_color {
+        ("\x1b[38;2;228;138;122;48;2;79;142;179m", "\x1b[38;2;228;138;122m", "\x1b[38;2;79;142;179m", "\x1b[38;2;234;182;93m")
+    } else {
+        ("\x1b[38;5;174;48;5;67m", "\x1b[38;5;174m", "\x1b[38;5;67m", "\x1b[38;5;179m")
+    };
+    Spacer(1).render(width, lines);
+    header_row(&[(" ", ""), ("▀", top), ("▀█", coral), ("  ", ""), ("v1.10.0", "\x1b[2m")], width, lines);
+    header_row(&[(" ", ""), ("█▀", blue), (" ", ""), ("█", yellow), (" ", ""),
+        ("escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more", "\x1b[2m")], width, lines);
+    let hint = if details { "Press ctrl+o to show full startup help and loaded resources." }
+        else { "Press ctrl+o to show full startup help." };
+    header_row(&[(" ", ""), (hint, "\x1b[2m")], width, lines);
+    header_row(&[], width, lines);
+    header_row(&[(" ", ""), ("Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.", "\x1b[2m")], width, lines);
+    Spacer(1).render(width, lines);
 }
 
 fn fit(text: &str, width: usize) -> &str {
@@ -72,7 +116,7 @@ impl Component for Footer {
         if path.len() < self.cwd.len() && width >= 3 {
             path = format!("{}...", fit(self.cwd.as_str(), width - 3));
         }
-        lines.push(path);
+        lines.push(format!("\x1b[2m{}", path));
         let mut stats = String::from(fit(self.stats.as_str(), width));
         let left = cell_width(stats.as_str());
         let model = fit(self.model.as_str(), width.saturating_sub(left + 2));
@@ -80,7 +124,7 @@ impl Component for Footer {
             for _ in 0..width.saturating_sub(left + cell_width(model)) { stats.push(' '); }
             stats.push_str(model);
         }
-        lines.push(stats);
+        lines.push(format!("\x1b[2m{}", stats));
     }
 }
 
@@ -120,12 +164,23 @@ impl EditorRows {
         let limit = (height * 3 / 10).max(5);
         let start = (cursor.0 + 1).saturating_sub(limit);
         let end = (start + limit).min(rows.len());
-        let border: String = std::iter::repeat('─').take(width).collect();
+        let border: String = format!("\x1b[2m{}", std::iter::repeat('─').take(width).collect::<String>());
         let mut frame = vec![border.clone()];
-        frame.extend(rows.drain(start..end).map(|mut row| {
+        for (index, mut row) in rows.drain(start..end).enumerate() {
             pad_row(&mut row, width);
-            row
-        }));
+            if start + index == cursor.0 {
+                let mut cells = 0;
+                for (at, ch) in row.char_indices() {
+                    if cells == cursor.1 {
+                        row.insert_str(at + ch.len_utf8(), "\x1b[27m");
+                        row.insert_str(at, "\x1b[7m");
+                        break;
+                    }
+                    cells += char_width(ch);
+                }
+            }
+            frame.push(row);
+        }
         frame.push(border);
         (Self(frame), (end - cursor.0, (cursor.1 + 1).min(width)))
     }
@@ -135,12 +190,8 @@ impl Component for Transcript<'_> {
     fn render(&self, width: usize, lines: &mut Vec<String>) {
         for (index, entry) in self.entries.iter().enumerate() {
             let text = match entry {
-                TranscriptEntry::Header(text) => {
-                    Spacer(1).render(width, lines);
-                    let start = lines.len();
-                    Text(text.as_str()).render(width, lines);
-                    for line in &mut lines[start..] { pad_row(line, width); }
-                    Spacer(1).render(width, lines);
+                TranscriptEntry::Header(details) => {
+                    render_header(*details, self.true_color, width, lines);
                     continue;
                 }
                 TranscriptEntry::Notice(text) => { Text(text.as_str()).render(width, lines); continue; }
@@ -192,7 +243,13 @@ impl Terminal {
         self.size = size;
         let columns = (size & 0xffff) as usize;
         let rows = (size >> 16) as usize;
-        let transcript = Transcript { entries: &self.transcript, pad: self.output_pad };
+        let transcript = Transcript { entries: &self.transcript, pad: self.output_pad,
+            true_color: match env::var("PI_TRUE_COLOR").ok().as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => matches!(env::var("COLORTERM").ok().as_deref(), Some("truecolor" | "24bit"))
+                    || env::var("TERM").ok().is_some_and(|term| term.ends_with("-direct")),
+            } };
         let columns = if columns == 0 { 80 } else { columns };
         let rows = if rows == 0 { 24 } else { rows };
         let editor = editor.map(|(text, offset)| EditorRows::layout(text, offset, columns, rows));
@@ -215,8 +272,8 @@ impl Terminal {
         self.render(None)
     }
 
-    pub fn header(&mut self, text: String) -> Result<(), &'static str> {
-        self.transcript.push(TranscriptEntry::Header(text));
+    pub fn header(&mut self, details: bool) -> Result<(), &'static str> {
+        self.transcript.push(TranscriptEntry::Header(details));
         self.render(None)
     }
 

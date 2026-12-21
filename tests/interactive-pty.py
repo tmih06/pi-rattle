@@ -234,13 +234,52 @@ const chunks = [];
 process.stdin.on("data", chunk => chunks.push(chunk));
 process.stdin.on("end", () => terminal.write(Buffer.concat(chunks), () => {
     const buffer = terminal.buffer.active;
+    const cell = buffer.getNullCell();
+    const rows = [];
     for (let row = 0; row < terminal.rows; row++) {
-        console.log(buffer.getLine(buffer.viewportY + row)?.translateToString(true) ?? "");
+        const line = buffer.getLine(buffer.viewportY + row);
+        const styles = [];
+        let previous = "";
+        for (let col = 0; col < terminal.cols; col++) {
+            const c = line?.getCell(col, cell);
+            const color = (mode, value) => mode === 0 ? "default" : `${mode}:${value.toString(16)}`;
+            const style = c && [
+                c.isFgDefault() ? "default" : color(c.isFgRGB() ? 2 : 1, c.getFgColor()),
+                c.isBgDefault() ? "default" : color(c.isBgRGB() ? 2 : 1, c.getBgColor()),
+                c.isBold() ? "bold" : "",
+                c.isDim() ? "dim" : "",
+                c.isItalic() ? "italic" : "",
+                c.isUnderline() ? `underline=${c.getUnderlineStyle()}` : "",
+                c.isUnderline() ? `underline-color=${color(c.getUnderlineColorMode(), c.getUnderlineColor())}` : "",
+                c.isBlink() ? "blink" : "",
+                c.isInverse() ? "inverse" : "",
+                c.isInvisible() ? "invisible" : "",
+                c.isStrikethrough() ? "strikethrough" : "",
+                c.isOverline() ? "overline" : "",
+            ].filter(Boolean).join(" ");
+            if (style !== previous) {
+                if (col !== 0 || style !== "default default") styles.push(`${col + 1}:${style}`);
+                previous = style;
+            }
+        }
+        const text = line?.translateToString(true) ?? "";
+        rows.push(styles.length ? `${JSON.stringify(text)} [${styles.join("; ")}]` : text);
     }
+    console.log(rows.join("\\n"));
     terminal.dispose();
 }));
 """, str(pi_root / "packages/tui")], input=transcript, text=False,
     ).decode().splitlines(keepends=True)
+
+
+def verify_styled_snapshot(pi_root):
+    plain = rendered_screen(b"fixture ", pi_root)
+    styled = rendered_screen(b"\x1b[1;38;2;18;52;86mfixture\x1b[0;48;5;42m ", pi_root)
+    equivalent = rendered_screen(b"\x1b[1m\x1b[38;2;18;52;86mfixture\x1b[0m\x1b[48;5;42m ", pi_root)
+    assert plain != styled and styled == equivalent, styled[0]
+    assert "1:2:123456 default bold" in styled[0], styled[0]
+    assert "8:default 1:2a" in styled[0], styled[0]
+    print("PTY styled snapshot: RGB foreground, bold, and background on a blank cell distinguished")
 
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
@@ -316,6 +355,9 @@ try:
             upstream = pi_root / "packages/coding-agent/dist/cli.js"
             revision = subprocess.check_output(["git", "-C", pi_root, "rev-parse", "HEAD"], text=True).strip()
             assert revision == "0d3807b86c1c1a1f2fd97c91e79192ce8fe3a327", revision
+            verify_styled_snapshot(pi_root)
+            env.pop("NO_COLOR", None)
+            env["COLORTERM"] = "truecolor"
             env["PI_PACKAGE_DIR"] = str(upstream.parent.parent)
             failures = []
             scenarios = [
