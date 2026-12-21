@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-use crate::grapheme;
+use crate::{grapheme, width};
+use std::ops::Range;
 use crate::undo_stack::UndoStack;
 use std::string::String;
 use std::vec::Vec;
@@ -63,6 +64,36 @@ impl Editor {
     }
 
     pub fn end_paste(&mut self) { self.action = Action::Other; }
+
+    pub fn page(&mut self, up: bool, width: usize, page_size: usize) {
+        self.cancel_jump();
+        self.action = Action::Other;
+        let Ok(text) = std::str::from_utf8(&self.bytes) else { return; };
+        let rows = visual_rows(text, width);
+        let current = rows.iter().rposition(|row| row.start <= self.cursor).unwrap_or(0);
+        let target = if up { current.saturating_sub(page_size) } else { (current + page_size).min(rows.len() - 1) };
+        let source = &rows[current];
+        let destination = &rows[target];
+        let column = text[source.start..self.cursor].encode_utf16().count();
+        let max_column = |index: usize| {
+            let row = &rows[index];
+            let continues = rows.get(index + 1).is_some_and(|next| next.start == row.end);
+            text[row.clone()].encode_utf16().count().saturating_sub(usize::from(continues))
+        };
+        let maximum = max_column(target);
+        let desired = self.preferred_column.filter(|_| column >= max_column(current)).unwrap_or(column);
+        self.preferred_column = (desired > maximum).then_some(desired);
+        let mut remaining = desired.min(maximum);
+        let mut at = destination.start;
+        while at < destination.end && remaining > 0 {
+            let next = self.next(at);
+            let size = text[at..next].encode_utf16().count();
+            if size > remaining { break; }
+            remaining -= size;
+            at = next;
+        }
+        self.cursor = at;
+    }
 
     pub fn backslash_newline(&mut self) -> bool {
         if self.cursor == 0 || self.bytes[self.cursor - 1] != b'\\' { return false; }
@@ -316,4 +347,31 @@ impl Editor {
             }
         }
     }
+}
+
+pub(crate) fn visual_rows(text: &str, width: usize) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    let mut cells = 0;
+    while index < text.len() {
+        let end = grapheme::next(text.as_bytes(), index);
+        let cluster = &text[index..end];
+        if matches!(cluster, "\n" | "\r\n") {
+            rows.push(start..index);
+            start = end;
+            cells = 0;
+        } else {
+            let size = width::cluster(cluster);
+            if cells > 0 && cells + size > width {
+                rows.push(start..index);
+                start = index;
+                cells = 0;
+            }
+            if size <= width { cells += size; }
+        }
+        index = end;
+    }
+    rows.push(start..text.len());
+    rows
 }

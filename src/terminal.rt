@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::editor::{Editor, Key};
+use crate::editor::{visual_rows, Editor, Key};
 use crate::grapheme;
 use crate::json::{self, Value};
 use crate::markdown::Markdown;
@@ -181,49 +181,40 @@ impl Component for EditorRows {
 impl EditorRows {
     fn layout(text: &str, offset: usize, width: usize, height: usize, viewport: &mut EditorViewport) -> (Self, (usize, usize)) {
         let inner = width.saturating_sub(1).max(1);
-        let mut rows = vec![String::new()];
-        let mut cells = 0;
-        let mut cursor = (0, 0, 0);
-        let mut index = 0;
-        while index < text.len() {
-            let end = grapheme::next(text.as_bytes(), index);
-            let cluster = &text[index..end];
-            let newline = cluster == "\n" || cluster == "\r\n";
-            let size = width::cluster(cluster);
-            if !newline && cells > 0 && cells + size > inner {
-                rows.push(String::new());
-                cells = 0;
-            }
-            if (index..end).contains(&offset) {
-                cursor = (rows.len() - 1, cells, rows.last().unwrap().len());
-            }
-            if newline {
-                rows.push(String::new());
-                cells = 0;
-            } else if size <= inner && cluster == "\t" {
-                rows.last_mut().unwrap().push_str("   ");
-                cells += size;
-            } else if size <= inner && !cluster.chars().any(char::is_control) {
-                rows.last_mut().unwrap().push_str(cluster);
-                cells += size;
-            }
-            index = end;
-        }
-        if offset == text.len() { cursor = (rows.len() - 1, cells, rows.last().unwrap().len()); }
-        let (start, end) = viewport.visible_rows(cursor.0, rows.len(), height);
+        let rows = visual_rows(text, inner);
+        let cursor = rows.iter().rposition(|row| row.start <= offset).unwrap_or(0);
+        let (start, end) = viewport.visible_rows(cursor, rows.len(), height);
         let bottom = editor_border(width, '↓', rows.len() - end);
         let mut frame = vec![format!("\x1b[2m{}", editor_border(width, '↑', start))];
-        for (index, mut row) in rows.drain(start..end).enumerate() {
+        let mut column = 0;
+        for (index, range) in rows[start..end].iter().enumerate() {
+            let mut row = String::new();
+            let mut position = range.start;
+            let mut cursor_byte = 0;
+            while position < range.end {
+                let next = grapheme::next(text.as_bytes(), position);
+                let cluster = &text[position..next];
+                if position < offset { cursor_byte = row.len(); }
+                if width::cluster(cluster) <= inner {
+                    if cluster == "\t" { row.push_str("   "); }
+                    else if !cluster.chars().any(char::is_control) { row.push_str(cluster); }
+                }
+                if next <= offset { cursor_byte = row.len(); }
+                position = next;
+            }
             pad_row(&mut row, width);
-            if start + index == cursor.0 && cursor.2 < row.len() {
-                let end = grapheme::next(row.as_bytes(), cursor.2);
-                row.insert_str(end, "\x1b[27m");
-                row.insert_str(cursor.2, "\x1b[7m");
+            if start + index == cursor {
+                column = width::visible(&row[..cursor_byte]);
+                if cursor_byte < row.len() {
+                    let end = grapheme::next(row.as_bytes(), cursor_byte);
+                    row.insert_str(end, "\x1b[27m");
+                    row.insert_str(cursor_byte, "\x1b[7m");
+                }
             }
             frame.push(row);
         }
         frame.push(format!("\x1b[2m{}", bottom));
-        (Self(frame), (end - cursor.0, (cursor.1 + 1).min(width)))
+        (Self(frame), (end - cursor, (column + 1).min(width)))
     }
 }
 
@@ -607,6 +598,13 @@ impl Terminal {
                             let key = kitty_key(sequence).or_else(|| escape_key(sequence).map(Sequence::Edit));
                             match key {
                                 Some(Sequence::Edit(key)) => self.editor.edit(key),
+                                Some(Sequence::Page(up, control)) if control || !self.fullscreen => {
+                                    let columns = (self.size & 0xffff) as usize;
+                                    let rows = (self.size >> 16) as usize;
+                                    let columns = if columns == 0 { 80 } else { columns };
+                                    let rows = if rows == 0 { 24 } else { rows };
+                                    self.editor.page(up, columns.saturating_sub(1).max(1), (rows * 3 / 10).max(5));
+                                }
                                 Some(Sequence::Text(ch)) => {
                                     let mut bytes = [0; 4];
                                     for &byte in ch.encode_utf8(&mut bytes).as_bytes() { self.editor.insert(byte, false); }
@@ -676,7 +674,7 @@ impl Drop for Terminal {
 }
 
 enum Sequence {
-    Edit(Key), Text(char), Submit, Clear, Eof, Save, Cancel, Expand,
+    Edit(Key), Page(bool, bool), Text(char), Submit, Clear, Eof, Save, Cancel, Expand,
 }
 
 pub fn group_tokens(count: u64) -> String {
@@ -690,11 +688,19 @@ pub fn group_tokens(count: u64) -> String {
 }
 
 fn escape_complete(sequence: &[u8], byte: u8) -> bool {
+    if sequence == b"\x1b[[" { return false; }
     (sequence.len() == 2 && byte != b'[' && byte != b'O')
         || (sequence.len() > 2 && (64..=126).contains(&byte)) || sequence.len() > 32
 }
 
 fn kitty_key(bytes: &[u8]) -> Option<Sequence> {
+    match bytes {
+        b"\x1b[[5~" => return Some(Sequence::Page(true, false)),
+        b"\x1b[[6~" => return Some(Sequence::Page(false, false)),
+        b"\x1b[5^" => return Some(Sequence::Page(true, true)),
+        b"\x1b[6^" => return Some(Sequence::Page(false, true)),
+        _ => (),
+    }
     let text = std::str::from_utf8(bytes).ok()?.strip_prefix("\x1b[")?;
     let kind = text.as_bytes().last().copied()?;
     if !matches!(kind, b'A' | b'B' | b'D' | b'C' | b'H' | b'F' | b'~' | b'u') { return None; }
@@ -718,6 +724,9 @@ fn kitty_key(bytes: &[u8]) -> Option<Sequence> {
         b'~' if code == 3 => match modifiers {
             0 | 1 => Key::Delete, 2 => Key::KillWordRight, _ => return None,
         },
+        b'~' if matches!(code, 5 | 6) && matches!(modifiers, 0 | 4) => {
+            return Some(Sequence::Page(code == 5, modifiers == 4));
+        }
         b'u' => match (if modifiers & !1 == 0 { code } else { base.unwrap_or(code) }, modifiers) {
             (13 | 57414, 0) => return Some(Sequence::Submit),
             (13 | 57414, 1) | (106, 4) => return Some(Sequence::Text('\n')),
@@ -726,6 +735,7 @@ fn kitty_key(bytes: &[u8]) -> Option<Sequence> {
             (27 | 57344, 0) => return Some(Sequence::Cancel),
             (100, 4) => return Some(Sequence::Eof),
             (111, 4) => return Some(Sequence::Expand),
+            (57421 | 57422, 0 | 4) => return Some(Sequence::Page(code == 57421, modifiers == 4)),
             (127, 0 | 1) => Key::Backspace,
             (127, 2) => Key::KillWordLeft,
             (45 | 95, 4 | 5) => Key::Undo,
