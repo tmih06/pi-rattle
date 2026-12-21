@@ -37,6 +37,10 @@ try {
     assert.equal(cut.details.truncation.truncatedBy, "lines");
     assert.equal(cut.details.truncation.outputBytes, 50 * 1024);
     await run("edit", { path, edits: [{ oldText: "Alpha", newText: "alpha" }, { oldText: "gamma", newText: "GAMMA" }] });
+    const edited = await run("edit", { path, edits: [{ oldText: "alpha", newText: "ALPHA" }, { oldText: "GAMMA", newText: "gamma" }] });
+    assert.equal(edited.details.firstChangedLine, 1);
+    assert.equal(edited.details.diff, "-1 alpha\n+1 ALPHA\n 2 beta\n-3 GAMMA\n+3 gamma");
+    await run("edit", { path, edits: [{ oldText: "ALPHA", newText: "alpha" }, { oldText: "gamma", newText: "GAMMA" }] });
     await assert.rejects(run("edit", { path, edits: [{ oldText: "alpha", newText: "bad" }, { oldText: "pha", newText: "worse" }] }),
         /tool execution failed/);
     assert.equal(readFileSync(join(directory, path), "utf8"), "alpha\nbeta\nGAMMA");

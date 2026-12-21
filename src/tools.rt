@@ -607,8 +607,72 @@ fn edit(args: &Value) -> Result<Value, String> {
     }
     output.push_str(&original.as_str()[offset..]);
     if output == original { return Err(String::from("No changes made")); }
+    let (diff, first) = edit_display_diff(&original, &output, &replacements);
     fs::write(&path, output.as_bytes()).map_err(|error| error.to_string())?;
-    Ok(result(format!("Successfully replaced {} block(s) in {}.", replacements.len(), spelling), None))
+    Ok(result(format!("Successfully replaced {} block(s) in {}.", replacements.len(), spelling),
+        Some(Value::Object(vec![(String::from("diff"), Value::Text(diff)),
+            (String::from("firstChangedLine"), Value::Number(first.to_string()))]))))
+}
+
+fn edit_line_count(text: &str) -> usize {
+    text.bytes().filter(|&byte| byte == b'\n').count()
+}
+
+fn edit_display_diff(old: &str, new: &str, replacements: &[(usize, usize, &str)]) -> (String, usize) {
+    let old_rows: Vec<_> = old.split_terminator('\n').collect();
+    let new_rows: Vec<_> = new.split_terminator('\n').collect();
+    let width = (edit_line_count(old).max(edit_line_count(new)) + 1).to_string().len();
+    let mut windows: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let (mut offset, mut row, mut new_row) = (0, 0, 0);
+    for &(start, end, replacement) in replacements {
+        let unchanged = edit_line_count(&old[offset..start]);
+        row += unchanged;
+        new_row += unchanged;
+        let old_end = row + edit_line_count(&old[start..end]);
+        let new_end = new_row + edit_line_count(replacement);
+        if let Some(last) = windows.last_mut().filter(|last| row < last.1) {
+            last.1 = old_end + 1;
+            last.3 = new_end + 1;
+        } else { windows.push((row, old_end + 1, new_row, new_end + 1)); }
+        offset = end;
+        row = old_end;
+        new_row = new_end;
+    }
+    let mut changes = Vec::new();
+    for (mut before, mut end, mut after, mut new_end) in windows {
+        end = end.min(old_rows.len());
+        new_end = new_end.min(new_rows.len());
+        while before < end && after < new_end && old_rows[before] == new_rows[after] {
+            before += 1;
+            after += 1;
+        }
+        while before < end && after < new_end && old_rows[end - 1] == new_rows[new_end - 1] {
+            end -= 1;
+            new_end -= 1;
+        }
+        if before != end || after != new_end { changes.push((before, end, after, new_end)); }
+    }
+    let marker = format!(" {} ...", " ".repeat(width));
+    let mut rows = Vec::new();
+    let mut previous = 0;
+    let mut first = 1;
+    for (index, &(before, end, after, new_end)) in changes.iter().enumerate() {
+        let skip = before.saturating_sub(4).max(previous);
+        let head = if index == 0 { 0 } else { (previous + 4).min(before) };
+        for i in previous..head { rows.push(format!(" {:>width$} {}", i + 1, old_rows[i].trim_end_matches('\r'))); }
+        if skip > head { rows.push(marker.clone()); }
+        for i in head.max(skip)..before { rows.push(format!(" {:>width$} {}", i + 1, old_rows[i].trim_end_matches('\r'))); }
+        if index == 0 { first = after + 1; }
+        for i in before..end { rows.push(format!("-{:>width$} {}", i + 1, old_rows[i].trim_end_matches('\r'))); }
+        for i in after..new_end { rows.push(format!("+{:>width$} {}", i + 1, new_rows[i].trim_end_matches('\r'))); }
+        previous = end;
+    }
+    if !changes.is_empty() {
+        let end = (previous + 4).min(old_rows.len());
+        for i in previous..end { rows.push(format!(" {:>width$} {}", i + 1, old_rows[i].trim_end_matches('\r'))); }
+        if end < old_rows.len() { rows.push(marker); }
+    }
+    (rows.join("\n"), first)
 }
 
 fn list(args: &Value) -> Result<Value, String> {
