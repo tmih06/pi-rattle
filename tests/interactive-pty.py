@@ -206,6 +206,10 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
             else:
                 child.send_signal(signal.SIGTERM)
             read_until(b"\x1b[?2004l")
+            deadline = time.monotonic() + 10
+            while child.poll() is None and time.monotonic() < deadline:
+                if select.select([master], [], [], 0.1)[0]:
+                    output.extend(os.read(master, 8192))
             status = child.wait(timeout=10)
             if quit_command:
                 assert status == 0, output
@@ -285,11 +289,11 @@ root = pathlib.Path(__file__).resolve().parents[1]
 candidate = pathlib.Path(os.environ.get("PI_CANDIDATE", root / "build/pi")).resolve()
 
 
-def rendered_screen(transcript, pi_root):
+def rendered_screen(transcript, pi_root, rows=28):
     return subprocess.check_output(
         ["node", "-e", """
 const { Terminal } = require(require.resolve("@xterm/headless", {paths: [process.argv[1]]}));
-const terminal = new Terminal({cols: 100, rows: 28, allowProposedApi: true});
+const terminal = new Terminal({cols: 100, rows: Number(process.argv[2]), allowProposedApi: true});
 const chunks = [];
 process.stdin.on("data", chunk => chunks.push(chunk));
 process.stdin.on("end", () => terminal.write(Buffer.concat(chunks), () => {
@@ -328,7 +332,7 @@ process.stdin.on("end", () => terminal.write(Buffer.concat(chunks), () => {
     console.log(rows.join("\\n"));
     terminal.dispose();
 }));
-""", str(pi_root / "packages/tui")], input=transcript, text=False,
+""", str(pi_root / "packages/tui"), str(rows)], input=transcript, text=False,
     ).decode().splitlines(keepends=True)
 
 
@@ -499,6 +503,7 @@ try:
                 ("slash command autocomplete", [(b"/changelog", b"Show changelog entries"),
                  (b"\t", b"/changelog "), (b"\r", b"What's New")], []),
                 ("assistant Markdown table", [(b"table fixture\r", "└".encode())], ["table fixture"]),
+                ("hotkeys command", [(b"/hotkeys\r", b"Run bash command (excluded from context)")], []),
                 ("backspace and multiline paste", [b"hexx\x7f\x7fllo\r", b"\x1b[200~two\nlines\x1b[201~\r"],
                  ["hello", "two\nlines"]),
                 ("cursor insertion and multibyte backspace", [b"heo\x1b[Dll\r", "caféx\x7f\x7fé\r".encode()],
@@ -575,6 +580,7 @@ try:
             ]
             for mode in ["regular", "fullscreen"]:
                 for scenario, keys, prompts in scenarios:
+                    scenario_rows = 100 if scenario == "hotkeys command" else 28
                     start = len(Provider.prompts)
                     quit_command = scenario == "quit command"
                     settings_override = scenario == "terminal capability settings"
@@ -607,6 +613,9 @@ try:
                     if scenario in {"changelog command", "slash command autocomplete"}:
                         scenario_env = {**env, "PI_PACKAGE_DIR": str(changelog_package), "PI_HYPERLINKS": "1"}
                         (agent / "settings.json").write_text(json.dumps({"lastChangelogVersion": "1.10.0"}))
+                    if scenario == "hotkeys command":
+                        keybindings = agent / "keybindings.json"
+                        keybindings.write_text(json.dumps({"app.model.select": ["ctrl+shift+m", "alt+f2"]}))
                     if scenario in {"copy command", "copy to desktop clipboard"}:
                         scenario_env = {key: value for key, value in env.items() if key not in {
                             "WAYLAND_DISPLAY", "DISPLAY", "TERMUX_VERSION", "SSH_CONNECTION",
@@ -625,7 +634,8 @@ try:
                             "terminal": {"hyperlinks": False, "trueColor": False},
                         }))
                     expected = run(["node", str(upstream)], directory, scenario_env, mode, script=keys,
-                                   quit_command=quit_command, tools=enabled_tools, cell_size_report=cell_report)
+                                   quit_command=quit_command, tools=enabled_tools, cell_size_report=cell_report,
+                                   rows=scenario_rows)
                     if model_picker:
                         saved_settings = agent / "settings.json"
                         defaults = json.loads(saved_settings.read_text())
@@ -650,7 +660,13 @@ try:
                         assert json.loads(trust_path.read_text()) == {str(pathlib.Path(directory).parent): True}
                         trust_path.unlink()
                     actual = run([str(candidate)], directory, scenario_env, mode, script=keys,
-                                 quit_command=quit_command, tools=enabled_tools, cell_size_report=cell_report)
+                                 quit_command=quit_command, tools=enabled_tools, cell_size_report=cell_report,
+                                 rows=scenario_rows)
+                    if scenario == "hotkeys command":
+                        keybindings.unlink()
+                        for frames in (expected, actual):
+                            screen = "\n".join(rendered_screen(frames[0], pi_root, scenario_rows))
+                            assert "Ctrl+Shift+M/Alt+F2" in screen, screen
                     if search_tool == "ls":
                         url = search_fixture.as_uri().encode()
                         assert all(b"\x1b]8;;" + url + b"\x1b\\" in frames[0] for frames in (expected, actual))
@@ -710,7 +726,7 @@ try:
                     if scenario == "Bash transcript":
                         assert Provider.contexts[start:] == [["user", "user"]] * 2, Provider.contexts[start:]
                     differences = ["".join(difflib.unified_diff(
-                        rendered_screen(left, pi_root), rendered_screen(right, pi_root),
+                        rendered_screen(left, pi_root, scenario_rows), rendered_screen(right, pi_root, scenario_rows),
                         fromfile=f"Pinned Pi ({mode}, {scenario}, turn {index})",
                         tofile=f"Native Rattle ({mode}, {scenario}, turn {index})",
                     )) for index, (left, right) in enumerate(zip(expected, actual, strict=True), 1)]
