@@ -41,7 +41,7 @@ The table records file-level status, not the number of native assertions. “Par
 | stdin-buffer | Unmapped |
 | suspend-signal | Unmapped |
 | tab-width | 6/6 — `tab_width_cases`, `grapheme_slice_cases` |
-| terminal-colors | Partial — `terminal_color_reports` |
+| terminal-colors | 5/6 — `terminal_color_reports`, `terminal_color_queries`; delayed OSC fragments through stdin buffering remain unmapped |
 | terminal-image | Partial — `terminal_images`, `terminal_image_sizing`, `terminal_capabilities`, `terminal_image_dimensions`, `terminal_image_fallback` |
 | terminal | Partial — dimension fallback and program-status negotiation in `tests/interactive-pty.py` |
 | text | 1/1 — `text_cache_identity` |

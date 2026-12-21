@@ -1,5 +1,9 @@
 #![dialect(Rust)]
 
+use std::collections::VecDeque;
+use std::string::String;
+use std::vec::Vec;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ColorTarget {
     Foreground,
@@ -74,4 +78,93 @@ pub fn parse_scheme_report(mut input: &str) -> Option<ColorScheme> {
         }
     }
     scheme
+}
+
+type Rgb = (u8, u8, u8);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Colors {
+    pub foreground: Option<Rgb>,
+    pub background: Option<Rgb>,
+    pub palette: Option<[Rgb; 16]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery { Initial(u64, Colors), Late(u64, Colors) }
+
+struct Query {
+    id: u64,
+    deadline: u64,
+    foreground: Option<Rgb>,
+    background: Option<Rgb>,
+    palette: [Option<Rgb>; 16],
+    replied: Vec<ColorTarget>,
+    late: bool,
+    expired: bool,
+    done: bool,
+}
+
+impl Query {
+    fn colors(&self) -> Colors {
+        Colors { foreground: self.foreground, background: self.background,
+            palette: self.palette.iter().all(Option::is_some).then(|| self.palette.map(Option::unwrap)) }
+    }
+
+    fn complete(&mut self, deliveries: &mut Vec<Delivery>) {
+        if self.done { return; }
+        self.done = true;
+        if !self.expired { deliveries.push(Delivery::Initial(self.id, self.colors())); }
+        else if self.late { deliveries.push(Delivery::Late(self.id, self.colors())); }
+    }
+}
+
+#[derive(Default)]
+pub struct ColorQueries {
+    pending: VecDeque<Query>,
+    next_id: u64,
+}
+
+impl ColorQueries {
+    pub fn start(&mut self, now_ms: u64, timeout_ms: u64, late: bool) -> (u64, String) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pending.push_back(Query { id, deadline: now_ms.saturating_add(timeout_ms), foreground: None,
+            background: None, palette: [None; 16], replied: Vec::new(), late, expired: false, done: false });
+        let mut command = String::from("\x1b]10;?\x07\x1b]11;?\x07");
+        for index in 0..16 { command.push_str(&format!("\x1b]4;{};?\x07", index)); }
+        command.push_str("\x1b[c");
+        (id, command)
+    }
+
+    pub fn tick(&mut self, now_ms: u64, deliveries: &mut Vec<Delivery>) {
+        for query in &mut self.pending {
+            if !query.done && !query.expired && now_ms >= query.deadline {
+                deliveries.push(Delivery::Initial(query.id, query.colors()));
+                query.expired = true;
+                query.done = !query.late;
+            }
+        }
+    }
+
+    pub fn input(&mut self, input: &str, deliveries: &mut Vec<Delivery>) -> bool {
+        let Some(query) = self.pending.front_mut() else { return false; };
+        let da = input.strip_prefix("\x1b[?").and_then(|input| input.strip_suffix('c'))
+            .is_some_and(|payload| payload.bytes().all(|byte| byte.is_ascii_digit() || byte == b';'));
+        if da {
+            query.complete(deliveries);
+            self.pending.pop_front();
+            return true;
+        }
+        let Some((target, color)) = parse_color_response(input) else { return false; };
+        if query.done || query.replied.contains(&target) { return true; }
+        match target {
+            ColorTarget::Foreground => query.foreground = color,
+            ColorTarget::Background => query.background = color,
+            ColorTarget::Palette(index) if index < 16 => query.palette[index as usize] = color,
+            ColorTarget::Palette(_) => (),
+        }
+        query.replied.push(target);
+        if query.replied.len() == 18 { query.complete(deliveries); }
+        true
+    }
 }
