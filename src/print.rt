@@ -898,7 +898,9 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             if transport.mcp_tools.refresh_changed_tools() {
                 sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
             }
-            let handled = transport.extensions.command(prompt, &mut |options| {
+            let builtin_new = terminal.is_some() && prompt.trim() == "/new";
+            let mut replaced = false;
+            let mut new_session = |options: &Value| {
                 if extension_before_switch(&transport.extensions, journal, "new", None, json_output)? {
                     return Ok(true);
                 }
@@ -920,8 +922,21 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 state = Value::Null;
                 extension_session_event(&transport.extensions, journal, "session_start", "new", previous.as_deref(), json_output)?;
                 session.restore(journal.messages());
+                replaced = true;
                 Ok(false)
-            })?;
+            };
+            let handled = if builtin_new {
+                new_session(&Value::Null)?;
+                true
+            } else {
+                transport.extensions.command(prompt, &mut new_session)?
+            };
+            if replaced {
+                if field(&transport.params, "opencodeSession").is_some() {
+                    set_param(&mut transport.params, "opencodeSession", text(journal.id()));
+                }
+                if let Some(terminal) = terminal.as_mut() { terminal.new_session(builtin_new)?; }
+            }
             if handled {
                 sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
                 continue;

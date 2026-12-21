@@ -18,6 +18,7 @@ import urllib.request
 
 class Provider(http.server.BaseHTTPRequestHandler):
     prompts = []
+    contexts = []
     stall_path = None
     stalled = threading.Event()
     disconnected = threading.Event()
@@ -71,6 +72,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         if isinstance(content, list):
             content = "".join(block.get("text", "") for block in content)
         self.prompts.append(content)
+        self.contexts.append([message["role"] for message in request["messages"] if message["role"] != "system"])
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -379,6 +381,8 @@ try:
                 ("session name command", [(b"/name\r", b"Usage: /name <name>"),
                  (b"/name fixture session\r", b"Session name set: fixture session"),
                  (b"/name\r", b"Session name: fixture session"), b"hello\r"], ["hello"]),
+                ("new session command", [b"before\r", (b"/new\r", b"New session started"), b"after\r"],
+                 ["before", "after"]),
             ]
             for mode in ["regular", "fullscreen"]:
                 for scenario, keys, prompts in scenarios:
@@ -386,6 +390,8 @@ try:
                     expected = run(["node", str(upstream)], directory, env, mode, script=keys)
                     actual = run([str(candidate)], directory, env, mode, script=keys)
                     assert Provider.prompts[start:] == prompts * 2, (mode, scenario, Provider.prompts[start:])
+                    if scenario == "new session command":
+                        assert Provider.contexts[start:] == [["user"]] * 4, Provider.contexts[start:]
                     differences = ["".join(difflib.unified_diff(
                         rendered_screen(left, pi_root), rendered_screen(right, pi_root),
                         fromfile=f"Pinned Pi ({mode}, {scenario}, turn {index})",
