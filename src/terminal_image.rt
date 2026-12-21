@@ -107,6 +107,62 @@ pub enum ImageProtocol {
     ITerm2,
 }
 
+pub struct TerminalCapabilities {
+    pub images: Option<ImageProtocol>,
+    pub true_color: bool,
+    pub hyperlinks: bool,
+}
+
+pub fn detect_capabilities(get: impl Fn(&str) -> Option<String>, probe_tmux: impl Fn() -> bool) -> TerminalCapabilities {
+    let lower = |name: &str| get(name).unwrap_or_default().to_ascii_lowercase();
+    let has = |name: &str| get(name).is_some_and(|value| !value.is_empty());
+    let term = lower("TERM");
+    let program = lower("TERM_PROGRAM");
+    let direct = term.ends_with("-direct");
+    let color_hint = direct || matches!(lower("COLORTERM").as_str(), "truecolor" | "24bit");
+    let link_override = boolean_override(get("PI_HYPERLINKS").as_deref());
+    let kitty = Some(ImageProtocol::Kitty { id: None });
+    let (images, true_color, hyperlinks) = if has("TMUX") || term.starts_with("tmux") {
+        (None, color_hint, link_override.unwrap_or_else(probe_tmux))
+    } else if term.starts_with("screen") {
+        (None, direct, false)
+    } else if program == "herdr" {
+        (kitty, color_hint, true)
+    } else if program == "rex" || (program == "orca" && get("ORCA_IMAGE_PROTOCOL").as_deref() == Some("kitty"))
+        || matches!(program.as_str(), "kitty" | "ghostty" | "wezterm" | "warpterminal") || term.contains("ghostty")
+        || ["KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_PANE", "WARP_SESSION_ID", "WARP_TERMINAL_SESSION_UUID"]
+            .iter().any(|name| has(name)) {
+        (kitty, true, true)
+    } else if has("ITERM_SESSION_ID") || program == "iterm.app" {
+        (Some(ImageProtocol::ITerm2), true, true)
+    } else if matches!(program.as_str(), "alacritty" | "vscode" | "zed") || term.starts_with("alacritty")
+        || has("ALACRITTY_WINDOW_ID") || has("WT_SESSION") {
+        (None, true, true)
+    } else if lower("TERMINAL_EMULATOR") == "jetbrains-jediterm" {
+        (None, true, false)
+    } else {
+        (None, color_hint, false)
+    };
+    TerminalCapabilities {
+        images: match lower("PI_IMAGE_PROTOCOL").as_str() {
+            "kitty" => kitty,
+            "iterm2" => Some(ImageProtocol::ITerm2),
+            "none" | "0" => None,
+            _ => images,
+        },
+        true_color: boolean_override(get("PI_TRUE_COLOR").as_deref()).unwrap_or(true_color),
+        hyperlinks: link_override.unwrap_or(hyperlinks),
+    }
+}
+
+fn boolean_override(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
 pub struct Image<'a> {
     pub data: &'a str,
     pub mime_type: &'a str,

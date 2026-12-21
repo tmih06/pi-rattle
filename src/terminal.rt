@@ -6,6 +6,7 @@ use crate::json::{self, Value};
 use crate::markdown::Markdown;
 use crate::models::field;
 use crate::select_list::{Item, SelectList, Style};
+use crate::terminal_image::{self, TerminalCapabilities};
 use crate::tui::{Box, Component, Container, Input, Spacer, Text, Tui};
 use crate::{width, wrap};
 use std::env;
@@ -34,7 +35,7 @@ pub struct Terminal {
     keyboard_pushed: bool,
     expanded: bool,
     lost: bool,
-    hyperlinks: bool,
+    capabilities: TerminalCapabilities,
 }
 
 enum TranscriptEntry {
@@ -364,7 +365,7 @@ impl Terminal {
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
         let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
             editor: Editor::new(), escape: Vec::new(), pasted: false, keyboard_pushed: false, expanded: false, lost: false,
-            hyperlinks: hyperlinks_supported() };
+            capabilities: terminal_image::detect_capabilities(|name| env::var(name).ok(), tmux_hyperlinks) };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
         terminal.keyboard_pushed = true;
@@ -392,13 +393,7 @@ impl Terminal {
         let columns = (size & 0xffff) as usize;
         let rows = (size >> 16) as usize;
         let transcript = Transcript { entries: &self.transcript, pad: self.output_pad, expanded: self.expanded,
-            hyperlinks: self.hyperlinks,
-            true_color: match env::var("PI_TRUE_COLOR").ok().as_deref() {
-                Some("1") => true,
-                Some("0") => false,
-                _ => matches!(env::var("COLORTERM").ok().as_deref(), Some("truecolor" | "24bit"))
-                    || env::var("TERM").ok().is_some_and(|term| term.ends_with("-direct")),
-            } };
+            hyperlinks: self.capabilities.hyperlinks, true_color: self.capabilities.true_color };
         let columns = if columns == 0 { 80 } else { columns };
         let rows = if rows == 0 { 24 } else { rows };
         let editor = editor.map(|(text, offset)| EditorRows::layout(text, offset, columns, rows));
@@ -767,25 +762,7 @@ fn write(text: &str) -> Result<(), &'static str> {
     if crate::write(1, text) { Ok(()) } else { Err("Could not write to terminal") }
 }
 
-fn hyperlinks_supported() -> bool {
-    match env::var("PI_HYPERLINKS").ok().as_deref() {
-        Some("1") => return true,
-        Some("0") => return false,
-        _ => (),
-    }
-    let has = |name: &str| env::var(name).is_ok_and(|value| !value.is_empty());
-    let term = env::var("TERM").unwrap_or_default().to_ascii_lowercase();
-    if has("TMUX") || term.starts_with("tmux") {
-        return crate::process::run(&["tmux", "display-message", "-p", "#{client_termfeatures}"], 250)
-            .is_ok_and(|(code, output, _)| code == 0 && output.split(',').any(|feature| feature.trim() == "hyperlinks"));
-    }
-    if term.starts_with("screen") { return false; }
-    let program = env::var("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
-    matches!(program.as_str(), "herdr" | "rex" | "kitty" | "ghostty" | "wezterm" | "warpterminal" |
-        "iterm.app" | "alacritty" | "vscode" | "zed")
-        || (program == "orca" && env::var("ORCA_IMAGE_PROTOCOL").ok().as_deref() == Some("kitty"))
-        || term.contains("ghostty") || term.starts_with("alacritty")
-        || ["KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_PANE", "WARP_SESSION_ID",
-            "WARP_TERMINAL_SESSION_UUID", "ITERM_SESSION_ID", "WT_SESSION", "ALACRITTY_WINDOW_ID"]
-            .iter().any(|name| has(name))
+fn tmux_hyperlinks() -> bool {
+    crate::process::run(&["tmux", "display-message", "-p", "#{client_termfeatures}"], 250)
+        .is_ok_and(|(code, output, _)| code == 0 && output.split(',').any(|feature| feature.trim() == "hyperlinks"))
 }
