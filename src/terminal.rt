@@ -25,7 +25,7 @@ unsafe extern "C" {
     fn pi_terminal_signal() -> i32;
     fn pi_terminal_disconnected() -> i32;
     fn pi_terminal_input_pending() -> i32;
-    fn pi_terminal_read(byte: &mut u8) -> i32;
+    fn pi_terminal_read(byte: &mut u8, escape_timeout: i32) -> i32;
     fn pi_terminal_size() -> u32;
 }
 
@@ -40,6 +40,7 @@ pub struct Terminal {
     history_keys: [Vec<String>; 2],
     editor_viewport: EditorViewport,
     escape: Vec<u8>,
+    escape_timeout: i32,
     pasted: bool,
     expanded: bool,
     lost: bool,
@@ -1008,7 +1009,10 @@ impl Terminal {
                         .collect::<Option<Vec<_>>>().unwrap_or_default(),
                     _ => Vec::new(),
                 }),
-            escape: Vec::new(), pasted: false, expanded: false, lost: false,
+            escape: Vec::new(), escape_timeout: crate::terminal_input::escape_timeout(
+                env::var("PI_TUI_ESC_TIMEOUT").ok().as_deref(),
+                env::var("SSH_CONNECTION").ok().as_deref(), env::var("SSH_TTY").ok().as_deref()),
+            pasted: false, expanded: false, lost: false,
             capabilities, show_images, image_width, cell_dimensions: (9, 18),
             slash_commands: Vec::new(), slash_menu: None, slash_cancelled: false, autocomplete_max_visible,
             program_status: Rc::new(RefCell::new(ProgramStatus {
@@ -1021,6 +1025,11 @@ impl Terminal {
     }
 
     pub fn signal() -> u8 { unsafe { pi_terminal_signal() as u8 } }
+
+    fn read_byte(&self, byte: &mut u8) -> i32 {
+        let timeout = if !self.pasted && self.escape.as_slice() == b"\x1b" { self.escape_timeout } else { 0 };
+        unsafe { pi_terminal_read(byte, timeout) }
+    }
 
     pub fn write(&self, text: &str) -> Result<(), &'static str> {
         write(text)
@@ -1176,7 +1185,7 @@ impl Terminal {
             self.render_controls(None, Some(&ModelRows { selector, input }))?;
             if Self::signal() != 0 { break; }
             let mut byte = 0;
-            match unsafe { pi_terminal_read(&mut byte) } {
+            match self.read_byte(&mut byte) {
                 0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); break; }
                 0 => continue,
                 1 => (),
@@ -1248,7 +1257,7 @@ impl Terminal {
             self.render_controls(None, Some(&ThinkingRows { list: &list, input }))?;
             if Self::signal() != 0 { break; }
             let mut byte = 0;
-            match unsafe { pi_terminal_read(&mut byte) } {
+            match self.read_byte(&mut byte) {
                 0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); break; }
                 0 => continue,
                 1 => (),
@@ -1309,7 +1318,7 @@ impl Terminal {
             self.render_controls(None, Some(&TrustRows { cwd, saved, trusted, options: &options, index }))?;
             if Self::signal() != 0 { return Ok(None); }
             let mut byte = 0;
-            match unsafe { pi_terminal_read(&mut byte) } {
+            match self.read_byte(&mut byte) {
                 0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); return Ok(None); }
                 0 => continue,
                 1 => (),
@@ -1408,7 +1417,7 @@ impl Terminal {
             self.render_controls(None, Some(&ForkRows { messages, index }))?;
             if Self::signal() != 0 { return Ok(None); }
             let mut byte = 0;
-            match unsafe { pi_terminal_read(&mut byte) } {
+            match self.read_byte(&mut byte) {
                 0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); return Ok(None); }
                 0 => continue,
                 1 => (),
@@ -1503,7 +1512,7 @@ impl Terminal {
         let mut redraw_pending = false;
         while Self::signal() == 0 {
             let mut byte = 0;
-            match unsafe { pi_terminal_read(&mut byte) } {
+            match self.read_byte(&mut byte) {
                 0 => {
                     if self.escape.as_slice() == b"\x1b" && self.slash_menu.take().is_some() {
                         self.slash_cancelled = true;

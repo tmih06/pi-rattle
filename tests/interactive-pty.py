@@ -202,7 +202,13 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
             for keys in script:
                 keys, marker = keys if isinstance(keys, tuple) else (keys, b"fixture reply")
                 start = len(output)
-                os.write(master, keys)
+                if isinstance(keys, bytes):
+                    os.write(master, keys)
+                else:
+                    first, delay, rest = keys
+                    os.write(master, first)
+                    time.sleep(delay)
+                    os.write(master, rest)
                 read_until(marker, start)
                 frames.append(idle_frame())
             if quit_command:
@@ -542,6 +548,14 @@ try:
                     assert actual == expected, (launch, override, reply, actual)
                     assert (query in output) == (override is None), (launch, override, output[:300])
             print("Interactive PTY differential: program status negotiation and lifecycle matched")
+            escape_env = {**env, "PI_TUI_ESC_TIMEOUT": "400"}
+            for launch in (["node", str(upstream)], [str(candidate)]):
+                Provider.prompts.clear()
+                run(launch, directory, escape_env, "regular", script=[
+                    ((b"world\x1b", 0.18, b"bhello \r"), b"fixture reply")
+                ], quit_command=True)
+                assert Provider.prompts == ["hello world"], (launch, Provider.prompts)
+            print("Interactive PTY differential: configured Escape timeout preserved a fragmented Alt+Left equivalent")
             env.pop("NO_COLOR", None)
             env["COLORTERM"] = "truecolor"
             env["PI_PACKAGE_DIR"] = str(upstream.parent.parent)

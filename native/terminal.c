@@ -110,9 +110,14 @@ int32_t pi_terminal_input_pending(void) {
     return poll(&input, 1, 0) > 0 && (input.revents & POLLIN) != 0;
 }
 
-int32_t pi_terminal_read(uint8_t *byte) {
+int32_t pi_terminal_read(uint8_t *byte, int32_t escape_timeout) {
     struct termios current;
     if (interrupted) return -1;
+    if (escape_timeout > 0) {
+        struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+        int ready = poll(&input, 1, escape_timeout);
+        if (ready <= 0) return ready;
+    }
     ssize_t result = tcgetattr(STDIN_FILENO, &current);
     if (result == 0) result = read(STDIN_FILENO, byte, 1);
     if (result < 0 && (errno == EIO || errno == ENOTTY || errno == ENOTCONN)) return -2;
