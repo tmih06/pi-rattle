@@ -6,7 +6,8 @@ use crate::models::field;
 use std::env;
 use std::string::{String, ToString};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
@@ -32,6 +33,7 @@ struct Client {
     instructions: String,
     tools_changed: bool,
     notification_stream: Option<NotificationStream>,
+    cancellation: Option<Arc<AtomicU32>>,
 }
 
 enum Transport { Http { url: String, headers: String, oauth: Option<OAuth> }, Stdio(Duplex) }
@@ -232,6 +234,9 @@ impl Client {
     }
 
     fn send(&mut self, method: &str, params: Value, notification: bool) -> Result<Value, &'static str> {
+        if self.cancellation.as_ref().is_some_and(|cancel| cancel.load(Ordering::Relaxed) != 0) {
+            return Err("MCP connection cancelled");
+        }
         let mut headers = format!("Content-Type: application/json\nAccept: application/json, text/event-stream\nMCP-Protocol-Version: {}", self.version);
         if let Some(session) = &self.session {
             headers.push_str("\nMcp-Session-Id: ");
@@ -249,7 +254,7 @@ impl Client {
             Transport::Http { url, headers: configured, oauth } => {
                 headers.push_str(configured.as_str());
                 Self::http(url.as_str(), &mut self.session, headers.as_str(), record.as_str(), method, id.as_str(),
-                    notification, oauth.as_ref(), &mut self.last_token, &mut self.tools_changed)?
+                    notification, oauth.as_ref(), &mut self.last_token, &mut self.tools_changed, self.cancellation.as_deref())?
             }
             Transport::Stdio(child) => {
                 child.write(record.as_bytes())?;
@@ -280,7 +285,7 @@ impl Client {
 
     fn http(url: &str, session: &mut Option<String>, headers: &str, record: &str, method: &str, id: &str,
             notification: bool, oauth: Option<&OAuth>, last_token: &mut Option<String>,
-            tools_changed: &mut bool) -> Result<Value, &'static str> {
+            tools_changed: &mut bool, cancellation: Option<&AtomicU32>) -> Result<Value, &'static str> {
         let mut reply = None;
         let mut request = |token: Option<&str>| {
           let mut headers = String::from(headers);
@@ -291,13 +296,18 @@ impl Client {
           }
           *last_token = token.map(String::from);
           reply = None;
-          http::exchange(url, headers.as_str(), record, &mut |event| {
+          let mut event_handler = |event: crate::sse::Event| {
             if let Ok(message) = json::parse(event.data.as_str()) {
                 *tools_changed |= is_tools_changed(&message);
                 if !notification && matches_id(&message, id) { reply = Some(message); }
             }
             reply.is_none() && !notification
-          }).map_err(|_| "MCP HTTP transfer failed")
+          };
+          let response = if let Some(cancel) = cancellation {
+              http::cancellable_exchange(url, headers.as_str(), record, &mut event_handler,
+                  &mut || cancel.load(Ordering::Relaxed) == 0)
+          } else { http::exchange(url, headers.as_str(), record, &mut event_handler) };
+          response.map_err(|_| "MCP HTTP transfer failed")
         };
         let token = if let Some(oauth) = oauth { oauth.token()? } else { None };
         let mut response = request(token.as_deref())?;
@@ -388,7 +398,8 @@ fn expand_home(value: &str) -> String {
     if rest.is_empty() { home } else { format!("{}/{}", home.trim_end_matches('/'), rest) }
 }
 
-fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>) -> Result<Client, String> {
+fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>,
+           cancellation: Option<Arc<AtomicU32>>) -> Result<Client, String> {
     if ["auth", "bearerTokenEnvVar"].iter().any(|key| json::get(params, key).is_some()) {
         return Err(String::from("MCP transport options are not supported"));
     }
@@ -428,7 +439,7 @@ fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>)
         _ => return Err(String::from("Expected exactly one MCP server URL or command")),
     };
     let mut client = Client { transport, version: String::from(VERSION), session: None, last_token: None, next: 1,
-        resources: false, instructions: String::new(), tools_changed: false, notification_stream: None };
+        resources: false, instructions: String::new(), tools_changed: false, notification_stream: None, cancellation };
     let hello = client.send("initialize", object([("protocolVersion", text(VERSION)),
         ("capabilities", object([])), ("clientInfo", object([("name", text("pi-rattle")), ("version", text("1.10.0"))]))]), false)?;
     let version = field(&hello, "protocolVersion").ok_or("Missing MCP protocol version")?;
@@ -445,7 +456,7 @@ fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>)
 }
 
 pub fn tools(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>) -> Result<Value, String> {
-    let mut client = connect(params, cwd, credentials)?;
+    let mut client = connect(params, cwd, credentials, None)?;
     if let Some(name) = field(params, "name") {
         let arguments = json::get(params, "arguments").cloned().unwrap_or_else(|| object([]));
         return client.send("tools/call", object([("name", text(name)), ("arguments", arguments)]), false).map_err(String::from);
@@ -499,7 +510,24 @@ pub struct DirectTools {
     namespaces: Vec<(String, String)>,
     schema_problems: Vec<String>,
     failed_namespaces: Vec<(String, String)>,
+    pending: Vec<PendingConnection>,
     pub disable_auto_codemode: bool,
+}
+
+type Discovery = Result<(Client, Vec<Value>), String>;
+
+struct PendingConnection {
+    server: String,
+    config: Value,
+    cancellation: Arc<AtomicU32>,
+    worker: Option<thread::JoinHandle<Discovery>>,
+}
+
+impl Drop for PendingConnection {
+    fn drop(&mut self) {
+        self.cancellation.store(1, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
 }
 
 pub fn tool_name_matches(mut name: &str, pattern: &str) -> bool {
@@ -635,10 +663,10 @@ pub fn logout(agent: &PathBuf, cwd: &PathBuf, name: &str, local: bool,
 
 impl DirectTools {
     pub fn has_connections(&self) -> bool {
-        !self.connections.is_empty()
+        !self.connections.is_empty() || !self.pending.is_empty()
     }
     pub fn needs_codemode(&self) -> bool {
-        !self.failed_namespaces.is_empty() || self.definitions.iter().any(|tool| tool.exposure == "codemode")
+        !self.pending.is_empty() || !self.failed_namespaces.is_empty() || self.definitions.iter().any(|tool| tool.exposure == "codemode")
     }
 
     pub fn needs_tool_search(&self) -> bool {
@@ -660,9 +688,12 @@ impl DirectTools {
     }
 
   pub fn connect_servers(servers: Vec<(String, Value)>, cwd: &PathBuf, agent: Option<&PathBuf>, allowed: Option<&str>, excluded: &str) -> Self {
+    Self::discover_servers(servers, cwd, agent, allowed, excluded, false)
+  }
+
+  pub fn discover_servers(servers: Vec<(String, Value)>, cwd: &PathBuf, agent: Option<&PathBuf>, allowed: Option<&str>,
+                          excluded: &str, background: bool) -> Self {
     let mut direct = Self { allowed: allowed.map(String::from), excluded: String::from(excluded), ..Self::default() };
-    let mut resource_exposure = None;
-    let filters_mcp = filters_mcp(allowed);
     for (server, config) in servers {
         if matches!(json::get(&config, "enabled"), Some(Value::Bool(false))) {
             continue;
@@ -671,59 +702,102 @@ impl DirectTools {
         let default = field(&config, "exposure");
         if default == Some("hidden") && !matches!(overrides, Some(Value::Object(fields))
             if fields.iter().any(|(_, value)| matches!(json::text(value), Some("direct" | "codemode" | "deferred")))) { continue; }
+        if background && field(&config, "url").is_some() && default.is_none_or(|exposure| exposure == "codemode") &&
+            !matches!(overrides, Some(Value::Object(fields)) if fields.iter().any(|(_, value)| json::text(value) == Some("direct"))) {
+            let cancellation = Arc::new(AtomicU32::new(0));
+            let stop = cancellation.clone();
+            let worker_config = config.clone();
+            let worker_server = server.clone();
+            let worker_cwd = cwd.clone();
+            let worker_agent = agent.cloned();
+            let worker = thread::spawn(move || {
+                let credentials = worker_agent.as_ref().map(|agent| (agent, worker_server.as_str()));
+                let mut client = connect(&worker_config, &worker_cwd, credentials, Some(stop))?;
+                let definitions = list_tools(&mut client).map_err(String::from)?;
+                client.cancellation = None;
+                Ok((client, definitions))
+            });
+            direct.pending.push(PendingConnection { server, config, cancellation, worker: Some(worker) });
+            continue;
+        }
         let connection = (|| {
-            let mut client = connect(&config, cwd, agent.map(|agent| (agent, server.as_str())))?;
+            let mut client = connect(&config, cwd, agent.map(|agent| (agent, server.as_str())), None)?;
             let definitions = list_tools(&mut client).map_err(String::from)?;
             Ok::<_, String>((client, definitions))
         })();
-        let (client, definitions) = match connection {
+        direct.register_connection(server, config, connection);
+    }
+    direct.update_resource_definitions();
+    direct
+  }
+
+    fn register_connection(&mut self, server: String, config: Value, result: Discovery) {
+        let default = field(&config, "exposure");
+        let overrides = json::get(&config, "toolExposure");
+        let (client, definitions) = match result {
             Ok(connection) => connection,
             Err(error) => {
                 if default.is_none_or(|exposure| matches!(exposure, "codemode" | "deferred")) ||
                     matches!(overrides, Some(Value::Object(fields)) if fields.iter().any(|(_, value)|
                         matches!(json::text(value), Some("codemode" | "deferred")))) {
-                    direct.failed_namespaces.push((format!("mcp__{}", server.replace('-', "_")), error));
+                    self.failed_namespaces.push((format!("mcp__{}", server.replace('-', "_")), error));
                 }
-                continue;
+                return;
             }
         };
-        let connection = direct.connections.len();
-        let start = direct.definitions.len();
-        direct.add_definitions(server.as_str(), &config, connection, definitions);
+        let connection = self.connections.len();
+        let start = self.definitions.len();
+        self.add_definitions(server.as_str(), &config, connection, definitions);
         let resources = client.resources && matches!(default, None | Some("direct" | "codemode" | "deferred"));
         if resources {
-            direct.resources.push((server.clone(), connection));
-            if default == Some("direct") { resource_exposure = Some("direct"); }
-            else if default != Some("deferred") && resource_exposure != Some("direct") { resource_exposure = Some("codemode"); }
-            else if resource_exposure.is_none() { resource_exposure = Some("deferred"); }
+            self.resources.push((server.clone(), connection));
         }
-        if direct.definitions.len() != start || resources || client.notification_stream.is_some() ||
+        if self.definitions.len() != start || resources || client.notification_stream.is_some() ||
             matches!(&client.transport, Transport::Stdio(_)) {
             let source = field(&config, "description").map(str::trim).filter(|description| !description.is_empty())
                 .unwrap_or(client.instructions.trim());
             let summary = source.lines().map(str::trim).find(|line| !line.is_empty() && !line.ends_with(':'))
                 .or_else(|| source.lines().next()).unwrap_or("");
             let description = truncate_summary(summary, 250);
-            direct.namespaces.push((server, description));
-            direct.connections.push(client);
-            direct.connection_configs.push(config);
+            self.namespaces.push((server, description));
+            self.connections.push(client);
+            self.connection_configs.push(config);
         }
     }
-    if let Some(exposure) = resource_exposure {
-        direct.resources.sort_by(|left, right| left.0.cmp(&right.0));
+
+    fn update_resource_definitions(&mut self) {
+        if self.resources.is_empty() { return; }
+        let mut exposure = "deferred";
+        for (_, index) in &self.resources {
+            match field(&self.connection_configs[*index], "exposure") {
+                Some("direct") => { exposure = "direct"; break; }
+                Some("deferred") => (),
+                _ => exposure = "codemode",
+            }
+        }
+        self.resources.sort_by(|left, right| left.0.cmp(&right.0));
+        let allowed = self.allowed.as_deref();
+        let excluded = self.excluded.as_str();
+        let filters_mcp = filters_mcp(allowed);
         for (name, description) in RESOURCE_TOOLS {
             let named = allowed.is_none_or(|allowed| allowed.split(',').any(|item| tool_name_matches(name, item.trim())));
             if (!named && filters_mcp) ||
                 excluded.split(',').any(|item| tool_name_matches(name, item.trim())) { continue; }
             let active = exposure == "direct" && named;
+            if let Some(existing) = self.definitions.iter_mut().find(|tool| tool.connection.is_none() && tool.name == name) {
+                if existing.exposure != exposure {
+                    existing.exposure = String::from(exposure);
+                    existing.active = active;
+                    existing.initially_active = active;
+                }
+                continue;
+            }
             let schema = resource_schema(name == "read_mcp_resource");
-            direct.definitions.push(DirectTool { name: String::from(name), description: String::from(description), schema,
+            self.definitions.push(DirectTool { name: String::from(name), description: String::from(description), schema,
                 active, initially_active: active, exposure: String::from(exposure), annotations: object([("readOnlyHint", Value::Bool(true))]),
                 output_schema: Value::Null, server: String::new(), remote: String::new(), connection: None });
         }
     }
-    direct
-  }
 
     fn add_definitions(&mut self, server: &str, config: &Value, connection: usize, definitions: Vec<Value>) {
         let allowed = self.allowed.as_deref();
@@ -775,6 +849,18 @@ impl DirectTools {
 
     pub fn refresh_changed_tools(&mut self) -> bool {
         let mut changed = false;
+        let mut index = 0;
+        while index < self.pending.len() {
+            if !self.pending[index].worker.as_ref().is_some_and(|worker| worker.is_finished()) {
+                index += 1;
+                continue;
+            }
+            let mut pending = self.pending.remove(index);
+            let result = pending.worker.take().unwrap().join().unwrap();
+            self.register_connection(std::mem::take(&mut pending.server), std::mem::replace(&mut pending.config, Value::Null), result);
+            self.update_resource_definitions();
+            changed = true;
+        }
         for index in 0..self.connections.len() {
             let client = &mut self.connections[index];
             if let Some(stream) = &client.notification_stream {
@@ -937,6 +1023,10 @@ impl DirectTools {
                     let summary = truncate_summary(description.as_str(), per_line);
                     lines.push(if summary.is_empty() { format!("- {}", name) } else { format!("- {}: {}", name, summary) });
                 }
+            }
+            for pending in &self.pending {
+                lines.push(format!("- mcp__{} (connecting: its tools are not listed yet)",
+                    pending.server.replace('-', "_")));
             }
             return (!lines.is_empty()).then(|| ("codemode", Value::Text(format!("<codemode>\n{}\n</codemode>", lines.join("\n")))));
         }
