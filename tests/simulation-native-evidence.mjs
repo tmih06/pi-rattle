@@ -284,6 +284,7 @@ export function nativeEvidence(file, title) {
     }
     if (file === "agent-session-codemode.test.ts") {
         if (title === "reports script failures as results that keep partial output and the calls that ran" ||
+            title === "attaches only the images the script passes to image(), in output order, each after its saved path" ||
             title === "routes nested calls through extension hooks" ||
             title === "keeps structured content that tool_result handlers replace along with the content") {
             return ["session.setToolLoadout", "session.prompt"];
