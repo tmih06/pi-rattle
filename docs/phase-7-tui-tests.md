@@ -56,6 +56,6 @@ The table records file-level status, not the number of native assertions. “Par
 | visible-width | Partial — `visible_width_cases`, `truncate_visible_width_cases` |
 | wheel-scroll | Unmapped |
 | word-navigation | Partial — `word_navigation_boundaries` |
-| wrap-ansi | Partial — `ansi_wrapping_cases` |
+| wrap-ansi | 25/25 — `ansi_wrapping_cases` |
 
-Audited full-file mappings: **17/51 files, 97/1,252 cases**. Partial matches are not included in this count.
+Audited full-file mappings: **18/51 files, 122/1,252 cases**. Partial matches are not included in this count.
