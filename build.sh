@@ -61,7 +61,7 @@ link_native() {
     "${CC:-cc}" -std=c11 -O3 -D_GNU_SOURCE -Wall -Wextra -Werror -isystem "$quickjs" "${extension_flags[@]}" \
         -c native/extensions.c -o "$work/extensions.o"
     quickjs_objects+=("$work/extensions.o")
-    libs+=(-lm -ldl -pthread)
+    libs+=(-lcrypto -lm -ldl -pthread)
     "${CC:-cc}" -c "${asset_flags[@]}" native/executables.S -o "$work/executables.o"
     "${CC:-cc}" -std=c11 -O3 -Wall -Wextra -Werror "${curl_cflags[@]}" "${yaml_cflags[@]}" \
         "$work/imports.o" "${sources[@]}" "$work/executables.o" "${quickjs_objects[@]}" \

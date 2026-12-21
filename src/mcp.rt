@@ -11,6 +11,10 @@ use std::vec::Vec;
 
 const VERSION: &str = "2025-06-18";
 
+unsafe extern "C" {
+    fn SHA256(bytes: *const u8, len: usize, digest: *mut u8) -> *mut u8;
+}
+
 struct Client {
     transport: Transport,
     version: String,
@@ -434,6 +438,17 @@ fn exposure<'a>(config: &'a Value, remote: &str) -> Option<&'a str> {
     field(config, "exposure")
 }
 
+fn tool_name(server: &str, remote: &str, taken: bool) -> String {
+    let name: String = format!("mcp__{}__{}", server, remote).encode_utf16().map(|unit| {
+        if unit < 128 && (unit as u8).is_ascii_alphanumeric() { unit as u8 as char } else { '_' }
+    }).collect();
+    if name.len() <= 64 && !taken { return name; }
+    let key = format!("{}\0{}", server, remote);
+    let mut digest = [0u8; 32];
+    unsafe { SHA256(key.as_bytes().as_ptr(), key.len(), digest.as_mut_ptr()); }
+    format!("{}_{:02x}{:02x}{:02x}{:02x}", &name[..name.len().min(55)], digest[0], digest[1], digest[2], digest[3])
+}
+
 fn declarable(value: &Value) -> bool {
     match value {
         Value::Array(values) => values.iter().all(declarable),
@@ -516,20 +531,22 @@ impl DirectTools {
             if fields.iter().any(|(_, value)| matches!(json::text(value), Some("direct" | "codemode")))) { continue; }
         let Ok(mut client) = connect(&config, cwd, agent.map(|agent| (agent, server.as_str()))) else { continue; };
         let Ok(definitions) = list_tools(&mut client) else { continue; };
+        let plain: Vec<_> = definitions.iter().filter_map(|definition| field(definition, "name"))
+            .map(|remote| (String::from(remote), tool_name(server.as_str(), remote, false))).collect();
         let connection = direct.connections.len();
         let start = direct.definitions.len();
         for definition in definitions {
             let Some(remote) = field(&definition, "name").filter(|name| !name.is_empty()) else { continue; };
             let exposure = exposure(&config, remote).unwrap_or("codemode");
             if !matches!(exposure, "direct" | "codemode") { continue; }
-            let mut name = String::new();
-            for ch in format!("mcp__{}__{}", server, remote).chars() {
-                name.push(if ch.is_ascii_alphanumeric() { ch } else { '_' });
-            }
+            let name = tool_name(server.as_str(), remote, false);
+            let taken = plain.iter().any(|(other, plain)| other != remote && plain == &name) ||
+                direct.definitions.iter().any(|tool| tool.name == name);
+            let name = if taken { tool_name(server.as_str(), remote, true) } else { name };
             let named = allowed.is_none_or(|allowed| allowed.split(',').any(|item| tool_name_matches(&name, item.trim())));
             let filters_mcp = allowed.is_some_and(|allowed| allowed.trim().is_empty() ||
                 allowed.split(',').any(|item| item.trim().starts_with("mcp__")));
-            if name.len() > 64 || direct.definitions.iter().any(|tool| tool.name == name) ||
+            if direct.definitions.iter().any(|tool| tool.name == name) ||
                 (!named && filters_mcp) || excluded.split(',').any(|item| tool_name_matches(&name, item.trim())) { continue; }
             let Some(Value::Object(mut schema)) = json::get(&definition, "inputSchema").cloned() else { continue; };
             if !schema.iter().any(|(key, _)| key == "type") { schema.push((String::from("type"), text("object"))); }
