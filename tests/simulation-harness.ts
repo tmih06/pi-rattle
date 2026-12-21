@@ -31,7 +31,7 @@ export {
 } from "./harness-fixtures.ts";
 export type { Harness, HarnessOptions } from "./harness-fixtures.ts";
 
-export async function createHarness(options: HarnessOptions & { nativeMcpServers?: Record<string, object> } = {}): Promise<Harness> {
+export async function createHarness(options: HarnessOptions & { nativeMcpServers?: Record<string, object>; nativeMcpAutoEnableCodemode?: boolean } = {}): Promise<Harness> {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     if (!state) throw new Error("Native simulation harness used outside a test");
     const tempDir = mkdtempSync(join(tmpdir(), "pi-rattle-suite-"));
@@ -85,11 +85,11 @@ export async function createHarness(options: HarnessOptions & { nativeMcpServers
     let journal = await native.request("session.open", { path: sessionPath, ...(fixture && { leafId: fixture.getLeafId() }) });
     const nativeMcpTools: {
         all: ReturnType<Harness["session"]["getAllTools"]>; active: string[]; callable: string[];
-        modelTools: Harness["session"]["agent"]["state"]["tools"];
+        modelTools: Harness["session"]["agent"]["state"]["tools"]; warning: string | null;
     } | undefined =
         options.nativeMcpServers && await native.request("session.configureMcpTools", {
             servers: options.nativeMcpServers, allowed: options.allowedToolNames?.join(","),
-            excluded: options.excludedToolNames?.join(","),
+            excluded: options.excludedToolNames?.join(","), autoEnableCodemode: options.nativeMcpAutoEnableCodemode,
         });
     type SessionEntry = ReturnType<Harness["sessionManager"]["getEntries"]>[number];
     const pendingEntries = new Map<string, SessionEntry>();
@@ -1764,6 +1764,10 @@ export async function createHarness(options: HarnessOptions & { nativeMcpServers
             if (key === "extensionRunner") return runner;
             if (key === "bindExtensions") return async (bindings: ExtensionBindings) => {
                 extensionBindings = { ...extensionBindings, ...bindings };
+                if (nativeMcpTools?.warning && bindings.uiContext) {
+                    bindings.uiContext.notify(nativeMcpTools.warning, "warning");
+                    nativeMcpTools.warning = null;
+                }
                 await write;
                 journal = await native.request("session.state");
                 await emitLifecycle({ type: "session_start", reason: "startup" });

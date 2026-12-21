@@ -425,6 +425,7 @@ pub struct DirectTools {
     pub definitions: Vec<DirectTool>,
     connections: Vec<Client>,
     resources: Vec<(String, usize)>,
+    pub disable_auto_codemode: bool,
 }
 
 pub fn tool_name_matches(mut name: &str, pattern: &str) -> bool {
@@ -479,24 +480,30 @@ fn declarable(value: &Value) -> bool {
 }
 
 pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Option<&str>, excluded: &str) -> DirectTools {
-    DirectTools::connect_servers(configured_servers(agent, cwd, trusted), cwd, Some(agent), allowed, excluded)
+    let (servers, disable_auto_codemode) = configured_servers(agent, cwd, trusted);
+    let mut tools = DirectTools::connect_servers(servers, cwd, Some(agent), allowed, excluded);
+    tools.disable_auto_codemode = disable_auto_codemode;
+    tools
 }
 
-fn configured_servers(agent: &PathBuf, cwd: &PathBuf, trusted: bool) -> Vec<(String, Value)> {
+fn configured_servers(agent: &PathBuf, cwd: &PathBuf, trusted: bool) -> (Vec<(String, Value)>, bool) {
     let mut servers = Vec::new();
+    let mut disabled = false;
     for path in [Some(agent.join("mcp.json")), if trusted { Some(cwd.join(".pi").join("mcp.json")) } else { None }].into_iter().flatten() {
         let Ok(config) = storage::read(&path, false) else { continue; };
-        if let Some(Value::Object(entries)) = json::get(&Value::Object(config), "mcpServers") {
+        let config = Value::Object(config);
+        if let Some(Value::Bool(enabled)) = json::get(&config, "autoEnableCodemode") { disabled = !*enabled; }
+        if let Some(Value::Object(entries)) = json::get(&config, "mcpServers") {
             for (name, server) in entries { json::set_entry(&mut servers, name.clone(), server.clone()); }
         }
     }
-    servers
+    (servers, disabled)
 }
 
 pub fn logout(agent: &PathBuf, cwd: &PathBuf, name: &str, local: bool,
     write: &mut dyn FnMut(u32, &str) -> bool) -> u8 {
     let trusted = matches!(trust::decision(agent, cwd), Ok(Some(true)));
-    let servers = configured_servers(agent, cwd, trusted);
+    let (servers, _) = configured_servers(agent, cwd, trusted);
     let result = (|| {
         let Some((_, config)) = servers.iter().find(|(key, _)| key == name) else {
             let names: Vec<&str> = servers.iter().map(|(key, _)| key.as_str()).collect();
@@ -533,6 +540,15 @@ pub fn logout(agent: &PathBuf, cwd: &PathBuf, name: &str, local: bool,
 }
 
 impl DirectTools {
+    pub fn needs_codemode(&self) -> bool {
+        self.definitions.iter().any(|tool| tool.exposure == "codemode")
+    }
+
+    pub fn codemode_warning(&self, active: bool) -> Option<&'static str> {
+        (self.disable_auto_codemode && self.needs_codemode() && !active).then_some(
+            "MCP tools are only reachable from the codemode or tool_search tool, but neither is active (autoEnableCodemode is false); they cannot be called.")
+    }
+
   pub fn connect_servers(servers: Vec<(String, Value)>, cwd: &PathBuf, agent: Option<&PathBuf>, allowed: Option<&str>, excluded: &str) -> Self {
     let mut direct = Self::default();
     let mut resource_exposure = None;
