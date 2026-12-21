@@ -1214,6 +1214,12 @@ try {
                 { onData, signal }: { onData: (data: Uint8Array) => void; signal: { aborted: boolean } }) {
                 if (cwd !== directory || signal.aborted) throw new Error("invalid bash options");
                 if (command.endsWith("failed")) throw new Error("fixture operation failed");
+                if (command.endsWith("cancelled")) {
+                    onData(new Uint8Array([0x6f, 0x6b]));
+                    const deadline = Date.now() + 250;
+                    while (Date.now() < deadline) {}
+                    return { exitCode: 7 };
+                }
                 onData(new Uint8Array([0, 0x1b, 0x5b, 0x33, 0]).subarray(1, 4));
                 await Promise.resolve();
                 onData(new Uint8Array([0x31, 0x6d, 0xc3]));
@@ -1241,6 +1247,34 @@ try {
     assert.equal(operationMessages[0].output, "é");
     assert.ok(!(await readdir(work)).some((name) => name.startsWith("unexpected-")));
     console.log("Native extension Bash operations: streamed bytes, completion, transcript, and failure without local execution passed");
+    const operationArgs = [...modelArgs, "--mode", "rpc", "--no-session", "--no-extensions", "--extension", bashExtension];
+    const cancelOperation = async (file, prefix) => {
+        const child = spawn(file, [...prefix, ...operationArgs], options);
+        const done = new Promise((resolve, reject) => {
+            child.on("error", reject);
+            child.on("close", resolve);
+        });
+        const send = (request) => child.stdin.write(JSON.stringify(request) + "\n");
+        const lines = createInterface({ input: child.stdout });
+        const replies = new Map();
+        lines.on("line", (line) => {
+            const record = JSON.parse(line);
+            if (record.type === "bash_execution_update" && record.id === "cancelled") {
+                send({ id: "abort", type: "abort_bash" });
+            } else if (record.type === "response") {
+                replies.set(record.id, record);
+                if (record.id === "cancelled") child.stdin.end();
+            }
+        });
+        send({ id: "cancelled", type: "bash", command: "touch unexpected-cancelled" });
+        const timer = setTimeout(() => child.kill("SIGKILL"), options.timeout);
+        try { assert.equal(await done, 0); } finally { clearTimeout(timer); }
+        assert.equal(replies.get("abort")?.success, true);
+        assert.deepEqual(replies.get("cancelled")?.data, { output: "ok", cancelled: true, truncated: false });
+    };
+    await cancelOperation(candidate, []);
+    assert.ok(!(await readdir(work)).includes("unexpected-cancelled"));
+    console.log("Native extension Bash operations: abort_bash preserves partial output even when the operation returns an exit code");
     const stdioFixture = join(work, "mcp-stdio-fixture.mjs");
     await mkdir(join(work, "mcp-cwd"));
     await writeFile(stdioFixture, `import { createInterface } from "node:readline";
