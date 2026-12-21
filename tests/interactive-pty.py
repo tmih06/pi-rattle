@@ -782,6 +782,7 @@ try:
                 ("assistant Markdown nested blockquote", [b"nested quote fixture\r"], ["nested quote fixture"]),
                 ("assistant Markdown link", [b"link fixture\r"], ["link fixture"]),
                 ("assistant Markdown hyperlink", [b"link fixture\r"], ["link fixture"]),
+                ("assistant Markdown hyperlink with visible target", [b"link fixture\r"], ["link fixture"]),
                 ("assistant Markdown angle autolink", [b"angle link fixture\r"], ["angle link fixture"]),
                 ("assistant Markdown bare URL", [b"bare link fixture\r"], ["bare link fixture"]),
                 ("assistant Markdown email autolinks", [b"email link fixture\r"], ["email link fixture"]),
@@ -847,6 +848,7 @@ try:
                     start = len(Provider.prompts)
                     quit_command = scenario == "quit command"
                     settings_override = scenario == "terminal capability settings"
+                    show_link_urls = scenario == "assistant Markdown hyperlink with visible target"
                     model_picker = scenario == "model command and selector"
                     cell_report = b"\x1b[6;20;10t" if scenario == "image cell report and escape" else None
                     search_tool = scenario.split()[0] if scenario in {
@@ -867,7 +869,7 @@ try:
                         catalog["providers"]["fixture"]["models"].append({"id": "alternate", "name": "Alternate fixture"})
                         catalog_path.write_text(json.dumps(catalog))
                     scenario_env = ({**env, "PI_HYPERLINKS": "1"}
-                                    if settings_override or scenario in {"assistant Markdown hyperlink", "assistant Markdown angle autolink",
+                                    if settings_override or show_link_urls or scenario in {"assistant Markdown hyperlink", "assistant Markdown angle autolink",
                                                                           "assistant Markdown bare URL",
                                                                           "assistant Markdown email autolinks"}
                                     or search_tool == "ls" or scenario in {"read tool transcript", "write tool transcript"}
@@ -902,6 +904,8 @@ try:
                         (agent / "settings.json").write_text(json.dumps({
                             "terminal": {"hyperlinks": False, "trueColor": False},
                         }))
+                    if show_link_urls:
+                        (agent / "settings.json").write_text(json.dumps({"markdown": {"showLinkUrls": True}}))
                     expected = run(["node", str(upstream)], directory, scenario_env, mode, script=keys,
                                    quit_command=quit_command, tools=enabled_tools, cell_size_report=cell_report,
                                    rows=scenario_rows)
@@ -977,6 +981,10 @@ try:
                     if scenario == "assistant Markdown hyperlink":
                         assert all(b"\x1b]8;;https://example.com\x1b\\" in frames[0]
                                    for frames in (expected, actual)), (expected[0], actual[0])
+                    if show_link_urls:
+                        (agent / "settings.json").unlink()
+                        assert all(b"\x1b]8;;https://example.com\x1b\\" in frames[0] and
+                                   b"(https://example.com)" in frames[0] for frames in (expected, actual))
                     if scenario == "assistant Markdown angle autolink":
                         assert all("\x1b]8;;https://example.com/中文，路径\x1b\\".encode() in frames[0]
                                    for frames in (expected, actual)), (expected[0], actual[0])
@@ -1011,8 +1019,14 @@ try:
                                                             ["user", "assistant", "user"]] * 2, Provider.contexts[start:]
                     if scenario == "Bash transcript":
                         assert Provider.contexts[start:] == [["user", "user"]] * 2, Provider.contexts[start:]
+                    def scenario_screen(frame):
+                        screen = rendered_screen(frame, pi_root, scenario_rows)
+                        if scenario == "Bash tool transcript":
+                            return [re.sub(r'^(" Took )\d\.\d(s +")', r'\g<1>0.0\2', row) for row in screen]
+                        return screen
+
                     differences = ["".join(difflib.unified_diff(
-                        rendered_screen(left, pi_root, scenario_rows), rendered_screen(right, pi_root, scenario_rows),
+                        scenario_screen(left), scenario_screen(right),
                         fromfile=f"Pinned Pi ({mode}, {scenario}, turn {index})",
                         tofile=f"Native Rattle ({mode}, {scenario}, turn {index})",
                     )) for index, (left, right) in enumerate(zip(expected, actual, strict=True), 1)]
