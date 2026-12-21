@@ -146,6 +146,9 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
                 start = len(output)
                 os.write(master, b"abc\x01\x0b\x19\x1f\x1f\x05\nworld\r")
                 read_until(b"fixture reply", start)
+                start = len(output)
+                os.write(master, b"one\ntwo\x1b[AX\x1b[1;1BY\r")
+                read_until(b"fixture reply", start)
                 os.write(master, b"\x04")
             elif verify_redraw:
                 read_until(b"\x1b[?2026l")
@@ -255,8 +258,8 @@ try:
         print("Native fullscreen TUI: editor updates redraw only the changed row; resize redraws the visible frame")
         start = len(Provider.prompts)
         run([str(candidate)], directory, env, "fullscreen", editor_keys=True)
-        assert Provider.prompts[start:] == ["hello", "abc\nworld"], Provider.prompts[start:]
-        print("Native editor: cursor insertion, line kill/yank, undo and Ctrl+J reached the mock provider")
+        assert Provider.prompts[start:] == ["hello", "abc\nworld", "oneX\ntwoY"], Provider.prompts[start:]
+        print("Native editor: cursor insertion, line kill/yank, undo, and multiline cursor edits reached the mock provider")
         start = len(Provider.prompts)
         run([str(candidate)], directory, env, "fullscreen", kitty=True)
         assert Provider.prompts[start:] == ["hello", "two\nlines"], Provider.prompts[start:]

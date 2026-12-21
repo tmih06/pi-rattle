@@ -7,7 +7,7 @@ use std::vec::Vec;
 enum Action { Other, Insert, Kill, Yank }
 
 pub enum Key {
-    Left, Right, Home, End, WordLeft, WordRight, Backspace, Delete,
+    Left, Right, Up, Down, Home, End, WordLeft, WordRight, Backspace, Delete,
     KillStart, KillEnd, KillWordLeft, KillWordRight, Yank, YankPop, Undo,
 }
 
@@ -17,21 +17,24 @@ pub struct Editor {
     undo: Vec<(Vec<u8>, usize)>,
     kills: Vec<Vec<u8>>,
     action: Action,
+    preferred_column: Option<usize>,
 }
 
 impl Editor {
     pub fn new() -> Self {
-        Self { bytes: Vec::new(), cursor: 0, undo: Vec::new(), kills: Vec::new(), action: Action::Other }
+        Self { bytes: Vec::new(), cursor: 0, undo: Vec::new(), kills: Vec::new(), action: Action::Other, preferred_column: None }
     }
 
     pub fn take(&mut self) -> String {
         self.cursor = 0;
+        self.preferred_column = None;
         self.undo.clear();
         self.action = Action::Other;
         String::from_utf8_lossy(&std::mem::take(&mut self.bytes)).into_owned()
     }
 
     pub fn clear(&mut self) {
+        self.preferred_column = None;
         self.snapshot();
         self.bytes.clear();
         self.cursor = 0;
@@ -46,6 +49,7 @@ impl Editor {
     pub fn end_paste(&mut self) { self.action = Action::Other; }
 
     pub fn insert(&mut self, byte: u8, pasted: bool) {
+        self.preferred_column = None;
         if !pasted && (self.action != Action::Insert || byte.is_ascii_whitespace()) { self.snapshot(); }
         if self.cursor == self.bytes.len() { self.bytes.push(byte); }
         else { self.bytes.insert(self.cursor, byte); }
@@ -77,6 +81,35 @@ impl Editor {
     fn end(&self) -> usize {
         self.bytes[self.cursor..].iter().position(|&byte| byte == b'\n')
             .map_or(self.bytes.len(), |index| self.cursor + index)
+    }
+
+    fn vertical(&mut self, up: bool) -> usize {
+        let home = self.home();
+        let end = self.end();
+        let mut column = 0;
+        let mut offset = home;
+        while offset < self.cursor {
+            offset = self.next(offset);
+            column += 1;
+        }
+        let preferred = *self.preferred_column.get_or_insert(column);
+        if up && home == 0 { return home; }
+        if !up && end == self.bytes.len() { return end; }
+        let (mut start, limit) = if up {
+            let limit = home - 1;
+            let start = self.bytes[..limit].iter().rposition(|&byte| byte == b'\n').map_or(0, |index| index + 1);
+            (start, limit)
+        } else {
+            let start = end + 1;
+            let limit = self.bytes[start..].iter().position(|&byte| byte == b'\n')
+                .map_or(self.bytes.len(), |index| start + index);
+            (start, limit)
+        };
+        for _ in 0..preferred {
+            if start == limit { break; }
+            start = self.next(start);
+        }
+        start
     }
 
     fn word_class(&self, start: usize) -> u8 {
@@ -140,13 +173,14 @@ impl Editor {
     }
 
     pub fn edit(&mut self, key: Key) {
+        if !matches!(key, Key::Up | Key::Down) { self.preferred_column = None; }
         match key {
             Key::Backspace => self.remove(self.prev(self.cursor), self.cursor, false),
             Key::Delete => self.remove(self.cursor, self.next(self.cursor), false),
             Key::KillStart => self.remove(if self.home() == self.cursor { self.prev(self.cursor) } else { self.home() }, self.cursor, true),
             Key::KillEnd => self.remove(self.cursor, if self.end() == self.cursor { self.next(self.cursor) } else { self.end() }, true),
-            Key::KillWordLeft => self.remove(self.word_left(), self.cursor, true),
-            Key::KillWordRight => self.remove(self.cursor, self.word_right(), true),
+            Key::KillWordLeft => self.remove(if self.home() == self.cursor { self.prev(self.cursor) } else { self.word_left().max(self.home()) }, self.cursor, true),
+            Key::KillWordRight => self.remove(self.cursor, if self.end() == self.cursor { self.next(self.cursor) } else { self.word_right().min(self.end()) }, true),
             Key::Yank => self.yank(false),
             Key::YankPop => self.yank(true),
             Key::Undo => {
@@ -158,6 +192,8 @@ impl Editor {
                 self.cursor = match key {
                     Key::Left => self.prev(self.cursor),
                     Key::Right => self.next(self.cursor),
+                    Key::Up => self.vertical(true),
+                    Key::Down => self.vertical(false),
                     Key::Home => self.home(),
                     Key::End => self.end(),
                     Key::WordLeft => self.word_left(),
