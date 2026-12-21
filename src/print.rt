@@ -641,6 +641,12 @@ impl LiveTransport for PrintTransport {
         let tools = if compacting { &[] } else { self.tools.as_slice() };
         let result = provider::chat_turn(&self.params, messages, tools, &mut || {
             if self.interactive && Terminal::signal() != 0 { return false; }
+            if let Some(status) = &self.program_status {
+                if let Err(error) = status.borrow_mut().refresh_progress() {
+                    failure = Some(error);
+                    return false;
+                }
+            }
             match self.rpc.as_mut().map(|rpc| rpc.poll(steer, follow_up, false)).transpose() {
                 Ok(result) => !result.is_some_and(|(aborted, _)| aborted),
                 Err(error) => { failure = Some(error); false }
@@ -677,6 +683,11 @@ impl LiveTransport for PrintTransport {
 
     fn event(&mut self, event: Value) -> Result<(), &'static str> {
         if let Some(status) = &self.program_status {
+            match field(&event, "type") {
+                Some("turn_start" | "compaction_start") => status.borrow_mut().set_progress(true)?,
+                Some("agent_end" | "compaction_end") => status.borrow_mut().set_progress(false)?,
+                _ => (),
+            }
             match field(&event, "type") {
                 Some("agent_start") => {
                     self.status_running = true;

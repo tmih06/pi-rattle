@@ -493,6 +493,29 @@ def verify_reload(directory, env, upstream, pi_root):
         settings.write_bytes(original)
 
 
+def verify_terminal_progress(directory, env, upstream):
+    settings = pathlib.Path(env["PI_CODING_AGENT_DIR"], "settings.json")
+    original = settings.read_bytes() if settings.exists() else None
+    active, clear = b"\x1b]9;4;3\x07", b"\x1b]9;4;0\x07"
+    try:
+        settings.write_text(json.dumps({**json.loads(original or "{}"), "terminal": {
+            **json.loads(original or "{}").get("terminal", {}), "showTerminalProgress": True,
+        }}))
+        for mode in ("regular", "fullscreen"):
+            for launch in (["node", str(upstream)], [str(candidate)]):
+                frames, output, _ = run(launch, directory, env, mode, script=[b"hello\r"],
+                                        quit_command=True, capture_shutdown=True)
+                assert active in frames[0], (launch, mode, frames[0][-800:])
+                assert output.count(clear) == 2, (launch, mode, output[-800:])
+                assert output.index(active) < output.index(clear), (launch, mode)
+            print(f"Interactive PTY differential: terminal progress and clear matched in {mode} mode")
+    finally:
+        if original is None:
+            settings.unlink()
+        else:
+            settings.write_bytes(original)
+
+
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 try:
@@ -628,6 +651,7 @@ try:
                     assert output.count(b"\x1b[>4;2m") == uses_fallback, (launch, reply, output[-500:])
                     assert output.count(b"\x1b[>4;0m") == uses_fallback, (launch, reply, output[-500:])
             print("Interactive PTY differential: Kitty and modifyOtherKeys negotiation, Shift+Enter and cleanup matched")
+            verify_terminal_progress(directory, env, upstream)
             escape_env = {**env, "PI_TUI_ESC_TIMEOUT": "400"}
             for launch in (["node", str(upstream)], [str(candidate)]):
                 start = len(Provider.prompts)

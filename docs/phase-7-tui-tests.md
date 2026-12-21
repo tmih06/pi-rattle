@@ -43,7 +43,7 @@ The table records file-level status, not the number of native assertions. “Par
 | tab-width | 6/6 — `tab_width_cases`, `grapheme_slice_cases` |
 | terminal-colors | 6/6 — `terminal_color_reports`, `terminal_color_queries`; delayed-fragment handling also exercised in `tests/interactive-pty.py`. Color queries are not yet requested by the interactive theme logic. |
 | terminal-image | Partial — `terminal_images`, `terminal_image_sizing`, `terminal_capabilities`, `terminal_image_dimensions`, `terminal_image_fallback` |
-| terminal | Partial — four timeout tests, Kitty/modifyOtherKeys negotiation and control-safe title formatting in `tests/tui-editor.rt`; configured fragmented input, dimension fallback, program-status and keyboard negotiation, and session title updates in `tests/interactive-pty.py` |
+| terminal | Partial — four timeout tests, Kitty/modifyOtherKeys negotiation and control-safe title formatting in `tests/tui-editor.rt`; configured fragmented input, dimension fallback, program-status and keyboard negotiation, progress clearing, and session title updates in `tests/interactive-pty.py` |
 | text | 1/1 — `text_cache_identity` |
 | truncate-to-width | 16/16 — `truncate_to_width_cases`, `truncate_visible_width_cases`, `visible_width_cases` |
 | truncated-text | 9/9 — `truncated_text_cases` |

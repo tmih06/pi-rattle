@@ -17,6 +17,7 @@ use std::env;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::string::String;
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 unsafe extern "C" {
@@ -61,9 +62,29 @@ pub struct ProgramStatus {
     supported: bool,
     pending: bool,
     latest: String,
+    progress_enabled: bool,
+    progress: Option<Instant>,
 }
 
 impl ProgramStatus {
+    fn progress_enabled(settings: &Value) -> bool {
+        matches!(json::get(json::get(settings, "terminal").unwrap_or(&Value::Null), "showTerminalProgress"),
+            Some(Value::Bool(true)))
+    }
+
+    pub fn set_progress(&mut self, active: bool) -> Result<(), &'static str> {
+        if !self.progress_enabled { return Ok(()); }
+        self.progress = active.then(Instant::now);
+        write(if active { "\x1b]9;4;3\x07" } else { "\x1b]9;4;0\x07" })
+    }
+
+    pub fn refresh_progress(&mut self) -> Result<(), &'static str> {
+        if self.progress.is_some_and(|started| started.elapsed() >= Duration::from_secs(1)) {
+            self.set_progress(true)?;
+        }
+        Ok(())
+    }
+
     pub fn report(&mut self, state: &str, message: &str) -> Result<(), &'static str> {
         let report = program_status::format_status(state, "pi", "", message);
         if report != self.latest {
@@ -1033,6 +1054,7 @@ impl Terminal {
 
     pub fn start(fullscreen: bool, output_pad: usize, settings: &Value, keybindings: &Value) -> Result<Self, &'static str> {
         let autocomplete_max_visible = Self::autocomplete_max_visible(settings);
+        let progress_enabled = ProgramStatus::progress_enabled(settings);
         let settings = json::get(settings, "terminal").unwrap_or(&Value::Null);
         let hyperlinks = json::get(settings, "hyperlinks");
         let mut capabilities = terminal_image::detect_capabilities(|name| env::var(name).ok(), || {
@@ -1073,6 +1095,7 @@ impl Terminal {
             slash_commands: Vec::new(), slash_menu: None, slash_cancelled: false, autocomplete_max_visible,
             program_status: Rc::new(RefCell::new(ProgramStatus {
                 supported: status_override.as_deref() == Some("1"), pending: status_pending, latest: String::new(),
+                progress_enabled, progress: None,
             })) };
         let status_query = if status_pending { program_status::QUERY } else { "" };
         terminal.write(&format!("\x1b[?u{}\x1b[c", status_query))?;
@@ -1596,6 +1619,7 @@ impl Terminal {
         self.output_pad = usize::from(!matches!(json::get(settings, "outputPad"), Some(Value::Number(value)) if value == "0"));
         self.show_images = !matches!(json::get(json::get(settings, "terminal").unwrap_or(&Value::Null),
             "showImages"), Some(Value::Bool(false)));
+        self.program_status.borrow_mut().progress_enabled = ProgramStatus::progress_enabled(settings);
     }
 
     pub fn reload_progress(&mut self, resources: &str) -> Result<(), &'static str> {
@@ -1838,7 +1862,8 @@ impl Drop for Terminal {
             unsafe { pi_terminal_stop(0, core::ptr::null(), 0); }
             return;
         }
-        let status = self.program_status.borrow();
+        let mut status = self.program_status.borrow_mut();
+        let _ = status.set_progress(false);
         if status.supported && !status.latest.is_empty() {
             let _ = self.write(&program_status::format_status("clear", "", "", ""));
         }
