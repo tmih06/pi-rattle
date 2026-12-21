@@ -202,6 +202,8 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
             for keys in script:
                 keys, marker = keys if isinstance(keys, tuple) else (keys, b"fixture reply")
                 start = len(output)
+                if callable(keys):
+                    keys = keys()
                 if isinstance(keys, bytes):
                     os.write(master, keys)
                 else:
@@ -452,6 +454,44 @@ def verify_logout(directory, env, upstream, pi_root):
     auth.unlink()
 
 
+def verify_reload(directory, env, upstream, pi_root):
+    agent = pathlib.Path(env["PI_CODING_AGENT_DIR"])
+    settings = agent / "settings.json"
+    original = settings.read_bytes() if settings.exists() else None
+    settings.write_text(json.dumps({**json.loads(original or "{}"), "quietStartup": "header"}))
+    prompts = agent / "prompts"
+    prompts.mkdir()
+    template = prompts / "reload-fixture.md"
+    updated = b"reloaded fixture prompt"
+    status = b"Reloaded keybindings, extensions, skills, prompts, themes, and context files"
+
+    def update_template():
+        template.write_bytes(updated)
+        return b"/reload\r"
+
+    for mode in ("regular", "fullscreen"):
+        captures = []
+        for launch in (["node", str(upstream)], [str(candidate)]):
+            template.write_text("original fixture prompt\n")
+            start = len(Provider.prompts)
+            frames = run(launch, directory, env, mode, script=[
+                (update_template, status),
+                b"/reload-fixture\r",
+            ], quit_command=True)
+            assert Provider.prompts[start:] == [updated.decode()], (launch, Provider.prompts[start:])
+            captures.append([rendered_screen(frame, pi_root) for frame in frames])
+        for index, (expected, actual) in enumerate(zip(*captures, strict=True), 1):
+            assert expected == actual, "\n".join(difflib.unified_diff(
+                expected, actual, fromfile=f"Pinned Pi {mode} frame {index}", tofile="Native Rattle"))
+        print(f"Interactive PTY differential: reload command and edited template matched in {mode} mode")
+    template.unlink()
+    prompts.rmdir()
+    if original is None:
+        settings.unlink()
+    else:
+        settings.write_bytes(original)
+
+
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 try:
@@ -588,6 +628,7 @@ try:
             env["COLORTERM"] = "truecolor"
             env["PI_PACKAGE_DIR"] = str(upstream.parent.parent)
             verify_logout(directory, env, upstream, pi_root)
+            verify_reload(directory, env, upstream, pi_root)
             failures = []
             wrapped_prompt = "one two three four five six seven eight nine ten " * 3 + "done"
             scrolling_prompt = "\n".join(f"editor row {index}" for index in range(10))

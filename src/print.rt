@@ -881,7 +881,7 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
 }
 
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompts: &[&str], images: Vec<Value>, json_output: bool,
-             journal: Option<&mut Journal>, trusted: bool,
+             journal: Option<&mut Journal>, mut trusted: bool,
              interactive: Option<(Terminal, Value, Option<(crate::program_resume::Reporter, PathBuf)>)>) -> Result<Value, &'static str> {
     let (mut terminal, mut footer_model, mut resume) = match interactive {
         Some((terminal, model, resume)) => (Some(terminal), model, resume),
@@ -913,6 +913,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     let mut default_model = object([("provider", text(field(settings, "defaultProvider").unwrap_or(""))),
         ("id", text(field(settings, "defaultModel").unwrap_or("")))]);
     let footer_cwd = if terminal.is_some() { interactive_footer_cwd(&cwd, journal) } else { String::new() };
+    let mut current_settings = settings.clone();
     let state = (|| {
         let mut resources = None;
         let mut state = Value::Null;
@@ -937,6 +938,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             }
         }
         loop {
+            let settings = &current_settings;
             if let (Some(terminal), Some((resume, launch_cwd))) = (terminal.as_ref(), resume.as_mut()) {
                 let next = if args.resume_flags.is_empty() || *launch_cwd == cwd {
                     interactive_resume_args(args, agent_dir, settings, journal, &cwd)?.map(|mut argv| {
@@ -961,6 +963,41 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             }
             if let Some(terminal) = terminal.as_mut() {
                 let command = prompt.trim();
+                if command == "/reload" {
+                    const RESOURCES: &str = "keybindings, extensions, skills, prompts, themes, and context files";
+                    terminal.reload_progress(RESOURCES)?;
+                    let reloaded = (|| -> Result<(), &'static str> {
+                        extension_session_event(&transport.extensions, journal, "session_shutdown", "reload", None, json_output)?;
+                        let override_trust = args.flags.iter().rev()
+                            .find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
+                            .map(|flag| flag.0 == "--approve");
+                        let loaded = config::load(agent_dir, &cwd, override_trust);
+                        trusted = loaded.trusted;
+                        current_settings = Value::Object(loaded.values);
+                        transport.extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
+                        let discovered = PromptResources::discover(args, agent_dir, &cwd, trusted)?;
+                        terminal.set_slash_commands(discovered.interactive_commands());
+                        resources = Some(discovered);
+                        terminal.reload_settings(&current_settings, &read_keybindings(agent_dir));
+                        default_thinking = String::from(field(&current_settings, "defaultThinkingLevel").unwrap_or("medium"));
+                        default_model = object([("provider", text(field(&current_settings, "defaultProvider").unwrap_or(""))),
+                            ("id", text(field(&current_settings, "defaultModel").unwrap_or("")))]);
+                        session.configure(&object([("settings", current_settings.clone())]));
+                        transport.codemode_only = json::get(&current_settings, "codemode")
+                            .and_then(|codemode| field(codemode, "mode")) == Some("only");
+                        extension_session_event(&transport.extensions, journal, "session_start", "reload", None, json_output)?;
+                        sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+                        for warning in loaded.warnings {
+                            terminal.status(warning, StatusKind::Warning)?;
+                        }
+                        Ok(())
+                    })();
+                    match reloaded {
+                        Ok(()) => terminal.status(format!("Reloaded {}", RESOURCES), StatusKind::Replace)?,
+                        Err(error) => terminal.status(format!("Reload failed: {}", error), StatusKind::Error)?,
+                    }
+                    continue;
+                }
                 if let Some(shell_command) = command.strip_prefix('!') {
                     let (excluded, shell_command) = if let Some(excluded) = shell_command.strip_prefix('!') {
                         (true, excluded.trim())
@@ -1377,7 +1414,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     let state: Value = state?;
     shutdown?;
     if interactive_quit {
-        if let Some(command) = interactive_resume_command(args, agent_dir, settings, journal, &cwd)? {
+        if let Some(command) = interactive_resume_command(args, agent_dir, &current_settings, journal, &cwd)? {
             crate::write(1, &format!("\x1b[2mTo resume this session:\x1b[22m\n{}\n", command));
         }
     }

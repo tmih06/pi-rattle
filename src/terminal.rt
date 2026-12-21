@@ -1011,12 +1011,26 @@ fn render_bash(command: &str, excluded: bool, result: &Value, columns: usize,
 }
 
 impl Terminal {
-    pub fn start(fullscreen: bool, output_pad: usize, settings: &Value, keybindings: &Value) -> Result<Self, &'static str> {
-        let autocomplete_max_visible = match json::get(settings, "autocompleteMaxVisible") {
+    fn history_bindings(keybindings: &Value) -> [Vec<String>; 2] {
+        ["tui.editor.historyPrevious", "tui.editor.historyNext"].map(|action|
+            match json::get(keybindings, action) {
+                Some(Value::Text(key)) => vec![key.clone()],
+                Some(Value::Array(keys)) => keys.iter().map(|key| json::text(key).map(String::from))
+                    .collect::<Option<Vec<_>>>().unwrap_or_default(),
+                _ => Vec::new(),
+            })
+    }
+
+    fn autocomplete_max_visible(settings: &Value) -> usize {
+        match json::get(settings, "autocompleteMaxVisible") {
             Some(Value::Number(value)) => value.parse::<f64>().ok().filter(|value| value.is_finite())
                 .map_or(5, |value| (value as usize).clamp(3, 20)),
             _ => 5,
-        };
+        }
+    }
+
+    pub fn start(fullscreen: bool, output_pad: usize, settings: &Value, keybindings: &Value) -> Result<Self, &'static str> {
+        let autocomplete_max_visible = Self::autocomplete_max_visible(settings);
         let settings = json::get(settings, "terminal").unwrap_or(&Value::Null);
         let hyperlinks = json::get(settings, "hyperlinks");
         let mut capabilities = terminal_image::detect_capabilities(|name| env::var(name).ok(), || {
@@ -1047,13 +1061,7 @@ impl Terminal {
         let status_pending = !matches!(status_override.as_deref(), Some("0" | "1"));
         let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
             editor: Editor::new(), editor_viewport: EditorViewport::default(),
-            history_keys: ["tui.editor.historyPrevious", "tui.editor.historyNext"].map(|action|
-                match json::get(keybindings, action) {
-                    Some(Value::Text(key)) => vec![key.clone()],
-                    Some(Value::Array(keys)) => keys.iter().map(|key| json::text(key).map(String::from))
-                        .collect::<Option<Vec<_>>>().unwrap_or_default(),
-                    _ => Vec::new(),
-                }),
+            history_keys: Self::history_bindings(keybindings),
             escape: Vec::new(), escape_timeout: crate::terminal_input::escape_timeout(
                 env::var("PI_TUI_ESC_TIMEOUT").ok().as_deref(),
                 env::var("SSH_CONNECTION").ok().as_deref(), env::var("SSH_TTY").ok().as_deref()),
@@ -1577,6 +1585,20 @@ impl Terminal {
 
     pub fn set_slash_commands(&mut self, commands: Vec<Item>) {
         self.slash_commands = commands;
+    }
+
+    pub fn reload_settings(&mut self, settings: &Value, keybindings: &Value) {
+        self.history_keys = Self::history_bindings(keybindings);
+        self.autocomplete_max_visible = Self::autocomplete_max_visible(settings);
+        self.output_pad = usize::from(!matches!(json::get(settings, "outputPad"), Some(Value::Number(value)) if value == "0"));
+        self.show_images = !matches!(json::get(json::get(settings, "terminal").unwrap_or(&Value::Null),
+            "showImages"), Some(Value::Bool(false)));
+    }
+
+    pub fn reload_progress(&mut self, resources: &str) -> Result<(), &'static str> {
+        let message = format!("\x1b[2mReloading {}...\x1b[22m", resources);
+        let text = Text::new(&message, 1, 1);
+        self.render_controls(None, Some(&text))
     }
 
     fn refresh_slash_menu(&mut self) {
