@@ -15,8 +15,8 @@ type ScriptCall = extern "C" fn(&mut ScriptHost<'_>, *const u8, usize, *const u8
 
 struct ScriptHost<'a> {
     call: Option<&'a mut dyn FnMut(&mut String, &str, &Value) -> Result<Value, String>>,
-    catalog: &'a [Value],
-    namespaces: &'a [Value],
+    catalog: Vec<Value>,
+    namespaces: Vec<Value>,
     parent: &'a str,
     calls: Vec<Value>,
 }
@@ -37,11 +37,12 @@ extern "C" fn script_call(host: &mut ScriptHost<'_>, name: *const u8, name_size:
         let name = str::from_utf8(unsafe { slice::from_raw_parts(name, name_size) }).map_err(|_| String::from("Invalid tool name"))?;
         let args = str::from_utf8(unsafe { slice::from_raw_parts(args, args_size) }).map_err(|_| String::from("Invalid tool arguments"))?;
         let args = json::parse(args).map_err(|_| String::from("Invalid tool arguments"))?;
+        host.refresh_discovery(name, &args)?;
         match name {
-            "#api" => Ok(Some(Value::Text(api(host.catalog, host.namespaces, &args)))),
-            "#searchTools" => search_tools(host.catalog, &args).map(Some),
-            "#describeTool" => describe_tool(host.catalog, &args),
-            "#describeNamespace" => describe_namespace(host.namespaces, &args),
+            "#api" => Ok(Some(Value::Text(api(&host.catalog, &host.namespaces, &args)))),
+            "#searchTools" => search_tools(&host.catalog, &args).map(Some),
+            "#describeTool" => describe_tool(&host.catalog, &args),
+            "#describeNamespace" => describe_namespace(&host.namespaces, &args),
             _ => {
                 let failed = name == "#failed";
                 let (mut name, args) = if failed || name == "#pending" {
@@ -88,6 +89,50 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
 
 fn api_name(name: &str) -> String {
     normalized_name(name.replace('.', "__").replace('/', "__").as_str()).trim_start_matches("mcp__").to_string()
+}
+
+impl ScriptHost<'_> {
+    fn refresh_discovery(&mut self, method: &str, args: &Value) -> Result<(), String> {
+        let Value::Array(args) = args else { return Ok(()); };
+        let names: Vec<_> = match method {
+            "#api" => args.iter().flat_map(|arg| match arg {
+                Value::Array(values) => values.as_slice(),
+                _ => std::slice::from_ref(arg),
+            }).filter_map(|arg| json::text(arg).or_else(|| field(arg, "namespace"))).collect(),
+            "#describeNamespace" | "#describeTool" => args.first().and_then(json::text).into_iter().collect(),
+            "#searchTools" => args.get(1).and_then(|arg| field(arg, "namespace")).into_iter().collect(),
+            _ => return Ok(()),
+        };
+        let mut pending = Vec::new();
+        for name in names {
+            let wanted = api_name(name);
+            let matched = self.namespaces.iter().filter(|namespace| {
+                matches!(json::get(namespace, "connecting"), Some(Value::Bool(true)))
+            }).filter_map(|namespace| {
+                let name = field(namespace, "name")?;
+                let key = api_name(name);
+                (wanted == key || matches!(method, "#api" | "#describeTool") &&
+                    wanted.strip_prefix(key.as_str()).is_some_and(|rest| rest.starts_with("__"))).then_some(name)
+            }).max_by_key(|name| name.len());
+            if let Some(name) = matched.filter(|name| !pending.iter().any(|entry| json::text(entry) == Some(*name))) {
+                pending.push(text(name));
+            }
+        }
+        if pending.is_empty() { return Ok(()); }
+        let Some(call) = self.call.as_deref_mut() else { return Ok(()); };
+        let result = call(&mut String::from("#discoverMcp"), "", &Value::Array(pending))?;
+        if let Some(Value::Array(namespaces)) = json::get(&result, "namespaces") {
+            self.namespaces = namespaces.clone();
+        }
+        if let Some(Value::Array(tools)) = json::get(&result, "tools") {
+            for tool in tools {
+                if !self.catalog.iter().any(|existing| field(existing, "name") == field(tool, "name")) {
+                    self.catalog.push(tool.clone());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn api(catalog: &[Value], namespaces: &[Value], args: &Value) -> String {
@@ -705,7 +750,7 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
     ]));
     let names_size = names.len();
     names.push('\0');
-    let mut host = ScriptHost { call, catalog, namespaces, parent, calls: Vec::new() };
+    let mut host = ScriptHost { call, catalog: catalog.to_vec(), namespaces: namespaces.to_vec(), parent, calls: Vec::new() };
     let status = unsafe { pi_script_run(source.as_bytes().as_ptr(), size, state.as_bytes().as_ptr(), state_size,
         timeout, receive, &mut output, names.as_bytes().as_ptr(), names_size, script_call, &mut host) };
     let failure = if status == 0 { None } else {

@@ -523,6 +523,8 @@ export function nativeEvidence(file, title) {
             title === "answers a search across namespaces without waiting for a connecting server, and says so" ||
             title === "does not wait for servers a codemode script does not name" ||
             title === "waits for servers before tool_search searches" ||
+            title === "waits for a connecting server before a script looks up tools" ||
+            title === "waits for servers whose script identifiers differ from their names" ||
             title === "lists a server with direct tools as connecting while the first prompt waits for it" ||
             title === "leaves servers with only direct tools out of the servers section" ||
             title === "fails a script's call to a tool the connecting server does not bring" ||
