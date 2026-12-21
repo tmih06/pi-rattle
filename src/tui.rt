@@ -425,6 +425,94 @@ fn padded_rows(content: &[String], width: usize, margin: usize, vertical: usize,
     lines.extend(std::iter::repeat(blank).take(vertical));
 }
 
+#[derive(Clone, Copy)]
+pub enum OverlaySize {
+    Cells(usize),
+    Percent(f64),
+}
+
+impl OverlaySize {
+    fn resolve(self, full: usize) -> usize {
+        match self {
+            Self::Cells(cells) => cells,
+            Self::Percent(percent) => (full as f64 * percent / 100.0) as usize,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum OverlayAlign {
+    Start,
+    #[default]
+    Center,
+    End,
+}
+
+impl OverlayAlign {
+    fn resolve(self, free: usize) -> usize {
+        match self {
+            Self::Start => 0,
+            Self::Center => free / 2,
+            Self::End => free,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct OverlayOptions {
+    pub width: Option<OverlaySize>,
+    pub min_width: usize,
+    pub max_height: Option<OverlaySize>,
+    pub horizontal: OverlayAlign,
+    pub vertical: OverlayAlign,
+    pub row: Option<OverlaySize>,
+    pub column: Option<OverlaySize>,
+    pub offset_x: isize,
+    pub offset_y: isize,
+    pub margin: [usize; 4],
+}
+
+pub struct Overlay<'a> {
+    pub content: &'a dyn Component,
+    pub options: OverlayOptions,
+}
+
+fn overlay_position(position: Option<OverlaySize>, align: OverlayAlign, offset: isize,
+    margin: usize, free: usize) -> usize {
+    let start = match position {
+        Some(OverlaySize::Cells(cells)) => cells,
+        Some(percent) => margin.saturating_add(percent.resolve(free)),
+        None => margin + align.resolve(free),
+    };
+    start.saturating_add_signed(offset).clamp(margin, margin + free)
+}
+
+fn composite_overlays(lines: &mut Vec<String>, overlays: &[Overlay<'_>], width: usize, height: usize) {
+    if overlays.is_empty() || width == 0 || height == 0 { return; }
+    lines.resize(lines.len().max(height), String::new());
+    let viewport = lines.len() - height;
+    for overlay in overlays {
+        let options = &overlay.options;
+        let [top, right, bottom, left] = options.margin;
+        let left = left.min(width - 1);
+        let top = top.min(height - 1);
+        let available_width = width.saturating_sub(left).saturating_sub(right).max(1);
+        let available_height = height.saturating_sub(top).saturating_sub(bottom).max(1);
+        let columns = options.width.map_or(available_width.min(80), |size| size.resolve(width))
+            .max(options.min_width).clamp(1, available_width);
+        let rows = options.max_height.map_or(available_height, |size| size.resolve(height).clamp(1, available_height));
+        let mut content = Vec::new();
+        overlay.content.render(columns, &mut content);
+        content.truncate(rows);
+        let row = overlay_position(options.row, options.vertical, options.offset_y, top, available_height - content.len());
+        let column = overlay_position(options.column, options.horizontal, options.offset_x, left, available_width - columns);
+        for (index, line) in content.iter().enumerate() {
+            let base = &mut lines[viewport + row + index];
+            *base = composite_line(base, line, column, columns, width);
+        }
+    }
+}
+
 pub struct Tui {
     previous: Vec<String>,
     width: usize,
@@ -443,6 +531,12 @@ impl Tui {
 
     pub fn render(&mut self, width: usize, height: usize, document: &dyn Component, controls: &dyn Component,
         cursor: Option<(usize, usize)>,
+        write: impl FnMut(&str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        self.render_with_overlays(width, height, document, controls, cursor, &[], write)
+    }
+
+    pub fn render_with_overlays(&mut self, width: usize, height: usize, document: &dyn Component, controls: &dyn Component,
+        cursor: Option<(usize, usize)>, overlays: &[Overlay<'_>],
         mut write: impl FnMut(&str) -> Result<(), &'static str>) -> Result<(), &'static str> {
         let mut lines = Vec::new();
         document.render(width, &mut lines);
@@ -458,6 +552,9 @@ impl Tui {
         } else {
             controls.render(width, &mut lines);
         }
+        let content_height = lines.len();
+        composite_overlays(&mut lines, overlays, width, height);
+        let cursor = cursor.map(|(from_end, column)| (from_end + (lines.len() - content_height), column));
         if !self.fullscreen { return self.render_inline(width, height, lines, cursor, write); }
         if lines.len() > height { lines.drain(..lines.len() - height); }
         let resized = (width, height) != (self.width, self.height);
