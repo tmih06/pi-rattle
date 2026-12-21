@@ -535,6 +535,9 @@ export function nativeEvidence(file, title) {
         if (title === "keeps the codemode description unchanged when the server connects") {
             return ["session.configureMcpTools", "session.refreshMcpTools"];
         }
+        if (title === "keeps direct tools declared in mode only until a codemode section lists them") {
+            return ["session.configureMcpTools", "session.applySettings", "session.prompt"];
+        }
         if (title === "lists a server as connecting before it connects and appends its summary with the next prompt") {
             return ["session.configureMcpTools", "session.refreshMcpTools", "session.prompt"];
         }

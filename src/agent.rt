@@ -22,6 +22,7 @@ pub struct Session {
     native_tools: Vec<Value>,
     configured_mcp_builtins: Vec<Value>,
     mcp_tools: crate::mcp::DirectTools,
+    codemode_only: bool,
     tool_loadout: Option<Value>,
     compact_enabled: bool,
     compact_reserve: u64,
@@ -72,6 +73,7 @@ impl Session {
             sequential_tools: Vec::new(), fixture_tools: Vec::new(), steering_all: false, follow_up_all: false,
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
             configured_mcp_builtins: Vec::new(), mcp_tools: crate::mcp::DirectTools::default(),
+            codemode_only: false,
             tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, overflow_recovery_attempted: false,
             compact_overrides: Vec::new(), compaction_hooks: Value::Null, message_end_hook: Value::Null,
             before_start_hook: Value::Null, next_turn_custom: Vec::new(), routing_models: Vec::new(), prompt_preflights: 0 }
@@ -201,6 +203,9 @@ impl Session {
     }
 
     pub fn apply_settings(&mut self, settings: &Value) {
+        if let Some(mode) = json::get(settings, "codemode").and_then(|codemode| value_field(codemode, "mode")) {
+            self.codemode_only = mode == "only";
+        }
         if let Some(compaction) = json::get(settings, "compaction") {
             if let Some(Value::Bool(enabled)) = json::get(compaction, "enabled") { self.compact_enabled = *enabled; }
             self.compact_reserve = setting(compaction, "reserveTokens", self.compact_reserve);
@@ -526,9 +531,11 @@ impl Session {
             let names: Vec<Value> = self.fixture_tools.iter().filter_map(|tool| json::get(tool, "name").cloned()).collect();
             Some(crate::system_prompt::build(cwd, provider, id, name, &names, &[], None, None, None))
         });
+        let mut inline_mcp = Vec::new();
         if transport.is_none() {
             let codemode = self.native_tools.iter().any(|tool| json::text(tool) == Some("codemode"));
-            if let Some((name, section)) = self.mcp_tools.prompt_section(codemode) {
+            if codemode && self.codemode_only { inline_mcp = self.mcp_tools.inline_direct_tools(); }
+            if let Some((name, section)) = self.mcp_tools.prompt_section(codemode, &inline_mcp) {
                 if sections.is_none() { sections = Some(object([])); }
                 if let Some(Value::Object(fields)) = &mut sections {
                     json::set_entry(fields, String::from(name), section);
@@ -675,7 +682,7 @@ impl Session {
             }
             if let Some(loadout) = control.tool_loadout.as_ref() {
                 if persists_declarations(loadout) {
-                    update_tool_declarations(&self.messages, &mut current, loadout, &timestamp);
+                    update_tool_declarations(&self.messages, &mut current, loadout, &timestamp, &inline_mcp);
                 }
             }
             for message in &mut current {
@@ -1568,16 +1575,17 @@ fn persists_declarations(loadout: &Value) -> bool {
     matches!(json::get(loadout, "persistToolDeclarations"), Some(Value::Bool(true)))
 }
 
-fn update_tool_declarations(prior: &[Value], current: &mut Vec<Value>, loadout: &Value, timestamp: &Value) {
+fn update_tool_declarations(prior: &[Value], current: &mut Vec<Value>, loadout: &Value, timestamp: &Value, inline_mcp: &[String]) {
     let Some(Value::Array(desired)) = json::get(loadout, "modelTools").or_else(|| json::get(loadout, "tools")) else { return; };
+    let desired = || desired.iter().filter(|tool| !inline_mcp.iter().any(|name| value_field(tool, "name") == Some(name.as_str())));
     let mut declared: Vec<Value> = Vec::new();
     for message in prior.iter().chain(current.iter()) {
         if is_system(message) { apply_tool_deltas(&mut declared, message); }
     }
-    let added: Vec<Value> = desired.iter().filter(|tool| !declared.iter().any(|entry| {
+    let added: Vec<Value> = desired().filter(|tool| !declared.iter().any(|entry| {
         same_tool_name(entry, tool) && json::stringify(entry) == json::stringify(tool)
     })).cloned().collect();
-    let removed: Vec<Value> = declared.iter().filter(|tool| !desired.iter().any(|entry| same_tool_name(entry, tool)))
+    let removed: Vec<Value> = declared.iter().filter(|tool| !desired().any(|entry| same_tool_name(entry, tool)))
         .filter_map(|tool| json::get(tool, "name").cloned().map(|name| object([("name", name)]))).collect();
     if added.is_empty() && removed.is_empty() { return; }
     let mut fields = Vec::new();
