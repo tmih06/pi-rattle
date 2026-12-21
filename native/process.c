@@ -70,6 +70,59 @@ static int64_t monotonic_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+int32_t pi_process_clipboard(const char *packed, size_t length, const char *data, size_t size) {
+    if (!length || packed[length - 1] != 0) return 0;
+    char *copy = malloc(length);
+    if (!copy) return 0;
+    memcpy(copy, packed, length);
+    char *argv[8] = {0};
+    size_t argc = 0;
+    for (size_t offset = 0; offset < length; offset += strlen(copy + offset) + 1) {
+        if (argc == 7) { free(copy); return 0; }
+        argv[argc++] = copy + offset;
+    }
+    int fd = memfd_create("pi-clipboard", MFD_CLOEXEC);
+    if (fd < 0) { free(copy); return 0; }
+    while (size) {
+        ssize_t count = write(fd, data, size);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) { close(fd); free(copy); return 0; }
+        data += count;
+        size -= (size_t)count;
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0) { close(fd); free(copy); return 0; }
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attrs;
+    int error = posix_spawn_file_actions_init(&actions);
+    int actions_ready = !error;
+    if (!error) error = posix_spawnattr_init(&attrs);
+    int attrs_ready = !error;
+    if (!error) error = posix_spawn_file_actions_addchdir_np(&actions, "/");
+    if (!error) error = posix_spawn_file_actions_adddup2(&actions, fd, STDIN_FILENO);
+    if (!error) error = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    if (!error) error = posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+    if (!error) error = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETSID);
+    pid_t pid;
+    if (!error) error = posix_spawnp(&pid, argv[0], &actions, &attrs, argv, environ);
+    if (attrs_ready) posix_spawnattr_destroy(&attrs);
+    if (actions_ready) posix_spawn_file_actions_destroy(&actions);
+    free(copy);
+    close(fd);
+    if (error) return 0;
+    int64_t deadline = monotonic_ms() + 5000;
+    while (monotonic_ms() < deadline) {
+        int status;
+        pid_t waited = waitpid(pid, &status, WNOHANG);
+        if (waited == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        if (waited < 0 && errno != EINTR) return 0;
+        struct timespec interval = {0, 10000000};
+        nanosleep(&interval, NULL);
+    }
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return 0;
+}
+
 int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
                        pi_process_chunk chunk, pi_process_cancel cancel, void *context,
                        int32_t *exit_code, int64_t *exit_ms) {

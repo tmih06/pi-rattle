@@ -468,6 +468,33 @@ impl Terminal {
         write(text)
     }
 
+    pub fn copy_reply(&mut self, text: &str) -> Result<(), &'static str> {
+        let has = |key| env::var(key).is_ok_and(|value| !value.is_empty());
+        let termux = has("TERMUX_VERSION");
+        let wayland = has("WAYLAND_DISPLAY");
+        let x11 = has("DISPLAY");
+        let remote = has("SSH_CONNECTION") || has("SSH_CLIENT") || has("MOSH_CONNECTION") ||
+            env::var("PI_CLIPBOARD_OSC52").ok().as_deref() == Some("1");
+        let write = |args: &[&str]| crate::process::write_clipboard(args, text);
+        let copied = (termux && write(&["termux-clipboard-set"])) ||
+            (wayland && write(&["wl-copy", "-t", "text/plain"])) ||
+            (x11 && (write(&["xclip", "-selection", "clipboard"]) || write(&["xsel", "--clipboard", "--input"])));
+        let osc = remote || (!copied && !termux && !wayland && !x11);
+        let oversized = osc && text.len() > 75000;
+        if osc && !oversized {
+            self.write(&format!("\x1b]52;c;{}\x07", crate::cli_files::base64(text.as_bytes())))?;
+        }
+        if copied || (osc && !oversized) {
+            return self.status(String::from("Copied last agent message to clipboard"), StatusKind::Replace);
+        }
+        let error = if oversized { "Clipboard unavailable: text exceeds the OSC 52 size limit" }
+            else if termux { "Clipboard unavailable: install the Termux:API app and `termux-api` package" }
+            else if wayland { "Clipboard unavailable: install `wl-clipboard` (`wl-copy`) or check Wayland access" }
+            else if x11 { "Clipboard unavailable: install `xclip` or `xsel`, or check X11 access" }
+            else { "Clipboard unavailable" };
+        self.status(String::from(error), StatusKind::Error)
+    }
+
     pub fn set_footer(&mut self, cwd: String, stats: String, model: String) {
         self.footer = Footer { cwd, stats, model };
     }

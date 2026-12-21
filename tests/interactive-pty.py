@@ -467,6 +467,10 @@ try:
                  (b"\x1b", b""), (b"/fork\r", b"Fork from Message"),
                  (b"\r", b"Forked to new session"), b" edited\r"],
                  ["before", "draft", "draft edited"]),
+                ("copy command", [(b"/copy\r", b"No agent messages to copy yet."),
+                 b"hello\r", (b"/copy\r", b"Copied last agent message to clipboard")], ["hello"]),
+                ("copy to desktop clipboard", [b"hello\r",
+                 (b"/copy\r", b"Copied last agent message to clipboard")], ["hello"]),
                 ("quit command", [b"hello\r"], ["hello"]),
             ]
             for mode in ["regular", "fullscreen"]:
@@ -476,6 +480,18 @@ try:
                     settings_override = scenario == "terminal capability settings"
                     scenario_env = ({**env, "PI_HYPERLINKS": "1"}
                                     if settings_override or scenario == "assistant Markdown hyperlink" else env)
+                    if scenario in {"copy command", "copy to desktop clipboard"}:
+                        scenario_env = {key: value for key, value in env.items() if key not in {
+                            "WAYLAND_DISPLAY", "DISPLAY", "TERMUX_VERSION", "SSH_CONNECTION",
+                            "SSH_CLIENT", "MOSH_CONNECTION", "PI_CLIPBOARD_OSC52",
+                        }}
+                    if scenario == "copy to desktop clipboard":
+                        capture = pathlib.Path(directory, "clipboard-capture")
+                        writer = pathlib.Path(directory, "wl-copy")
+                        writer.write_text('#!/bin/sh\ntest "$PWD" = / && test "$*" = "-t text/plain" && cat > "$PI_TEST_CLIPBOARD"\n')
+                        writer.chmod(0o700)
+                        scenario_env.update(WAYLAND_DISPLAY="fixture", PI_TEST_CLIPBOARD=str(capture),
+                                            PATH=f'{directory}:{env["PATH"]}')
                     if settings_override:
                         scenario_env["PI_TRUE_COLOR"] = "1"
                         (agent / "settings.json").write_text(json.dumps({
@@ -483,6 +499,9 @@ try:
                         }))
                     expected = run(["node", str(upstream)], directory, scenario_env, mode, script=keys,
                                    quit_command=quit_command)
+                    if scenario == "copy to desktop clipboard":
+                        assert capture.read_bytes() == b"fixture reply"
+                        capture.unlink()
                     if scenario == "session export command":
                         exported = pathlib.Path(directory, "exports", "fixture session.jsonl")
                         expected_export = export_snapshot(exported)
@@ -493,6 +512,12 @@ try:
                         trust_path.unlink()
                     actual = run([str(candidate)], directory, scenario_env, mode, script=keys,
                                  quit_command=quit_command)
+                    if scenario == "copy to desktop clipboard":
+                        assert capture.read_bytes() == b"fixture reply"
+                        capture.unlink()
+                        assert all(b"\x1b]52;c;" not in frames[-1] for frames in (expected, actual))
+                    if scenario == "copy command":
+                        assert all(b"\x1b]52;c;Zml4dHVyZSByZXBseQ==\x07" in frames[-1] for frames in (expected, actual))
                     if settings_override:
                         (agent / "settings.json").unlink()
                         assert all(b"\x1b]8;;https://example.com\x1b\\" not in frames[0]
