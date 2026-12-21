@@ -92,6 +92,16 @@ class Provider(http.server.BaseHTTPRequestHandler):
             call = {"index": 0, "id": "write-fixture", "type": "function",
                     "function": {"name": "write", "arguments": json.dumps(args)}}
             events = [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]
+        if content in ("ls fixture", "find fixture", "grep fixture"):
+            name = content.split()[0]
+            args = {"path": "search-fixture"}
+            if name == "find":
+                args["pattern"] = "note01.txt"
+            if name == "grep":
+                args.update(pattern="needle", glob="note01.txt")
+            call = {"index": 0, "id": f"{name}-fixture", "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)}}
+            events = [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]
         for delta, reason in events:
             chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
                      "model": request["model"], "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
@@ -109,14 +119,15 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
         verify_redraw=False, editor_keys=False, kitty=False, rows=28, quit_command=False,
-        session=None, shutdown_extension=None):
+        session=None, shutdown_extension=None, tools=None):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (rows, 100))
     original = termios.tcgetattr(slave)
     session_args = ["--no-session"] if session is None else ["--session", str(session)]
     extensions = ["--no-extensions"] if shutdown_extension is None else ["--extension", str(shutdown_extension)]
     child = subprocess.Popen([*command, "--model", "fixture/demo", *session_args, *extensions,
-                              "--tui-mode", mode, *([] if login else ["--no-mcp"])],
+                              "--tui-mode", mode, *([] if login else ["--no-mcp"]),
+                              *(["--tools", tools] if tools else [])],
                              stdin=slave, stdout=slave, stderr=slave,
                              cwd=cwd, env=env)
     output = bytearray()
@@ -434,6 +445,10 @@ try:
             wrapped_prompt = "one two three four five six seven eight nine ten " * 3 + "done"
             scrolling_prompt = "\n".join(f"editor row {index}" for index in range(10))
             pathlib.Path(directory, "fixture.txt").write_text("unselected line\nread fixture output\nlast line")
+            search_fixture = pathlib.Path(directory, "search-fixture")
+            search_fixture.mkdir()
+            for i in range(1, 22):
+                (search_fixture / f"note{i:02}.txt").write_text("needle\n" if i == 1 else "hay\n")
             scenarios = [
                 ("backspace and multiline paste", [b"hexx\x7f\x7fllo\r", b"\x1b[200~two\nlines\x1b[201~\r"],
                  ["hello", "two\nlines"]),
@@ -481,6 +496,11 @@ try:
                 ("model command and selector", [(b"/model\r", b"Model catalogs refreshed."),
                  (b"alt", b"Model Name: Alternate fixture"), (b"\x13", b"Default model: fixture/alternate"),
                  (b"/model fixture/demo\r", b"Model: demo"), b"hello\r"], ["hello"]),
+                ("ls tool transcript", [b"ls fixture\r", (b"\x0f", b"note21.txt"),
+                 (b"\x0f", b"Tool output: collapsed")],
+                 ["ls fixture", "\n".join(f"note{i:02}.txt" for i in range(1, 22))]),
+                ("find tool transcript", [b"find fixture\r"], ["find fixture", "note01.txt"]),
+                ("grep tool transcript", [b"grep fixture\r"], ["grep fixture", "note01.txt:1: needle"]),
                 ("new session command", [b"before\r", (b"/new\r", b"New session started"), b"after\r"],
                  ["before", "after"]),
                 ("clone session command", [b"before\r",
@@ -502,6 +522,9 @@ try:
                     quit_command = scenario == "quit command"
                     settings_override = scenario == "terminal capability settings"
                     model_picker = scenario == "model command and selector"
+                    search_tool = scenario.split()[0] if scenario in {
+                        "ls tool transcript", "find tool transcript", "grep tool transcript",
+                    } else None
                     if model_picker:
                         catalog_path = agent / "models.json"
                         original_catalog = catalog_path.read_text()
@@ -509,7 +532,8 @@ try:
                         catalog["providers"]["fixture"]["models"].append({"id": "alternate", "name": "Alternate fixture"})
                         catalog_path.write_text(json.dumps(catalog))
                     scenario_env = ({**env, "PI_HYPERLINKS": "1"}
-                                    if settings_override or scenario == "assistant Markdown hyperlink" else env)
+                                    if settings_override or scenario == "assistant Markdown hyperlink"
+                                    or search_tool == "ls" else env)
                     if scenario in {"copy command", "copy to desktop clipboard"}:
                         scenario_env = {key: value for key, value in env.items() if key not in {
                             "WAYLAND_DISPLAY", "DISPLAY", "TERMUX_VERSION", "SSH_CONNECTION",
@@ -528,7 +552,7 @@ try:
                             "terminal": {"hyperlinks": False, "trueColor": False},
                         }))
                     expected = run(["node", str(upstream)], directory, scenario_env, mode, script=keys,
-                                   quit_command=quit_command)
+                                   quit_command=quit_command, tools=search_tool)
                     if model_picker:
                         saved_settings = agent / "settings.json"
                         defaults = json.loads(saved_settings.read_text())
@@ -550,7 +574,10 @@ try:
                         assert json.loads(trust_path.read_text()) == {str(pathlib.Path(directory).parent): True}
                         trust_path.unlink()
                     actual = run([str(candidate)], directory, scenario_env, mode, script=keys,
-                                 quit_command=quit_command)
+                                 quit_command=quit_command, tools=search_tool)
+                    if search_tool == "ls":
+                        url = search_fixture.as_uri().encode()
+                        assert all(b"\x1b]8;;" + url + b"\x1b\\" in frames[0] for frames in (expected, actual))
                     if model_picker:
                         defaults = json.loads(saved_settings.read_text())
                         assert (defaults["defaultProvider"], defaults["defaultModel"]) == ("fixture", "alternate")

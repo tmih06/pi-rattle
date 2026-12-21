@@ -53,6 +53,7 @@ enum TranscriptEntry {
     Assistant(String),
     ReadTool { id: String, path: String, range: String, result: Option<Value> },
     WriteTool { id: String, args: Value, result: Option<Value> },
+    SearchTool { id: String, name: &'static str, args: Value, result: Option<Value> },
     Custom { label: String, body: String },
     Skill { name: String, body: String },
     Bash { command: String, excluded: bool, result: Value },
@@ -489,6 +490,15 @@ impl Component for Transcript<'_> {
                     Box::new(vec![&call, &body], self.pad, 1, None).render(width, lines);
                     continue;
                 }
+                TranscriptEntry::SearchTool { name, args, result, .. } => {
+                    let call = search_tool_call(name, args, self.hyperlinks);
+                    let output = result.as_ref().map(|result| search_tool_output(name, result, self.expanded)).unwrap_or_default();
+                    let call = Text::new(&call, 0, 0);
+                    let body = Text::new(&output, 0, 0);
+                    lines.push(String::new());
+                    Box::new(vec![&call, &body], self.pad, 1, None).render(width, lines);
+                    continue;
+                }
                 TranscriptEntry::Summary { .. } | TranscriptEntry::CompactedHistory(_) => {
                     lines.push(String::new());
                     let (label, description) = match entry {
@@ -537,6 +547,103 @@ impl Component for Transcript<'_> {
             }
         }
     }
+}
+
+fn search_tool_call(name: &str, args: &Value, hyperlinks: bool) -> String {
+    let arg = |key: &str| match json::get(args, key) {
+        Some(Value::Text(value)) => Some(value.as_str()),
+        None | Some(Value::Null) => Some(""),
+        _ => None,
+    };
+    let invalid = "\x1b[31m[invalid arg]\x1b[39m";
+    let mut call = format!("\x1b[1m{}\x1b[22m ", name);
+    let home = env::home_dir();
+    let home = home.as_ref().and_then(|path| path.as_path().to_str());
+    let path = arg("path").map(|path| if path.is_empty() { "." } else { path });
+    let shown = path.map(|path| {
+        home.and_then(|home| path.strip_prefix(home)).filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+            .map_or_else(|| safe_text(path), |suffix| format!("~{}", safe_text(suffix)))
+    });
+    if name == "ls" {
+        if let Some(shown) = shown {
+            let styled = format!("\x1b[35m{}\x1b[39m", shown);
+            let raw = path.unwrap_or(".");
+            let resolved = if raw == "~" { home.map(String::from) }
+                else if let Some(relative) = raw.strip_prefix("~/") { home.map(|home| format!("{}/{}", home, relative)) }
+                else if raw.starts_with('/') { Some(String::from(raw)) }
+                else { env::current_dir().ok().and_then(|dir| dir.as_path().to_str().map(|cwd| format!("{}/{}", cwd, raw))) };
+            if let Some(resolved) = resolved.filter(|_| hyperlinks) {
+                let mut parts = Vec::new();
+                for part in resolved.split('/') {
+                    match part { "" | "." => (), ".." => { parts.pop(); }, _ => parts.push(part) }
+                }
+                call.push_str(&terminal_image::file_hyperlink(&styled, &format!("/{}", parts.join("/"))));
+            } else { call.push_str(&styled); }
+        } else { call.push_str(invalid); }
+    } else {
+        match arg("pattern") {
+            Some(pattern) if name == "grep" => call.push_str(&format!("\x1b[35m/{}/\x1b[39m", safe_text(pattern))),
+            Some(pattern) => call.push_str(&format!("\x1b[35m{}\x1b[39m", safe_text(pattern))),
+            None => call.push_str(invalid),
+        }
+        call.push_str(&format!("\x1b[2m in {}\x1b[22m", shown.as_deref().unwrap_or(invalid)));
+        if name == "grep" {
+            if let Some(glob) = arg("glob").filter(|value| !value.is_empty()) {
+                call.push_str(&format!("\x1b[2m ({})\x1b[22m", safe_text(glob)));
+            }
+        }
+    }
+    if let Some(limit) = json::get(args, "limit") {
+        let limit = safe_text(&json::stringify(limit));
+        if name == "grep" { call.push_str(&format!("\x1b[2m limit {}\x1b[22m", limit)); }
+        else { call.push_str(&format!("\x1b[2m (limit {})\x1b[22m", limit)); }
+    }
+    call
+}
+
+fn search_tool_output(name: &str, result: &Value, expanded: bool) -> String {
+    let mut output = String::new();
+    if let Some(Value::Array(blocks)) = json::get(result, "content") {
+        let blocks = blocks.iter().filter(|block| field(block, "type") == Some("text"))
+            .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n");
+        let mut decoder = crate::bash_output::Decoder::default();
+        let mut text = decoder.push(blocks.as_bytes());
+        text.push_str(&decoder.finish());
+        let text = text.replace('\r', "");
+        let text = text.trim();
+        if !text.is_empty() {
+            let rows: Vec<_> = text.split('\n').collect();
+            let limit = if expanded { rows.len() } else { rows.len().min(if name == "grep" { 15 } else { 20 }) };
+            for row in &rows[..limit] { output.push_str(&format!("\n\x1b[2m{}\x1b[22m", row)); }
+            if limit < rows.len() {
+                output.push_str(&format!("\x1b[2m\n... ({} more lines,\x1b[22m \x1b[2mctrl+o to expand)\x1b[22m", rows.len() - limit));
+            }
+        }
+    }
+    if let Some(details) = json::get(result, "details") {
+        let (key, label) = match name {
+            "ls" => ("entryLimitReached", "entries"),
+            "find" => ("resultLimitReached", "results"),
+            _ => ("matchLimitReached", "matches"),
+        };
+        let mut warnings = Vec::new();
+        if let Some(Value::Number(limit)) = json::get(details, key).filter(|value| !matches!(value, Value::Number(number) if number == "0")) {
+            warnings.push(format!("{} {} limit", limit, label));
+        }
+        if let Some(truncation) = json::get(details, "truncation")
+            .filter(|value| matches!(json::get(value, "truncated"), Some(Value::Bool(true)))) {
+            let limit = match json::get(truncation, "maxBytes") {
+                Some(Value::Number(bytes)) => bytes.parse::<usize>().unwrap_or(50 * 1024),
+                _ => 50 * 1024,
+            };
+            warnings.push(format!("{} limit", crate::tools::format_size(limit)));
+        }
+        if name == "grep" && matches!(json::get(details, "linesTruncated"), Some(Value::Bool(true))) {
+            warnings.push(String::from("some lines truncated"));
+        }
+        if !warnings.is_empty() { output.push_str(&format!("\n\x1b[33m[Truncated: {}]\x1b[39m", warnings.join(", "))); }
+    }
+    output
 }
 
 fn read_range(args: &Value) -> String {
@@ -982,6 +1089,9 @@ impl Terminal {
                             range: read_range(args), result: None }
                     }
                     Some("write") => TranscriptEntry::WriteTool { id: String::from(id), args: args.clone(), result: None },
+                    Some("ls" | "find" | "grep") => TranscriptEntry::SearchTool { id: String::from(id),
+                        name: match field(call, "name") { Some("ls") => "ls", Some("find") => "find", _ => "grep" },
+                        args: args.clone(), result: None },
                     _ => continue,
                 };
                 self.transcript.push(entry);
@@ -994,6 +1104,7 @@ impl Terminal {
         if let Some(id) = field(&result, "toolCallId") {
             if let Some(entry) = self.transcript.iter_mut().rev().find_map(|entry| match entry {
                 TranscriptEntry::ReadTool { id: key, result, .. } | TranscriptEntry::WriteTool { id: key, result, .. }
+                    | TranscriptEntry::SearchTool { id: key, result, .. }
                     if key.as_str() == id => Some(result),
                 _ => None,
             }) {
