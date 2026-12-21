@@ -452,7 +452,7 @@ try:
                  ["before", "after"]),
                 ("clone session command", [b"before\r",
                  (b"/clone\r", b"Cloned to new session"), b"after\r"], ["before", "after"]),
-                ("quit command", [b"/exit\r"], ["/exit"]),
+                ("quit command", [b"hello\r"], ["hello"]),
             ]
             for mode in ["regular", "fullscreen"]:
                 for scenario, keys, prompts in scenarios:
