@@ -70,10 +70,15 @@ impl ModelSelector {
                 field(model, "provider").and_then(|provider| registry.auth_status(provider).ok())
                     .is_some_and(|auth| matches!(json::get(&auth, "configured"), Some(Value::Bool(true))))
         });
+        let scoped: Vec<_> = scope.iter().map(|model| registry.resolve(model).unwrap_or(model).clone()).collect();
+        Self::from_models(models, current, default, scoped, status)
+    }
+
+    pub fn from_models(mut models: Vec<Value>, current: Option<&Value>, default: Option<&Value>, scoped: Vec<Value>,
+        status: String) -> Self {
         models.sort_by(|a, b| same_model(b, current).cmp(&same_model(a, current))
             .then_with(|| same_model(b, default).cmp(&same_model(a, default)))
             .then_with(|| field(a, "provider").cmp(&field(b, "provider"))));
-        let scoped: Vec<_> = scope.iter().map(|model| registry.resolve(model).unwrap_or(model).clone()).collect();
         let mut selector = Self { models, use_scope: !scoped.is_empty(), scoped,
             query: String::new(), filtered: Vec::new(), current: current.cloned(), default: default.cloned(),
             selected: 0, status };
@@ -83,6 +88,61 @@ impl ModelSelector {
 
     fn active(&self) -> &[Value] {
         if self.use_scope { &self.scoped } else { &self.models }
+    }
+
+    pub fn set_query(&mut self, query: &str) {
+        if self.query != query {
+            self.query = String::from(query);
+            self.filter();
+        }
+    }
+
+    pub fn selected(&self) -> Option<&Value> {
+        self.filtered.get(self.selected).map(|&index| &self.active()[index])
+    }
+
+    pub fn render_hint(&self, lines: &mut Vec<String>) {
+        let mut push = |text: &str| lines.push(String::from(text));
+        if !self.scoped.is_empty() {
+            let all = if self.use_scope { "\x1b[2mall\x1b[22m" } else { "\x1b[35mall\x1b[39m" };
+            let scoped = if self.use_scope { "\x1b[35mscoped\x1b[39m" } else { "\x1b[2mscoped\x1b[22m" };
+            push(&format!("\x1b[2mScope: \x1b[22m{}\x1b[2m | \x1b[22m{}", all, scoped));
+            push("\x1b[2mtab scope (all/scoped)\x1b[22m");
+        } else {
+            push("\x1b[33mOnly showing models from configured providers. Use /login to add providers.\x1b[39m");
+        }
+    }
+
+    pub fn render_items(&self, lines: &mut Vec<String>) {
+        let mut push = |text: &str| lines.push(String::from(text));
+        let start = self.selected.saturating_sub(5).min(self.filtered.len().saturating_sub(10));
+        for (i, index) in self.filtered.iter().enumerate().skip(start).take(10) {
+            let model = &self.active()[*index];
+            let id = field(model, "id").unwrap_or("");
+            let name = field(model, "name").unwrap_or(id);
+            let name = distinct_model_name(id, name);
+            let id = if i == self.selected { format!("\x1b[35m{}\x1b[39m", id) } else { String::from(id) };
+            push(&format!("{}{}{}{}{} \x1b[2m[{}]{}\x1b[22m",
+                if i == self.selected { "\x1b[35m→ \x1b[39m" } else { "  " },
+                if same_model(model, self.current.as_ref()) { "\x1b[35m✓ \x1b[39m" } else { "  " },
+                id, name.map_or_else(String::new, |name| format!("\x1b[2m ({})\x1b[22m", name)),
+                field(model, "label").map_or_else(String::new, |label| format!("\x1b[2m · {}\x1b[22m", label)),
+                field(model, "provider").unwrap_or(""),
+                if same_model(model, self.default.as_ref()) { " · default" } else { "" }));
+        }
+        if self.filtered.len() > 10 {
+            push(&format!("\x1b[2m  ({}/{})\x1b[22m", self.selected + 1, self.filtered.len()));
+        }
+        if let Some(model) = self.selected() {
+            push("");
+            push(&format!("\x1b[2m  Model Name: {}\x1b[22m", field(model, "name").unwrap_or("")));
+        } else {
+            push("\x1b[2m  No matching models\x1b[22m");
+        }
+        if !self.status.is_empty() {
+            push("");
+            push(&format!("\x1b[32m  {}\x1b[39m", self.status));
+        }
     }
 
     fn reset_selection(&mut self) {
@@ -154,7 +214,17 @@ impl ModelSelector {
     }
 }
 
-fn same_model(model: &Value, current: Option<&Value>) -> bool {
+fn distinct_model_name<'a>(id: &str, name: &'a str) -> Option<&'a str> {
+    let name = name.trim();
+    let id = id.to_lowercase();
+    let words: Vec<_> = id.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let compact = words.concat();
+    let covered = name.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty())
+        .all(|word| words.contains(&word) || (word.chars().count() > 1 && compact.contains(word)));
+    (!covered).then_some(name)
+}
+
+pub fn same_model(model: &Value, current: Option<&Value>) -> bool {
     current.is_some_and(|current| field(model, "id") == field(current, "id") &&
         field(model, "provider") == field(current, "provider"))
 }

@@ -4,6 +4,7 @@ use crate::editor::{visual_rows, Editor, Key};
 use crate::grapheme;
 use crate::json::{self, Value};
 use crate::markdown::Markdown;
+use crate::model_selector::ModelSelector;
 use crate::models::field;
 use crate::select_list::{Item, SelectList, Style};
 use crate::terminal_image::{self, ImageProtocol, TerminalCapabilities};
@@ -158,6 +159,36 @@ impl Component for Footer {
 }
 
 struct EditorRows(Vec<String>);
+
+struct ModelRows<'a> {
+    selector: &'a ModelSelector,
+    input: Input<'a>,
+}
+
+impl Component for ModelRows<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        fn render_rows(rows: &[String], columns: usize, lines: &mut Vec<String>) {
+            for row in rows {
+                if row.is_empty() { lines.push(String::new()); }
+                else { Text::new(row.as_str(), 0, 0).render(columns, lines); }
+            }
+        }
+        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        lines.extend([border.clone(), String::new()]);
+        let mut rows = Vec::new();
+        self.selector.render_hint(&mut rows);
+        render_rows(&rows, columns, lines);
+        lines.push(String::new());
+        self.input.render(columns, lines);
+        lines.push(String::new());
+        rows.clear();
+        self.selector.render_items(&mut rows);
+        render_rows(&rows, columns, lines);
+        lines.push(String::new());
+        Text::new("\x1b[2m  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel\x1b[22m", 0, 0).render(columns, lines);
+        lines.push(border);
+    }
+}
 
 struct ThinkingRows<'a> {
     list: &'a SelectList<'a>,
@@ -732,6 +763,64 @@ impl Terminal {
         self.transcript.retain(|entry| matches!(entry, TranscriptEntry::Header(_)));
         if announce { self.transcript.push(TranscriptEntry::NewSession); }
         self.render(None)
+    }
+
+    pub fn select_model(&mut self, selector: &mut ModelSelector, initial_query: &str)
+        -> Result<Option<(Value, bool)>, &'static str> {
+        let mut query = Editor::new();
+        for &byte in initial_query.as_bytes() { query.insert(byte, false); }
+        loop {
+            let rendered = String::from_utf8_lossy(&query.bytes);
+            selector.set_query(rendered.as_ref());
+            let input = Input { prompt: "> ", value: rendered.as_ref(),
+                cursor: String::from_utf8_lossy(&query.bytes[..query.cursor]).len(),
+                placeholder: "", placeholder_style: None };
+            self.render_controls(None, Some(&ModelRows { selector, input }))?;
+            if Self::signal() != 0 { break; }
+            let mut byte = 0;
+            match unsafe { pi_terminal_read(&mut byte) } {
+                0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); break; }
+                0 => continue,
+                1 => (),
+                -2 => { self.lost = true; break; }
+                _ if Self::signal() != 0 => break,
+                _ => return Err("Could not read from terminal"),
+            }
+            let action = if !self.escape.is_empty() || byte == 27 {
+                self.escape.push(byte);
+                if !escape_complete(&self.escape, byte) { continue; }
+                let action = kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit));
+                self.escape.clear();
+                action
+            } else {
+                match byte {
+                    3 => Some(Sequence::Clear),
+                    9 => { selector.input("\t"); None }
+                    13 => Some(Sequence::Submit),
+                    19 => Some(Sequence::Save),
+                    32..=126 | 128..=255 => { query.insert(byte, false); None }
+                    _ => control_key(byte).map(Sequence::Edit),
+                }
+            };
+            match action {
+                Some(Sequence::Clear | Sequence::Cancel) => break,
+                Some(Sequence::Submit | Sequence::Save) => {
+                    if let Some(model) = selector.selected() {
+                        return Ok(Some((model.clone(), matches!(action, Some(Sequence::Save)))));
+                    }
+                }
+                Some(Sequence::Edit(Key::Up)) => selector.input("\x1b[A"),
+                Some(Sequence::Edit(Key::Down)) => selector.input("\x1b[B"),
+                Some(Sequence::Page(true, _)) => selector.input("\x1b[5~"),
+                Some(Sequence::Page(false, _)) => selector.input("\x1b[6~"),
+                Some(Sequence::Edit(key)) => query.edit(key),
+                Some(Sequence::Text(ch)) if !ch.is_control() => {
+                    for &byte in ch.encode_utf8(&mut [0; 4]).as_bytes() { query.insert(byte, false); }
+                }
+                _ => (),
+            }
+        }
+        Ok(None)
     }
 
     pub fn select_thinking(&mut self, levels: &[&'static str], current: &str, default: &str)

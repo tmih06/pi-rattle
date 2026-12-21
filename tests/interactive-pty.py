@@ -94,11 +94,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
             events = [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]
         for delta, reason in events:
             chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
-                     "model": "demo", "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+                     "model": request["model"], "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
         if request.get("stream_options", {}).get("include_usage"):
             chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
-                     "model": "demo", "choices": [],
+                     "model": request["model"], "choices": [],
                      "usage": {"prompt_tokens": 22, "completion_tokens": 3, "total_tokens": 25}}
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
         self.wfile.write(b"data: [DONE]\n\n")
@@ -478,6 +478,9 @@ try:
                 ("write tool transcript", [b"write fixture\r", (b"\x0f", b"written line 12"),
                  (b"\x0f", b"Tool output: collapsed")],
                  ["write fixture", "Successfully wrote to write-fixture.txt"]),
+                ("model command and selector", [(b"/model\r", b"Model catalogs refreshed."),
+                 (b"alt", b"Model Name: Alternate fixture"), (b"\x13", b"Default model: fixture/alternate"),
+                 (b"/model fixture/demo\r", b"Model: demo"), b"hello\r"], ["hello"]),
                 ("new session command", [b"before\r", (b"/new\r", b"New session started"), b"after\r"],
                  ["before", "after"]),
                 ("clone session command", [b"before\r",
@@ -498,6 +501,13 @@ try:
                     start = len(Provider.prompts)
                     quit_command = scenario == "quit command"
                     settings_override = scenario == "terminal capability settings"
+                    model_picker = scenario == "model command and selector"
+                    if model_picker:
+                        catalog_path = agent / "models.json"
+                        original_catalog = catalog_path.read_text()
+                        catalog = json.loads(original_catalog)
+                        catalog["providers"]["fixture"]["models"].append({"id": "alternate", "name": "Alternate fixture"})
+                        catalog_path.write_text(json.dumps(catalog))
                     scenario_env = ({**env, "PI_HYPERLINKS": "1"}
                                     if settings_override or scenario == "assistant Markdown hyperlink" else env)
                     if scenario in {"copy command", "copy to desktop clipboard"}:
@@ -519,6 +529,11 @@ try:
                         }))
                     expected = run(["node", str(upstream)], directory, scenario_env, mode, script=keys,
                                    quit_command=quit_command)
+                    if model_picker:
+                        saved_settings = agent / "settings.json"
+                        defaults = json.loads(saved_settings.read_text())
+                        assert (defaults["defaultProvider"], defaults["defaultModel"]) == ("fixture", "alternate")
+                        saved_settings.unlink()
                     if scenario == "copy to desktop clipboard":
                         assert capture.read_bytes() == b"fixture reply"
                         capture.unlink()
@@ -536,6 +551,11 @@ try:
                         trust_path.unlink()
                     actual = run([str(candidate)], directory, scenario_env, mode, script=keys,
                                  quit_command=quit_command)
+                    if model_picker:
+                        defaults = json.loads(saved_settings.read_text())
+                        assert (defaults["defaultProvider"], defaults["defaultModel"]) == ("fixture", "alternate")
+                        saved_settings.unlink()
+                        catalog_path.write_text(original_catalog)
                     if scenario == "write tool transcript":
                         assert written.read_text().splitlines() == [f"written line {i}" for i in range(1, 13)]
                         written.unlink()

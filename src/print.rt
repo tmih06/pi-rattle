@@ -299,6 +299,21 @@ fn rpc_models(agent_dir: &PathBuf, current: &Value, current_params: &Value, sess
     Ok(available)
 }
 
+fn exact_interactive_model(available: &[(Value, Value)], query: &str) -> Option<usize> {
+    if query.is_empty() { return None; }
+    let query = query.to_lowercase();
+    if let Some((provider, id)) = query.split_once('/') {
+        if let Some(index) = available.iter().position(|(_, model)| {
+            field(model, "provider").is_some_and(|name| name.to_lowercase() == provider)
+                && field(model, "id").is_some_and(|name| name.to_lowercase() == id)
+        }) { return Some(index); }
+    }
+    let mut raw = available.iter().enumerate().filter(|(_, (_, model))|
+        field(model, "id").is_some_and(|id| id.to_lowercase() == query));
+    let (index, _) = raw.next()?;
+    raw.next().is_none().then_some(index)
+}
+
 fn session_directories(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, cwd: &PathBuf)
     -> Result<(PathBuf, PathBuf, bool), &'static str> {
     let spelling = cwd.as_path().to_str().ok_or("Invalid working directory")?;
@@ -794,11 +809,11 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
 
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompts: &[&str], images: Vec<Value>, json_output: bool,
              journal: Option<&mut Journal>, trusted: bool, interactive: Option<(Terminal, Value)>) -> Result<Value, &'static str> {
-    let (mut terminal, footer_model) = match interactive {
+    let (mut terminal, mut footer_model) = match interactive {
         Some((terminal, model)) => (Some(terminal), model),
         None => (None, Value::Null),
     };
-    let (mut session, model, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted)?;
+    let (mut session, mut model, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted)?;
     transport.interactive = terminal.is_some();
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     transport.extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
@@ -817,6 +832,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     session.restore(journal.messages());
     let mut thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
     let mut default_thinking = String::from(field(settings, "defaultThinkingLevel").unwrap_or("medium"));
+    let mut default_model = object([("provider", text(field(settings, "defaultProvider").unwrap_or(""))),
+        ("id", text(field(settings, "defaultModel").unwrap_or("")))]);
     let footer_cwd = if terminal.is_some() { interactive_footer_cwd(&cwd, journal) } else { String::new() };
     let state = (|| {
         let mut resources = None;
@@ -887,6 +904,52 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         }
                         continue;
                     }
+                }
+                if command == "/model" || command.starts_with("/model ") {
+                    let query = command.strip_prefix("/model ").unwrap_or("").trim();
+                    let available = rpc_models(agent_dir, &footer_model, &transport.params, journal.id())?;
+                    let selection = exact_interactive_model(&available, query).map(|index| (index, false));
+                    let selection = if selection.is_some() { selection } else {
+                        let mut selector = crate::model_selector::ModelSelector::from_models(
+                            available.iter().map(|(_, model)| model.clone()).collect(),
+                            Some(&footer_model), Some(&default_model), Vec::new(),
+                            String::from("Model catalogs refreshed."));
+                        terminal.select_model(&mut selector, query)?.and_then(|(selected, persist)| {
+                            available.iter().position(|(_, candidate)|
+                                crate::model_selector::same_model(candidate, Some(&selected))).map(|index| (index, persist))
+                        })
+                    };
+                    if let Some((index, persist)) = selection {
+                        let (mut params, selected) = available.into_iter().nth(index).unwrap();
+                        if !field(&params, "api").is_some_and(supports_agent) {
+                            terminal.status(String::from("Interactive mode is not supported for this provider API"), StatusKind::Error)?;
+                            continue;
+                        }
+                        let provider = field(&selected, "provider").unwrap_or("");
+                        let id = field(&selected, "id").unwrap_or("");
+                        let next_thinking = models::thinking_level(Some(&selected), None,
+                            model_thinking(settings, &selected).unwrap_or(default_thinking.as_str()));
+                        journal.append_model(provider, id)?;
+                        if persist {
+                            config::update(agent_dir, &cwd, config::Scope::Global, vec![
+                                config::Update::Field(String::from("defaultProvider"), text(provider)),
+                                config::Update::Field(String::from("defaultModel"), text(id)),
+                            ])?;
+                            default_model = selected.clone();
+                        }
+                        if next_thinking != thinking {
+                            journal.append_thinking_level(next_thinking)?;
+                            thinking = String::from(next_thinking);
+                        }
+                        set_param(&mut params, "thinkingLevel", text(next_thinking));
+                        transport.params = params;
+                        sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+                        terminal.status(if persist { format!("Default model: {}/{}", provider, id) }
+                            else { format!("Model: {}", id) }, StatusKind::Replace)?;
+                        model = selected.clone();
+                        footer_model = selected;
+                    }
+                    continue;
                 }
                 if command == "/compact" || command.starts_with("/compact ") {
                     transport.manual_compaction = true;
