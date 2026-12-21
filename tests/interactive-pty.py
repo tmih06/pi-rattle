@@ -84,6 +84,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
                  "link fixture": "[Pi](https://example.com) fixture reply",
                  "angle link fixture": "<https://example.com/中文，路径> fixture reply",
                  "bare link fixture": "https://example.com/中文.，fixture reply",
+                 "email link fixture": "Contact user@example.com or <help@example.net> fixture reply",
                  "table fixture": "| Name | Age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |",
                  "single table fixture": "$$\nx^2\n\nValue\n| --- |\n1",
                  "strike fixture": "Use ~~strikethrough~~ here and ~single tildes~ literally",
@@ -727,6 +728,7 @@ try:
                 ("assistant Markdown hyperlink", [b"link fixture\r"], ["link fixture"]),
                 ("assistant Markdown angle autolink", [b"angle link fixture\r"], ["angle link fixture"]),
                 ("assistant Markdown bare URL", [b"bare link fixture\r"], ["bare link fixture"]),
+                ("assistant Markdown email autolinks", [b"email link fixture\r"], ["email link fixture"]),
                 ("changelog command", [(b"/changelog\r", b"Newer entry")], []),
                 ("terminal capability settings", [b"link fixture\r"], ["link fixture"]),
                 ("thinking command and selector", [(b"/thinking off\r", b"Thinking level: off"),
@@ -808,7 +810,8 @@ try:
                         catalog_path.write_text(json.dumps(catalog))
                     scenario_env = ({**env, "PI_HYPERLINKS": "1"}
                                     if settings_override or scenario in {"assistant Markdown hyperlink", "assistant Markdown angle autolink",
-                                                                          "assistant Markdown bare URL"}
+                                                                          "assistant Markdown bare URL",
+                                                                          "assistant Markdown email autolinks"}
                                     or search_tool == "ls" or scenario in {"read tool transcript", "write tool transcript"}
                                     else env)
                     if cell_report:
@@ -922,6 +925,10 @@ try:
                     if scenario == "assistant Markdown bare URL":
                         assert all("\x1b]8;;https://example.com/中文\x1b\\".encode() in frames[0]
                                    for frames in (expected, actual)), (expected[0], actual[0])
+                    if scenario == "assistant Markdown email autolinks":
+                        for address in (b"user@example.com", b"help@example.net"):
+                            assert all(b"\x1b]8;;mailto:" + address + b"\x1b\\" in frames[0]
+                                       for frames in (expected, actual)), (expected[0], actual[0])
                     if scenario in {"changelog command", "slash command autocomplete"}:
                         (agent / "settings.json").unlink()
                         for implementation, frames in (("Pi", expected), ("Rattle", actual)):
