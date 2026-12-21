@@ -50,7 +50,7 @@ The table records file-level status, not the number of native assertions. “Par
 | tui-alt-screen | Partial — `verify_fullscreen_exit_output` in `tests/interactive-pty.py` verifies keyboard restoration before leaving the alternate screen and transcript replay on quit; mouse cleanup and the other exit assertions are not mapped |
 | tui-cell-size-input | 2/2 — cell-size response and Escape scenarios in `tests/interactive-pty.py`, parsing in `terminal_images` |
 | tui-overlay-style-leak | 2/2 — `overlay_italic_does_not_leak` |
-| tui-render | Partial — native TUI renderer cases, including `prompt_markers_stay_internal`, `cursor_markers_stay_internal`, `bounded_inline_writes`, `inline_resize_cases` (including Termux height changes), and `shrinking_tui_clears_previous_rows` (including adding content after an empty frame) |
+| tui-render | Partial — native TUI renderer cases, including `prompt_markers_stay_internal`, `cursor_markers_stay_internal`, `bounded_inline_writes`, `inline_resize_cases` (including Termux height changes), `shrinking_tui_clears_previous_rows` (including adding content after an empty frame), and `removed_trailing_empty_row` |
 | tui-shrink | 1/1 — `shrinking_tui_clears_previous_rows` |
 | undo-stack | 2/2 — `undo_stack_cases` |
 | visible-width | 8/8 — `visible_width_cases` |
