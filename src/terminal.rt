@@ -23,6 +23,7 @@ pub struct Terminal {
     editor: Editor,
     escape: Vec<u8>,
     pasted: bool,
+    keyboard_pushed: bool,
 }
 
 struct Fullscreen {
@@ -33,10 +34,12 @@ struct Fullscreen {
 impl Terminal {
     pub fn start(fullscreen: bool) -> Result<Self, &'static str> {
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
-        let terminal = Self { fullscreen: fullscreen.then(|| Fullscreen { tui: Tui::new(), transcript: String::new() }),
-            editor: Editor::new(), escape: Vec::new(), pasted: false };
+        let mut terminal = Self { fullscreen: fullscreen.then(|| Fullscreen { tui: Tui::new(), transcript: String::new() }),
+            editor: Editor::new(), escape: Vec::new(), pasted: false, keyboard_pushed: false };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
+        terminal.keyboard_pushed = true;
+        terminal.write("\x1b[>7u\x1b[?u")?;
         Ok(terminal)
     }
 
@@ -123,7 +126,20 @@ impl Terminal {
                         b"\x1b[200~" if !self.pasted => { self.pasted = true; self.editor.start_paste(); }
                         b"\x1b[201~" if self.pasted => { self.pasted = false; self.editor.end_paste(); }
                         sequence if !self.pasted => {
-                            if let Some(key) = escape_key(sequence) { self.editor.edit(key); }
+                            let key = kitty_key(sequence).or_else(|| escape_key(sequence).map(Sequence::Edit));
+                            match key {
+                                Some(Sequence::Edit(key)) => self.editor.edit(key),
+                                Some(Sequence::Text(ch)) => {
+                                    let mut bytes = [0; 4];
+                                    for &byte in ch.encode_utf8(&mut bytes).as_bytes() { self.editor.insert(byte, false); }
+                                }
+                                Some(Sequence::Submit) => { self.escape.clear(); return self.submit(); }
+                                Some(Sequence::Clear) if self.editor.bytes.is_empty() => break,
+                                Some(Sequence::Clear) => self.editor.clear(),
+                                Some(Sequence::Eof) if self.editor.bytes.is_empty() => break,
+                                Some(Sequence::Eof) => self.editor.edit(Key::Delete),
+                                None => (),
+                            }
                         }
                         _ => (),
                     }
@@ -135,12 +151,7 @@ impl Terminal {
             match byte {
                 b'\n' => self.editor.insert(b'\n', self.pasted),
                 b'\r' if self.pasted => self.editor.insert(b'\n', true),
-                b'\r' => {
-                    let input = self.editor.take();
-                    if self.fullscreen.is_some() { self.line(format!("> {}", input).as_str())?; }
-                    else { self.write("\r\n")?; }
-                    return Ok(Some(input));
-                }
+                b'\r' => return self.submit(),
                 3 | 4 if !self.pasted && self.editor.bytes.is_empty() => break,
                 3 if !self.pasted => self.editor.clear(),
                 32..=126 | 128..=255 => self.editor.insert(byte, self.pasted),
@@ -155,14 +166,73 @@ impl Terminal {
         if self.fullscreen.is_none() { self.write("\r\x1b[K")?; }
         Ok(None)
     }
+
+    fn submit(&mut self) -> Result<Option<String>, &'static str> {
+        let input = self.editor.take();
+        if self.fullscreen.is_some() { self.line(format!("> {}", input).as_str())?; }
+        else { self.write("\r\n")?; }
+        Ok(Some(input))
+    }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        if self.keyboard_pushed { let _ = self.write("\x1b[<u"); }
         let _ = self.write("\x1b[?2004l");
         if self.fullscreen.is_some() { let _ = self.write("\x1b[?1049l\x1b[?25h"); }
         unsafe { pi_terminal_stop(); }
     }
+}
+
+enum Sequence {
+    Edit(Key), Text(char), Submit, Clear, Eof,
+}
+
+fn kitty_key(bytes: &[u8]) -> Option<Sequence> {
+    let text = std::str::from_utf8(bytes).ok()?.strip_prefix("\x1b[")?;
+    let kind = text.as_bytes().last().copied()?;
+    if !matches!(kind, b'D' | b'C' | b'H' | b'F' | b'~' | b'u') { return None; }
+    let mut fields = text[..text.len() - 1].split(';');
+    let mut codes = fields.next()?.split(':');
+    let code = codes.next()?.parse::<u32>().ok()?;
+    let shifted = codes.next().and_then(|value| value.parse::<u32>().ok());
+    let base = codes.next().and_then(|value| value.parse::<u32>().ok());
+    let mut mods = fields.next().unwrap_or("1").split(':');
+    let modifiers = mods.next()?.parse::<u32>().ok()?.checked_sub(1)? & !(64 | 128);
+    if mods.next().is_some_and(|event| event != "1" && event != "2") { return None; }
+    let edit = match kind {
+        b'D' | b'C' if code == 1 => match (kind, modifiers) {
+            (b'D', 0) => Key::Left, (b'C', 0) => Key::Right,
+            (b'D', 2 | 4) => Key::WordLeft, (b'C', 2 | 4) => Key::WordRight,
+            _ => return None,
+        },
+        b'H' if code == 1 && modifiers == 0 => Key::Home,
+        b'F' if code == 1 && modifiers == 0 => Key::End,
+        b'~' if code == 3 => match modifiers {
+            0 | 1 => Key::Delete, 2 => Key::KillWordRight, _ => return None,
+        },
+        b'u' => match (if modifiers & !1 == 0 { code } else { base.unwrap_or(code) }, modifiers) {
+            (13 | 57414, 0) => return Some(Sequence::Submit),
+            (13 | 57414, 1) | (106, 4) => return Some(Sequence::Text('\n')),
+            (99, 4) => return Some(Sequence::Clear),
+            (100, 4) => return Some(Sequence::Eof),
+            (127, 0 | 1) => Key::Backspace,
+            (127, 2) => Key::KillWordLeft,
+            (45 | 95, 4 | 5) => Key::Undo,
+            (98, 2) => Key::WordLeft,
+            (102, 2) => Key::WordRight,
+            (100, 2) => Key::KillWordRight,
+            (121, 2) => Key::YankPop,
+            (code @ 97..=122, 4) => control_key((code - 96) as u8)?,
+            (code, 0 | 1) if !(57344..=63743).contains(&code) => {
+                let ch = char::from_u32(if modifiers == 1 { shifted.unwrap_or(code) } else { code })?;
+                return (!ch.is_control()).then_some(Sequence::Text(ch));
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Sequence::Edit(edit))
 }
 
 fn editor_display(output: &mut String, bytes: &[u8]) {

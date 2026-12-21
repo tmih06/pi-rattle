@@ -84,7 +84,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 
 def run(command, cwd, env, mode, exit_signal=None, login=False, differential=False, upstream=False,
-        verify_redraw=False, editor_keys=False):
+        verify_redraw=False, editor_keys=False, kitty=False):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (28, 100))
     original = termios.tcgetattr(slave)
@@ -126,7 +126,16 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
         elif exit_signal is not None:
             child.send_signal(exit_signal)
         else:
-            if editor_keys:
+            if kitty:
+                read_until(b"\x1b[>7u\x1b[?u")
+                start = len(output)
+                os.write(master, b"\x1b[?7uheo\x1b[1;1D\x1b[120;1:3u\x1b[108u\x1b[108;1:2u\x1b[13u")
+                read_until(b"fixture reply", start)
+                start = len(output)
+                os.write(master, b"two\x1b[13;2ulines\x1b[13u")
+                read_until(b"fixture reply", start)
+                os.write(master, b"\x1b[100;5u")
+            elif editor_keys:
                 start = len(output)
                 os.write(master, b"heo\x1b[Dll\r")
                 read_until(b"fixture reply", start)
@@ -160,7 +169,7 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
             else:
                 start = len(output)
                 os.write(master, b"hexx\x7f\x7fllo\r")
-            if not editor_keys:
+            if not editor_keys and not kitty:
                 read_until(b"fixture reply", start)
                 first_end = len(output)
                 os.write(master, b"\x1b[200~two\nlines\x1b[201~\r")
@@ -178,6 +187,9 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
         if mode == "fullscreen":
             read_until(b"\x1b[?1049l")
             assert b"\x1b[?1049h" in output, output
+        if kitty:
+            assert output.count(b"\x1b[<u") == 1
+            assert output.index(b"\x1b[<u") < output.index(b"\x1b[?1049l")
         return bytes(output)
     finally:
         if child.poll() is None:
@@ -233,6 +245,10 @@ try:
         run([str(candidate)], directory, env, "fullscreen", editor_keys=True)
         assert Provider.prompts[start:] == ["hello", "abc\nworld"], Provider.prompts[start:]
         print("Native editor: cursor insertion, line kill/yank, undo and Ctrl+J reached the mock provider")
+        start = len(Provider.prompts)
+        run([str(candidate)], directory, env, "fullscreen", kitty=True)
+        assert Provider.prompts[start:] == ["hello", "two\nlines"], Provider.prompts[start:]
+        print("Native Kitty keyboard: press/repeat and Shift+Enter reached the editor, release was ignored, and protocol was popped on exit")
         (agent / "mcp.json").write_text(json.dumps({"mcpServers": {"issues": {
             "url": f"http://127.0.0.1:{server.server_port}/mcp", "exposure": "direct",
             "oauth": {"clientId": "fixture-client"},
