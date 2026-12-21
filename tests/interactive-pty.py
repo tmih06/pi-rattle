@@ -561,7 +561,8 @@ try:
                         catalog_path.write_text(json.dumps(catalog))
                     scenario_env = ({**env, "PI_HYPERLINKS": "1"}
                                     if settings_override or scenario == "assistant Markdown hyperlink"
-                                    or search_tool == "ls" else env)
+                                    or search_tool == "ls" or scenario in {"read tool transcript", "write tool transcript"}
+                                    else env)
                     if cell_report:
                         scenario_env = {**env, "PI_IMAGE_PROTOCOL": "kitty"}
                     if edit_fixture:
@@ -612,6 +613,10 @@ try:
                                  quit_command=quit_command, tools=enabled_tools, cell_size_report=cell_report)
                     if search_tool == "ls":
                         url = search_fixture.as_uri().encode()
+                        assert all(b"\x1b]8;;" + url + b"\x1b\\" in frames[0] for frames in (expected, actual))
+                    if scenario in {"read tool transcript", "write tool transcript"}:
+                        path = "fixture.txt" if scenario == "read tool transcript" else "write-fixture.txt"
+                        url = pathlib.Path(directory, path).as_uri().encode()
                         assert all(b"\x1b]8;;" + url + b"\x1b\\" in frames[0] for frames in (expected, actual))
                     if edit_fixture:
                         assert edited.read_text() == source.replace("old", "new")

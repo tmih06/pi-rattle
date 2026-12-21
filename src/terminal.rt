@@ -52,7 +52,7 @@ enum TranscriptEntry {
     SessionInfo(String),
     User(String),
     Assistant(String),
-    ReadTool { id: String, path: String, range: String, result: Option<Value> },
+    ReadTool { id: String, args: Value, result: Option<Value> },
     WriteTool { id: String, args: Value, result: Option<Value> },
     EditTool { id: String, args: Value, result: Option<Value> },
     SearchTool { id: String, name: &'static str, args: Value, result: Option<Value> },
@@ -398,10 +398,10 @@ impl Component for Transcript<'_> {
                     render_bash(command, *excluded, result, width, self.pad, self.expanded, lines);
                     continue;
                 }
-                TranscriptEntry::ReadTool { path, range, result, .. } => {
+                TranscriptEntry::ReadTool { args, result, .. } => {
                     lines.push(String::new());
-                    let path = if path.is_empty() { String::from("\x1b[2m...\x1b[22m") }
-                        else { format!("\x1b[35m{}\x1b[39m", safe_text(path)) };
+                    let path = tool_path(tool_path_argument(args, "path"), self.hyperlinks);
+                    let range = read_range(args);
                     let title = format!("\x1b[1mread\x1b[22m {}\x1b[33m{}\x1b[39m", path, range);
                     let title = Text::new(&title, 0, 0);
                     let error = result.as_ref().is_some_and(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))));
@@ -455,13 +455,7 @@ impl Component for Transcript<'_> {
                     continue;
                 }
                 TranscriptEntry::WriteTool { args, result, .. } => {
-                    let path = json::get(args, "file_path").filter(|value| !matches!(value, Value::Null))
-                        .or_else(|| json::get(args, "path"));
-                    let path = match path {
-                        Some(Value::Text(path)) if !path.is_empty() => format!("\x1b[35m{}\x1b[39m", safe_text(path)),
-                        Some(Value::Text(_) | Value::Null) | None => String::from("\x1b[2m...\x1b[22m"),
-                        _ => String::from("\x1b[31m[invalid arg]\x1b[39m"),
-                    };
+                    let path = tool_path(tool_path_argument(args, "path"), self.hyperlinks);
                     let mut call = format!("\x1b[1mwrite\x1b[22m {}", path);
                     match json::get(args, "content") {
                         Some(Value::Text(content)) if !content.is_empty() => {
@@ -579,6 +573,39 @@ impl Component for Transcript<'_> {
     }
 }
 
+fn tool_path_argument<'a>(args: &'a Value, fallback: &str) -> Option<&'a str> {
+    match json::get(args, "file_path").filter(|value| !matches!(value, Value::Null))
+        .or_else(|| json::get(args, fallback)) {
+        Some(Value::Text(path)) => Some(path),
+        Some(Value::Null) | None => Some(""),
+        _ => None,
+    }
+}
+
+fn short_path(path: &str, home: Option<&str>) -> String {
+    home.and_then(|home| path.strip_prefix(home)).filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        .map_or_else(|| safe_text(path), |suffix| format!("~{}", safe_text(suffix)))
+}
+
+fn tool_path(path: Option<&str>, hyperlinks: bool) -> String {
+    let Some(path) = path else { return String::from("\x1b[31m[invalid arg]\x1b[39m"); };
+    if path.is_empty() { return String::from("\x1b[2m...\x1b[22m"); }
+    let home = env::home_dir();
+    let home = home.as_ref().and_then(|path| path.as_path().to_str());
+    let styled = format!("\x1b[35m{}\x1b[39m", short_path(path, home));
+    if !hyperlinks || path.chars().any(char::is_control) { return styled; }
+    let resolved = if path == "~" { home.map(String::from) }
+        else if let Some(relative) = path.strip_prefix("~/") { home.map(|home| format!("{}/{}", home, relative)) }
+        else if path.starts_with('/') { Some(String::from(path)) }
+        else { env::current_dir().ok().and_then(|dir| dir.as_path().to_str().map(|cwd| format!("{}/{}", cwd, path))) };
+    let Some(resolved) = resolved else { return styled; };
+    let mut parts = Vec::new();
+    for part in resolved.split('/') {
+        match part { "" | "." => (), ".." => { parts.pop(); }, _ => parts.push(part) }
+    }
+    terminal_image::file_hyperlink(&styled, &format!("/{}", parts.join("/")))
+}
+
 fn search_tool_call(name: &str, args: &Value, hyperlinks: bool) -> String {
     let arg = |key: &str| match json::get(args, key) {
         Some(Value::Text(value)) => Some(value.as_str()),
@@ -587,36 +614,16 @@ fn search_tool_call(name: &str, args: &Value, hyperlinks: bool) -> String {
     };
     let invalid = "\x1b[31m[invalid arg]\x1b[39m";
     let mut call = format!("\x1b[1m{}\x1b[22m ", name);
-    let home = env::home_dir();
-    let home = home.as_ref().and_then(|path| path.as_path().to_str());
-    let path = if name == "edit" && !matches!(json::get(args, "file_path"), None | Some(Value::Null)) {
-        arg("file_path")
-    } else { arg("path") }.map(|path| if path.is_empty() && name != "edit" { "." } else { path });
-    let shown = path.map(|path| {
-        home.and_then(|home| path.strip_prefix(home)).filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
-            .map_or_else(|| safe_text(path), |suffix| format!("~{}", safe_text(suffix)))
-    });
-    if matches!(name, "ls" | "edit") {
-        if shown.as_deref() == Some("") {
-            call.push_str("\x1b[2m...\x1b[22m");
-            return call;
-        }
-        if let Some(shown) = shown {
-            let styled = format!("\x1b[35m{}\x1b[39m", shown);
-            let raw = path.unwrap_or(".");
-            let resolved = if raw == "~" { home.map(String::from) }
-                else if let Some(relative) = raw.strip_prefix("~/") { home.map(|home| format!("{}/{}", home, relative)) }
-                else if raw.starts_with('/') { Some(String::from(raw)) }
-                else { env::current_dir().ok().and_then(|dir| dir.as_path().to_str().map(|cwd| format!("{}/{}", cwd, raw))) };
-            if let Some(resolved) = resolved.filter(|_| hyperlinks) {
-                let mut parts = Vec::new();
-                for part in resolved.split('/') {
-                    match part { "" | "." => (), ".." => { parts.pop(); }, _ => parts.push(part) }
-                }
-                call.push_str(&terminal_image::file_hyperlink(&styled, &format!("/{}", parts.join("/"))));
-            } else { call.push_str(&styled); }
-        } else { call.push_str(invalid); }
+    let path = arg("path").map(|path| if path.is_empty() { "." } else { path });
+    if name == "edit" {
+        call.push_str(&tool_path(tool_path_argument(args, "path"), hyperlinks));
+        return call;
+    } else if name == "ls" {
+        call.push_str(&tool_path(path, hyperlinks));
     } else {
+        let home = env::home_dir();
+        let home = home.as_ref().and_then(|path| path.as_path().to_str());
+        let shown = path.map(|path| short_path(path, home));
         match arg("pattern") {
             Some(pattern) if name == "grep" => call.push_str(&format!("\x1b[35m/{}/\x1b[39m", safe_text(pattern))),
             Some(pattern) => call.push_str(&format!("\x1b[35m{}\x1b[39m", safe_text(pattern))),
@@ -1243,11 +1250,7 @@ impl Terminal {
                 let Some(id) = field(call, "id") else { continue; };
                 let args = json::get(call, "arguments").unwrap_or(&Value::Null);
                 let entry = match field(call, "name") {
-                    Some("read") => {
-                        let path = field(args, "file_path").or_else(|| field(args, "path")).unwrap_or("");
-                        TranscriptEntry::ReadTool { id: String::from(id), path: String::from(path),
-                            range: read_range(args), result: None }
-                    }
+                    Some("read") => TranscriptEntry::ReadTool { id: String::from(id), args: args.clone(), result: None },
                     Some("write") => TranscriptEntry::WriteTool { id: String::from(id), args: args.clone(), result: None },
                     Some("edit") => TranscriptEntry::EditTool { id: String::from(id), args: args.clone(), result: None },
                     Some("bash") => TranscriptEntry::ShellTool { id: String::from(id), args: args.clone(), result: None },
