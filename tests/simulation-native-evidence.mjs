@@ -283,7 +283,9 @@ export function nativeEvidence(file, title) {
         return ["session.setThinkingLevel", "session.appendThinkingLevelChange", "session.prompt"];
     }
     if (file === "agent-session-codemode.test.ts") {
-        if (title === "reports script failures as results that keep partial output and the calls that ran") {
+        if (title === "reports script failures as results that keep partial output and the calls that ran" ||
+            title === "routes nested calls through extension hooks" ||
+            title === "keeps structured content that tool_result handlers replace along with the content") {
             return ["session.setToolLoadout", "session.prompt"];
         }
         if (title === "runs without a session, starting from an empty store") return ["rpc.codemode", "rpc.get_entries"];
