@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::{grapheme, width};
+use crate::{width, wrap};
 use std::string::String;
 use std::vec::Vec;
 
@@ -30,32 +30,60 @@ impl Component for Spacer {
     }
 }
 
-pub struct Text<'a>(pub &'a str);
+pub struct Text<'a> {
+    pub text: &'a str,
+    pub padding_x: usize,
+    pub padding_y: usize,
+    pub background: Option<&'a dyn Fn(&str) -> String>,
+}
+
+impl<'a> Text<'a> {
+    pub fn new(text: &'a str, padding_x: usize, padding_y: usize) -> Self {
+        Self { text, padding_x, padding_y, background: None }
+    }
+}
 
 impl Component for Text<'_> {
     fn render(&self, width: usize, lines: &mut Vec<String>) {
+        if width == 0 || self.text.trim().is_empty() { return; }
+        let margin = self.padding_x.min(width.saturating_sub(1) / 2);
+        let normalized = self.text.replace('\t', "   ");
+        let content = wrap::wrap(&normalized, width - margin * 2);
+        padded_rows(content, width, margin, self.padding_y, self.background, lines);
+    }
+}
+
+pub struct Box<'a> {
+    pub children: Container<'a>,
+    pub padding_x: usize,
+    pub padding_y: usize,
+    pub background: Option<&'a dyn Fn(&str) -> String>,
+}
+
+impl Component for Box<'_> {
+    fn render(&self, width: usize, lines: &mut Vec<String>) {
         if width == 0 { return; }
-        for logical in self.0.split('\n') {
-            let mut line = String::new();
-            let mut columns = 0;
-            let mut at = 0;
-            while at < logical.len() {
-                let end = grapheme::next(logical.as_bytes(), at);
-                let cluster = &logical[at..end];
-                at = end;
-                if cluster != "\t" && cluster.chars().any(char::is_control) { continue; }
-                let cell_width = width::cluster(cluster);
-                if columns > 0 && columns + cell_width > width {
-                    lines.push(std::mem::take(&mut line));
-                    columns = 0;
-                }
-                if cell_width > width { continue; }
-                if cluster == "\t" { line.push_str("   "); } else { line.push_str(cluster); }
-                columns += cell_width;
-            }
-            lines.push(line);
+        let margin = self.padding_x.min(width.saturating_sub(1) / 2);
+        let mut content = Vec::new();
+        self.children.render(width - margin * 2, &mut content);
+        if !content.is_empty() {
+            padded_rows(content, width, margin, self.padding_y, self.background, lines);
         }
     }
+}
+
+fn padded_rows(content: Vec<String>, width: usize, margin: usize, vertical: usize,
+    background: Option<&dyn Fn(&str) -> String>, lines: &mut Vec<String>) {
+    let paint = |row: String| if let Some(background) = background { background(&row) } else { row };
+    let blank = paint(" ".repeat(width));
+    lines.extend(std::iter::repeat(blank.clone()).take(vertical));
+    let left = " ".repeat(margin);
+    for line in content {
+        let right = width.saturating_sub(margin + width::visible(&line));
+        let row = format!("{}{}{}", left, line, " ".repeat(right));
+        lines.push(paint(row));
+    }
+    lines.extend(std::iter::repeat(blank).take(vertical));
 }
 
 pub struct Tui {

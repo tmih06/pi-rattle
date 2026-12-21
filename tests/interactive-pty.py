@@ -360,6 +360,7 @@ try:
             env["COLORTERM"] = "truecolor"
             env["PI_PACKAGE_DIR"] = str(upstream.parent.parent)
             failures = []
+            wrapped_prompt = "one two three four five six seven eight nine ten " * 3 + "done"
             scenarios = [
                 ("backspace and multiline paste", [b"hexx\x7f\x7fllo\r", b"\x1b[200~two\nlines\x1b[201~\r"],
                  ["hello", "two\nlines"]),
@@ -370,6 +371,8 @@ try:
                  ["hello"]),
                 ("prompt history", [b"hello\r", b"\x1b[A\r"], ["hello", "hello"]),
                 ("character jumps", [b"hllo\x01\x1dle\r", b"wold\x1b\x1dlr\r"], ["hello", "world"]),
+                ("word-wrapped user message", [b"\x1b[200~" + wrapped_prompt.encode() + b"\x1b[201~\r"],
+                 [wrapped_prompt]),
             ]
             for mode in ["regular", "fullscreen"]:
                 for scenario, keys, prompts in scenarios:

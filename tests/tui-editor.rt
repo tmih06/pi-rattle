@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-use editor_source::{grapheme, width, Editor, Key};
+use editor_source::tui::{Box, Component, Container, Spacer, Text};
+use editor_source::{grapheme, width, wrap, Editor, Key};
 use std::fs;
 use std::string::String;
 use std::vec::Vec;
@@ -196,6 +197,45 @@ fn character_jumps() {
     assert_eq!(editor.take(), "ab!éc\ndé");
 }
 
+fn text_and_box_layout() {
+    let mut lines = Vec::new();
+    Text::new("hello world", 1, 1).render(7, &mut lines);
+    assert_eq!(lines.join("|"), "       | hello | world |       ");
+    lines.clear();
+    Text::new(" 日本\t ", 4, 0).render(3, &mut lines);
+    assert!(!lines.is_empty());
+    assert!(lines.iter().all(|row| width::visible(row) == 3));
+    lines.clear();
+    let paint = |row: &str| format!("\x1b[44m{}\x1b[49m", row);
+    Box { children: Container { children: vec![&Text::new("x", 0, 0), &Spacer(1)] },
+        padding_x: 1, padding_y: 1, background: Some(&paint) }.render(5, &mut lines);
+    assert_eq!(lines.join("|"), "\x1b[44m     \x1b[49m|\x1b[44m x   \x1b[49m|\x1b[44m     \x1b[49m|\x1b[44m     \x1b[49m");
+    lines.clear();
+    Box { children: Container { children: Vec::new() }, padding_x: 1, padding_y: 1, background: None }.render(5, &mut lines);
+    assert!(lines.is_empty());
+}
+
+fn ansi_wrapping_cases() {
+    for (input, columns, expected) in [
+        ("first\nsecond\r\nthird\rfourth", 80, "first|second|third|fourth"),
+        ("aaaa \x1b[1mbold\x1b[22m next word", 9, "aaaa \x1b[1mbold\x1b[22m|next word"),
+        ("aaaa \x1b[31mred\x1b[39m  next", 8, "aaaa \x1b[31mred\x1b[39m|next"),
+        ("aaa\x1b[9m    abcdefghij\x1b[29m", 9, "aaa\x1b[9m\x1b[29m|\x1b[9mabcdefghi\x1b[29m|\x1b[9mj\x1b[29m"),
+        ("\x1b[41;9mstrike me\x1b[0m", 6, "\x1b[41;9mstrike\x1b[29m|\x1b[9;41mme\x1b[0m"),
+        ("      - 🇨", 9, "      -|🇨"),
+        ("abc日本語", 5, "abc日|本語"),
+        ("\x1b]8;;https://example.com\x07abcdef\x1b]8;;\x07", 3,
+            "\x1b]8;;https://example.com\x07abc\x1b]8;;\x07|\x1b]8;;https://example.com\x07def\x1b]8;;\x07"),
+        ("\x1b]8;;https://example.com\x1b\\abcdef\x1b]8;;\x1b\\", 3,
+            "\x1b]8;;https://example.com\x1b\\abc\x1b]8;;\x1b\\|\x1b]8;;https://example.com\x1b\\def\x1b]8;;\x1b\\"),
+    ] {
+        assert_eq!(wrap::wrap(input, columns).join("|"), expected);
+    }
+    for line in wrap::wrap("ab\x1b[41m                    \x1b[49mcd", 10) {
+        assert!(width::visible(&line) <= 10);
+    }
+}
+
 fn main() {
     kill_to_line_end_and_yank();
     yank_with_empty_ring();
@@ -212,4 +252,7 @@ fn main() {
     prompt_history_restores_draft();
     character_jumps();
     println!("Rattle editor: prompt history draft restoration and character jumps passed");
+    text_and_box_layout();
+    ansi_wrapping_cases();
+    println!("Rattle TUI: Text and Box layout, ANSI/OSC wrapping, CJK and partial flags passed");
 }
