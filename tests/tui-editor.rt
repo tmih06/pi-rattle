@@ -2,6 +2,7 @@
 
 use editor_source::tui::{Box, Component, Container, Input, Spacer, Text};
 use editor_source::select_list::{Item, SelectList};
+use editor_source::terminal_image::{self, Image, ImageProtocol};
 use editor_source::{grapheme, width, wrap, Editor, Key};
 use std::fs;
 use std::string::String;
@@ -326,6 +327,48 @@ fn ansi_wrapping_cases() {
     }
 }
 
+fn terminal_images() {
+    assert_eq!(terminal_image::encode_iterm2("AAAA", Some("2"), Some("auto"), None, true, true),
+        "\x1b]1337;File=inline=1;size=3;width=2;height=auto:AAAA\x07");
+    assert_eq!(terminal_image::encode_iterm2("aBc=", None, None, None, true, false),
+        "\x1b]1337;File=inline=0;size=2:aBc=\x07");
+    assert_eq!(terminal_image::encode_kitty("AAAA", 2, 3, Some(42), false),
+        "\x1b_Ga=T,f=100,q=2,C=1,c=2,r=3,i=42;AAAA\x1b\\");
+    assert_eq!(terminal_image::delete_kitty_image(42), "\x1b_Ga=d,d=I,i=42,q=2\x1b\\");
+    assert_eq!(terminal_image::delete_kitty_all(false), "\x1b_Ga=d,d=A,q=2\x1b\\");
+    assert_eq!(terminal_image::delete_kitty_all(true), "\x1b_Ga=d,d=a,q=2\x1b\\");
+    let data = "A".repeat(8192) + "AAAA";
+    let chunks = terminal_image::encode_kitty(&data, 0, 0, None, true);
+    assert_eq!(chunks, format!("\x1b_Ga=T,f=100,q=2,m=1;{}\x1b\\\x1b_Gm=1;{}\x1b\\\x1b_Gm=0;AAAA\x1b\\",
+        &data[..4096], &data[..4096]));
+    for line in ["\x1b_G;AAAA\x1b\\", "text \x1b]1337;File=inline=1:AAAA\x07", &chunks] {
+        assert!(terminal_image::is_image_line(line));
+    }
+    for line in ["", "\x1b[1mtext", "\x1b_", "\x1b]1337;File"] {
+        assert!(!terminal_image::is_image_line(line));
+    }
+    let mut image = Image { data: "AAAA", mime_type: "image/png", dimensions: (10, 100),
+        cell_dimensions: (10, 20), protocol: Some(ImageProtocol::Kitty { id: Some(42) }),
+        max_width: 10, max_height: None };
+    let mut lines = Vec::new();
+    image.render(12, &mut lines);
+    assert_eq!(lines.len(), 5);
+    assert_eq!(terminal_image::kitty_placement_rows(&lines[0]), Some(5));
+    assert_eq!(lines[0], "\x1b_Ga=T,f=100,q=2,C=1,c=1,r=5,i=42;AAAA\x1b\\");
+    assert!(lines[1..].iter().all(|line| line.is_empty()));
+    image.protocol = Some(ImageProtocol::ITerm2);
+    lines.clear();
+    image.render(12, &mut lines);
+    assert_eq!(lines.len(), 5);
+    assert!(lines[..4].iter().all(|line| line.is_empty()));
+    assert_eq!(lines[4], "\x1b[4A\x1b]1337;File=inline=1;size=3;width=1;height=auto:AAAA\x07");
+    image.protocol = Some(ImageProtocol::Kitty { id: None });
+    image.mime_type = "image/jpeg";
+    lines.clear();
+    image.render(40, &mut lines);
+    assert_eq!(lines[0], "[Image: [image/jpeg] 10x100]");
+}
+
 fn main() {
     kill_to_line_end_and_yank();
     yank_with_empty_ring();
@@ -351,4 +394,6 @@ fn main() {
     println!("Rattle SelectList: 6 upstream layout and page-navigation cases passed");
     input_layout();
     println!("Rattle Input: placeholder styling and wide-text cursor layout passed");
+    terminal_images();
+    println!("Rattle Image: Kitty and iTerm2 framing, placement and text fallback passed");
 }

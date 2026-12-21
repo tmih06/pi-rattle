@@ -1,0 +1,145 @@
+#![dialect(Rust)]
+
+use crate::{tui::Component, width};
+use std::string::String;
+use std::vec::Vec;
+
+const KITTY: &str = "\x1b_G";
+const ITERM2: &str = "\x1b]1337;File=";
+const ST: &str = "\x1b\\";
+
+pub fn is_image_line(line: &str) -> bool {
+    line.contains(KITTY) || line.contains(ITERM2)
+}
+
+pub fn encode_kitty(data: &str, columns: usize, rows: usize, id: Option<u32>, move_cursor: bool) -> String {
+    let mut sequence = format!("{}a=T,f=100,q=2", KITTY);
+    if !move_cursor { sequence.push_str(",C=1"); }
+    if columns != 0 { sequence.push_str(&format!(",c={}", columns)); }
+    if rows != 0 { sequence.push_str(&format!(",r={}", rows)); }
+    if let Some(id) = id.filter(|&id| id != 0) { sequence.push_str(&format!(",i={}", id)); }
+    let mut rest = data;
+    let mut continuation = false;
+    loop {
+        let mut split = rest.len().min(4096);
+        while !rest.is_char_boundary(split) { split -= 1; }
+        let more = split < rest.len();
+        if continuation {
+            sequence.push_str(KITTY);
+            sequence.push_str(if more { "m=1" } else { "m=0" });
+        } else if more {
+            sequence.push_str(",m=1");
+        }
+        sequence.push(';');
+        sequence.push_str(&rest[..split]);
+        sequence.push_str(ST);
+        if !more { break; }
+        rest = &rest[split..];
+        continuation = true;
+    }
+    sequence
+}
+
+pub fn kitty_placement_rows(line: &str) -> Option<usize> {
+    let (_, command) = line.split_once(KITTY)?;
+    let (controls, _) = command.split_once(';')?;
+    controls.split(',').find_map(|control| control.strip_prefix("r=")?.parse::<usize>().ok())
+        .filter(|&rows| rows > 0)
+}
+
+pub fn delete_kitty_image(id: u32) -> String {
+    format!("{}a=d,d=I,i={},q=2{}", KITTY, id, ST)
+}
+
+pub fn delete_kitty_all(retain_data: bool) -> &'static str {
+    if retain_data { "\x1b_Ga=d,d=a,q=2\x1b\\" } else { "\x1b_Ga=d,d=A,q=2\x1b\\" }
+}
+
+pub fn encode_iterm2(data: &str, width: Option<&str>, height: Option<&str>,
+    encoded_name: Option<&str>, preserve_aspect_ratio: bool, inline: bool) -> String {
+    let len = data.trim_end_matches('=').len();
+    let size = len / 4 * 3 + len % 4 * 3 / 4;
+    let mut sequence = format!("{}inline={};size={}", ITERM2, usize::from(inline), size);
+    if let Some(width) = width { sequence.push_str(&format!(";width={}", width)); }
+    if let Some(height) = height { sequence.push_str(&format!(";height={}", height)); }
+    if let Some(name) = encoded_name.filter(|name| !name.is_empty()) {
+        sequence.push_str(&format!(";name={}", name));
+    }
+    if !preserve_aspect_ratio { sequence.push_str(";preserveAspectRatio=0"); }
+    sequence.push(':');
+    sequence.push_str(data);
+    sequence.push('\x07');
+    sequence
+}
+
+#[derive(Clone, Copy)]
+pub enum ImageProtocol {
+    Kitty { id: Option<u32> },
+    ITerm2,
+}
+
+pub struct Image<'a> {
+    pub data: &'a str,
+    pub mime_type: &'a str,
+    pub dimensions: (u32, u32),
+    pub cell_dimensions: (u32, u32),
+    pub protocol: Option<ImageProtocol>,
+    pub max_width: usize,
+    pub max_height: Option<usize>,
+}
+
+fn least_distorted(upper: usize, ideal: f64) -> usize {
+    if upper <= 1 { return upper; }
+    let lower = upper - 1;
+    let upper_ratio = upper as f64 / ideal;
+    let lower_ratio = lower as f64 / ideal;
+    if lower_ratio.max(1.0 / lower_ratio) < upper_ratio.max(1.0 / upper_ratio) { lower } else { upper }
+}
+
+impl Image<'_> {
+    fn placement(&self, width: usize, kitty: bool) -> (usize, usize) {
+        let columns = width.saturating_sub(2).min(self.max_width).max(1);
+        let x = self.cell_dimensions.0.max(1) as f64;
+        let y = self.cell_dimensions.1.max(1) as f64;
+        let w = self.dimensions.0.max(1) as f64;
+        let h = self.dimensions.1.max(1) as f64;
+        let rows = self.max_height.unwrap_or_else(|| (columns as f64 * x / y).ceil() as usize).max(1);
+        let x_scale = columns as f64 * x / w;
+        let y_scale = rows as f64 * y / h;
+        let scale = x_scale.min(y_scale);
+        let mut columns = ((w * scale / x).ceil() as usize).clamp(1, columns);
+        let mut rows = ((h * scale / y).ceil() as usize).clamp(1, rows);
+        if kitty {
+            if x_scale <= y_scale { rows = least_distorted(rows, columns as f64 * x * h / (w * y)); }
+            else { columns = least_distorted(columns, rows as f64 * y * w / (h * x)); }
+        }
+        (columns, rows)
+    }
+}
+
+impl Component for Image<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let valid_payload = !self.data.is_empty() &&
+            self.data.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+        if let Some(protocol) = self.protocol.filter(|_| valid_payload) {
+            match protocol {
+                ImageProtocol::Kitty { id } if self.mime_type == "image/png" => {
+                    let (width, rows) = self.placement(columns, true);
+                    lines.push(encode_kitty(self.data, width, rows, id, false));
+                    lines.resize(lines.len() + rows - 1, String::new());
+                    return;
+                }
+                ImageProtocol::ITerm2 => {
+                    let (width, rows) = self.placement(columns, false);
+                    let sequence = encode_iterm2(self.data, Some(&format!("{}", width)), Some("auto"), None, true, true);
+                    lines.resize(lines.len() + rows - 1, String::new());
+                    lines.push(if rows == 1 { sequence } else { format!("\x1b[{}A{}", rows - 1, sequence) });
+                    return;
+                }
+                _ => (),
+            }
+        }
+        let label = format!("[Image: [{}] {}x{}]", self.mime_type, self.dimensions.0, self.dimensions.1);
+        lines.push(String::from(width::fit(&label, columns)));
+    }
+}
