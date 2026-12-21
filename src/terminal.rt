@@ -99,6 +99,7 @@ enum TranscriptEntry {
     EditTool { id: String, args: Value, result: Option<Value> },
     SearchTool { id: String, name: &'static str, args: Value, result: Option<Value> },
     ShellTool { id: String, args: Value, result: Option<Value> },
+    GenericTool { id: String, name: String, args: Value, result: Option<Value> },
     Custom { label: String, body: String },
     Skill { name: String, body: String },
     Bash { command: String, excluded: bool, result: Value },
@@ -561,6 +562,31 @@ impl Component for Transcript<'_> {
                     render_shell_tool(args, result.as_ref(), self.expanded, width, self.pad, lines);
                     continue;
                 }
+                TranscriptEntry::GenericTool { name, args, result, .. } => {
+                    let mut text = format!("\x1b[1m{}\x1b[22m\n\n{}", safe_text(name), json::stringify_pretty(args));
+                    if let Some(Value::Array(blocks)) = result.as_ref().and_then(|value| json::get(value, "content")) {
+                        let output: Vec<_> = blocks.iter().filter_map(|block| match field(block, "type") {
+                            Some("text") => {
+                                let text = field(block, "text").unwrap_or("");
+                                let mut decoder = crate::bash_output::Decoder::default();
+                                let mut output = decoder.push(text.as_bytes());
+                                output.push_str(&decoder.finish());
+                                Some(safe_text(&output))
+                            }
+                            Some("image") if self.images.is_none() => {
+                                let mime = field(block, "mimeType").unwrap_or("image/unknown");
+                                let size = field(block, "data").and_then(|data| terminal_image::image_dimensions(data, mime));
+                                Some(terminal_image::image_fallback(mime, size, None, None, false))
+                            }
+                            _ => None,
+                        }).collect();
+                        let output = output.join("\n");
+                        if !output.is_empty() { text.push('\n'); text.push_str(&output); }
+                    }
+                    lines.push(String::new());
+                    Text::new(&text, self.pad, 1).render(width, lines);
+                    continue;
+                }
                 TranscriptEntry::EditTool { args, result, .. } => {
                     let call = search_tool_call("edit", args, self.hyperlinks);
                     let body = if let Some(diff) = result.as_ref().and_then(|result| json::get(result, "details"))
@@ -618,7 +644,8 @@ impl Component for Transcript<'_> {
                 TranscriptEntry::User(_) | TranscriptEntry::Assistant(_) | TranscriptEntry::ReadTool { .. } | TranscriptEntry::Status(_, _) |
                 TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. } | TranscriptEntry::WriteTool { .. } |
                 TranscriptEntry::CompactedHistory(_) | TranscriptEntry::Custom { .. } | TranscriptEntry::Skill { .. } |
-                TranscriptEntry::SearchTool { .. } | TranscriptEntry::ShellTool { .. } | TranscriptEntry::EditTool { .. }) {
+                TranscriptEntry::SearchTool { .. } | TranscriptEntry::ShellTool { .. } | TranscriptEntry::EditTool { .. } |
+                TranscriptEntry::GenericTool { .. }) {
                 lines.push(String::new());
             }
             let text = safe_text(text);
@@ -1344,7 +1371,9 @@ impl Terminal {
                     Some("ls" | "find" | "grep") => TranscriptEntry::SearchTool { id: String::from(id),
                         name: match field(call, "name") { Some("ls") => "ls", Some("find") => "find", _ => "grep" },
                         args: args.clone(), result: None },
-                    _ => continue,
+                    Some(name) => TranscriptEntry::GenericTool { id: String::from(id), name: String::from(name),
+                        args: args.clone(), result: None },
+                    None => continue,
                 };
                 self.transcript.push(entry);
             }
@@ -1358,6 +1387,7 @@ impl Terminal {
                 TranscriptEntry::ReadTool { id: key, result, .. } | TranscriptEntry::WriteTool { id: key, result, .. }
                     | TranscriptEntry::SearchTool { id: key, result, .. } | TranscriptEntry::ShellTool { id: key, result, .. }
                     | TranscriptEntry::EditTool { id: key, result, .. }
+                    | TranscriptEntry::GenericTool { id: key, result, .. }
                     if key.as_str() == id => Some(result),
                 _ => None,
             }) {

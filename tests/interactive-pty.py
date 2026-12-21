@@ -828,6 +828,36 @@ try:
                                  "content": [{"type": "text", "text": "Read image file pixel.png [image/png]"},
                                              {"type": "image", "mimeType": "image/png", "data": pixel}]}},
                 ]
+                generic_path = pathlib.Path(directory, "generic-result.jsonl")
+                generic_entries = [
+                    {**seed[0], "id": "generic-result"},
+                    {**image_entries[1], "message": {**image_entries[1]["message"], "content": [
+                        {"type": "toolCall", "id": "unknown-success", "name": "fixture_add",
+                         "arguments": {"values": [1, 2]}},
+                        {"type": "toolCall", "id": "unknown-error", "name": "fixture_fail",
+                         "arguments": {"label": "example"}},
+                    ]}},
+                    {**image_entries[2], "id": "ok", "message": {**image_entries[2]["message"],
+                     "toolCallId": "unknown-success", "toolName": "fixture_add",
+                     "content": [{"type": "text", "text": "Result: 3"}]}},
+                    {**image_entries[2], "id": "error", "parentId": "ok", "message": {**image_entries[2]["message"],
+                     "toolCallId": "unknown-error", "toolName": "fixture_fail", "isError": True,
+                     "content": [{"type": "text", "text": "Fixture tool failed"}]}},
+                ]
+                frames = []
+                for launch in (["node", str(upstream)], [str(candidate)]):
+                    generic_path.write_text("".join(json.dumps(entry) + "\n" for entry in generic_entries))
+                    frame, = run(launch, directory, env, mode, script=[], session=generic_path, rows=40)
+                    screen = rendered_screen(frame, pi_root, 40)
+                    plain = "".join(screen)
+                    assert all(text in plain for text in ("fixture_add", "Result: 3", "fixture_fail", "Fixture tool failed")), screen
+                    frames.append(screen)
+                diff = "".join(difflib.unified_diff(*frames, fromfile=f"Pinned Pi ({mode}, generic tool)",
+                                                   tofile=f"Native Rattle ({mode}, generic tool)"))
+                if diff:
+                    failures.append(diff)
+                else:
+                    print(f"Interactive PTY differential: generic tool success and error matched in {mode} mode (1 frame)")
                 (agent / "settings.json").write_text(json.dumps({"terminal": {"imageWidthCells": 12}}))
                 for protocol in ("none", "kitty", "iterm2", "kitty custom cells"):
                     frames = []
