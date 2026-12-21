@@ -140,6 +140,15 @@ rpc_unknown="$suite/regressions/5868-rpc-unknown-command-id.test.ts"
 } >"$rpc_unknown.native"
 mv "$rpc_unknown.native" "$rpc_unknown"
 cp "$root/tests/simulation-print-extension.ts" "$suite"
+cp "$root/tests/"simulation-interactive-shutdown.{ts,py} "$suite"
+shutdown="$suite/regressions/5080-signal-shutdown-extension-cleanup.test.ts"
+sed -i \
+    -e '1i import { interactiveShutdown, shutdownOrder } from "../simulation-interactive-shutdown.ts";' \
+    -e '/test("signal-triggered shutdown emits session_shutdown before terminal writes"/,/^\s\{1\}});/c\	test("signal-triggered shutdown emits session_shutdown before terminal writes", async () => {\n		expect(shutdownOrder(await interactiveShutdown("signal"))).toEqual(["dispose", "stop"]);\n	});' \
+    -e '/test("interactive quit stops the TUI before emitting session_shutdown"/,/^\s\{1\}});/c\	test("interactive quit stops the TUI before emitting session_shutdown", async () => {\n		expect(shutdownOrder(await interactiveShutdown("quit"))).toEqual(["stop", "dispose"]);\n	});' \
+    -e '/test("interactive quit prints a resume hint for persisted sessions"/,/^\s\{1\}});/c\	test("interactive quit prints a resume hint for persisted sessions", async () => {\n		const output = await interactiveShutdown("quit");\n		expect(shutdownOrder(output)).toEqual(["stop", "dispose"]);\n		expect(output).toMatch(/To resume this session:.*\\r?\\npi .* --session test-session\\r?\\n/);\n	});' \
+    -e '/test("signal-triggered shutdown does not print a resume hint"/,/^\s\{1\}});/c\	test("signal-triggered shutdown does not print a resume hint", async () => {\n		expect(await interactiveShutdown("signal")).not.toContain("To resume this session:");\n	});' \
+    "$shutdown"
 sed -i -e 's/options.onData(typeof chunk === "string" ? Buffer.from(chunk) : chunk);/await options.onData(typeof chunk === "string" ? Buffer.from(chunk) : chunk);/' \
     -e 's/harness.session.isBashRunning/await harness.session.isBashRunning/g' \
     -e 's/harness.session.abortBash();/await harness.session.abortBash();/g' \

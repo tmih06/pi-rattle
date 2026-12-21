@@ -10,7 +10,8 @@ const replacements = new Set(["./harness.ts", "./simulation-find.ts", "./simulat
     "./simulation-cli.ts", "./simulation-settings.ts", "./simulation-bash.ts", "./simulation-session-fork.ts",
     "./simulation-inline-extensions.ts", "./simulation-resources.ts", "./simulation-rpc-extension.ts",
     "./simulation-runtime-fork.ts", "./simulation-extension-tools.ts", "./simulation-print-extension.ts",
-    "./simulation-model-selector.ts", "./simulation-login.ts", "./simulation-transcript.ts"].map((path) =>
+    "./simulation-model-selector.ts", "./simulation-login.ts", "./simulation-transcript.ts",
+    "./simulation-interactive-shutdown.ts"].map((path) =>
     fileURLToPath(new URL(path, import.meta.url))));
 
 beforeEach(async ({ task }) => {

@@ -215,6 +215,12 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "5080-signal-shutdown-extension-cleanup.test.ts") {
+        if (title === "signal-triggered shutdown emits session_shutdown before terminal writes" ||
+            title === "signal-triggered shutdown does not print a resume hint") return "interactive.shutdown.signal";
+        if (title === "interactive quit stops the TUI before emitting session_shutdown" ||
+            title === "interactive quit prints a resume hint for persisted sessions") return "interactive.shutdown.quit";
+    }
     if (file === "agent-session-compaction.test.ts" && title === compactionStatsTitle) {
         return ["session.summarize", "session.getSessionStats"];
     }
