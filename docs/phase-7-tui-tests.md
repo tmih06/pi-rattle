@@ -50,7 +50,7 @@ The table records file-level status, not the number of native assertions. “Par
 | tui-alt-screen | Unmapped in unit suite |
 | tui-cell-size-input | 2/2 — cell-size response and Escape scenarios in `tests/interactive-pty.py`, parsing in `terminal_images` |
 | tui-overlay-style-leak | 2/2 — `overlay_italic_does_not_leak` |
-| tui-render | Partial — native TUI renderer cases, including `prompt_markers_stay_internal`, `cursor_markers_stay_internal`, and `bounded_inline_writes` |
+| tui-render | Partial — native TUI renderer cases, including `prompt_markers_stay_internal`, `cursor_markers_stay_internal`, `bounded_inline_writes`, and `inline_resize_cases` (including Termux height changes) |
 | tui-shrink | 1/1 — `shrinking_tui_clears_previous_rows` |
 | undo-stack | 2/2 — `undo_stack_cases` |
 | visible-width | 8/8 — `visible_width_cases` |
