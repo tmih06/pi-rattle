@@ -534,6 +534,30 @@ try:
                     {"type": "compaction", "id": "compact", "parentId": "branch", "firstKeptEntryId": "branch",
                      "summary": "Compacted `history` here", "tokensBefore": 1234, "timestamp": timestamp},
                 ]
+                custom_path = pathlib.Path(directory, "custom-messages.jsonl")
+                custom_entries = [
+                    {**seed[0], "id": "custom-messages"},
+                    {"type": "custom_message", "id": "visible", "parentId": None, "timestamp": timestamp,
+                     "customType": "fixture-note", "display": True,
+                     "content": [{"type": "text", "text": "Visible **note**"},
+                                 {"type": "text", "text": "Second paragraph"}]},
+                    {"type": "custom_message", "id": "hidden", "parentId": "visible", "timestamp": timestamp,
+                     "customType": "private-note", "display": False, "content": "Hidden content"},
+                ]
+                serialized = "".join(json.dumps(entry) + "\n" for entry in custom_entries)
+                frames = []
+                for launch in (["node", str(upstream)], [str(candidate)]):
+                    custom_path.write_text(serialized)
+                    frame, = run(launch, directory, env, mode, script=[], session=custom_path)
+                    assert b"[fixture-note]" in frame and b"Second paragraph" in frame, frame
+                    assert b"[private-note]" not in frame and b"Hidden content" not in frame, frame
+                    frames.append(rendered_screen(frame, pi_root))
+                diff = "".join(difflib.unified_diff(*frames, fromfile=f"Pinned Pi ({mode}, custom message)",
+                                                   tofile=f"Native Rattle ({mode}, custom message)"))
+                if diff:
+                    failures.append(diff)
+                else:
+                    print(f"Interactive PTY differential: custom message matched in {mode} mode (1 frame)")
                 for scenario, fixture, marker in [
                     ("branch summary", seed[:2], b"Branch summary"),
                     ("compaction summary", [seed[0], {**seed[2], "parentId": None, "firstKeptEntryId": "compact"}],
