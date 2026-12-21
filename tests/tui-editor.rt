@@ -567,6 +567,77 @@ fn fullscreen_kitty_redraw() {
     assert!(frame.contains("outside") && !frame.contains(&image));
 }
 
+fn overlay_image_coverage() {
+    struct Rows<'a>(&'a [&'a str]);
+    impl Component for Rows<'_> {
+        fn render(&self, _: usize, lines: &mut Vec<String>) {
+            lines.extend(self.0.iter().map(|row| String::from(*row)));
+        }
+    }
+    let panel = Text::new("PANEL", 0, 0);
+    let empty = Container::new(Vec::new());
+    let kitty = terminal_image::encode_kitty("AAAA", 4, 2, Some(11585), false);
+    let unknown_width = "\x1b_Ga=T,f=100,r=2,i=11589;AAAA\x1b\\";
+    let iterm = format!("\x1b[2A{}", terminal_image::encode_iterm2("AAAA", Some("4"), Some("auto"), None, true, true));
+    let auto = terminal_image::encode_iterm2("AAAA", Some("50%"), Some("auto"), None, true, true);
+    assert_eq!(terminal_image::image_extent(&auto).unwrap().end_column, usize::MAX);
+    for (image, image_row, overlay_row, overlay_column, delete_id) in [
+        (kitty.as_str(), 0, 4, 0, None),
+        (unknown_width, 1, 2, 15, Some(11589)),
+        (iterm.as_str(), 3, 1, 0, None),
+    ] {
+        let mut rows = ["", "", "", "", "", ""];
+        rows[image_row] = image;
+        let base = Rows(&rows);
+        let mut tui = Tui::new(false);
+        let mut output = String::new();
+        tui.render(20, 6, &base, &empty, None, |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert!(output.contains(image));
+        let overlays = [Overlay { content: &panel, options: OverlayOptions {
+            width: Some(OverlaySize::Cells(5)), row: Some(OverlaySize::Cells(overlay_row)),
+            column: Some(OverlaySize::Cells(overlay_column)), ..OverlayOptions::default()
+        }}];
+        output.clear();
+        tui.render_with_overlays(20, 6, &base, &empty, None, &overlays,
+            |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert!(output.contains("PANEL") && !output.contains(image));
+        if let Some(id) = delete_id {
+            assert!(output.contains(&terminal_image::delete_kitty_image(id)));
+        } else {
+            assert!(!output.contains(&terminal_image::delete_kitty_image(11585)));
+        }
+        if image_row == 3 {
+            output.clear();
+            tui.render(20, 6, &base, &empty, None, |frame| { output.push_str(frame); Ok(()) }).unwrap();
+            assert!(output.contains(image));
+        }
+    }
+    let kitty = terminal_image::encode_kitty("AAAA", 4, 3, Some(11587), false);
+    let image_rows = [kitty.as_str(), "", ""];
+    let image = Rows(&image_rows);
+    let overlays = [
+        Overlay { content: &image, options: OverlayOptions {
+            width: Some(OverlaySize::Cells(10)), row: Some(OverlaySize::Cells(0)),
+            column: Some(OverlaySize::Cells(0)), ..OverlayOptions::default()
+        }},
+        Overlay { content: &panel, options: OverlayOptions {
+            width: Some(OverlaySize::Cells(8)), row: Some(OverlaySize::Cells(2)),
+            column: Some(OverlaySize::Cells(0)), ..OverlayOptions::default()
+        }},
+    ];
+    let mut tui = Tui::new(false);
+    let mut output = String::new();
+    tui.render_with_overlays(20, 6, &empty, &empty, None, &overlays[..1],
+        |frame| { output.push_str(frame); Ok(()) }).unwrap();
+    assert!(output.contains(&kitty));
+    output.clear();
+    tui.render_with_overlays(20, 6, &empty, &empty, None, &overlays,
+        |frame| { output.push_str(frame); Ok(()) }).unwrap();
+    assert!(output.contains(&terminal_image::delete_kitty_image(11587)) && output.contains("PANEL"));
+    assert!(!output.contains(&kitty));
+    println!("Rattle image overlays: disjoint rows, unknown width, iTerm2 upward coverage, and stacked overlays passed");
+}
+
 fn select_item(label: &str, description: &str) -> Item {
     Item { value: String::from(label), label: String::from(label), description: String::from(description) }
 }
@@ -1376,6 +1447,7 @@ fn main() {
     terminal_color_reports();
     overlay_image_cases();
     fullscreen_kitty_redraw();
+    overlay_image_coverage();
     println!("Rattle fullscreen Kitty: placement follows covered row writes and survives unrelated changes");
     ansi_wrapping_cases();
     grapheme_slice_cases();

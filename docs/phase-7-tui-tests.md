@@ -28,7 +28,7 @@ The table records file-level status, not the number of native assertions. “Par
 | overlay-non-capturing | Unmapped |
 | overlay-options | Partial — `overlay_renderer_cases` |
 | overlay-short-content | 1/1 — `overlay_short_content` |
-| overlay-terminal-image | Partial — `overlay_image_cases`, `fullscreen_kitty_redraw` |
+| overlay-terminal-image | Partial — `overlay_image_cases`, `overlay_image_coverage`, `fullscreen_kitty_redraw`; cached fullscreen Kitty placement protocol is not fully mapped |
 | program-resume | Unmapped |
 | program-status | Unmapped |
 | regression-overlay-cjk-boundary | 4/4 — `overlay_line_cases` |
@@ -45,7 +45,7 @@ The table records file-level status, not the number of native assertions. “Par
 | terminal-image | Partial — `terminal_images`, `terminal_image_sizing`, `terminal_capabilities`, `terminal_image_dimensions`, `terminal_image_fallback` |
 | terminal | Unmapped in unit suite |
 | text | 1/1 — `text_cache_identity` |
-| truncate-to-width | Partial — `truncate_to_width_cases` |
+| truncate-to-width | 16/16 — `truncate_to_width_cases`, `truncate_visible_width_cases`, `visible_width_cases` |
 | truncated-text | 9/9 — `truncated_text_cases` |
 | tui-alt-screen | Unmapped in unit suite |
 | tui-cell-size-input | Unmapped |
@@ -58,4 +58,4 @@ The table records file-level status, not the number of native assertions. “Par
 | word-navigation | Partial — `word_navigation_boundaries` |
 | wrap-ansi | Partial — `ansi_wrapping_cases` |
 
-Audited full-file mappings: **12/51 files, 64/1,252 cases**. Partial matches are not included in this count.
+Audited full-file mappings: **13/51 files, 80/1,252 cases**. Partial matches are not included in this count.
