@@ -15,7 +15,7 @@ The table records file-level status, not the number of native assertions. “Par
 | editor | Partial — editor cases in `tests/tui-editor.rt`, including CSI-u bracketed paste and atomic undo |
 | exit-restore | Partial — `verify_exit_restore` in `tests/interactive-pty.py` exercises both exit paths, including termios restoration; native mouse and focus reporting are not enabled or tested yet |
 | fuzzy | 20/20 — `fuzzy_cases` |
-| input | Partial — `input_layout` and `input_set_value` cover viewport rendering and prefill editing. The extended styled model selector scenario was parked: pinned Pi retains a separate “Refreshing model catalogs…” transcript row after entering `/model <unmatched query>`, which Rattle does not show. |
+| input | Partial — `input_layout` and `input_set_value` cover viewport rendering and prefill editing; the styled model selector scenario exercises undo after typing into a prefilled search |
 | keybindings | 7/7 — `keybinding_cases`; configurable dispatch is wired for prompt-history actions only |
 | keys | Partial — Kitty keypad printable codes in `kitty_keypad_cases`; keypad editing and submission in `tests/interactive-pty.py` |
 | latex | Unmapped |
