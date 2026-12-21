@@ -379,7 +379,7 @@ try:
                 ("word-wrapped user message", [b"\x1b[200~" + wrapped_prompt.encode() + b"\x1b[201~\r"],
                  [wrapped_prompt]),
                 ("thinking command and selector", [(b"/thinking off\r", b"Thinking level: off"),
-                 (b"/thinking\r", b"Thinking Level"), b"\rhello\r"], ["hello"]),
+                 (b"/thinking\r", b"Thinking Level"), (b"off\x1b[D", b""), b"\rhello\r"], ["hello"]),
                 ("session name command", [(b"/name\r", b"Usage: /name <name>"),
                  (b"/name fixture session\r", b"Session name set: fixture session"),
                  (b"/name\r", b"Session name: fixture session"), b"hello\r"], ["hello"]),

@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::{width, wrap};
+use crate::{grapheme, width, wrap};
 use std::string::String;
 use std::vec::Vec;
 
@@ -10,6 +10,81 @@ const RESET: &str = "\x1b[0m\x1b]8;;\x07";
 
 pub trait Component {
     fn render(&self, width: usize, lines: &mut Vec<String>);
+}
+
+pub struct Input<'a> {
+    pub prompt: &'a str,
+    pub value: &'a str,
+    pub cursor: usize,
+    pub placeholder: &'a str,
+    pub placeholder_style: Option<&'a dyn Fn(&str) -> String>,
+}
+
+impl Component for Input<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let available = columns.saturating_sub(width::visible(self.prompt));
+        if available == 0 {
+            lines.push(String::from(width::fit(self.prompt, columns)));
+            return;
+        }
+        let mut line = String::from(self.prompt);
+        let mut cursor = self.cursor.min(self.value.len());
+        while !self.value.is_char_boundary(cursor) { cursor -= 1; }
+        let placeholder = self.value.is_empty() && !self.placeholder.is_empty();
+        let mut before = "";
+        let mut after = "";
+        let mut at_cursor = " ";
+        if placeholder {
+            let shown = width::fit(self.placeholder, available);
+            if !shown.is_empty() {
+                let end = grapheme::next(shown.as_bytes(), 0);
+                at_cursor = &shown[..end];
+                after = &shown[end..];
+            }
+        } else {
+            let limit = available.saturating_sub(usize::from(cursor == self.value.len()));
+            let total = width::visible(self.value);
+            let position = width::visible(&self.value[..cursor]);
+            let half = limit / 2;
+            let start_column = if total <= limit || position < half { 0 }
+                else if position > total.saturating_sub(half) { total.saturating_sub(limit) }
+                else { position.saturating_sub(half) };
+            let mut start = 0;
+            let mut cells = 0;
+            while cells < start_column && start < cursor {
+                let end = grapheme::next(self.value.as_bytes(), start);
+                cells += width::cluster(&self.value[start..end]);
+                start = end;
+            }
+            let end = if cursor == self.value.len() { cursor } else { grapheme::next(self.value.as_bytes(), cursor) };
+            let cursor_width = if end == cursor { 1 } else { width::visible(&self.value[cursor..end]).min(available) };
+            before = &self.value[start..cursor];
+            let mut used = width::visible(before);
+            while used + cursor_width > available && start < cursor {
+                start = grapheme::next(self.value.as_bytes(), start);
+                before = &self.value[start..cursor];
+                used = width::visible(before);
+            }
+            if end > cursor && width::visible(&self.value[cursor..end]) <= available - used {
+                at_cursor = &self.value[cursor..end];
+            }
+            after = width::fit(&self.value[end..], available.saturating_sub(used + width::visible(at_cursor)));
+        }
+        line.push_str(before);
+        line.push_str("\x1b[7m");
+        if let Some(style) = self.placeholder_style.filter(|_| placeholder) {
+            line.push_str(&style(at_cursor));
+            line.push_str("\x1b[27m");
+            line.push_str(&style(after));
+        } else {
+            line.push_str(at_cursor);
+            line.push_str("\x1b[27m");
+            line.push_str(after);
+        }
+        let padding = columns.saturating_sub(width::visible(&line));
+        line.push_str(&" ".repeat(padding));
+        lines.push(line);
+    }
 }
 
 pub struct Container<'a> {
