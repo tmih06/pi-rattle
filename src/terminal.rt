@@ -48,7 +48,7 @@ enum TranscriptEntry {
     SessionInfo(String),
     User(String),
     Assistant(String),
-    ReadTool { id: String, path: String, result: Option<Value> },
+    ReadTool { id: String, path: String, range: String, result: Option<Value> },
     Custom { label: String, body: String },
     Skill { name: String, body: String },
     Bash { command: String, excluded: bool, result: Value },
@@ -357,9 +357,11 @@ impl Component for Transcript<'_> {
                     render_bash(command, *excluded, result, width, self.pad, self.expanded, lines);
                     continue;
                 }
-                TranscriptEntry::ReadTool { path, result, .. } => {
+                TranscriptEntry::ReadTool { path, range, result, .. } => {
                     lines.push(String::new());
-                    let title = format!("\x1b[1mread\x1b[22m \x1b[35m{}\x1b[39m", safe_text(path));
+                    let path = if path.is_empty() { String::from("\x1b[2m...\x1b[22m") }
+                        else { format!("\x1b[35m{}\x1b[39m", safe_text(path)) };
+                    let title = format!("\x1b[1mread\x1b[22m {}\x1b[33m{}\x1b[39m", path, range);
                     let title = Text::new(&title, 0, 0);
                     let error = result.as_ref().is_some_and(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))));
                     let output = result.as_ref().filter(|_| self.expanded || error)
@@ -431,6 +433,23 @@ impl Component for Transcript<'_> {
             }
         }
     }
+}
+
+fn read_range(args: &Value) -> String {
+    let offset = json::get(args, "offset").filter(|value| !matches!(value, Value::Null));
+    let limit = json::get(args, "limit").filter(|value| !matches!(value, Value::Null));
+    if offset.is_none() && limit.is_none() { return String::new(); }
+    let parse = |value: &Value| match value {
+        Value::Number(value) | Value::Text(value) => value.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        _ => None,
+    };
+    let Some(start) = offset.map(parse).unwrap_or(Some(1.0)) else { return String::new(); };
+    if let Some(limit) = limit {
+        let Some(count) = parse(limit) else { return String::new(); };
+        let end = start + count - 1.0;
+        if end != 0.0 { return format!(":{}-{}", start, end); }
+    }
+    format!(":{}", start)
 }
 
 fn render_bash(command: &str, excluded: bool, result: &Value, columns: usize,
@@ -783,9 +802,10 @@ impl Terminal {
         if let Some(Value::Array(blocks)) = json::get(message, "content") {
             for call in blocks.iter().filter(|block| field(block, "type") == Some("toolCall") && field(block, "name") == Some("read")) {
                 let Some(id) = field(call, "id") else { continue; };
-                let path = json::get(call, "arguments").and_then(|args|
-                    field(args, "file_path").or_else(|| field(args, "path"))).filter(|path| !path.is_empty()).unwrap_or("...");
-                self.transcript.push(TranscriptEntry::ReadTool { id: String::from(id), path: String::from(path), result: None });
+                let args = json::get(call, "arguments").unwrap_or(&Value::Null);
+                let path = field(args, "file_path").or_else(|| field(args, "path")).unwrap_or("");
+                self.transcript.push(TranscriptEntry::ReadTool { id: String::from(id), path: String::from(path),
+                    range: read_range(args), result: None });
             }
         }
         self.render(None)

@@ -81,9 +81,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
                  "link fixture": "[Pi](https://example.com) fixture reply",
                  "blockquote fixture": "> Quoted fixture reply"}.get(content, "fixture reply")
         events = [({"role": "assistant", "content": reply}, None), ({}, "stop")]
-        if content == "read fixture":
+        if content in ("read fixture", "read invalid range"):
+            args = {"path": "fixture.txt", "offset": 2, "limit": 2} if content == "read fixture" else {
+                "path": "fixture.txt", "offset": 20}
             call = {"index": 0, "id": "read-fixture", "type": "function",
-                    "function": {"name": "read", "arguments": '{"path":"fixture.txt"}'}}
+                    "function": {"name": "read", "arguments": json.dumps(args)}}
             events = [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]
         for delta, reason in events:
             chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
@@ -426,7 +428,7 @@ try:
             failures = []
             wrapped_prompt = "one two three four five six seven eight nine ten " * 3 + "done"
             scrolling_prompt = "\n".join(f"editor row {index}" for index in range(10))
-            pathlib.Path(directory, "fixture.txt").write_text("read fixture output")
+            pathlib.Path(directory, "fixture.txt").write_text("unselected line\nread fixture output\nlast line")
             scenarios = [
                 ("backspace and multiline paste", [b"hexx\x7f\x7fllo\r", b"\x1b[200~two\nlines\x1b[201~\r"],
                  ["hello", "two\nlines"]),
@@ -465,7 +467,9 @@ try:
                 ("Bash transcript", [(b"!printf '%s' shell-output\r", b"shell-output"),
                  (b"!!exit 7\r", b"(exit 7)"), b"hello\r"], ["hello"]),
                 ("read tool transcript", [b"read fixture\r", (b"\x0f", b"read fixture output"),
-                 (b"\x0f", b"Tool output: collapsed")], ["read fixture", "read fixture output"]),
+                 (b"\x0f", b"Tool output: collapsed")], ["read fixture", "read fixture output\nlast line"]),
+                ("read tool offset error", [b"read invalid range\r"],
+                 ["read invalid range", "Offset 20 is beyond end of file (3 lines total)"]),
                 ("new session command", [b"before\r", (b"/new\r", b"New session started"), b"after\r"],
                  ["before", "after"]),
                 ("clone session command", [b"before\r",
