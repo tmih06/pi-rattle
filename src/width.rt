@@ -2,6 +2,7 @@
 
 use crate::grapheme::{self, property};
 use crate::grapheme_data::{CATEGORY, EMOJI, EMOJI_SEQUENCES, IGNORABLE, WIDE};
+use crate::wrap::Style;
 use std::string::String;
 
 fn spacing_mark(ch: char, category: u8) -> bool {
@@ -182,6 +183,48 @@ pub fn slice_cells(text: &str, start: usize, length: usize, strict: bool) -> (St
 pub fn cell_range(text: &str, column: usize) -> Option<(usize, usize)> {
     CellRuns::new(text).find(|item| item.start <= column && column < item.end)
         .map(|item| (item.start, item.end))
+}
+
+#[derive(Default)]
+pub struct Segments {
+    pub before: String,
+    pub before_width: usize,
+    pub after: String,
+    pub after_width: usize,
+}
+
+pub fn extract_segments(text: &str, before_end: usize, after_start: usize,
+    after_length: usize, strict_after: bool) -> Segments {
+    let mut result = Segments::default();
+    let mut style = Style::default();
+    let mut pending = String::new();
+    let mut after_started = false;
+    let after_end = after_start.saturating_add(after_length);
+    let end = if after_length == 0 { before_end } else { after_end };
+    for item in CellRuns::new(text) {
+        if item.start >= end { break; }
+        if item.escape {
+            style.apply(item.text);
+            if item.start < before_end {
+                pending.push_str(item.text);
+            } else if item.start >= after_start && (after_started || item.text.starts_with("\x1b_")) {
+                result.after.push_str(item.text);
+            }
+        } else if item.start < before_end && item.end <= before_end {
+            result.before.push_str(&pending);
+            pending.clear();
+            result.before.push_str(item.text);
+            result.before_width += item.end - item.start;
+        } else if after_length > 0 && item.start >= after_start && (!strict_after || item.end <= after_end) {
+            if !after_started {
+                result.after.push_str(&style.reopen());
+                after_started = true;
+            }
+            result.after.push_str(item.text);
+            result.after_width += item.end - item.start;
+        }
+    }
+    result
 }
 
 struct CellRun<'a> {
