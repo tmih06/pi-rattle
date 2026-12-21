@@ -462,6 +462,13 @@ try:
             search_fixture.mkdir()
             for i in range(1, 22):
                 (search_fixture / f"note{i:02}.txt").write_text("needle\n" if i == 1 else "hay\n")
+            changelog_package = pathlib.Path(directory, "changelog-package")
+            changelog_package.mkdir()
+            (changelog_package / "package.json").write_text(json.dumps({"version": "1.10.0"}))
+            (changelog_package / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## Unreleased\n\nNot yet released.\n\n"
+                "## [1.2.0]\n\nNewer entry with [guide](docs/guide.md#intro).\n\n"
+                "## 1.1.0\n\nOlder entry with [examples](examples/).\n")
             scenarios = [
                 ("backspace and multiline paste", [b"hexx\x7f\x7fllo\r", b"\x1b[200~two\nlines\x1b[201~\r"],
                  ["hello", "two\nlines"]),
@@ -485,6 +492,7 @@ try:
                 ("assistant Markdown blockquote", [b"blockquote fixture\r"], ["blockquote fixture"]),
                 ("assistant Markdown link", [b"link fixture\r"], ["link fixture"]),
                 ("assistant Markdown hyperlink", [b"link fixture\r"], ["link fixture"]),
+                ("changelog command", [(b"/changelog\r", b"Newer entry")], []),
                 ("terminal capability settings", [b"link fixture\r"], ["link fixture"]),
                 ("thinking command and selector", [(b"/thinking off\r", b"Thinking level: off"),
                  (b"/thinking\r", b"Thinking Level"), (b"off\x1b[D", b""), b"\rhello\r"], ["hello"]),
@@ -567,6 +575,9 @@ try:
                         scenario_env = {**env, "PI_IMAGE_PROTOCOL": "kitty"}
                     if edit_fixture:
                         scenario_env = {**env, "PI_HYPERLINKS": "1"}
+                    if scenario == "changelog command":
+                        scenario_env = {**env, "PI_PACKAGE_DIR": str(changelog_package), "PI_HYPERLINKS": "1"}
+                        (agent / "settings.json").write_text(json.dumps({"lastChangelogVersion": "1.10.0"}))
                     if scenario in {"copy command", "copy to desktop clipboard"}:
                         scenario_env = {key: value for key, value in env.items() if key not in {
                             "WAYLAND_DISPLAY", "DISPLAY", "TERMUX_VERSION", "SSH_CONNECTION",
@@ -645,6 +656,15 @@ try:
                     if scenario == "assistant Markdown hyperlink":
                         assert all(b"\x1b]8;;https://example.com\x1b\\" in frames[0]
                                    for frames in (expected, actual)), (expected[0], actual[0])
+                    if scenario == "changelog command":
+                        (agent / "settings.json").unlink()
+                        for implementation, frames in (("Pi", expected), ("Rattle", actual)):
+                            screen = rendered_screen(frames[0], pi_root)
+                            visible = "\n".join(screen)
+                            assert "Not yet released." not in visible, (mode, implementation, screen)
+                            assert 0 <= visible.find("Older entry") < visible.find("Newer entry"), (mode, implementation, screen)
+                            assert b"/blob/v1.2.0/packages/coding-agent/docs/guide.md#intro" in frames[0], (mode, implementation)
+                            assert b"/tree/v1.1.0/packages/coding-agent/examples/" in frames[0], (mode, implementation)
                     if scenario == "session export command":
                         assert export_snapshot(exported) == expected_export
                     if scenario == "project trust command and selector":

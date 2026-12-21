@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+const REPO: &str = "https://github.com/earendil-works/pi";
+
+fn version(heading: &str) -> Option<String> {
+    let raw = heading.trim_start().trim_start_matches('[');
+    let mut remaining = raw;
+    let mut tags = Vec::new();
+    for part in 0..3 {
+        let count = remaining.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+        tags.push(remaining[..count].parse::<u64>().ok()?.to_string());
+        remaining = &remaining[count..];
+        if part < 2 { remaining = remaining.strip_prefix('.')?; }
+    }
+    Some(format!("v{}", tags.join(".")))
+}
+
+fn target_url(target: &str, tag: &str) -> String {
+    let mut canonical = String::from(target);
+    for legacy in ["https://github.com/badlogic/pi-mono", "https://github.com/earendil-works/pi-mono"] {
+        if let Some(suffix) = target.strip_prefix(legacy).filter(|tail| tail.is_empty() || tail.starts_with('/')) {
+            canonical = format!("{}{}", REPO, suffix);
+        }
+    }
+    if let Some(suffix) = canonical.strip_prefix(REPO) {
+        for route in ["blob", "tree"] {
+            for branch in ["main", "master"] {
+                if let Some(path) = suffix.strip_prefix(format!("/{}/{}/", route, branch).as_str()) {
+                    return format!("{}/{}/{}/{}", REPO, route, tag, path);
+                }
+            }
+        }
+    }
+    if canonical.starts_with('#') || canonical.starts_with("//") || canonical.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.as_bytes().first().is_some_and(|byte| byte.is_ascii_alphabetic())
+            && scheme.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+.-".contains(&byte))
+    }) { return canonical; }
+    let end = canonical.find(|ch| ch == '?' || ch == '#').unwrap_or(canonical.len());
+    if end == 0 { return canonical; }
+    let path = canonical[..end].replace('\\', "/");
+    let mut components = if path.starts_with('/') { Vec::new() } else { vec!["packages", "coding-agent"] };
+    for part in path.split('/') {
+        match part {
+            "" | "." => (),
+            ".." => if components.pop().is_none() { return canonical; },
+            _ => components.push(part),
+        }
+    }
+    let Some(name) = components.last() else { return canonical; };
+    let route = if path.ends_with('/') || !name.contains('.') { "tree" } else { "blob" };
+    let mut encoded = String::new();
+    for byte in components.join("/").bytes() {
+        if byte.is_ascii_alphanumeric() || b";,/?:@&=+$-_.!~*'()#".contains(&byte) {
+            encoded.push(byte as char);
+        } else { encoded.push_str(&format!("%{:02X}", byte)); }
+    }
+    if path.ends_with('/') { encoded.push('/'); }
+    format!("{}/{}/{}/{}{}", REPO, route, tag, encoded, &canonical[end..])
+}
+
+fn links(markdown: &str, tag: &str) -> String {
+    let mut result = String::new();
+    let mut rest = markdown;
+    while let Some(open) = rest.find('[') {
+        result.push_str(&rest[..open + 1]);
+        rest = &rest[open + 1..];
+        let Some(end) = rest.find(|ch| ch == ']' || ch == '\n') else { break; };
+        if end == 0 || !rest[end..].starts_with("](") { continue; }
+        let url = &rest[end + 2..];
+        let length = url.find(|ch: char| ch == ')' || ch.is_whitespace()).unwrap_or(url.len());
+        if length == 0 || !url[length..].split('\n').next().is_some_and(|tail| tail.contains(')')) { continue; }
+        result.push_str(&rest[..end + 2]);
+        result.push_str(&target_url(&url[..length], tag));
+        rest = &url[length..];
+    }
+    result.push_str(rest);
+    result
+}
+
+pub fn markdown(source: &str) -> String {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut active = false;
+    for line in source.lines() {
+        if let Some(heading) = line.strip_prefix("## ") {
+            active = if let Some(tag) = version(heading) {
+                entries.push((tag, String::new()));
+                true
+            } else { false };
+        }
+        if active {
+            if let Some((_, body)) = entries.last_mut() {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+    }
+    if entries.is_empty() { return String::from("No changelog entries found."); }
+    entries.iter().rev().map(|(tag, body)| links(body.trim(), tag)).collect::<Vec<_>>().join("\n\n")
+}
