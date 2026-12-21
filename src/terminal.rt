@@ -19,22 +19,20 @@ pub fn char_width(ch: char) -> usize {
 }
 
 pub struct Terminal {
-    fullscreen: Option<Fullscreen>,
+    fullscreen: bool,
+    tui: Tui,
+    transcript: String,
+    size: u32,
     editor: Editor,
     escape: Vec<u8>,
     pasted: bool,
     keyboard_pushed: bool,
 }
 
-struct Fullscreen {
-    tui: Tui,
-    transcript: String,
-}
-
 impl Terminal {
     pub fn start(fullscreen: bool) -> Result<Self, &'static str> {
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
-        let mut terminal = Self { fullscreen: fullscreen.then(|| Fullscreen { tui: Tui::new(), transcript: String::new() }),
+        let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: String::new(), size: 0,
             editor: Editor::new(), escape: Vec::new(), pasted: false, keyboard_pushed: false };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
@@ -50,11 +48,11 @@ impl Terminal {
     }
 
     fn render(&mut self, editor: Option<(&str, usize)>) -> Result<(), &'static str> {
-        let Some(screen) = self.fullscreen.as_mut() else { return Ok(()); };
         let size = unsafe { pi_terminal_size() };
+        self.size = size;
         let columns = (size & 0xffff) as usize;
         let rows = (size >> 16) as usize;
-        let transcript = Text(screen.transcript.trim_end_matches('\n'));
+        let transcript = Text(self.transcript.trim_end_matches('\n'));
         let separator = Spacer(1);
         let columns = if columns == 0 { 80 } else { columns };
         let input = Text(editor.map_or("", |(text, _)| text));
@@ -71,23 +69,13 @@ impl Terminal {
             let column = prefix.last().map_or(0, |line| line.chars().map(char_width).sum::<usize>());
             (lines.len() - prefix.len(), (column + 1).min(columns))
         });
-        screen.tui.render(columns, if rows == 0 { 24 } else { rows }, &root, cursor, write)
+        self.tui.render(columns, if rows == 0 { 24 } else { rows }, &root, cursor, write)
     }
 
     pub fn line(&mut self, text: &str) -> Result<(), &'static str> {
-        if let Some(screen) = self.fullscreen.as_mut() {
-            screen.transcript.push_str(text);
-            screen.transcript.push('\n');
-            return self.render(None);
-        }
-        let mut line = String::new();
-        for ch in text.chars() {
-            if ch == '\n' { line.push_str("\r\n"); }
-            else if ch == '\t' { line.push_str("    "); }
-            else if !ch.is_control() { line.push(ch); }
-        }
-        line.push_str("\r\n");
-        self.write(line.as_str())
+        self.transcript.push_str(text);
+        self.transcript.push('\n');
+        self.render(None)
     }
 
     fn draw_editor(&mut self) -> Result<(), &'static str> {
@@ -95,13 +83,7 @@ impl Terminal {
         editor_display(&mut buffer, &self.editor.bytes[..self.editor.cursor]);
         let cursor = buffer.len();
         editor_display(&mut buffer, &self.editor.bytes[self.editor.cursor..]);
-        if self.fullscreen.is_some() { self.render(Some((buffer.as_str(), cursor))) }
-        else {
-            let suffix = buffer[cursor..].chars().map(char_width).sum::<usize>();
-            let mut output = format!("\r\x1b[K{}", buffer);
-            if suffix > 0 { output.push_str(format!("\x1b[{}D", suffix).as_str()); }
-            self.write(output.as_str())
-        }
+        self.render(Some((buffer.as_str(), cursor)))
     }
 
     pub fn input(&mut self) -> Result<Option<String>, &'static str> {
@@ -111,7 +93,7 @@ impl Terminal {
             match unsafe { pi_terminal_read(&mut byte) } {
                 0 => {
                     self.escape.clear();
-                    if self.fullscreen.is_some() { self.draw_editor()?; }
+                    if self.size != unsafe { pi_terminal_size() } { self.draw_editor()?; }
                     continue;
                 }
                 1 => (),
@@ -163,14 +145,13 @@ impl Terminal {
             }
             if !self.pasted { self.draw_editor()?; }
         }
-        if self.fullscreen.is_none() { self.write("\r\x1b[K")?; }
+        self.render(None)?;
         Ok(None)
     }
 
     fn submit(&mut self) -> Result<Option<String>, &'static str> {
         let input = self.editor.take();
-        if self.fullscreen.is_some() { self.line(format!("> {}", input).as_str())?; }
-        else { self.write("\r\n")?; }
+        self.line(format!("> {}", input).as_str())?;
         Ok(Some(input))
     }
 }
@@ -179,7 +160,8 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         if self.keyboard_pushed { let _ = self.write("\x1b[<u"); }
         let _ = self.write("\x1b[?2004l");
-        if self.fullscreen.is_some() { let _ = self.write("\x1b[?1049l\x1b[?25h"); }
+        if self.fullscreen { let _ = self.write("\x1b[?1049l\x1b[?25h"); }
+        else { let _ = self.write(self.tui.finish_inline().as_str()); }
         unsafe { pi_terminal_stop(); }
     }
 }

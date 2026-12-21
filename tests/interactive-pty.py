@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import pty
+import re
 import select
 import signal
 import subprocess
@@ -84,9 +85,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 
 def run(command, cwd, env, mode, exit_signal=None, login=False, differential=False, upstream=False,
-        verify_redraw=False, editor_keys=False, kitty=False):
+        verify_redraw=False, editor_keys=False, kitty=False, rows=28):
     master, slave = pty.openpty()
-    termios.tcsetwinsize(slave, (28, 100))
+    termios.tcsetwinsize(slave, (rows, 100))
     original = termios.tcgetattr(slave)
     child = subprocess.Popen([*command, "--model", "fixture/demo", "--no-session", "--no-extensions",
                               "--tui-mode", mode, *([] if login else ["--no-mcp"])],
@@ -108,8 +109,11 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
             os.write(master, b"/mcp login issues\r")
             if Provider.stall_path != "/.well-known/oauth-authorization-server":
                 read_until(b"/authorize?")
-                read_until(b"code_challenge_method=S256\r\n")
-                authorization = next(line for line in output.decode().splitlines() if "/authorize?" in line)
+                start = output.rfind(b"\x1b[?2026h")
+                read_until(b"\x1b[?2026l", output.index(b"/authorize?"))
+                frame = bytes(output[start:]).split(b"\x1b[?2026l", 1)[0]
+                plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\r\n", b"", frame)
+                authorization = plain[plain.index(b"http://"):].decode()
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(authorization).query)
                 redirect = query["redirect_uri"][0] + "?" + urllib.parse.urlencode({
                     "code": "fixture-code", "state": query["state"][0],
@@ -249,6 +253,12 @@ try:
         run([str(candidate)], directory, env, "fullscreen", kitty=True)
         assert Provider.prompts[start:] == ["hello", "two\nlines"], Provider.prompts[start:]
         print("Native Kitty keyboard: press/repeat and Shift+Enter reached the editor, release was ignored, and protocol was popped on exit")
+        start = len(Provider.prompts)
+        screen = run([str(candidate)], directory, env, "regular", rows=4)
+        assert Provider.prompts[start:] == ["hello", "two\nlines"], Provider.prompts[start:]
+        assert b"\x1b[?1049h" not in screen and b"\x1b[2J" not in screen, screen
+        assert b"\x1b[2K" in screen, screen
+        print("Native regular TUI: appended and edited in a four-row terminal without clearing or switching screens")
         (agent / "mcp.json").write_text(json.dumps({"mcpServers": {"issues": {
             "url": f"http://127.0.0.1:{server.server_port}/mcp", "exposure": "direct",
             "oauth": {"clientId": "fixture-client"},
@@ -275,14 +285,21 @@ try:
             revision = subprocess.check_output(["git", "-C", pi_root, "rev-parse", "HEAD"], text=True).strip()
             assert revision == "0d3807b86c1c1a1f2fd97c91e79192ce8fe3a327", revision
             env["PI_PACKAGE_DIR"] = str(upstream.parent.parent)
-            start = len(Provider.prompts)
-            expected = run(["node", str(upstream)], directory, env, "regular", differential=True, upstream=True)
-            actual = run([str(candidate)], directory, env, "regular", differential=True)
-            assert Provider.prompts[start:] == ["hello", "two\nlines"] * 2, Provider.prompts[start:]
-            diff = "".join(difflib.unified_diff(rendered_screen(expected, pi_root), rendered_screen(actual, pi_root),
-                                                fromfile="Pinned Pi", tofile="Native Rattle"))
-            assert not diff, "\n" + diff
-            print("Interactive PTY differential: edited and pasted prompts produced matching screens")
+            failures = []
+            for mode in ["regular", "fullscreen"]:
+                start = len(Provider.prompts)
+                expected = run(["node", str(upstream)], directory, env, mode, differential=True, upstream=True)
+                actual = run([str(candidate)], directory, env, mode, differential=True)
+                assert Provider.prompts[start:] == ["hello", "two\nlines"] * 2, Provider.prompts[start:]
+                difference = "".join(difflib.unified_diff(
+                    rendered_screen(expected, pi_root), rendered_screen(actual, pi_root),
+                    fromfile=f"Pinned Pi ({mode})", tofile=f"Native Rattle ({mode})",
+                ))
+                if difference:
+                    failures.append(difference)
+                else:
+                    print(f"Interactive PTY differential: edited and pasted prompts matched in {mode} mode")
+            assert not failures, "\n" + "\n".join(failures)
 finally:
     server.shutdown()
     server.server_close()

@@ -58,17 +58,22 @@ pub struct Tui {
     width: usize,
     height: usize,
     cursor: Option<(usize, usize)>,
+    fullscreen: bool,
+    hardware_row: usize,
+    viewport_top: usize,
 }
 
 impl Tui {
-    pub fn new() -> Self {
-        Self { previous: Vec::new(), width: 0, height: 0, cursor: None }
+    pub fn new(fullscreen: bool) -> Self {
+        Self { previous: Vec::new(), width: 0, height: 0, cursor: None, fullscreen,
+            hardware_row: 0, viewport_top: 0 }
     }
 
     pub fn render(&mut self, width: usize, height: usize, root: &dyn Component, cursor: Option<(usize, usize)>,
         mut write: impl FnMut(&str) -> Result<(), &'static str>) -> Result<(), &'static str> {
         let mut lines = Vec::new();
         root.render(width, &mut lines);
+        if !self.fullscreen { return self.render_inline(width, height, lines, cursor, write); }
         if lines.len() > height { lines.drain(..lines.len() - height); }
         let resized = (width, height) != (self.width, self.height);
         let mut out = String::new();
@@ -104,4 +109,77 @@ impl Tui {
         self.cursor = cursor;
         Ok(())
     }
+
+    fn render_inline(&mut self, width: usize, height: usize, lines: Vec<String>,
+        cursor: Option<(usize, usize)>, mut write: impl FnMut(&str) -> Result<(), &'static str>)
+        -> Result<(), &'static str> {
+        let last_row = lines.len().saturating_sub(1);
+        let count = lines.len().max(self.previous.len());
+        let first = (0..count).find(|&row| lines.get(row) != self.previous.get(row));
+        let reset = (self.width != 0 && (self.width, self.height) != (width, height))
+            || first.is_some_and(|row| row < self.viewport_top);
+        let mutable_end = (0..count).rev().find(|&row| lines.get(row) != self.previous.get(row)).unwrap_or(0);
+        let mut row = self.hardware_row;
+        let mut top = self.viewport_top;
+        let mut out = String::new();
+        if reset || self.previous.is_empty() {
+            if reset { out.push_str("\x1b[2J\x1b[H\x1b[3J"); }
+            for (index, line) in lines.iter().enumerate() {
+                if index > 0 { out.push_str("\r\n"); }
+                out.push_str(line);
+                out.push_str(RESET);
+            }
+            row = last_row;
+            top = lines.len().saturating_sub(height);
+        } else if let Some(first) = first {
+            let append = first == self.previous.len();
+            let target = if append { first - 1 } else { first };
+            move_rows(&mut out, row, target);
+            if append { out.push_str("\r\n"); } else { out.push('\r'); }
+            for index in first..=mutable_end {
+                if index != first {
+                    if index < lines.len() { out.push_str("\r\n"); }
+                    else { out.push_str("\x1b[1B\r"); }
+                }
+                out.push_str("\x1b[2K");
+                if let Some(line) = lines.get(index) {
+                    out.push_str(line);
+                    out.push_str(RESET);
+                }
+            }
+            row = mutable_end;
+            top = top.max(lines.len().saturating_sub(height));
+        }
+        let cursor = cursor.and_then(|(from_end, column)| {
+            last_row.checked_sub(from_end).filter(|row| *row >= top).map(|row| (row, column))
+        });
+        if !out.is_empty() || cursor != self.cursor {
+            if let Some((target, column)) = cursor {
+                move_rows(&mut out, row, target);
+                row = target;
+                out.push_str(format!("\x1b[{}G\x1b[?25h", column).as_str());
+            } else { out.push_str("\x1b[?25l"); }
+        }
+        if !out.is_empty() { write(format!("{}{}{}", BEGIN, out, END).as_str())?; }
+        self.previous = lines;
+        self.width = width;
+        self.height = height;
+        self.hardware_row = row;
+        self.viewport_top = top;
+        self.cursor = cursor;
+        Ok(())
+    }
+
+    pub fn finish_inline(&self) -> String {
+        if self.fullscreen || self.previous.is_empty() { return String::new(); }
+        let mut out = String::new();
+        move_rows(&mut out, self.hardware_row, self.previous.len() - 1);
+        out.push_str("\r\n\x1b[?25h");
+        out
+    }
+}
+
+fn move_rows(out: &mut String, from: usize, to: usize) {
+    if from < to { out.push_str(format!("\x1b[{}B", to - from).as_str()); }
+    if from > to { out.push_str(format!("\x1b[{}A", from - to).as_str()); }
 }
