@@ -146,7 +146,19 @@ const server = createServer(async (request, response) => {
             response.end("data: [DONE]\n\n");
             return;
         }
-        const mcpName = /^MCP fixture (http|stdio)$/.exec(messages.at(-1).content?.[0]?.text ?? messages.at(-1).content);
+        const prompt = messages.at(-1).content?.[0]?.text ?? messages.at(-1).content;
+        if (prompt === "MCP codemode failure fixture" && tools?.some(({ function: definition }) => definition.name === "codemode")) {
+            const code = 'text("partial");\nconsole.log("log");\nawait tools.mcp__http__echo({ value: "sample" });\nthrow new Error("boom");';
+            const chunks = [
+                openai({ role: "assistant", tool_calls: [{ index: 0, id: "codemode-fixture", type: "function",
+                    function: { name: "codemode", arguments: JSON.stringify({ code }) } }] }),
+                openai({}, "tool_calls"),
+            ];
+            for (const chunk of chunks) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            response.end("data: [DONE]\n\n");
+            return;
+        }
+        const mcpName = /^MCP fixture (http|stdio)$/.exec(prompt);
         if (mcpName && tools?.some(({ function: definition }) => definition.name === `mcp__${mcpName[1]}__echo`)) {
             const chunks = [
                 openai({ role: "assistant", tool_calls: [{ index: 0, id: "mcp-fixture", type: "function",
@@ -1283,6 +1295,23 @@ try {
     assert.equal(mcpRequests.length, beforeDisabled);
     assert.ok(!requests.at(-1).body.tools?.length);
     console.log("Native direct MCP: authenticated HTTP handles JSON and open SSE replies; configured stdio reuses its process; --no-mcp disables connections");
+    await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
+        http: { url: origin + "/mcp-fixture", exposure: "codemode", headers: { Authorization: "Bearer ${FIXTURE_KEY}" } },
+    } }));
+    const codemodeMcpStart = mcpRequests.length;
+    const failure = await execute(candidate, ["--mode", "json", ...mcpArgs, "MCP codemode failure fixture"], options);
+    const execution = failure.stdout.trim().split("\n").map((line) => JSON.parse(line))
+        .find(({ type, toolName }) => type === "tool_execution_end" && toolName === "codemode");
+    assert.equal(execution.isError, true);
+    assert.match(execution.result.content[0].text, /^Script failed\n/);
+    assert.match(execution.result.content[1].text, /^partial\n<console_output>\nlog\n<\/console_output>\nScript error:\nError: boom\n/);
+    assert.match(execution.result.content[1].text, /codemode\.js:4/);
+    assert.match(execution.result.content[1].text, /Tool calls made before the failure \(they are not undone\): mcp__http__echo \(ok\)/);
+    assert.deepEqual(execution.result.details.calls, [
+        { id: "codemode-fixture/1", name: "mcp__http__echo", args: { value: "sample" }, status: "ok" },
+    ]);
+    assert.equal(mcpRequests.slice(codemodeMcpStart).filter(({ method }) => method === "tools/call").length, 1);
+    console.log("Native codemode failure: kept partial text, console output, stack and completed MCP call");
     const oauthUrl = origin + "/mcp-oauth-fixture";
     const oauthPath = join(agent, "mcp-auth.json");
     const oauthKey = `mcp__http|${oauthUrl}`;

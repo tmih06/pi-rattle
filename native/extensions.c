@@ -811,7 +811,7 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     }
     if (ready && JS_IsObject(store.values) && !JS_IsException(store.changes) && !JS_IsException(store.text) &&
         !JS_IsException(store.console) && !JS_IsException(store.images) && JS_SetPrototype(ctx, store.values, JS_NULL) >= 0) {
-        JSValue fn = JS_Eval(ctx, source, size, "<codemode>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
+        JSValue fn = JS_Eval(ctx, source, size, "codemode.js", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
         if (JS_IsFunction(ctx, fn)) {
             JSValue search = JS_NewString(ctx, "#searchTools");
             JSValue describe = JS_NewString(ctx, "#describeTool");
@@ -825,26 +825,35 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
             result = JS_Call(ctx, fn, JS_UNDEFINED, 9, args);
             for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) JS_FreeValue(ctx, args[i]);
         }
+        if (JS_IsException(fn)) result = JS_EXCEPTION;
         JS_FreeValue(ctx, fn);
     }
     JSPromiseStateEnum settled = drain(&execution, result);
-    int ok = settled == JS_PROMISE_FULFILLED && !store.overflow;
+    int status = interrupted(execution.runtime, &execution) ? -2 : store.overflow ? -3 : -1;
+    int fulfilled = settled == JS_PROMISE_FULFILLED && status == -1;
+    int ok = 1;
     JSValue envelope = JS_NewObject(ctx);
-    if (ok) {
-        JSValue value = JS_PromiseResult(ctx, result);
-        ok = JS_SetPropertyStr(ctx, envelope, "value", value) >= 0 &&
-             JS_SetPropertyStr(ctx, envelope, "changes", JS_DupValue(ctx, store.changes)) >= 0 &&
-             JS_SetPropertyStr(ctx, envelope, "text", JS_DupValue(ctx, store.text)) >= 0 &&
+    if (fulfilled) {
+        ok = JS_SetPropertyStr(ctx, envelope, "value", JS_PromiseResult(ctx, result)) >= 0 &&
+             JS_SetPropertyStr(ctx, envelope, "changes", JS_DupValue(ctx, store.changes)) >= 0;
+    } else {
+        JSValue error = JS_IsException(result) ? JS_GetException(ctx)
+            : JS_PromiseState(ctx, result) == JS_PROMISE_REJECTED ? JS_PromiseResult(ctx, result) : JS_UNDEFINED;
+        if (status == -1 && !JS_IsUndefined(error)) {
+            ok = JS_SetPropertyStr(ctx, envelope, "error", JS_ToString(ctx, error)) >= 0;
+            if (ok && JS_IsObject(error)) ok = JS_SetPropertyStr(ctx, envelope, "stack", JS_GetPropertyStr(ctx, error, "stack")) >= 0;
+        }
+        JS_FreeValue(ctx, error);
+    }
+    ok = ok && JS_SetPropertyStr(ctx, envelope, "text", JS_DupValue(ctx, store.text)) >= 0 &&
              JS_SetPropertyStr(ctx, envelope, "console", JS_DupValue(ctx, store.console)) >= 0 &&
              JS_SetPropertyStr(ctx, envelope, "images", JS_DupValue(ctx, store.images)) >= 0;
-    }
-    int status = interrupted(execution.runtime, &execution) ? -2 : store.overflow ? -3 : -1;
     if (ok) {
         JSValue encoded = JS_JSONStringify(ctx, envelope, JS_UNDEFINED, JS_UNDEFINED);
         size_t length = 0;
         const char *line = JS_ToCStringLen(ctx, &length, encoded);
-        if (interrupted(execution.runtime, &execution)) status = -2;
-        else if (line && length <= 1024 * 1024) { receive(output, line, length); status = 0; }
+        if (fulfilled && interrupted(execution.runtime, &execution)) status = -2;
+        else if (line && length <= 1024 * 1024) { receive(output, line, length); if (fulfilled) status = 0; }
         if (line) JS_FreeCString(ctx, line);
         JS_FreeValue(ctx, encoded);
     }

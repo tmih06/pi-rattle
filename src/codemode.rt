@@ -16,6 +16,8 @@ type ScriptCall = extern "C" fn(&mut ScriptHost<'_>, *const u8, usize, *const u8
 struct ScriptHost<'a> {
     call: Option<&'a mut dyn FnMut(&str, &Value) -> Result<Value, String>>,
     catalog: &'a [Value],
+    parent: &'a str,
+    calls: Vec<Value>,
 }
 
 unsafe extern "C" {
@@ -39,7 +41,14 @@ extern "C" fn script_call(host: &mut ScriptHost<'_>, name: *const u8, name_size:
             "#describeTool" => describe_tool(host.catalog, &args),
             _ => {
                 let call = host.call.as_deref_mut().ok_or_else(|| String::from("Tools are unavailable"))?;
-                call(name, &args).map(Some)
+                let result = call(name, &args);
+                let failed = result.as_ref().map_or(true, |value| matches!(json::get(value, "isError"), Some(Value::Bool(true))));
+                let id = format!("{}/{}", host.parent, host.calls.len() + 1);
+                let mut entry = vec![(String::from("id"), Value::Text(id)), (String::from("name"), text(name)),
+                    (String::from("args"), args), (String::from("status"), text(if failed { "error" } else { "ok" }))];
+                if let Err(error) = &result { entry.push((String::from("error"), text(error.as_str()))); }
+                host.calls.push(Value::Object(entry));
+                result.map(Some)
             }
         }
     })();
@@ -402,13 +411,13 @@ fn add_content(content: &mut Vec<Value>, output: &str) {
 }
 
 pub fn run(code: &str, journal: Option<&mut Journal>) -> Result<(Value, Vec<Value>), &'static str> {
-    run_script(code, journal, false, &[], None)
+    run_script(code, journal, false, &[], "", None)
 }
 
-pub fn run_tool(args: &Value, journal: Option<&mut Journal>, catalog: &[Value],
+pub fn run_tool(args: &Value, journal: Option<&mut Journal>, catalog: &[Value], parent: &str,
     call: &mut dyn FnMut(&str, &Value) -> Result<Value, String>) -> Result<(Value, Vec<Value>), &'static str> {
     let code = field(args, "code").ok_or("Expected codemode source")?;
-    let (mut result, entries) = run_script(code, journal, true, catalog, Some(call))?;
+    let (mut result, entries) = run_script(code, journal, true, catalog, parent, Some(call))?;
     if let Some(error) = field(&result, "error") {
         let content = Value::Array(vec![object([("type", text("text")), ("text", text(error))])]);
         if let Value::Object(fields) = &mut result {
@@ -416,16 +425,14 @@ pub fn run_tool(args: &Value, journal: Option<&mut Journal>, catalog: &[Value],
         }
     }
     if let Value::Object(fields) = &mut result {
-        let mut details = vec![(String::from("calls"), Value::Array(Vec::new()))];
-        if let Some((_, path)) = fields.iter().find(|(key, _)| key == "fullOutputPath") {
-            details.push((String::from("fullOutputPath"), path.clone()));
+        if !fields.iter().any(|(key, _)| key == "details") {
+            json::set_entry(fields, String::from("details"), object([("calls", Value::Array(Vec::new()))]));
         }
-        json::set_entry(fields, String::from("details"), Value::Object(details));
     }
     Ok((result, entries))
 }
 
-fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog: &'a [Value],
+fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog: &'a [Value], parent: &'a str,
     call: Option<&'a mut dyn FnMut(&str, &Value) -> Result<Value, String>>) -> Result<(Value, Vec<Value>), &'static str> {
     let started = std::time::Instant::now();
     let sessionless = journal.is_none();
@@ -434,7 +441,7 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
         Ok(options) => options,
         Err(error) => return Ok((object([("isError", Value::Bool(true)), ("error", Value::Text(error))]), Vec::new())),
     };
-    let mut source = format!("(async function(load, store, text, console, image, tools, ALL_TOOLS, searchTools, describeTool) {{\n{}\n}})", code);
+    let mut source = format!("(async function(load, store, text, console, image, tools, ALL_TOOLS, searchTools, describeTool) {{{}\n}})", code);
     let mut state = match journal.as_ref().map(|journal| store_state(journal.branch_values())) {
         Some(Value::Object(state)) => json::stringify(&Value::Object(state.into_iter()
             .map(|(key, value)| (key, text(&json::stringify(&value)))).collect())),
@@ -447,26 +454,24 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
     let mut names = json::stringify(&Value::Array(catalog.iter().map(tool_listing).collect()));
     let names_size = names.len();
     names.push('\0');
-    let mut host = ScriptHost { call, catalog };
+    let mut host = ScriptHost { call, catalog, parent, calls: Vec::new() };
     let status = unsafe { pi_script_run(source.as_bytes().as_ptr(), size, state.as_bytes().as_ptr(), state_size,
         timeout, receive, &mut output, names.as_bytes().as_ptr(), names_size, script_call, &mut host) };
-    if status != 0 {
-        let error = match status {
+    let failure = if status == 0 { None } else {
+        Some(match status {
             -2 => "Script timed out",
             -3 => "Script output exceeded its limits",
             _ => "Script failed",
-        };
-        let result = if tool {
-            object([("isError", Value::Bool(true)), ("content", Value::Array(vec![
-                header(false, started), object([("type", text("text")), ("text", text(&format!("Script error:\n{}", error)))]),
-            ]))])
-        } else { object([("isError", Value::Bool(true)), ("error", text(error))]) };
-        return Ok((result, Vec::new()));
+        })
+    };
+    if let Some(error) = failure.filter(|_| !tool) {
+        return Ok((object([("isError", Value::Bool(true)), ("error", text(error))]), Vec::new()));
     }
     let serialized = str::from_utf8(&output).map_err(|_| "Invalid codemode output encoding")?;
-    let result = json::parse(serialized).map_err(|_| "Invalid codemode output")?;
+    let result = if failure.is_some() && output.is_empty() { object([]) }
+        else { json::parse(serialized).map_err(|_| "Invalid codemode output")? };
     let mut entries = Vec::new();
-    if let Some(Value::Array(changes)) = json::get(&result, "changes") {
+    if let Some(Value::Array(changes)) = json::get(&result, "changes").filter(|_| failure.is_none()) {
         let mut set = Vec::new();
         let mut deleted = Vec::new();
         for change in changes {
@@ -487,9 +492,27 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
                 ("data", object([("set", Value::Object(set)), ("delete", Value::Array(deleted))]))])])?;
         }
     }
-    let mut reply = vec![(String::from("isError"), Value::Bool(false))];
+    let mut reply = vec![(String::from("isError"), Value::Bool(failure.is_some()))];
     if let Some(value) = json::get(&result, "value") { reply.push((String::from("value"), value.clone())); }
-    let blocks = format_output(&result);
+    let mut blocks = format_output(&result);
+    if let Some(failure) = failure {
+        let error = field(&result, "error").unwrap_or(failure);
+        let mut message = format!("Script error:\n{}", error);
+        if let Some(stack) = field(&result, "stack").filter(|stack| !stack.is_empty()) {
+            message.push('\n');
+            message.push_str(stack.trim_end());
+        }
+        message.push_str("\n\n");
+        if host.calls.is_empty() {
+            message.push_str("No tool calls were made.");
+        } else {
+            message.push_str("Tool calls made before the failure (they are not undone): ");
+            let calls: Vec<String> = host.calls.iter().map(|call|
+                format!("{} ({})", field(call, "name").unwrap_or(""), field(call, "status").unwrap_or(""))).collect();
+            message.push_str(calls.join(", ").as_str());
+        }
+        blocks.push((message, None));
+    }
     let combined = blocks.iter().map(|(part, _)| part.as_str()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
     let truncated = combined.encode_utf16().count() as u64 > tokens * 4;
     let (output, path) = output_budget(combined, tokens);
@@ -507,8 +530,13 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
         }
     }
     if !output.is_empty() { reply.push((String::from("output"), Value::Text(output))); }
-    if sessionless || tool { content.insert(0, header(true, started)); }
+    if sessionless || tool { content.insert(0, header(failure.is_none(), started)); }
     if sessionless || tool || !labels.is_empty() { reply.push((String::from("content"), Value::Array(content))); }
+    if tool {
+        let mut details = vec![(String::from("calls"), Value::Array(host.calls))];
+        if let Some(path) = path.as_ref() { details.push((String::from("fullOutputPath"), text(path.as_str()))); }
+        reply.push((String::from("details"), Value::Object(details)));
+    }
     if let Some(path) = path { reply.push((String::from("fullOutputPath"), Value::Text(path))); }
     Ok((Value::Object(reply), entries))
 }
