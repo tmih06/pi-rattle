@@ -38,6 +38,7 @@ extern "C" fn script_call(host: &mut ScriptHost<'_>, name: *const u8, name_size:
         let args = str::from_utf8(unsafe { slice::from_raw_parts(args, args_size) }).map_err(|_| String::from("Invalid tool arguments"))?;
         let args = json::parse(args).map_err(|_| String::from("Invalid tool arguments"))?;
         match name {
+            "#api" => Ok(Some(Value::Text(api(host.catalog, host.namespaces, &args)))),
             "#searchTools" => search_tools(host.catalog, &args).map(Some),
             "#describeTool" => describe_tool(host.catalog, &args),
             "#describeNamespace" => describe_namespace(host.namespaces, &args),
@@ -69,6 +70,99 @@ fn text(value: &str) -> Value { Value::Text(String::from(value)) }
 
 fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(key, value)| (String::from(key), value)).collect())
+}
+
+fn api_name(name: &str) -> String {
+    normalized_name(name.replace('.', "__").replace('/', "__").as_str()).trim_start_matches("mcp__").to_string()
+}
+
+fn api(catalog: &[Value], namespaces: &[Value], args: &Value) -> String {
+    let Value::Array(args) = args else { return String::new(); };
+    let mut blocks = Vec::new();
+    let mut shown: Vec<&str> = Vec::new();
+    for arg in args.iter().flat_map(|arg| match arg {
+        Value::Array(values) => values.as_slice(),
+        _ => std::slice::from_ref(arg),
+    }) {
+        let (name, query, limit) = match arg {
+            Value::Object(_) => {
+                let name = field(arg, "namespace");
+                let query = field(arg, "query").map(str::trim).filter(|query| !query.is_empty());
+                if name.is_none() && query.is_none() {
+                    blocks.push(String::from("// api() takes tool and namespace names, { query, namespace?, limit? } and { namespace }"));
+                    continue;
+                }
+                let limit = match json::get(arg, "limit") {
+                    Some(Value::Number(limit)) => limit.parse::<f64>().ok().filter(|limit| *limit > 0.0)
+                        .map(|limit| limit.ceil() as usize).unwrap_or(6),
+                    _ => 6,
+                };
+                (name, query, limit)
+            }
+            _ => (json::text(arg), None, 6),
+        };
+        let wanted = name.map(api_name);
+        let matching_namespaces: Vec<_> = namespaces.iter().filter(|namespace| {
+            wanted.as_ref().is_some_and(|wanted| ["name", "alias"].into_iter().any(|key|
+                field(namespace, key).is_some_and(|name| api_name(name) == *wanted)))
+        }).collect();
+        let mut tools = Vec::new();
+        if !matching_namespaces.is_empty() {
+            for namespace in matching_namespaces {
+                let name = field(namespace, "name").unwrap_or("");
+                if let Some(query) = query {
+                    tools.extend(rank_tools(catalog, query, limit, Some(name)));
+                } else {
+                    tools.extend(catalog.iter().filter(|tool| field(tool, "namespace") == Some(name)));
+                }
+            }
+        } else if matches!(arg, Value::Object(_)) {
+            if let Some(name) = name {
+                blocks.push(format!("// no namespace named \"{}\"", name));
+                continue;
+            }
+            if let Some(query) = query { tools = rank_tools(catalog, query, limit, None); }
+        } else if let Some((name, wanted)) = name.zip(wanted.as_deref()) {
+            tools.extend(catalog.iter().filter(|tool| field(tool, "name").is_some_and(|name| api_name(name) == wanted)));
+            if tools.is_empty() {
+                tools.extend(catalog.iter().filter(|tool| field(tool, "namespace").zip(field(tool, "name"))
+                    .is_some_and(|(namespace, name)| format!("{}__{}", api_name(namespace), api_name(name)) == wanted)));
+            }
+            if tools.is_empty() {
+                let suffix = format!("__{}", wanted);
+                tools.extend(catalog.iter().filter(|tool| field(tool, "name").is_some_and(|name| api_name(name).ends_with(suffix.as_str()))).take(5));
+            }
+            if tools.is_empty() {
+                blocks.push(format!("// no namespace or tool named \"{}\"; searching instead", name));
+                tools = rank_tools(catalog, name, limit, None);
+            }
+        }
+        if tools.is_empty() {
+            if let Some(query) = query.or(name) { blocks.push(format!("// nothing matches \"{}\"", query)); }
+        }
+        for tool in tools {
+            if let Some(name) = field(tool, "namespace").filter(|name| !shown.contains(name)) {
+                shown.push(name);
+                let mut header = format!("// {}", name);
+                if let Some(instructions) = namespaces.iter().find(|namespace| field(namespace, "name") == Some(name))
+                    .and_then(|namespace| field(namespace, "instructions")) {
+                    let instructions = instructions.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if instructions.encode_utf16().count() > 400 {
+                        header.push_str(format!(" (instructions: describeNamespace(\"{}\"))", name).as_str());
+                    } else if !instructions.is_empty() { header.push_str(format!("\n// {}", instructions).as_str()); }
+                }
+                blocks.push(header);
+            }
+            let name = field(tool, "name").unwrap_or("");
+            let input = json::get(tool, "parameters").map_or_else(|| String::from("unknown"), |schema| schema_type(schema, 0));
+            let desc = field(tool, "description").unwrap_or("");
+            let mut lines: Vec<String> = desc.trim().lines().filter(|line| !line.trim().is_empty())
+                .map(|line| format!("// {}", line)).collect();
+            lines.push(format!("tools.{}(args: {}): Promise<unknown>;", name, input));
+            blocks.push(lines.join("\n"));
+        }
+    }
+    blocks.join("\n\n")
 }
 
 fn describe_tool(catalog: &[Value], args: &Value) -> Result<Option<Value>, String> {
@@ -460,7 +554,7 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
         Ok(options) => options,
         Err(error) => return Ok((object([("isError", Value::Bool(true)), ("error", Value::Text(error))]), Vec::new())),
     };
-    let mut source = format!("(async function(load, store, text, console, image, tools, ALL_TOOLS, searchTools, describeTool, describeNamespace) {{{}\n}})", code);
+    let mut source = format!("(async function(load, store, text, console, image, tools, ALL_TOOLS, searchTools, describeTool, describeNamespace, api) {{{}\n}})", code);
     let mut state = match journal.as_ref().map(|journal| store_state(journal.branch_values())) {
         Some(Value::Object(state)) => json::stringify(&Value::Object(state.into_iter()
             .map(|(key, value)| (key, text(&json::stringify(&value)))).collect())),

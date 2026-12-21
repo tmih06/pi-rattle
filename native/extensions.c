@@ -816,15 +816,18 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
             JSValue search = JS_NewString(ctx, "#searchTools");
             JSValue describe = JS_NewString(ctx, "#describeTool");
             JSValue describe_namespace = JS_NewString(ctx, "#describeNamespace");
+            JSValue api = JS_NewString(ctx, "#api");
             JSValue args[] = {JS_NewCFunction(ctx, script_load, "load", 1), JS_NewCFunction(ctx, script_store, "store", 2),
                 JS_NewCFunctionMagic(ctx, script_output, "text", 1, JS_CFUNC_generic_magic, 0), JS_DupValue(ctx, console),
                 JS_NewCFunction(ctx, script_image, "image", 1), JS_DupValue(ctx, tools), JS_DupValue(ctx, list),
                 JS_NewCFunctionData(ctx, script_call, 2, 1, 1, &search),
                 JS_NewCFunctionData(ctx, script_call, 1, 1, 1, &describe),
-                JS_NewCFunctionData(ctx, script_call, 1, 1, 1, &describe_namespace)};
+                JS_NewCFunctionData(ctx, script_call, 1, 1, 1, &describe_namespace),
+                JS_NewCFunctionData(ctx, script_call, 0, 1, 1, &api)};
             JS_FreeValue(ctx, search);
             JS_FreeValue(ctx, describe);
             JS_FreeValue(ctx, describe_namespace);
+            JS_FreeValue(ctx, api);
             result = JS_Call(ctx, fn, JS_UNDEFINED, sizeof(args) / sizeof(args[0]), args);
             for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) JS_FreeValue(ctx, args[i]);
         }
