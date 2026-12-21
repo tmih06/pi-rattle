@@ -156,6 +156,17 @@ const server = createServer(async (request, response) => {
             return;
         }
         const prompt = messages.at(-1).content?.[0]?.text ?? messages.at(-1).content;
+        if (prompt === "MCP tool search fixture" && tools?.some(({ function: definition }) => definition.name === "tool_search")) {
+            assert.ok(!tools.some(({ function: definition }) => definition.name === "mcp__http__echo"));
+            const chunks = [
+                openai({ role: "assistant", tool_calls: [{ index: 0, id: "search-fixture", type: "function",
+                    function: { name: "tool_search", arguments: '{"query":"echo","limit":1}' } }] }),
+                openai({}, "tool_calls"),
+            ];
+            for (const chunk of chunks) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            response.end("data: [DONE]\n\n");
+            return;
+        }
         if (prompt === "MCP codemode failure fixture" && tools?.some(({ function: definition }) => definition.name === "codemode")) {
             const code = 'text("partial");\nconsole.log("log");\nconst result = await tools.mcp__http__echo({ value: "sample" }); if (result._meta !== undefined || result.structuredContent.value !== "sample") throw new Error("unexpected MCP result"); const ns = describeNamespace("http"); if (ns.name !== "mcp__http" || ns.description !== "Fixture tools" || ns.instructions !== "Search before reading.\\nFurther fixture guidance." || ns.tools.join() !== "mcp__http__echo" || JSON.stringify(describeNamespace("mcp__http")) !== JSON.stringify(ns) || describeNamespace("missing") !== undefined) throw new Error("unexpected MCP namespace");\nthrow new Error("boom");';
             const chunks = [
@@ -1339,6 +1350,16 @@ try {
     assert.equal(mcpRequests.length, beforeDisabled);
     assert.ok(!requests.at(-1).body.tools?.length);
     console.log("Native direct MCP: authenticated HTTP handles JSON and open SSE replies; configured stdio reuses its process; --no-mcp disables connections");
+    await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
+        http: { url: origin + "/mcp-fixture", exposure: "deferred", headers: { Authorization: "Bearer ${FIXTURE_KEY}" } },
+    } }));
+    const searchStart = requests.length;
+    await execute(candidate, [...mcpArgs, "MCP tool search fixture"], options);
+    const searchTurns = requests.slice(searchStart);
+    assert.equal(searchTurns.length, 2);
+    assert.ok(searchTurns[1].body.tools.some(({ function: definition }) => definition.name === "mcp__http__echo"));
+    assert.match(searchTurns[1].body.messages.at(-1).content, /Loaded 1 tool/);
+    console.log("Native MCP tool search: deferred tool declared on the next provider turn");
     await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
         http: { url: origin + "/mcp-fixture", exposure: "codemode", description: "Fixture tools", headers: { Authorization: "Bearer ${FIXTURE_KEY}" } },
     } }));

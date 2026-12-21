@@ -101,13 +101,18 @@ impl Session {
         set_tool_loadout(&mut self.tool_loadout, params)
     }
 
-    pub fn configure_mcp_tools(&mut self, tools: crate::mcp::DirectTools) -> Result<Value, &'static str> {
+    pub fn configure_mcp_tools(&mut self, tools: crate::mcp::DirectTools, allow_search: bool) -> Result<Value, &'static str> {
         self.native_tools.retain(|name| json::text(name).is_some_and(|name| crate::tools::definition(name).is_some()));
         if tools.needs_codemode() && !tools.disable_auto_codemode &&
             !self.native_tools.iter().any(|tool| json::text(tool) == Some("codemode")) {
             self.native_tools.push(text("codemode"));
         }
+        if tools.needs_tool_search() && allow_search &&
+            !self.native_tools.iter().any(|tool| json::text(tool) == Some("tool_search")) {
+            self.native_tools.push(text("tool_search"));
+        }
         self.mcp_tools = tools;
+        self.mcp_tools.restore_search_loads(&transcript_tools(&self.messages));
         self.mcp_tool_loadout()
     }
 
@@ -132,7 +137,8 @@ impl Session {
         let all = tools.definitions.iter().map(|tool| tool.metadata()).collect();
         let codemode = self.native_tools.iter().any(|name| json::text(name) == Some("codemode"));
         let mut active = self.native_tools.clone();
-        let warning = tools.codemode_warning(codemode);
+        let search = self.native_tools.iter().any(|name| json::text(name) == Some("tool_search"));
+        let warning = tools.codemode_warning(codemode, search);
         active.extend(tools.definitions.iter().filter(|tool| tool.active).map(|tool| text(tool.name.as_str())));
         let mut declarations: Vec<Value> = self.native_tools.iter().filter_map(|name| {
             let name = json::text(name)?;
@@ -140,15 +146,9 @@ impl Session {
             Some(object([("name", text(name)), ("description", text(description)),
                 ("parameters", schema), ("builtin", Value::Bool(true))]))
         }).collect();
-        declarations.extend(tools.definitions.iter().filter(|tool| tool.active).map(|tool| {
-            let mut metadata = tool.metadata();
-            if let Value::Object(fields) = &mut metadata {
-                json::set_entry(fields, String::from("description"), Value::Text(tool.model_description(codemode)));
-            }
-            metadata
-        }));
+        declarations.extend(tools.active_declarations(codemode));
         let model_tools = Value::Array(declarations.clone());
-        let mut callable: Vec<Value> = self.native_tools.iter().filter(|name| json::text(name) != Some("codemode")).cloned().collect();
+        let mut callable: Vec<Value> = self.native_tools.iter().filter(|name| !matches!(json::text(name), Some("codemode" | "tool_search"))).cloned().collect();
         callable.extend(tools.nested_names());
         self.set_tool_loadout(&object([("tools", Value::Array(declarations)),
             ("persistToolDeclarations", Value::Bool(true))]))?;
@@ -289,6 +289,11 @@ impl Session {
 
     pub fn restore(&mut self, messages: Vec<Value>) {
         self.messages = messages;
+    }
+
+    pub fn restore_mcp_tool_loads(&mut self) -> Result<Value, &'static str> {
+        self.mcp_tools.restore_search_loads(&transcript_tools(&self.messages));
+        self.mcp_tool_loadout()
     }
 
     pub fn messages(&self) -> &[Value] { self.messages.as_slice() }
@@ -1552,6 +1557,14 @@ fn apply_tool_deltas(tools: &mut Vec<Value>, message: &Value) {
     }
 }
 
+pub fn transcript_tools(messages: &[Value]) -> Vec<Value> {
+    let mut tools = Vec::new();
+    for message in messages.iter().filter(|message| is_system(message)) {
+        apply_tool_deltas(&mut tools, message);
+    }
+    tools
+}
+
 fn same_tool_name(left: &Value, right: &Value) -> bool {
     json::get(left, "name").and_then(json::text) == json::get(right, "name").and_then(json::text)
 }
@@ -1712,7 +1725,7 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
                 catalog.push(tool.clone());
             }
         }
-        catalog.retain(|tool| crate::models::field(tool, "name") != Some("codemode"));
+        catalog.retain(|tool| !matches!(crate::models::field(tool, "name"), Some("codemode" | "tool_search")));
         let namespaces = if let Some(transport) = control.transport.as_ref() { transport.nested_mcp_namespaces() }
             else { control.mcp_tools.as_ref().map(|tools| tools.nested_namespaces()).unwrap_or_default() };
         let mut usage = None;
@@ -1781,6 +1794,23 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
             }
         }
         Some(Ok(result))
+    } else if builtin && name == "tool_search" {
+        if let Some(transport) = control.transport.as_mut() {
+            transport.execute_tool(name, id, args)
+        } else if let Some(mcp) = control.mcp_tools.as_mut() {
+            let result = mcp.search_and_load(args);
+            if result.is_ok() {
+                if let Some(Value::Object(loadout)) = control.tool_loadout.as_mut() {
+                    if let Some((_, Value::Array(declarations))) = loadout.iter_mut().find(|(key, _)| key == "tools") {
+                        let codemode = native.iter().any(|name| json::text(name) == Some("codemode"));
+                        for tool in mcp.active_declarations(codemode) {
+                            if !declarations.iter().any(|entry| same_tool_name(entry, &tool)) { declarations.push(tool); }
+                        }
+                    }
+                }
+            }
+            Some(result)
+        } else { Some(crate::mcp::DirectTools::default().search_and_load(args)) }
     } else if builtin {
         tools::run(name, args)
     } else {

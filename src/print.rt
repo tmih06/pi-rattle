@@ -558,6 +558,20 @@ impl LiveTransport for PrintTransport {
         if self.extension_names.iter().any(|key| key.as_str() == name) {
             return Some(self.extensions.call_tool(name, id, args));
         }
+        if name == "tool_search" && self.active_tools.iter().any(|tool| json::text(tool) == Some(name)) {
+            let result = self.mcp_tools.search_and_load(args);
+            if result.is_ok() {
+                let api = field(&self.params, "api").unwrap_or("");
+                let codemode = self.active_tools.iter().any(|tool| json::text(tool) == Some("codemode"));
+                for tool in &self.mcp_tools.definitions {
+                    let name = tool.name.as_str();
+                    if !tool.active || self.active_tools.iter().any(|item| json::text(item) == Some(name)) { continue; }
+                    self.active_tools.push(text(name));
+                    self.tools.push(provider_tool_definition(api, name, tool.model_description(codemode).as_str(), tool.schema.clone()));
+                }
+            }
+            return Some(result);
+        }
         self.mcp_tools.call(name, args)
     }
 
@@ -654,6 +668,17 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     Ok((session, model, transport))
 }
 
+fn provider_tool_definition(api: &str, name: &str, description: &str, schema: Value) -> Value {
+    if api == "anthropic-messages" {
+        return object([("name", text(name)), ("description", text(description)), ("input_schema", schema)]);
+    }
+    if api == "google-generative-ai" {
+        return object([("name", text(name)), ("description", text(description)), ("parametersJsonSchema", schema)]);
+    }
+    let function = object([("name", text(name)), ("description", text(description)), ("parameters", schema)]);
+    object([("type", text("function")), ("function", function)])
+}
+
 fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, transport: &mut PrintTransport)
     -> Result<Value, &'static str> {
     let allowed = args.value("--tools");
@@ -667,22 +692,14 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
     let mut builtin = Vec::new();
     let mut extension_names = Vec::new();
     let api = field(&transport.params, "api").ok_or("No API configured")?;
-    let definition = |name: &str, description: &str, schema: Value| {
-        if api == "anthropic-messages" {
-            return object([("name", text(name)), ("description", text(description)), ("input_schema", schema)]);
-        }
-        if api == "google-generative-ai" {
-            return object([("name", text(name)), ("description", text(description)), ("parametersJsonSchema", schema)]);
-        }
-        let function = object([("name", text(name)), ("description", text(description)), ("parameters", schema)]);
-        object([("type", text("function")), ("function", function)])
-    };
+    let definition = |name: &str, description: &str, schema: Value| provider_tool_definition(api, name, description, schema);
     let names = allowed.unwrap_or(if args.has("--no-builtin-tools") { "" } else { "read,bash,edit,write" });
-    let names = if !args.has("--no-tools") && allowed.is_none() &&
-        transport.mcp_tools.needs_codemode() && !transport.mcp_tools.disable_auto_codemode {
-        if names.is_empty() { String::from("codemode") } else { format!("{},codemode", names) }
-    } else { String::from(names) };
-    let builtins = ["read", "bash", "powershell", "edit", "write", "ls", "grep", "find", "codemode"];
+    let mut names = String::from(names);
+    if !args.has("--no-tools") && allowed.is_none() {
+        if transport.mcp_tools.needs_codemode() && !transport.mcp_tools.disable_auto_codemode { names.push_str(",codemode"); }
+        if transport.mcp_tools.needs_tool_search() { names.push_str(",tool_search"); }
+    }
+    let builtins = ["read", "bash", "powershell", "edit", "write", "ls", "grep", "find", "codemode", "tool_search"];
     let builtin_names = names.split(',').map(str::trim).flat_map(|pattern| {
         builtins.into_iter().filter(move |name| crate::mcp::tool_name_matches(name, pattern))
     });
@@ -714,7 +731,8 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
             definitions.push(definition(tool.name.as_str(), tool.model_description(codemode).as_str(), tool.schema.clone()));
         }
     }
-    if let Some(warning) = transport.mcp_tools.codemode_warning(codemode) {
+    let search = builtin.iter().any(|name| json::text(name) == Some("tool_search"));
+    if let Some(warning) = transport.mcp_tools.codemode_warning(codemode, search) {
         crate::write(2, format!("Warning: {}\n", warning).as_str());
     }
     transport.all_tools = all_tools;

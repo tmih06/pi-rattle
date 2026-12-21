@@ -54,11 +54,15 @@ sed -i \
     -e '/^[[:space:]]*it("lists and reads resources with Codex.s resource tools"/,+1s/await setup("direct", undefined, {/await setupNativeDirect({/' \
     -e '/^[[:space:]]*it("makes the resource tools callable from codemode for codemode servers"/,+1s/await setup("codemode", undefined, { resources: true })/await setupNativeDirect({ resources: true }, "codemode")/' \
     -e '/^[[:space:]]*it("lists servers by the first line of their instructions/,+1s/await setup("deferred", undefined, \(.*\));/await setupNativeDirect(\1, "deferred");/' \
+    -e '/^[[:space:]]*it("lets tool_search declare unnamed MCP tools/,+1s/await setup("deferred", undefined, \(.*\));/await setupNativeDirect(\1, "deferred");/' \
+    -e '/^[[:space:]]*it("activates tool_search for deferred MCP tools/,+2s/await setup("deferred")/await setupNativeDirect({}, "deferred")/' \
+    -e '/^[[:space:]]*it("finds nothing to load when every matching tool/,+1s/await setup("direct", undefined, \(.*\));/await setupNativeDirect(\1);/' \
+    -e '/^[[:space:]]*it("treats codemode MCP tools as reachable through an active tool_search"/,+4{ s/await setup("codemode", undefined, {/await setupNativeDirect({/; s/^\([[:space:]]*\)});$/\1}, "codemode");/; }' \
     -e '/^[[:space:]]*it("leaves servers with only direct tools out of the servers section"/,+1s/await setupSlow({ exposure: "direct" }, 0)/await setupNativeDirect()/' \
     -e '/^[[:space:]]*it("does not activate codemode when autoEnableCodemode is false"/,+1s/await setup("codemode", undefined, { autoEnableCodemode: false })/await setupNativeDirect({ autoEnableCodemode: false }, "codemode")/' \
     -e '/^[[:space:]]*it("keeps MCP tools when --tools names no MCP tool"/,/^[[:space:]]*it("removes MCP tools with --no-tools"/{ s/await setup(exposure, undefined, {/await setupNativeDirect({/; s/await setup("codemode", undefined, {/await setupNativeDirect({/; /resources: true/,+1s/});/}, exposure);/; /toolExposure: { fail: "direct" }/,+1s/});/}, "codemode");/; }' \
-    -e '/^[[:space:]]*it("reaches deferred MCP tools through codemode when tool_search is not available"/,+4c\	it("reaches deferred MCP tools through codemode when tool_search is not available", async () => {\n\t\tconst { harness, notifications } = await setupNativeDirect({ allowedToolNames: ["codemode"] }, "deferred");' \
-    -e '/^[[:space:]]*it("warns when deferred MCP tools have neither tool_search nor codemode"/,+1s/await setup("deferred", undefined, { withoutToolSearch: true })/await setupNativeDirect({}, "deferred")/' \
+    -e '/^[[:space:]]*it("reaches deferred MCP tools through codemode when tool_search is not available"/,+4c\	it("reaches deferred MCP tools through codemode when tool_search is not available", async () => {\n\t\tconst { harness, notifications } = await setupNativeDirect({ allowedToolNames: ["codemode"], withoutToolSearch: true }, "deferred");' \
+    -e '/^[[:space:]]*it("warns when deferred MCP tools have neither tool_search nor codemode"/,+1s/await setup("deferred", undefined, { withoutToolSearch: true })/await setupNativeDirect({ withoutToolSearch: true }, "deferred")/' \
     -e '/^[[:space:]]*it("tells scripts what directly exposed MCP tools resolve to"/,+4{ s/await setup("direct")/await setupNativeDirect()/; s/harness.session.setActiveToolsByName(/await harness.session.setActiveToolsByName(/; }' \
     -e '/^[[:space:]]*it("does not let codemode call itself or inactive direct tools"/,+5{ s/await setup("direct")/await setupNativeDirect()/; s/harness.session.setActiveToolsByName(/await harness.session.setActiveToolsByName(/; }' \
     -e '/await setup("codemode", () => \[\.\.\.tools, \.\.\.SERVER_TOOLS\])/s/await setup("codemode", () => \[\.\.\.tools, \.\.\.SERVER_TOOLS\])/await setupNativeDirect({ listTools: () => [...tools, ...SERVER_TOOLS] }, "codemode")/' \
@@ -71,9 +75,12 @@ sed -i '/function setupNativeDirect/,/const servers:/s/allowedToolNames?: string
 sed -i '/function setupNativeDirect/,/function declaredToolNames/{
     s/listTools?: () => unknown\[\]; allowedToolNames/autoEnableCodemode?: boolean; listTools?: () => unknown[]; allowedToolNames/
     s/autoEnableCodemode?: boolean; listTools/instructions?: string; autoEnableCodemode?: boolean; listTools/
+    s/instructions?: string; autoEnableCodemode/builtInTools?: string[]; withoutToolSearch?: boolean; instructions?: string; autoEnableCodemode/
     s/{ listTools: options.listTools, resources: options.resources }/{ listTools: options.listTools, resources: options.resources, instructions: options.instructions }/
     s/nativeMcpServers: { docs:/nativeMcpAutoEnableCodemode: options.autoEnableCodemode, nativeMcpServers: { docs:/
     s/options.allowedToolNames?.filter((name) => name === "codemode")/options.allowedToolNames/
+    s/initialActiveToolNames: options.allowedToolNames ?? \[\]/initialActiveToolNames: options.allowedToolNames ?? options.builtInTools ?? []/
+    s/nativeMcpAutoEnableCodemode: options.autoEnableCodemode,/nativeMcpAllowSearch: !options.withoutToolSearch, nativeMcpAutoEnableCodemode: options.autoEnableCodemode,/
     s/return { harness, servers, calls };/const notifications: string[] = [];\n        await harness.session.bindExtensions({ uiContext: createTestUiContext({ notify: (message) => notifications.push(message) }) });\n        return { harness, servers, calls, notifications };/
 }' "$mcp_suite"
 rpc_unknown="$suite/regressions/5868-rpc-unknown-command-id.test.ts"

@@ -153,6 +153,10 @@ fn search_tools(catalog: &[Value], args: &Value) -> Result<Value, String> {
         Some(Value::Text(value)) => Some(normalized_name(value.as_str())),
         _ => return Err(String::from("searchTools() namespace must be a string")),
     };
+    Ok(Value::Array(rank_tools(catalog, query, limit, namespace.as_deref()).into_iter().map(tool_listing).collect()))
+}
+
+pub fn rank_tools<'a>(catalog: &'a [Value], query: &str, limit: usize, namespace: Option<&str>) -> Vec<&'a Value> {
     let mut terms = search_terms(query);
     terms.sort();
     terms.dedup();
@@ -161,7 +165,7 @@ fn search_tools(catalog: &[Value], args: &Value) -> Result<Value, String> {
     let pool: Vec<_> = catalog.iter().filter_map(|tool| {
         let name = field(tool, "name")?;
         let ns = field(tool, "namespace").unwrap_or("");
-        if let Some(wanted) = namespace.as_ref() {
+        if let Some(wanted) = namespace {
             if ns.is_empty() || ns.trim_start_matches("mcp__") != wanted.trim_start_matches("mcp__") { return None; }
         }
         let mut description = String::from(field(tool, "description").unwrap_or(""));
@@ -169,7 +173,7 @@ fn search_tools(catalog: &[Value], args: &Value) -> Result<Value, String> {
         let namespace_terms = if namespace.is_none() { search_terms(ns) } else { Vec::new() };
         Some((tool, name, search_terms(name), search_terms(description.as_str()), namespace_terms))
     }).collect();
-    if pool.is_empty() || terms.is_empty() { return Ok(Value::Array(Vec::new())); }
+    if pool.is_empty() || terms.is_empty() { return Vec::new(); }
     let average = (pool.iter().map(|(_, _, _, text, _)| text.len()).sum::<usize>() as f64 / pool.len() as f64).max(1.0);
     let idf: Vec<f64> = terms.iter().map(|term| {
         let frequency = pool.iter().filter(|(_, _, names, text, ns)| names.contains(term) || text.contains(term) || ns.contains(term)).count();
@@ -195,7 +199,7 @@ fn search_tools(catalog: &[Value], args: &Value) -> Result<Value, String> {
         hits.push((tool, name == exact || name.ends_with(suffix.as_str()), covered, score));
     }
     hits.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.2.cmp(&left.2)).then_with(|| right.3.total_cmp(&left.3)));
-    Ok(Value::Array(hits.into_iter().take(limit).map(|(tool, _, _, _)| tool_listing(tool)).collect()))
+    hits.into_iter().take(limit).map(|(tool, _, _, _)| tool).collect()
 }
 
 fn tool_listing(tool: &Value) -> Value {

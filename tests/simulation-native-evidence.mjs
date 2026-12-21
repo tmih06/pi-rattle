@@ -21,6 +21,9 @@ certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prom
     "finds tools from scripts with searchTools() and describeTool()",
     "routes tools whose names differ only in - and _ (reverse: false)",
     "routes tools whose names differ only in - and _ (reverse: true)",
+    "lets tool_search declare unnamed MCP tools when --tools names it",
+    "finds nothing to load when every matching tool is already declared",
+    "treats codemode MCP tools as reachable through an active tool_search",
 ]);
 certify("agent-session-mcp-oauth.test.ts", ["rpc.get_tools", "rpc.close"], [
     "closes the session without refreshing an expiring token",
@@ -511,6 +514,9 @@ export function nativeEvidence(file, title) {
         return "session.configureMcpTools";
     }
     if (file === "agent-session-mcp.test.ts") {
+        if (title === "activates tool_search for deferred MCP tools and keeps loaded tools declared on the branch") {
+            return ["session.configureMcpTools", "session.prompt", "session.branch", "session.restoreMcpToolLoads"];
+        }
         if (title === "tells scripts what directly exposed MCP tools resolve to") {
             return ["session.configureMcpTools", "session.setActiveMcpTools"];
         }

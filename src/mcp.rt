@@ -577,12 +577,16 @@ impl DirectTools {
         self.definitions.iter().any(|tool| tool.exposure == "codemode")
     }
 
-    pub fn codemode_warning(&self, active: bool) -> Option<&'static str> {
-        if active { return None; }
+    pub fn needs_tool_search(&self) -> bool {
+        self.definitions.iter().any(|tool| tool.exposure == "deferred")
+    }
+
+    pub fn codemode_warning(&self, codemode: bool, tool_search: bool) -> Option<&'static str> {
+        if codemode || tool_search { return None; }
         if self.disable_auto_codemode && self.needs_codemode() {
             return Some("MCP tools are only reachable from the codemode or tool_search tool, but neither is active (autoEnableCodemode is false); they cannot be called.");
         }
-        self.definitions.iter().any(|tool| tool.exposure == "deferred").then_some(
+        self.needs_tool_search().then_some(
             "MCP tools are only reachable from the codemode or tool_search tool, but neither is active; they cannot be called.")
     }
 
@@ -672,7 +676,7 @@ impl DirectTools {
 
     pub fn call(&mut self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
         let tool = self.definitions.iter().find(|tool| tool.name == name)?;
-        if matches!(tool.exposure.as_str(), "codemode" | "deferred") { return Some(Err(Self::codemode_only(name))); }
+        if !tool.active && tool.searchable_exposure() { return Some(Err(Self::codemode_only(name))); }
         if !tool.active { return None; }
         let Some(connection) = tool.connection else { return Some(self.run_resource(name, arguments)); };
         let client = &mut self.connections[connection];
@@ -686,14 +690,54 @@ impl DirectTools {
     }
 
     pub fn nested_catalog(&self) -> Vec<Value> {
-        self.definitions.iter().filter(|tool| tool.callable_from_script()).map(|tool| {
-            let mut fields = vec![(String::from("name"), text(tool.name.as_str())), (String::from("description"), text(tool.description.as_str())),
-                (String::from("parameters"), tool.schema.clone())];
-            if tool.connection.is_some() {
-                fields.push((String::from("namespace"), Value::Text(format!("mcp__{}", tool.server.replace('-', "_")))));
+        self.definitions.iter().filter(|tool| tool.callable_from_script()).map(DirectTool::catalog_entry).collect()
+    }
+
+    pub fn active_declarations(&self, codemode: bool) -> Vec<Value> {
+        self.definitions.iter().filter(|tool| tool.active).map(|tool| {
+            let mut metadata = tool.metadata();
+            if let Value::Object(fields) = &mut metadata {
+                json::set_entry(fields, String::from("description"), Value::Text(tool.model_description(codemode)));
             }
-            Value::Object(fields)
+            metadata
         }).collect()
+    }
+
+    pub fn search_and_load(&mut self, args: &Value) -> Result<Value, String> {
+        let query = field(args, "query").ok_or_else(|| String::from("Expected a query string"))?;
+        if query.trim().is_empty() { return Err(String::from("query must not be empty")); }
+        let limit = match json::get(args, "limit") {
+            None => 8,
+            Some(Value::Number(value)) => value.parse::<f64>().ok()
+                .filter(|limit| limit.is_finite() && *limit > 0.0 && limit.fract() == 0.0)
+                .map(|limit| limit as usize).ok_or_else(|| String::from("limit must be a positive integer"))?,
+            _ => return Err(String::from("limit must be a positive integer")),
+        };
+        let catalog: Vec<Value> = self.definitions.iter().filter(|tool| !tool.active && tool.searchable_exposure()
+            && declarable(&tool.schema)).map(DirectTool::catalog_entry).collect();
+        let hits = crate::codemode::rank_tools(&catalog, query, limit, None);
+        let mut loaded = Vec::new();
+        let mut message = if hits.is_empty() { String::from("No matching tools found.") } else {
+            format!("Loaded {} tool{}. They are available from your next call:", hits.len(), if hits.len() == 1 { "" } else { "s" })
+        };
+        for hit in hits {
+            let Some(name) = field(hit, "name") else { continue; };
+            if let Some(tool) = self.definitions.iter_mut().find(|tool| tool.name == name) {
+                tool.active = true;
+                loaded.push(text(name));
+                message.push_str(format!("\n- {}: {}", name, tool.description.trim().lines().next().unwrap_or("")).as_str());
+            }
+        }
+        Ok(object([("content", Value::Array(vec![object([("type", text("text")), ("text", Value::Text(message))])])),
+            ("details", object([("loaded", Value::Array(loaded))]))]))
+    }
+
+    pub fn restore_search_loads(&mut self, declarations: &[Value]) {
+        for tool in &mut self.definitions {
+            if tool.searchable_exposure() {
+                tool.active = declarable(&tool.schema) && declarations.iter().any(|entry| field(entry, "name") == Some(tool.name.as_str()));
+            }
+        }
     }
 
     pub fn nested_namespaces(&self) -> Vec<Value> {
@@ -799,7 +843,7 @@ impl DirectTools {
     }
 
     pub fn direct_error(&self, name: &str) -> Option<String> {
-        self.definitions.iter().any(|tool| tool.name == name && matches!(tool.exposure.as_str(), "codemode" | "deferred"))
+        self.definitions.iter().any(|tool| tool.name == name && !tool.active && tool.searchable_exposure())
             .then(|| Self::codemode_only(name))
     }
 
@@ -933,8 +977,21 @@ fn resource_pages(client: &mut Client, server: &str, method: &str, key: &str) ->
 }
 
 impl DirectTool {
+    fn searchable_exposure(&self) -> bool {
+        matches!(self.exposure.as_str(), "codemode" | "deferred")
+    }
+
     fn callable_from_script(&self) -> bool {
-        self.active || matches!(self.exposure.as_str(), "codemode" | "deferred")
+        self.active || self.searchable_exposure()
+    }
+
+    fn catalog_entry(&self) -> Value {
+        let mut fields = vec![(String::from("name"), text(self.name.as_str())), (String::from("description"), text(self.description.as_str())),
+            (String::from("parameters"), self.schema.clone())];
+        if self.connection.is_some() {
+            fields.push((String::from("namespace"), Value::Text(format!("mcp__{}", self.server.replace('-', "_")))));
+        }
+        Value::Object(fields)
     }
 
     pub fn metadata(&self) -> Value {

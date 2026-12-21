@@ -31,7 +31,7 @@ export {
 } from "./harness-fixtures.ts";
 export type { Harness, HarnessOptions } from "./harness-fixtures.ts";
 
-export async function createHarness(options: HarnessOptions & { nativeCodemode?: boolean; nativeMcpServers?: Record<string, object>; nativeMcpAutoEnableCodemode?: boolean } = {}): Promise<Harness> {
+export async function createHarness(options: HarnessOptions & { nativeCodemode?: boolean; nativeMcpServers?: Record<string, object>; nativeMcpAutoEnableCodemode?: boolean; nativeMcpAllowSearch?: boolean } = {}): Promise<Harness> {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     if (!state) throw new Error("Native simulation harness used outside a test");
     const tempDir = mkdtempSync(join(tmpdir(), "pi-rattle-suite-"));
@@ -90,6 +90,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         options.nativeMcpServers && await native.request("session.configureMcpTools", {
             servers: options.nativeMcpServers, allowed: options.allowedToolNames?.join(","),
             excluded: options.excludedToolNames?.join(","), autoEnableCodemode: options.nativeMcpAutoEnableCodemode,
+            allowSearch: options.nativeMcpAllowSearch,
         });
     type SessionEntry = ReturnType<Harness["sessionManager"]["getEntries"]>[number];
     const pendingEntries = new Map<string, SessionEntry>();
@@ -1481,6 +1482,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             }
             messages = snapshot.messages;
             journal = snapshot.session;
+            if (nativeMcpTools) nativeMcpTools = await native.request("session.restoreMcpToolLoads");
             hasPendingBashMessages = false;
             await write;
             pending = snapshot.pending;
@@ -1662,6 +1664,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             }
             journal = await native.request("session.branch", { entryId: newLeafId, summary });
             messages = journal.messages;
+            if (nativeMcpTools) nativeMcpTools = await native.request("session.restoreMcpToolLoads");
             lastAssistantText = [...messages].reverse().find((message) => message.role === "assistant")?.content
                 .filter((part) => part.type === "text").map(({ text }) => text).join("\n");
             const summaryEntry = summary ? journal.entries.find((entry: SessionEntry) => entry.id === journal.leafId) : undefined;
