@@ -116,7 +116,7 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
         let output_pad = usize::from(!matches!(json::get(&settings, "outputPad"), Some(Value::Number(value)) if value == "0"));
         let terminal = Terminal::start(fullscreen, output_pad)?;
         let result = run_agent(args, agent_dir, params, &settings, &prompts, images, false,
-            saved.as_mut().map(|(_, journal)| journal), trusted, Some(terminal));
+            saved.as_mut().map(|(_, journal)| journal), trusted, Some((terminal, rpc_model)));
         let signal = Terminal::signal();
         return if signal != 0 { Ok(128 + signal) } else { result.map(|_| 0) };
     }
@@ -782,7 +782,11 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
 }
 
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompts: &[&str], images: Vec<Value>, json_output: bool,
-             journal: Option<&mut Journal>, trusted: bool, mut terminal: Option<Terminal>) -> Result<Value, &'static str> {
+             journal: Option<&mut Journal>, trusted: bool, interactive: Option<(Terminal, Value)>) -> Result<Value, &'static str> {
+    let (mut terminal, footer_model) = match interactive {
+        Some((terminal, model)) => (Some(terminal), model),
+        None => (None, Value::Null),
+    };
     let (mut session, model, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted)?;
     transport.interactive = terminal.is_some();
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
@@ -824,7 +828,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             let prompt = if let Some(&prompt) = initial.next() {
                 prompt
             } else if let Some(terminal) = terminal.as_mut() {
-                interactive_footer(terminal, &footer_cwd, journal, &model, thinking.as_str(), settings);
+                interactive_footer(terminal, &footer_cwd, journal, &footer_model, thinking.as_str(), settings);
                 let Some(input) = terminal.input()? else { break; };
                 owned = input;
                 owned.as_str()
