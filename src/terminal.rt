@@ -23,6 +23,7 @@ pub struct Terminal {
     tui: Tui,
     transcript: Vec<TranscriptEntry>,
     output_pad: usize,
+    footer: Footer,
     size: u32,
     editor: Editor,
     escape: Vec<u8>,
@@ -39,6 +40,43 @@ enum TranscriptEntry {
 struct Transcript<'a> {
     entries: &'a [TranscriptEntry],
     pad: usize,
+}
+
+#[derive(Default)]
+struct Footer {
+    cwd: String,
+    stats: String,
+    model: String,
+}
+
+fn cell_width(text: &str) -> usize { text.chars().map(char_width).sum() }
+
+fn fit(text: &str, width: usize) -> &str {
+    let mut cells = 0;
+    for (index, ch) in text.char_indices() {
+        if cells + char_width(ch) > width { return &text[..index]; }
+        cells += char_width(ch);
+    }
+    text
+}
+
+impl Component for Footer {
+    fn render(&self, width: usize, lines: &mut Vec<String>) {
+        if self.cwd.is_empty() { return; }
+        let mut path = String::from(fit(self.cwd.as_str(), width));
+        if path.len() < self.cwd.len() && width >= 3 {
+            path = format!("{}...", fit(self.cwd.as_str(), width - 3));
+        }
+        lines.push(path);
+        let mut stats = String::from(fit(self.stats.as_str(), width));
+        let left = cell_width(stats.as_str());
+        let model = fit(self.model.as_str(), width.saturating_sub(left + 2));
+        if !model.is_empty() {
+            for _ in 0..width.saturating_sub(left + cell_width(model)) { stats.push(' '); }
+            stats.push_str(model);
+        }
+        lines.push(stats);
+    }
 }
 
 struct EditorRows(Vec<String>);
@@ -112,7 +150,7 @@ impl Component for Transcript<'_> {
 impl Terminal {
     pub fn start(fullscreen: bool, output_pad: usize) -> Result<Self, &'static str> {
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
-        let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, size: 0,
+        let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
             editor: Editor::new(), escape: Vec::new(), pasted: false, keyboard_pushed: false };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
@@ -125,6 +163,10 @@ impl Terminal {
 
     pub fn write(&self, text: &str) -> Result<(), &'static str> {
         write(text)
+    }
+
+    pub fn set_footer(&mut self, cwd: String, stats: String, model: String) {
+        self.footer = Footer { cwd, stats, model };
     }
 
     fn render(&mut self, editor: Option<(&str, usize)>) -> Result<(), &'static str> {
@@ -141,7 +183,12 @@ impl Terminal {
         if let Some((input, _)) = &editor {
             root.children.push(input);
         }
-        self.tui.render(columns, rows, &root, editor.as_ref().map(|(_, cursor)| *cursor), write)
+        let show_footer = editor.is_some() && rows >= 5 && !self.footer.cwd.is_empty();
+        let cursor = editor.as_ref().map(|(_, (from_end, column))| {
+            (*from_end + if show_footer { 2 } else { 0 }, *column)
+        });
+        if show_footer { root.children.push(&self.footer); }
+        self.tui.render(columns, rows, &root, cursor, write)
     }
 
     pub fn line(&mut self, text: &str) -> Result<(), &'static str> {

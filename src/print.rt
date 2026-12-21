@@ -801,6 +801,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     let mut sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
     session.restore(journal.messages());
     let thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
+    let footer_cwd = if terminal.is_some() { interactive_footer_cwd(&cwd, journal) } else { String::new() };
     let state = (|| {
         let mut resources = None;
         let mut state = Value::Null;
@@ -823,6 +824,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             let prompt = if let Some(&prompt) = initial.next() {
                 prompt
             } else if let Some(terminal) = terminal.as_mut() {
+                interactive_footer(terminal, &footer_cwd, journal, &model, thinking.as_str(), settings);
                 let Some(input) = terminal.input()? else { break; };
                 owned = input;
                 owned.as_str()
@@ -908,6 +910,67 @@ fn startup_header(details: bool) -> String {
     format!("\n ▀▀█  v1.10.0\n █▀ █ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more\n \
         Press ctrl+o to show full startup help{}.\n\n Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.\n",
         if details { " and loaded resources" } else { "" })
+}
+
+fn interactive_footer_cwd(cwd: &PathBuf, journal: &Journal) -> String {
+    let current = cwd.as_path().to_str().unwrap_or("");
+    let directory = field(journal.header(), "cwd").unwrap_or(current);
+    let mut shown = String::from(directory);
+    if let Ok(home) = env::var("HOME") {
+        if let Some(rest) = directory.strip_prefix(home.as_str()).filter(|rest| rest.is_empty() || rest.starts_with('/')) {
+            shown = format!("~{}", rest);
+        }
+    }
+    if let Ok((0, branch, _)) = crate::process::run(&["git", "-C", directory, "symbolic-ref", "--quiet", "--short", "HEAD"], 1000) {
+        if !branch.trim().is_empty() { shown.push_str(format!(" ({})", branch.trim()).as_str()); }
+    }
+    shown
+}
+
+fn footer_number<T: std::str::FromStr>(value: &Value, key: &str) -> Option<T> {
+    match json::get(value, key) {
+        Some(Value::Number(value)) => value.as_str().parse().ok(),
+        _ => None,
+    }
+}
+
+fn footer_tokens(count: u64) -> String {
+    match count {
+        0..=999 => count.to_string(),
+        1000..=9999 => format!("{:.1}k", count as f64 / 1000.0),
+        10000..=999999 => format!("{}k", (count + 500) / 1000),
+        1000000..=9999999 => format!("{:.1}M", count as f64 / 1000000.0),
+        _ => format!("{}M", count.saturating_add(500000) / 1000000),
+    }
+}
+
+fn interactive_footer(terminal: &mut Terminal, cwd: &str, journal: &Journal, model: &Value, thinking: &str, settings: &Value) {
+    let stats = journal.stats(journal.id(), None, model);
+    let mut parts = Vec::new();
+    if let Some(tokens) = json::get(&stats, "tokens") {
+        for (key, indicator) in [("input", "↑"), ("output", "↓"), ("cacheRead", "R"), ("cacheWrite", "W")] {
+            if let Some(count) = footer_number::<u64>(tokens, key).filter(|count| *count != 0) {
+                parts.push(format!("{}{}", indicator, footer_tokens(count)));
+            }
+        }
+    }
+    if let Some(cost) = footer_number::<f64>(&stats, "cost").filter(|cost| *cost > 0.0) {
+        parts.push(format!("${:.3}", cost));
+    }
+    let context = json::get(&stats, "contextUsage").unwrap_or(&Value::Null);
+    let window = footer_number::<u64>(context, "contextWindow").unwrap_or(0);
+    let percent = if let Some(percent) = footer_number::<f64>(context, "percent") {
+        format!("{:.1}%", percent)
+    } else if window > 0 { String::from("?") } else { String::from("0.0%") };
+    let auto = !matches!(json::get(settings, "compaction").and_then(|config| json::get(config, "enabled")), Some(Value::Bool(false)));
+    parts.push(format!("{}/{}{}", percent, footer_tokens(window), if auto { " (auto)" } else { "" }));
+    let mut name = String::from(field(model, "id").unwrap_or("no-model"));
+    if matches!(json::get(model, "reasoning"), Some(Value::Bool(true))) {
+        name.push_str(if thinking == "off" { " • thinking off" } else { " • " });
+        if thinking != "off" { name.push_str(thinking); }
+    }
+    let cwd = if let Some(name) = journal.name() { format!("{} • {}", cwd, name) } else { String::from(cwd) };
+    terminal.set_footer(cwd, parts.join(" "), name);
 }
 
 fn session_id(args: &Args<'_>) -> Result<String, &'static str> {

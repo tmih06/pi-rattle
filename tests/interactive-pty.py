@@ -246,6 +246,9 @@ try:
         for line in [b" hello", b" two", b" lines", b" fixture reply"]:
             assert line + b"\x1b[0m" in screen, screen
         print("Native transcript: padded user and assistant messages, including multiline prompts")
+        assert directory.encode().removeprefix(os.fsencode(pathlib.Path.home())) in screen, screen
+        assert b" (auto)" in screen and b" demo\x1b[0m" in screen, screen
+        print("Native footer: working directory, context usage, and selected model displayed")
         screen = run([str(candidate)], directory, env, "fullscreen", signal.SIGTERM)
         assert b"ctrl+o to show full startup help and loaded resources" in screen, screen
         print("Native interactive PTY: edited and pasted prompts reached the mock provider; raw mode restored on EOF key and SIGTERM")
