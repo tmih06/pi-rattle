@@ -816,6 +816,12 @@ try:
                     actual = run([str(candidate)], directory, scenario_env, mode, script=keys,
                                  quit_command=quit_command, tools=enabled_tools, cell_size_report=cell_report,
                                  rows=scenario_rows)
+                    if scenario == "session name command":
+                        basename = pathlib.Path(directory).name
+                        titles = [f"π - {basename}".encode(), f"π - fixture session - {basename}".encode()]
+                        for frames in (expected, actual):
+                            reports = re.findall(rb"\x1b\]0;([^\x07]*)\x07", frames[-1])
+                            assert reports[0] == titles[0] and reports[-1] == titles[1], reports
                     if scenario == "hotkeys command":
                         for frames in (expected, actual):
                             screen = "\n".join(rendered_screen(frames[0], pi_root, scenario_rows))
