@@ -119,7 +119,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
         verify_redraw=False, editor_keys=False, kitty=False, rows=28, quit_command=False,
-        session=None, shutdown_extension=None, tools=None):
+        session=None, shutdown_extension=None, tools=None, cell_size_report=None):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (rows, 100))
     original = termios.tcgetattr(slave)
@@ -176,6 +176,9 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
             child.send_signal(exit_signal)
         elif script is not None:
             read_until(b"Press ctrl+o to show full startup help")
+            if cell_size_report is not None:
+                read_until(b"\x1b[16t")
+                os.write(master, cell_size_report)
             idle_frame()
             frames = [bytes(output)] if not script else []
             for keys in script:
@@ -475,6 +478,8 @@ try:
                 ("terminal capability settings", [b"link fixture\r"], ["link fixture"]),
                 ("thinking command and selector", [(b"/thinking off\r", b"Thinking level: off"),
                  (b"/thinking\r", b"Thinking Level"), (b"off\x1b[D", b""), b"\rhello\r"], ["hello"]),
+                ("image cell report and escape", [(b"/thinking\r", b"Thinking Level"),
+                 (b"\x1b", b""), b"hello\r"], ["hello"]),
                 ("session name command", [(b"/name\r", b"Usage: /name <name>"),
                  (b"/name fixture session\r", b"Session name set: fixture session"),
                  (b"/name\r", b"Session name: fixture session"), b"hello\r"], ["hello"]),
@@ -522,6 +527,7 @@ try:
                     quit_command = scenario == "quit command"
                     settings_override = scenario == "terminal capability settings"
                     model_picker = scenario == "model command and selector"
+                    cell_report = b"\x1b[6;20;10t" if scenario == "image cell report and escape" else None
                     search_tool = scenario.split()[0] if scenario in {
                         "ls tool transcript", "find tool transcript", "grep tool transcript",
                     } else None
@@ -534,6 +540,8 @@ try:
                     scenario_env = ({**env, "PI_HYPERLINKS": "1"}
                                     if settings_override or scenario == "assistant Markdown hyperlink"
                                     or search_tool == "ls" else env)
+                    if cell_report:
+                        scenario_env = {**env, "PI_IMAGE_PROTOCOL": "kitty"}
                     if scenario in {"copy command", "copy to desktop clipboard"}:
                         scenario_env = {key: value for key, value in env.items() if key not in {
                             "WAYLAND_DISPLAY", "DISPLAY", "TERMUX_VERSION", "SSH_CONNECTION",
@@ -552,7 +560,7 @@ try:
                             "terminal": {"hyperlinks": False, "trueColor": False},
                         }))
                     expected = run(["node", str(upstream)], directory, scenario_env, mode, script=keys,
-                                   quit_command=quit_command, tools=search_tool)
+                                   quit_command=quit_command, tools=search_tool, cell_size_report=cell_report)
                     if model_picker:
                         saved_settings = agent / "settings.json"
                         defaults = json.loads(saved_settings.read_text())
@@ -574,7 +582,7 @@ try:
                         assert json.loads(trust_path.read_text()) == {str(pathlib.Path(directory).parent): True}
                         trust_path.unlink()
                     actual = run([str(candidate)], directory, scenario_env, mode, script=keys,
-                                 quit_command=quit_command, tools=search_tool)
+                                 quit_command=quit_command, tools=search_tool, cell_size_report=cell_report)
                     if search_tool == "ls":
                         url = search_fixture.as_uri().encode()
                         assert all(b"\x1b]8;;" + url + b"\x1b\\" in frames[0] for frames in (expected, actual))
@@ -714,26 +722,32 @@ try:
                                              {"type": "image", "mimeType": "image/png", "data": pixel}]}},
                 ]
                 (agent / "settings.json").write_text(json.dumps({"terminal": {"imageWidthCells": 12}}))
-                for protocol in ("none", "kitty", "iterm2"):
+                for protocol in ("none", "kitty", "iterm2", "kitty custom cells"):
                     frames = []
                     placements = []
+                    resized_cells = protocol == "kitty custom cells"
+                    image_protocol = "kitty" if resized_cells else protocol
                     for launch in (["node", str(upstream)], [str(candidate)]):
                         image_path.write_text("".join(json.dumps(entry) + "\n" for entry in image_entries))
                         fallback = protocol == "none" or (protocol == "iterm2" and mode == "fullscreen")
                         wait_for = b"[Image: [image/png] 1x1]" if fallback else b"Tool output: expanded"
-                        initial, frame = run(launch, directory, {**env, "PI_IMAGE_PROTOCOL": protocol}, mode,
-                                             session=image_path, script=[(b"", b""), (b"\x0f", wait_for)])
-                        if protocol == "kitty":
-                            matches = re.findall(rb"\x1b_G([^;]+);" + re.escape(pixel.encode()) + rb"\x1b\\", frame)
+                        initial, frame = run(launch, directory, {**env, "PI_IMAGE_PROTOCOL": image_protocol}, mode,
+                                             session=image_path, script=[(b"", b""), (b"\x0f", wait_for)],
+                                             cell_size_report=b"\x1b[6;18;18t" if resized_cells else None)
+                        if image_protocol == "kitty":
+                            matches = re.findall(rb"\x1b_G(a=T,[^;\x1b]+);" + re.escape(pixel.encode()) + rb"\x1b\\", frame)
                             assert matches, (mode, protocol, launch)
                             placements.append({tuple(sorted(value for value in match.split(b",")
                                                             if not value.startswith(b"i="))) for match in matches})
-                        elif protocol == "iterm2":
+                        elif image_protocol == "iterm2":
                             matches = re.findall(rb"\x1b\]1337;File=([^:]+):" + re.escape(pixel.encode()) + rb"\x07", initial)
                             assert bool(matches) == (not fallback), (mode, protocol, launch)
                             placements.append(set(matches))
                         frames.append(rendered_screen(frame, pi_root))
                     assert not placements or placements[0] == placements[1], (protocol, placements)
+                    if resized_cells:
+                        assert any(b"c=12" in placement and b"r=12" in placement
+                                   for placement in placements[1]), placements
                     scenario = f"read image {protocol if protocol != 'none' else 'fallback'}"
                     diff = "".join(difflib.unified_diff(*frames, fromfile=f"Pinned Pi ({mode}, {scenario})",
                                                        tofile=f"Native Rattle ({mode}, {scenario})"))

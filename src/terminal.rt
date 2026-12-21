@@ -41,6 +41,7 @@ pub struct Terminal {
     capabilities: TerminalCapabilities,
     show_images: bool,
     image_width: usize,
+    cell_dimensions: (u32, u32),
 }
 
 enum TranscriptEntry {
@@ -72,6 +73,7 @@ struct Transcript<'a> {
     hyperlinks: bool,
     images: Option<ImageProtocol>,
     image_width: usize,
+    cell_dimensions: (u32, u32),
 }
 
 pub fn safe_text(text: &str) -> String {
@@ -441,7 +443,7 @@ impl Component for Transcript<'_> {
                                 protocol => protocol,
                             };
                             lines.push(String::new());
-                            terminal_image::Image { data, mime_type, dimensions: None, cell_dimensions: (9, 18),
+                            terminal_image::Image { data, mime_type, dimensions: None, cell_dimensions: self.cell_dimensions,
                                 protocol: Some(protocol), max_width: self.image_width, max_height: None,
                                 filename: None, home: None, hyperlinks: false,
                                 fallback_style: Some(&|value| format!("\x1b[2m{}\x1b[22m", value)),
@@ -737,11 +739,12 @@ impl Terminal {
         let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
             editor: Editor::new(), editor_viewport: EditorViewport::default(),
             escape: Vec::new(), pasted: false, keyboard_pushed: false, expanded: false, lost: false,
-            capabilities, show_images, image_width };
+            capabilities, show_images, image_width, cell_dimensions: (9, 18) };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
         terminal.keyboard_pushed = true;
         terminal.write("\x1b[>7u\x1b[?u")?;
+        if terminal.capabilities.images.is_some() { terminal.write("\x1b[16t")?; }
         Ok(terminal)
     }
 
@@ -793,7 +796,8 @@ impl Terminal {
         let rows = (size >> 16) as usize;
         let transcript = Transcript { entries: &self.transcript, pad: self.output_pad, expanded: self.expanded,
             hyperlinks: self.capabilities.hyperlinks, true_color: self.capabilities.true_color,
-            images: if self.show_images { self.capabilities.images } else { None }, image_width: self.image_width };
+            images: if self.show_images { self.capabilities.images } else { None }, image_width: self.image_width,
+            cell_dimensions: self.cell_dimensions };
         let columns = if columns == 0 { 80 } else { columns };
         let rows = if rows == 0 { 24 } else { rows };
         let editor = editor.map(|(text, offset)| EditorRows::layout(text, offset, columns, rows, &mut self.editor_viewport));
@@ -896,9 +900,7 @@ impl Terminal {
             let action = if !self.escape.is_empty() || byte == 27 {
                 self.escape.push(byte);
                 if !escape_complete(&self.escape, byte) { continue; }
-                let action = kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit));
-                self.escape.clear();
-                action
+                self.take_selector_sequence()
             } else {
                 match byte {
                     3 => Some(Sequence::Clear),
@@ -970,9 +972,7 @@ impl Terminal {
             let action = if !self.escape.is_empty() || byte == 27 {
                 self.escape.push(byte);
                 if !escape_complete(&self.escape, byte) { continue; }
-                let action = kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit));
-                self.escape.clear();
-                action
+                self.take_selector_sequence()
             } else {
                 match byte {
                     3 => Some(Sequence::Clear),
@@ -1033,9 +1033,7 @@ impl Terminal {
             let action = if !self.escape.is_empty() || byte == 27 {
                 self.escape.push(byte);
                 if !escape_complete(&self.escape, byte) { continue; }
-                let action = kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit));
-                self.escape.clear();
-                action
+                self.take_selector_sequence()
             } else {
                 match byte {
                     3 => Some(Sequence::Clear),
@@ -1132,9 +1130,7 @@ impl Terminal {
             let action = if !self.escape.is_empty() || byte == 27 {
                 self.escape.push(byte);
                 if !escape_complete(&self.escape, byte) { continue; }
-                let action = kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit));
-                self.escape.clear();
-                action
+                self.take_selector_sequence()
             } else {
                 match byte {
                     3 => Some(Sequence::Clear),
@@ -1196,6 +1192,9 @@ impl Terminal {
                         b"\x1b[200~" if !self.pasted => { self.pasted = true; self.editor.start_paste(); }
                         b"\x1b[201~" if self.pasted => { self.pasted = false; self.editor.end_paste(); }
                         sequence if !self.pasted => {
+                            if let Some(size) = terminal_image::cell_size_response(sequence) {
+                                self.cell_dimensions = size;
+                            }
                             let key = kitty_key(sequence).or_else(|| escape_key(sequence).map(Sequence::Edit));
                             match key {
                                 Some(Sequence::Edit(key)) => self.editor.edit(key),
@@ -1247,6 +1246,15 @@ impl Terminal {
         }
         if Self::signal() == 0 && !self.lost { self.render(None)?; }
         Ok(None)
+    }
+
+    fn take_selector_sequence(&mut self) -> Option<Sequence> {
+        if let Some(size) = terminal_image::cell_size_response(&self.escape) {
+            self.cell_dimensions = size;
+        }
+        let action = kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit));
+        self.escape.clear();
+        action
     }
 
     pub fn lost(&self) -> bool { self.lost || unsafe { pi_terminal_disconnected() != 0 } }

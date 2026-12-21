@@ -37,7 +37,7 @@ The table records file-level status, not the number of native assertions. “Par
 | regression-slice-by-column-ansi-order | 2/2 — `grapheme_slice_cases` |
 | select-list | 6/6 — `select_list_cases` |
 | settings-list | 5/5 — `settings_list_cases` |
-| slice-graphemes | Partial — `grapheme_slice_cases` |
+| slice-graphemes | 4/4 — `grapheme_slice_cases` |
 | stdin-buffer | Unmapped |
 | suspend-signal | Unmapped |
 | tab-width | 6/6 — `tab_width_cases`, `grapheme_slice_cases` |
@@ -48,7 +48,7 @@ The table records file-level status, not the number of native assertions. “Par
 | truncate-to-width | 16/16 — `truncate_to_width_cases`, `truncate_visible_width_cases`, `visible_width_cases` |
 | truncated-text | 9/9 — `truncated_text_cases` |
 | tui-alt-screen | Unmapped in unit suite |
-| tui-cell-size-input | Unmapped |
+| tui-cell-size-input | 2/2 — cell-size response and Escape scenarios in `tests/interactive-pty.py`, parsing in `terminal_images` |
 | tui-overlay-style-leak | 2/2 — `overlay_italic_does_not_leak` |
 | tui-render | Partial — native TUI renderer cases |
 | tui-shrink | 1/1 — `shrinking_tui_clears_previous_rows` |
@@ -58,4 +58,4 @@ The table records file-level status, not the number of native assertions. “Par
 | word-navigation | Partial — `word_navigation_boundaries` |
 | wrap-ansi | Partial — `ansi_wrapping_cases` |
 
-Audited full-file mappings: **15/51 files, 91/1,252 cases**. Partial matches are not included in this count.
+Audited full-file mappings: **17/51 files, 97/1,252 cases**. Partial matches are not included in this count.
