@@ -78,6 +78,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         reply = {"markdown fixture": "**bold** and *italic* fixture reply",
+                 "link fixture": "[Pi](https://example.com) fixture reply",
                  "blockquote fixture": "> Quoted fixture reply"}.get(content, "fixture reply")
         for delta, reason in [({"role": "assistant", "content": reply}, None), ({}, "stop")]:
             chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
@@ -435,6 +436,7 @@ try:
                  [wrapped_prompt]),
                 ("assistant Markdown", [b"markdown fixture\r"], ["markdown fixture"]),
                 ("assistant Markdown blockquote", [b"blockquote fixture\r"], ["blockquote fixture"]),
+                ("assistant Markdown link", [b"link fixture\r"], ["link fixture"]),
                 ("thinking command and selector", [(b"/thinking off\r", b"Thinking level: off"),
                  (b"/thinking\r", b"Thinking Level"), (b"off\x1b[D", b""), b"\rhello\r"], ["hello"]),
                 ("session name command", [(b"/name\r", b"Usage: /name <name>"),
