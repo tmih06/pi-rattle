@@ -1,6 +1,8 @@
 #![dialect(Rust)]
 
 use crate::{grapheme, width, wrap};
+use core::cell::RefCell;
+use std::rc::RcSlice;
 use std::string::String;
 use std::vec::Vec;
 
@@ -135,25 +137,57 @@ impl Component for Spacer {
 }
 
 pub struct Text<'a> {
-    pub text: &'a str,
-    pub padding_x: usize,
-    pub padding_y: usize,
-    pub background: Option<&'a dyn Fn(&str) -> String>,
+    text: &'a str,
+    padding_x: usize,
+    padding_y: usize,
+    background: Option<&'a dyn Fn(&str) -> String>,
+    cache: RefCell<Option<(usize, RcSlice<String>)>>,
 }
 
 impl<'a> Text<'a> {
     pub fn new(text: &'a str, padding_x: usize, padding_y: usize) -> Self {
-        Self { text, padding_x, padding_y, background: None }
+        Self { text, padding_x, padding_y, background: None, cache: RefCell::new(None) }
+    }
+
+    pub fn set_text(&mut self, text: &'a str) {
+        if self.text != text {
+            self.text = text;
+            self.invalidate();
+        }
+    }
+
+    pub fn set_padding_x(&mut self, padding_x: usize) {
+        self.padding_x = padding_x;
+        self.invalidate();
+    }
+
+    pub fn set_background(&mut self, background: Option<&'a dyn Fn(&str) -> String>) {
+        self.background = background;
+        self.invalidate();
+    }
+
+    pub fn invalidate(&mut self) { *self.cache.get_mut() = None; }
+
+    pub fn rendered_lines(&self, width: usize) -> RcSlice<String> {
+        if let Some((_, cached)) = self.cache.borrow().as_ref().filter(|(columns, _)| *columns == width) {
+            return cached.clone();
+        }
+        let mut lines = Vec::new();
+        if width != 0 && !self.text.trim().is_empty() {
+            let margin = self.padding_x.min(width.saturating_sub(1) / 2);
+            let normalized = self.text.replace('\t', "   ");
+            let content = wrap::wrap(&normalized, width - margin * 2);
+            padded_rows(content, width, margin, self.padding_y, self.background, &mut lines);
+        }
+        let lines = RcSlice::from(lines);
+        *self.cache.borrow_mut() = Some((width, lines.clone()));
+        lines
     }
 }
 
 impl Component for Text<'_> {
     fn render(&self, width: usize, lines: &mut Vec<String>) {
-        if width == 0 || self.text.trim().is_empty() { return; }
-        let margin = self.padding_x.min(width.saturating_sub(1) / 2);
-        let normalized = self.text.replace('\t', "   ");
-        let content = wrap::wrap(&normalized, width - margin * 2);
-        padded_rows(content, width, margin, self.padding_y, self.background, lines);
+        lines.extend_from_slice(self.rendered_lines(width).as_ref());
     }
 }
 
