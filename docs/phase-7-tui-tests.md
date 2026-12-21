@@ -53,9 +53,9 @@ The table records file-level status, not the number of native assertions. “Par
 | tui-render | Partial — native TUI renderer cases |
 | tui-shrink | 1/1 — `shrinking_tui_clears_previous_rows` |
 | undo-stack | 2/2 — `undo_stack_cases` |
-| visible-width | Partial — `visible_width_cases`, `truncate_visible_width_cases` |
+| visible-width | 8/8 — `visible_width_cases` |
 | wheel-scroll | Unmapped |
 | word-navigation | Partial — `word_navigation_boundaries` |
 | wrap-ansi | 25/25 — `ansi_wrapping_cases` |
 
-Audited full-file mappings: **18/51 files, 122/1,252 cases**. Partial matches are not included in this count.
+Audited full-file mappings: **19/51 files, 130/1,252 cases**. Partial matches are not included in this count.
