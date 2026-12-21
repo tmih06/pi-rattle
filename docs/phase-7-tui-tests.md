@@ -26,7 +26,7 @@ The table records file-level status, not the number of native assertions. “Par
 | native-module-path | Unmapped |
 | native-platform | Unmapped |
 | overlay-non-capturing | Unmapped |
-| overlay-options | Partial — six width overflow cases in `overlay_overflow_cases`, fourteen layout cases in `overlay_geometry_cases`, and stacking coverage in `overlay_renderer_cases`; negative margin input and overlay handles after stop are not mapped |
+| overlay-options | Partial — six width overflow cases in `overlay_overflow_cases`, fifteen layout cases (including negative margins) in `overlay_geometry_cases`, and stacking coverage in `overlay_renderer_cases`; overlay handles after stop are not mapped |
 | overlay-short-content | 1/1 — `overlay_short_content` |
 | overlay-terminal-image | Partial — `overlay_image_cases`, `overlay_image_coverage`, `fullscreen_kitty_redraw`; cached fullscreen Kitty placement protocol is not fully mapped |
 | program-resume | Partial — `verify_program_resume` in `tests/interactive-pty.py` compares signed reports, child-process token removal, normal quit, and signal shutdown; upstream formatter edge cases are not mapped individually |
