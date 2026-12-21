@@ -29,10 +29,10 @@ impl Component for Markdown<'_> {
         let mut rows = Vec::new();
         let mut pending_space = false;
         let mut previous_block = false;
-        let mut fence: Option<(u8, usize, usize)> = None;
+        let mut active_fence: Option<(u8, usize, usize)> = None;
         let mut lines = source.split('\n').peekable();
         while let Some(mut line) = lines.next() {
-            if let Some((byte, length, body_start)) = fence {
+            if let Some((byte, length, body_start)) = active_fence {
                 let trimmed = line.trim_start();
                 let count = trimmed.as_bytes().iter().take_while(|&&c| c == byte).count();
                 let closing = count >= length && trimmed[count..].trim().is_empty();
@@ -40,7 +40,7 @@ impl Component for Markdown<'_> {
                 if closing || partial {
                     if body_start == rows.len() { rows.push(String::new()); }
                     rows.push(String::from("\x1b[2m```\x1b[22m"));
-                    fence = None;
+                    active_fence = None;
                     previous_block = true;
                 } else {
                     rows.push(format!("  \x1b[32m{}\x1b[39m", line));
@@ -72,14 +72,14 @@ impl Component for Markdown<'_> {
             let run = trimmed.as_bytes().iter().take_while(|&&c| c == first).count();
             let heading = first == b'#' && run <= 6 &&
                 trimmed.as_bytes().get(run).is_none_or(|&c| c == b' ');
-            let fence_start = matches!(first, b'`' | b'~') && run >= 3;
+            let fence = fence_opener(trimmed);
             let divider = matches!(first, b'-' | b'*' | b'_') &&
                 trimmed.bytes().filter(|&c| c == first).count() >= 3 &&
                 trimmed.bytes().all(|c| c == first || c == b' ');
             let quote = quote_content(line);
-            let table = !heading && !fence_start && !divider && quote.is_none()
+            let table = !heading && fence.is_none() && !divider && quote.is_none()
                 && lines.peek().is_some_and(|delimiter| table_delimiter(line, delimiter));
-            if !rows.is_empty() && (pending_space || previous_block || heading || fence_start || divider || quote.is_some() || table) {
+            if !rows.is_empty() && (pending_space || previous_block || heading || fence.is_some() || divider || quote.is_some() || table) {
                 rows.push(String::new());
             }
             pending_space = false;
@@ -127,10 +127,9 @@ impl Component for Markdown<'_> {
                 let style = if run == 1 { "\x1b[33m\x1b[1m\x1b[4m" } else { "\x1b[33m\x1b[1m" };
                 let prefix = if run >= 3 { format!("{} ", "#".repeat(run)) } else { String::new() };
                 rows.push(format!("{}{}{}\x1b[0m", style, prefix, inline(body, style, self, 0)));
-            } else if fence_start {
-                let lang = trimmed[run..].split_whitespace().next().unwrap_or("");
+            } else if let Some((marker, len, lang)) = fence {
                 rows.push(format!("\x1b[2m```{}\x1b[22m", lang));
-                fence = Some((first, run, rows.len()));
+                active_fence = Some((marker, len, rows.len()));
             } else if divider {
                 rows.push(format!("\x1b[2m{}\x1b[22m", "─".repeat(content_width.min(80))));
             } else {
@@ -142,7 +141,7 @@ impl Component for Markdown<'_> {
                 }
             }
         }
-        if let Some((_, _, body_start)) = fence {
+        if let Some((_, _, body_start)) = active_fence {
             if body_start == rows.len() { rows.push(String::new()); }
             rows.push(String::from("\x1b[2m```\x1b[22m"));
         }
@@ -179,12 +178,20 @@ fn table_delimiter(header: &str, delimiter: &str) -> bool {
     })
 }
 
+fn fence_opener(line: &str) -> Option<(u8, usize, &str)> {
+    let marker = *line.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') { return None; }
+    let len = line.bytes().take_while(|&byte| byte == marker).count();
+    let info = line[len..].trim();
+    (len >= 3 && (marker != b'`' || !info.contains('`'))).then_some((marker, len, info))
+}
+
 fn table_row_break(line: &str) -> bool {
     let trimmed = line.trim_start_matches(' ');
     let trimmed = trimmed.trim_end();
     if trimmed.is_empty() || line.len() - line.trim_start_matches(' ').len() > 3 ||
         trimmed.starts_with(['\t', '>']) || table_html_block(trimmed) ||
-        trimmed.starts_with("```") || trimmed.starts_with("~~~") { return true; }
+        fence_opener(trimmed).is_some() { return true; }
     let first = trimmed.as_bytes()[0];
     let run = trimmed.bytes().take_while(|&byte| byte == first).count();
     (first == b'#' && run <= 6 && (run == trimmed.len() ||

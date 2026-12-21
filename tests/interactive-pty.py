@@ -81,7 +81,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         reply = {"markdown fixture": "**bold** and *italic* fixture reply",
-                 "code span fixture": "`a `` b` and ``a ` b`` fixture reply",
+                 "code span fixture": "````a ``` b```` and `a `` b` fixture reply",
                  "heading fixture": "# C#\n## F# ##\n###\n\nHeading fixture reply",
                  "link fixture": "[Pi](https://example.com) fixture reply",
                  "angle link fixture": "<https://example.com/中文，路径> fixture reply",
