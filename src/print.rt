@@ -6,6 +6,7 @@ use crate::credentials::{resolve_key, resolve_key_with_env, resolve_stored_key};
 use crate::extensions::Extensions;
 use crate::json::{self, Value};
 use crate::session_file::{self, Journal, SessionMatch};
+use crate::terminal::Terminal;
 use crate::{context_files, models, provider, settings as config, skill_resources, storage, tools};
 use std::{env, fs, io};
 use std::collections::VecDeque;
@@ -16,7 +17,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut trusted: bool) -> Result<u8, &'static str> {
+pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut trusted: bool, interactive: bool) -> Result<u8, &'static str> {
     let rpc = args.value("--mode") == Some("rpc");
     if args.has("--resume") { return Err("Session selection is not supported in this mode"); }
     let mut stdin = Vec::new();
@@ -34,10 +35,10 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
             }
         }
         if let Some(prompt) = args.messages.first() { first.push_str(prompt); }
-        else if first.is_empty() { return Ok(0); }
+        else if first.is_empty() && !interactive { return Ok(0); }
     }
     let mut prompts = Vec::new();
-    if !rpc {
+    if !rpc && (!interactive || !first.is_empty()) {
         prompts.push(first.as_str());
         prompts.extend(args.messages.iter().skip(1).copied());
     }
@@ -109,8 +110,17 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
         return run_rpc(args, &mut session, rpc_model, &mut transport, id.trim(), agent_dir,
             path, &mut journal, settings, trusted);
     }
+    if interactive {
+        if !agent_api { return Err("Interactive mode is not supported for this provider API"); }
+        let fullscreen = args.value("--tui-mode").or_else(|| field(&settings, "tuiMode")) != Some("regular");
+        let terminal = Terminal::start(fullscreen)?;
+        let result = run_agent(args, agent_dir, params, &settings, &prompts, images, false,
+            saved.as_mut().map(|(_, journal)| journal), trusted, Some(terminal));
+        let signal = Terminal::signal();
+        return if signal != 0 { Ok(128 + signal) } else { result.map(|_| 0) };
+    }
     let answer = if agent_api {
-        run_agent(args, agent_dir, params, &settings, &prompts, images, json_output, saved.as_mut().map(|(_, journal)| journal), trusted)?
+        run_agent(args, agent_dir, params, &settings, &prompts, images, json_output, saved.as_mut().map(|(_, journal)| journal), trusted, None)?
     } else {
         if prompts.len() != 1 { return Err("Only one prompt is supported for this provider API"); }
         if !images.is_empty() { return Err("Image attachments are not supported for this provider API"); }
@@ -373,6 +383,7 @@ struct PrintTransport {
     active_tools: Vec<Value>,
     json_output: bool,
     rpc: Option<RpcInput>,
+    interactive: bool,
 }
 
 struct RpcInput {
@@ -597,6 +608,7 @@ impl LiveTransport for PrintTransport {
             .is_some_and(|state| matches!(json::get(state, "isCompacting"), Some(Value::Bool(true))));
         let tools = if compacting { &[] } else { self.tools.as_slice() };
         let result = provider::chat_turn(&self.params, messages, tools, &mut || {
+            if self.interactive && Terminal::signal() != 0 { return false; }
             match self.rpc.as_mut().map(|rpc| rpc.poll(steer, follow_up, false)).transpose() {
                 Ok(result) => !result.is_some_and(|(aborted, _)| aborted),
                 Err(error) => { failure = Some(error); false }
@@ -610,6 +622,14 @@ impl LiveTransport for PrintTransport {
         -> Result<(bool, bool), &'static str> {
         let duration = Duration::from_millis(delay);
         let Some(rpc) = self.rpc.as_mut() else {
+            if self.interactive {
+                let start = Instant::now();
+                while start.elapsed() < duration {
+                    if Terminal::signal() != 0 { return Ok((true, false)); }
+                    std::thread::sleep(Duration::from_millis(10).min(duration.saturating_sub(start.elapsed())));
+                }
+                return Ok((false, false));
+            }
             std::thread::sleep(duration);
             return Ok((false, false));
         };
@@ -670,7 +690,7 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     session.configure(&object([("settings", settings.clone())]));
     let codemode_only = json::get(settings, "codemode").and_then(|codemode| field(codemode, "mode")) == Some("only");
     let transport = PrintTransport { params, tools: Vec::new(), mcp_tools, codemode_only, extensions: Extensions::default(),
-        extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None };
+        extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false };
     Ok((session, model, transport))
 }
 
@@ -761,8 +781,9 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
 }
 
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompts: &[&str], images: Vec<Value>, json_output: bool,
-             journal: Option<&mut Journal>, trusted: bool) -> Result<Value, &'static str> {
+             journal: Option<&mut Journal>, trusted: bool, mut terminal: Option<Terminal>) -> Result<Value, &'static str> {
     let (mut session, model, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted)?;
+    transport.interactive = terminal.is_some();
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     transport.extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
     let mut memory;
@@ -783,7 +804,29 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         let mut resources = None;
         let mut state = Value::Null;
         let mut images = images;
-        for &prompt in prompts {
+        let mut initial = prompts.iter();
+        if let Some(terminal) = terminal.as_ref() {
+            terminal.line(format!("pi v1.10.0 · {}", field(&model, "id").unwrap_or("")).as_str())?;
+            for message in journal.messages() {
+                if matches!(field(&message, "role"), Some("assistant" | "user")) {
+                    terminal.line(crate::agent::message_text(&message).as_str())?;
+                }
+            }
+        }
+        loop {
+            let owned;
+            let prompt = if let Some(&prompt) = initial.next() {
+                if let Some(terminal) = terminal.as_ref() { terminal.line(format!("> {}", prompt).as_str())?; }
+                prompt
+            } else if let Some(terminal) = terminal.as_mut() {
+                let Some(input) = terminal.input()? else { break; };
+                owned = input;
+                owned.as_str()
+            } else { break; };
+            if terminal.is_some() {
+                if Terminal::signal() != 0 || matches!(prompt.trim(), "/exit" | "/quit") { break; }
+                if prompt.trim().is_empty() { continue; }
+            }
             if transport.mcp_tools.refresh_changed_tools() {
                 sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
             }
@@ -823,6 +866,16 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 ("images", Value::Array(std::mem::take(&mut images)))]);
             state = session.live_prompt(&Value::Array(vec![Value::Text(prompt), options]),
                 &model, thinking.as_str(), &mut transport, Some(&mut *journal))?;
+            if let Some(terminal) = terminal.as_ref() {
+                if let Some(Value::Array(messages)) = json::get(&state, "messages") {
+                    if let Some(last) = messages.last().filter(|message| field(message, "role") == Some("assistant")) {
+                        let message = if field(last, "stopReason") == Some("error") {
+                            String::from(field(last, "errorMessage").unwrap_or("Provider request failed"))
+                        } else { crate::agent::message_text(last) };
+                        if !message.is_empty() { terminal.line(message.as_str())?; }
+                    }
+                }
+            }
         }
         Ok(state)
     })();
@@ -831,7 +884,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     shutdown?;
     if let Some(Value::Array(messages)) = json::get(&state, "messages") {
         if let Some(last) = messages.last().filter(|message| field(message, "role") == Some("assistant")) {
-            if field(last, "stopReason") == Some("error") { return Err("Provider request failed"); }
+            if !transport.interactive && field(last, "stopReason") == Some("error") { return Err("Provider request failed"); }
         }
     }
     Ok(json::get(&state, "lastAssistantText").cloned().filter(|value| json::text(value).is_some()).unwrap_or_else(|| text("")))

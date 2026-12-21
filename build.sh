@@ -28,7 +28,7 @@ link_native() {
     read -r -a curl_libs <<<"${CURL_LIBS:--lcurl}"
     read -r -a yaml_cflags <<<"${YAML_CFLAGS:-}"
     read -r -a yaml_libs <<<"${YAML_LIBS:--lyaml}"
-    local sources=(native/http.c native/process.c native/session.c native/yaml.c)
+    local sources=(native/http.c native/process.c native/session.c native/terminal.c native/yaml.c)
     local libs=("${curl_libs[@]}" "${yaml_libs[@]}")
     local quickjs_objects=()
     local sanitizer_flags=()

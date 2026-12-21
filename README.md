@@ -16,6 +16,8 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 
 Native prompt templates and skill commands can be invoked in print and RPC modes. Discovery respects project trust and explicit resource flags.
 
+The initial interactive terminal mode accepts prompts, supports backspace and bracketed paste, and displays provider replies. It restores terminal modes on orderly exit and SIGTERM. It does not yet implement Pi's differential TUI renderer, full editor or screen parity.
+
 Release RPC also supports importing version 3 JSONL sessions without overwriting existing files. Session switches and imports can explicitly override a missing working directory.
 
 Release RPC supports manual compaction with a native provider request and JSONL persistence. The differential covers simple text history, custom summary instructions, and the already-compacted error; split-turn and repeated-summary parity are incomplete.

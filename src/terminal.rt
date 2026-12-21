@@ -1,0 +1,107 @@
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+unsafe extern "C" {
+    fn pi_terminal_start() -> i32;
+    fn pi_terminal_stop();
+    fn pi_terminal_signal() -> i32;
+    fn pi_terminal_read(byte: &mut u8) -> i32;
+}
+
+pub struct Terminal {
+    fullscreen: bool,
+    line: Vec<u8>,
+    escape: Vec<u8>,
+    pasted: bool,
+}
+
+impl Terminal {
+    pub fn start(fullscreen: bool) -> Result<Self, &'static str> {
+        if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
+        let terminal = Self { fullscreen, line: Vec::new(), escape: Vec::new(), pasted: false };
+        if fullscreen { terminal.write("\x1b[?1049h")?; }
+        terminal.write("\x1b[?2004h")?;
+        Ok(terminal)
+    }
+
+    pub fn signal() -> u8 { unsafe { pi_terminal_signal() as u8 } }
+
+    pub fn write(&self, text: &str) -> Result<(), &'static str> {
+        if crate::write(1, text) { Ok(()) } else { Err("Could not write to terminal") }
+    }
+
+    pub fn line(&self, text: &str) -> Result<(), &'static str> {
+        let mut line = String::new();
+        for ch in text.chars() {
+            if ch == '\n' { line.push_str("\r\n"); }
+            else if ch == '\t' { line.push_str("    "); }
+            else if !ch.is_control() { line.push(ch); }
+        }
+        line.push_str("\r\n");
+        self.write(line.as_str())
+    }
+
+    fn draw_editor(&self) -> Result<(), &'static str> {
+        self.write("\r\x1b[K> ")?;
+        let text = String::from_utf8_lossy(&self.line);
+        let mut buffer = String::new();
+        for ch in text.chars() {
+            if ch == '\n' { buffer.push('↵'); }
+            else if !ch.is_control() { buffer.push(ch); }
+        }
+        self.write(buffer.as_str())
+    }
+
+    pub fn input(&mut self) -> Result<Option<String>, &'static str> {
+        self.draw_editor()?;
+        while Self::signal() == 0 {
+            let mut byte = 0;
+            match unsafe { pi_terminal_read(&mut byte) } {
+                0 => { self.escape.clear(); continue; }
+                1 => (),
+                _ if Self::signal() != 0 => break,
+                _ => return Err("Could not read from terminal"),
+            }
+            if !self.escape.is_empty() || byte == 27 {
+                self.escape.push(byte);
+                if self.escape.as_slice() == b"\x1b[200~" { self.pasted = true; }
+                else if self.escape.as_slice() == b"\x1b[201~" { self.pasted = false; }
+                if (self.escape.len() == 2 && byte != b'[' && byte != b'O')
+                    || (self.escape.len() > 2 && (64..=126).contains(&byte)) || self.escape.len() > 32 {
+                    self.escape.clear();
+                }
+                continue;
+            }
+            match byte {
+                b'\r' | b'\n' if self.pasted => self.line.push(b'\n'),
+                b'\r' | b'\n' => {
+                    self.write("\r\n")?;
+                    return Ok(Some(String::from_utf8_lossy(&std::mem::take(&mut self.line)).into_owned()));
+                }
+                3 if !self.pasted && self.line.is_empty() => break,
+                3 if !self.pasted => self.line.clear(),
+                4 if !self.pasted && self.line.is_empty() => break,
+                8 | 127 if !self.pasted => {
+                    if self.line.pop().is_some_and(|byte| (byte & 0xc0) == 0x80) {
+                        while self.line.pop().is_some_and(|byte| (byte & 0xc0) == 0x80) {}
+                    }
+                }
+                32..=126 | 128..=255 => self.line.push(byte),
+                _ => continue,
+            }
+            if !self.pasted { self.draw_editor()?; }
+        }
+        self.write("\r\x1b[K")?;
+        Ok(None)
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.write("\x1b[?2004l");
+        if self.fullscreen { let _ = self.write("\x1b[?1049l"); }
+        unsafe { pi_terminal_stop(); }
+    }
+}
