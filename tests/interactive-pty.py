@@ -79,6 +79,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         reply = {"markdown fixture": "**bold** and *italic* fixture reply",
                  "link fixture": "[Pi](https://example.com) fixture reply",
+                 "table fixture": "| Name | Age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |",
                  "blockquote fixture": "> Quoted fixture reply"}.get(content, "fixture reply")
         events = [({"role": "assistant", "content": reply}, None), ({}, "stop")]
         if content in ("read fixture", "read invalid range"):
@@ -497,6 +498,7 @@ try:
             scenarios = [
                 ("slash command autocomplete", [(b"/changelog", b"Show changelog entries"),
                  (b"\t", b"/changelog "), (b"\r", b"What's New")], []),
+                ("assistant Markdown table", [(b"table fixture\r", "└".encode())], ["table fixture"]),
                 ("backspace and multiline paste", [b"hexx\x7f\x7fllo\r", b"\x1b[200~two\nlines\x1b[201~\r"],
                  ["hello", "two\nlines"]),
                 ("cursor insertion and multibyte backspace", [b"heo\x1b[Dll\r", "caféx\x7f\x7fé\r".encode()],

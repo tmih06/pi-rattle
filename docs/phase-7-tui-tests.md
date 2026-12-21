@@ -20,7 +20,7 @@ The table records file-level status, not the number of native assertions. “Par
 | keys | Unmapped |
 | latex | Unmapped |
 | layout | Partial — `text_and_box_layout` |
-| markdown | Partial — `markdown_cases` |
+| markdown | Partial — `markdown_cases` and `markdown_table_cases` |
 | mouse-components | Unmapped |
 | native-clipboard-linux | Unmapped in unit suite |
 | native-module-path | Unmapped |

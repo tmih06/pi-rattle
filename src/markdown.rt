@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use crate::tui::{Component, Text};
-use crate::wrap;
+use crate::{width, wrap};
 use std::string::String;
 use std::vec::Vec;
 
@@ -58,12 +58,32 @@ impl Component for Markdown<'_> {
                 trimmed.bytes().filter(|&c| c == first).count() >= 3 &&
                 trimmed.bytes().all(|c| c == first || c == b' ');
             let quote = quote_content(line);
-            if !rows.is_empty() && (pending_space || previous_block || heading || fence_start || divider || quote.is_some()) {
+            let table = !heading && !fence_start && !divider && quote.is_none()
+                && lines.peek().is_some_and(|delimiter| table_delimiter(line, delimiter));
+            if !rows.is_empty() && (pending_space || previous_block || heading || fence_start || divider || quote.is_some() || table) {
                 rows.push(String::new());
             }
             pending_space = false;
             previous_block = heading || divider;
-            if let Some(quote) = quote {
+            if table {
+                let delimiter = lines.next().unwrap();
+                let mut raw = vec![line, delimiter];
+                let mut cells = vec![table_cells(line)];
+                while let Some(&next) = lines.peek() {
+                    if next.trim().is_empty() || !next.contains('|') { break; }
+                    raw.push(next);
+                    let mut row = table_cells(next);
+                    row.resize(cells[0].len(), "");
+                    cells.push(row);
+                    lines.next();
+                }
+                if content_width < cells[0].len() * 4 + 1 {
+                    rows.extend(raw.iter().map(|line| String::from(*line)));
+                } else {
+                    render_table(self, &cells, content_width, &mut rows);
+                }
+                previous_block = true;
+            } else if let Some(quote) = quote {
                 let mut quoted = String::from(quote.trim());
                 while let Some(next) = lines.peek().and_then(|line| quote_content(line)) {
                     quoted.push(' ');
@@ -104,6 +124,112 @@ impl Component for Markdown<'_> {
         if fence.is_some() { rows.push(String::from("\x1b[2m```\x1b[22m")); }
         Text::new(&rows.join("\n"), self.padding_x, self.padding_y).render(width, output);
     }
+}
+
+fn table_cells(line: &str) -> Vec<&str> {
+    let line = line.trim().trim_start_matches('|');
+    let line = if line.ends_with("\\|") { line } else { line.strip_suffix('|').unwrap_or(line) };
+    let mut cells = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (index, byte) in line.bytes().enumerate() {
+        if byte == b'|' && !escaped {
+            cells.push(line[start..index].trim());
+            start = index + 1;
+        }
+        escaped = byte == b'\\' && !escaped;
+    }
+    cells.push(line[start..].trim());
+    cells
+}
+
+fn table_delimiter(header: &str, delimiter: &str) -> bool {
+    let trimmed = delimiter.trim();
+    if !trimmed.contains('|') && !trimmed.contains(':') { return false; }
+    let columns = table_cells(delimiter);
+    columns.len() == table_cells(header).len() && columns.iter().all(|column| {
+        let dashes = column.strip_prefix(':').unwrap_or(column);
+        let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+        !dashes.is_empty() && dashes.bytes().all(|byte| byte == b'-')
+    })
+}
+
+fn distribute(widths: &mut [usize], weights: &[usize], spare: usize) -> usize {
+    let total: usize = weights.iter().sum();
+    if total == 0 { return spare; }
+    let mut leftover = spare;
+    for (width, weight) in widths.iter_mut().zip(weights) {
+        let share = spare * weight / total;
+        *width += share;
+        leftover -= share;
+    }
+    leftover
+}
+
+fn render_table(markdown: &Markdown<'_>, cells: &[Vec<&str>], available: usize, rows: &mut Vec<String>) {
+    let count = cells[0].len();
+    let budget = available - (3 * count + 1);
+    let mut natural = vec![1; count];
+    let mut minimum = vec![1; count];
+    let styled: Vec<Vec<String>> = cells.iter().map(|row| row.iter().enumerate().map(|(index, text)| {
+        let text = inline(text, markdown.text_style, markdown, 0);
+        natural[index] = natural[index].max(width::visible(&text));
+        let longest = text.split_whitespace().map(width::visible).max().unwrap_or(0);
+        minimum[index] = minimum[index].max(longest.min(30));
+        text
+    }).collect()).collect();
+    if minimum.iter().sum::<usize>() > budget {
+        let weights: Vec<_> = minimum.iter().map(|value| value - 1).collect();
+        minimum.fill(1);
+        let leftover = distribute(&mut minimum, &weights, budget - count);
+        for width in minimum.iter_mut().take(leftover) { *width += 1; }
+    }
+    let widths = if natural.iter().sum::<usize>() <= budget {
+        natural
+    } else {
+        let weights: Vec<_> = natural.iter().zip(&minimum).map(|(natural, minimum)| natural.saturating_sub(*minimum)).collect();
+        let spare = budget - minimum.iter().sum::<usize>();
+        let mut leftover = distribute(&mut minimum, &weights, spare);
+        while leftover != 0 {
+            let before = leftover;
+            for (width, limit) in minimum.iter_mut().zip(&natural) {
+                if *width < *limit {
+                    *width += 1;
+                    leftover -= 1;
+                    if leftover == 0 { break; }
+                }
+            }
+            if leftover == before { break; }
+        }
+        minimum
+    };
+    let border = |start: &str, junction: &str, end: &str| {
+        let segments: Vec<_> = widths.iter().map(|width| "─".repeat(*width + 2)).collect();
+        format!("{}{}{}", start, segments.join(junction), end)
+    };
+    rows.push(border("┌", "┬", "┐"));
+    let middle = border("├", "┼", "┤");
+    for (index, row) in styled.iter().enumerate() {
+        if index > 0 { rows.push(middle.clone()); }
+        let fragments: Vec<_> = row.iter().zip(&widths).map(|(cell, width)| wrap::wrap(cell, *width)).collect();
+        for line in 0..fragments.iter().map(Vec::len).max().unwrap_or(1).max(1) {
+            let mut row = String::from("│ ");
+            for (column, fragments) in fragments.iter().enumerate() {
+                if column > 0 { row.push_str(" │ "); }
+                let fragment = fragments.get(line).map_or("", |value| value.as_str());
+                if index == 0 { row.push_str("\x1b[1m"); }
+                row.push_str(fragment);
+                if line + 1 < fragments.len() { row.push_str("\x1b[22;23;24;25;27;28;29;39m"); }
+                row.push_str(markdown.text_style);
+                row.push_str(&" ".repeat(widths[column].saturating_sub(width::visible(fragment))));
+                if index == 0 { row.push_str("\x1b[22m"); }
+            }
+            row.push_str(" │");
+            rows.push(row);
+        }
+    }
+    if styled.len() == 1 { rows.push(middle); }
+    rows.push(border("└", "┴", "┘"));
 }
 
 fn quote_content(line: &str) -> Option<&str> {
