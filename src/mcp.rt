@@ -1082,7 +1082,7 @@ impl DirectTools {
                 }
             }
             for pending in self.pending.iter().filter(|pending| pending.codemode) {
-                lines.push(format!("- mcp__{} (connecting: its tools are not listed yet)",
+                lines.push(format!("- mcp__{} (connecting: its tools are not listed yet; a call to one by name waits for it)",
                     pending.server.replace('-', "_")));
             }
             return (!lines.is_empty()).then(|| ("codemode", Value::Text(format!("<codemode>\n{}\n</codemode>", lines.join("\n")))));
@@ -1132,6 +1132,33 @@ impl DirectTools {
         }
         intro.push_str(ending.as_str());
         Some(Value::Text(format!("<mcp_servers>\n{}\n</mcp_servers>", intro)))
+    }
+
+    pub fn resolve_pending_tool(&mut self, name: &str) -> Result<Option<String>, String> {
+        let pending = self.pending.iter_mut().filter_map(|pending| {
+            let namespace = format!("mcp__{}", pending.server.replace('-', "_"));
+            let (prefix, suffix) = name.get(..namespace.len()).zip(name.get(namespace.len()..))?;
+            (pending.codemode && prefix.eq_ignore_ascii_case(namespace.as_str()) &&
+                suffix.starts_with("__")).then_some((namespace, pending))
+        }).max_by_key(|(namespace, _)| namespace.len());
+        let Some((namespace, pending)) = pending else { return Ok(None); };
+        let server = pending.server.clone();
+        if !pending.finished {
+            let _ = pending.ready.recv();
+            pending.finished = true;
+        }
+        self.refresh_changed_tools();
+        let tool = self.definitions.iter().find(|tool| tool.callable_from_script() && tool.server == server &&
+            comparable_tool_name(tool.name.as_str()) == comparable_tool_name(name));
+        let Some(tool) = tool else {
+            if let Some((_, error)) = self.failed_namespaces.iter().find(|(key, _)| key == &namespace) {
+                return Err(format!("Tool \"{}\" is not available: {} failed to connect: {}", name, namespace, error));
+            }
+            let names: Vec<_> = self.definitions.iter().filter(|tool| tool.server == server && tool.callable_from_script())
+                .map(|tool| tool.name.as_str()).collect();
+            return Err(format!("Tool \"{}\" is not available: {} has no such tool. Its tools: {}", name, namespace, names.join(", ")));
+        };
+        Ok(Some(tool.name.clone()))
     }
 
     pub fn call_nested(&mut self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
@@ -1214,6 +1241,11 @@ impl DirectTools {
         let blocks = vec![object([("type", text("text")), ("text", Value::Text(json::stringify(&payload)))])];
         Ok(resource_result(name, selected.unwrap_or(""), payload, blocks))
     }
+}
+
+fn comparable_tool_name(name: &str) -> Vec<String> {
+    name.split("__").map(|part| part.chars().filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase()).collect()).collect()
 }
 
 fn resource_schema(read: bool) -> Value {

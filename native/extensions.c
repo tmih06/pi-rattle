@@ -771,11 +771,12 @@ static JSValue script_store(JSContext *ctx, JSValueConst self, int argc, JSValue
 }
 
 static const char script_tool_members[] =
-    "(function(tools, failed, callFailed) {"
+    "(function(tools, failed, callFailed, pending, callPending) {"
     " const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, '');"
     " const segments = name => name.split('__').map(comparable);"
     " const entries = Object.keys(tools).map(name => [name, segments(name)]);"
-    " const failures = failed.map(name => [name, segments(name)]).sort((a, b) => b[1].length - a[1].length);"
+    " const unresolved = [...failed.map(name => [name, segments(name), callFailed]),"
+    "   ...pending.map(name => [name, segments(name), callPending])].sort((a, b) => b[1].length - a[1].length);"
     " const namespaces = new Map();"
     " function namespace(prefix) {"
     "   if (namespaces.has(prefix)) return namespaces.get(prefix);"
@@ -797,9 +798,9 @@ static const char script_tool_members[] =
     "   let value;"
     "   if (keys.length) value = guard(members, keys, prefix);"
     "   else {"
-    "     const below = failures.find(([, path]) => parts.length > path.length && path.every((part, i) => part === parts[i]));"
-    "     if (below || failures.some(([, path]) => parts.every((part, i) => part === path[i]))) {"
-    "       const target = below ? args => callFailed([below[0], ...prefix.split('__').slice(below[1].length)].join('__'), args ?? {}) : members;"
+    "     const below = unresolved.find(([, path]) => parts.length > path.length && path.every((part, i) => part === parts[i]));"
+    "     if (below || unresolved.some(([, path]) => parts.every((part, i) => part === path[i]))) {"
+    "       const target = below ? args => below[2]([below[0], ...prefix.split('__').slice(below[1].length)].join('__'), args ?? {}) : members;"
     "       value = guard(target, keys, prefix);"
     "     }"
     "   }"
@@ -870,12 +871,17 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
         JSValue factory = JS_Eval(ctx, script_tool_members, sizeof(script_tool_members) - 1,
             "<codemode tools>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
         JSValue failure = JS_NewString(ctx, "#failed");
+        JSValue pending = JS_NewString(ctx, "#pending");
         JSValue member_args[] = {tools, JS_GetPropertyStr(ctx, catalog, "failed"),
-            JS_NewCFunctionData(ctx, script_call, 2, 1, 1, &failure)};
-        JSValue members = JS_IsException(factory) ? factory : JS_Call(ctx, factory, JS_UNDEFINED, 3, member_args);
+            JS_NewCFunctionData(ctx, script_call, 2, 1, 1, &failure), JS_GetPropertyStr(ctx, catalog, "pending"),
+            JS_NewCFunctionData(ctx, script_call, 2, 1, 1, &pending)};
+        JSValue members = JS_IsException(factory) ? factory : JS_Call(ctx, factory, JS_UNDEFINED, 5, member_args);
         JS_FreeValue(ctx, failure);
+        JS_FreeValue(ctx, pending);
         JS_FreeValue(ctx, member_args[1]);
         JS_FreeValue(ctx, member_args[2]);
+        JS_FreeValue(ctx, member_args[3]);
+        JS_FreeValue(ctx, member_args[4]);
         JS_FreeValue(ctx, factory);
         JS_FreeValue(ctx, tools);
         tools = members;

@@ -14,7 +14,7 @@ type CallReply = extern "C" fn(usize, *const u8, usize);
 type ScriptCall = extern "C" fn(&mut ScriptHost<'_>, *const u8, usize, *const u8, usize, CallReply, usize);
 
 struct ScriptHost<'a> {
-    call: Option<&'a mut dyn FnMut(&str, &str, &Value) -> Result<Value, String>>,
+    call: Option<&'a mut dyn FnMut(&mut String, &str, &Value) -> Result<Value, String>>,
     catalog: &'a [Value],
     namespaces: &'a [Value],
     parent: &'a str,
@@ -44,12 +44,11 @@ extern "C" fn script_call(host: &mut ScriptHost<'_>, name: *const u8, name_size:
             "#describeNamespace" => describe_namespace(host.namespaces, &args),
             _ => {
                 let failed = name == "#failed";
-                let (name, args) = if failed {
+                let (mut name, args) = if failed || name == "#pending" {
                     let Value::Array(args) = args else { return Err(String::from("Invalid failed tool arguments")); };
                     let name = args.first().and_then(json::text).ok_or_else(|| String::from("Invalid failed tool name"))?;
                     (String::from(name), args.get(1).cloned().unwrap_or(Value::Null))
                 } else { (String::from(name), args) };
-                let name = name.as_str();
                 let call = host.call.as_deref_mut().ok_or_else(|| String::from("Tools are unavailable"))?;
                 let id = format!("{}/{}", host.parent, host.calls.len() + 1);
                 let failed_namespace = host.namespaces.iter().filter_map(|namespace| {
@@ -60,9 +59,9 @@ extern "C" fn script_call(host: &mut ScriptHost<'_>, name: *const u8, name_size:
                 let result = if let Some((namespace, error)) = failed_namespace.filter(|_| failed) {
                     Err(format!("Tool \"{}\" is not available: {} failed to connect: {}", name, namespace, error))
                 } else if failed { Err(format!("Tool {} is not available", name)) }
-                else { call(name, id.as_str(), &args) };
+                else { call(&mut name, id.as_str(), &args) };
                 let failed = result.as_ref().map_or(true, |value| matches!(json::get(value, "isError"), Some(Value::Bool(true))));
-                let mut entry = vec![(String::from("id"), Value::Text(id)), (String::from("name"), text(name)),
+                let mut entry = vec![(String::from("id"), Value::Text(id)), (String::from("name"), Value::Text(name)),
                     (String::from("args"), args), (String::from("status"), text(if failed { "error" } else { "ok" }))];
                 if let Err(error) = &result { entry.push((String::from("error"), text(error.as_str()))); }
                 host.calls.push(Value::Object(entry));
@@ -657,7 +656,7 @@ pub fn run(code: &str, journal: Option<&mut Journal>) -> Result<(Value, Vec<Valu
 }
 
 pub fn run_tool(args: &Value, journal: Option<&mut Journal>, catalog: &[Value], namespaces: &[Value], parent: &str,
-    call: &mut dyn FnMut(&str, &str, &Value) -> Result<Value, String>) -> Result<(Value, Vec<Value>), &'static str> {
+    call: &mut dyn FnMut(&mut String, &str, &Value) -> Result<Value, String>) -> Result<(Value, Vec<Value>), &'static str> {
     let code = field(args, "code").ok_or("Expected codemode source")?;
     let (mut result, entries) = run_script(code, journal, true, catalog, namespaces, parent, Some(call))?;
     if let Some(error) = field(&result, "error") {
@@ -675,7 +674,7 @@ pub fn run_tool(args: &Value, journal: Option<&mut Journal>, catalog: &[Value], 
 }
 
 fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog: &'a [Value], namespaces: &'a [Value], parent: &'a str,
-    call: Option<&'a mut dyn FnMut(&str, &str, &Value) -> Result<Value, String>>) -> Result<(Value, Vec<Value>), &'static str> {
+    call: Option<&'a mut dyn FnMut(&mut String, &str, &Value) -> Result<Value, String>>) -> Result<(Value, Vec<Value>), &'static str> {
     let started = std::time::Instant::now();
     let sessionless = journal.is_none();
     if code.len() > 1024 * 1024 { return Err("Codemode script exceeds 1 MiB"); }
@@ -698,6 +697,10 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
         ("failed", Value::Array(namespaces.iter().filter_map(|namespace| {
             field(namespace, "connectionError")?;
             json::get(namespace, "name").cloned()
+        }).collect())),
+        ("pending", Value::Array(namespaces.iter().filter_map(|namespace| {
+            matches!(json::get(namespace, "connecting"), Some(Value::Bool(true)))
+                .then(|| json::get(namespace, "name").cloned()).flatten()
         }).collect())),
     ]));
     let names_size = names.len();
