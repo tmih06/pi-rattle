@@ -31,7 +31,7 @@ export {
 } from "./harness-fixtures.ts";
 export type { Harness, HarnessOptions } from "./harness-fixtures.ts";
 
-export async function createHarness(options: HarnessOptions & { nativeMcpServers?: Record<string, object>; nativeMcpAutoEnableCodemode?: boolean } = {}): Promise<Harness> {
+export async function createHarness(options: HarnessOptions & { nativeCodemode?: boolean; nativeMcpServers?: Record<string, object>; nativeMcpAutoEnableCodemode?: boolean } = {}): Promise<Harness> {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     if (!state) throw new Error("Native simulation harness used outside a test");
     const tempDir = mkdtempSync(join(tmpdir(), "pi-rattle-suite-"));
@@ -471,7 +471,8 @@ export async function createHarness(options: HarnessOptions & { nativeMcpServers
         });
         basePromptOptions = buildPromptOptions();
         systemPrompt = buildSystemPrompt({ ...basePromptOptions, selectedTools: declarations.map(({ name }) => name) });
-        const params = { tools: declarations, persistToolDeclarations: true,
+        const params = { tools: declarations, persistToolDeclarations: true, nativeCodemode: options.nativeCodemode,
+            fixtureTools: options.nativeCodemode ? declarations.filter(({ builtin }) => !builtin) : undefined,
             modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
             systemPrompt, missingTool: missingToolCallback, ...toolHookIds,
             turnStart: turnStartCallback, turnEnd: turnEndCallback, beforeSettle: beforeSettleCallback,

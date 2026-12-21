@@ -268,6 +268,9 @@ user_bash="$suite/regressions/9068-user-bash-fail-closed.test.ts"
 mv "$user_bash.native" "$user_bash"
 cp "$root/tests/simulation-branch-oauth.ts" "$suite/regressions/11520-sdk-summary-oauth-auth.test.ts"
 codemode="$suite/agent-session-codemode.test.ts"
+sed -i '/it("reports script failures as results that keep partial output and the calls that ran"/,+1s/await setup()/await setup(undefined, true)/;
+    s/async function setup(extensionFactories?: HarnessOptions\["extensionFactories"\])/async function setup(extensionFactories?: HarnessOptions["extensionFactories"], nativeCodemode = false)/;
+    s/extensionFactories: \[createCodemodeExtension(), registerTools/nativeCodemode, extensionFactories: [...(nativeCodemode ? [] : [createCodemodeExtension()]), registerTools/' "$codemode"
 sed -i '/it("marks where each text item starts/,/const harness = await setup();/s/const harness = await setup();/const harness = await createHarness({ initialActiveToolNames: ["codemode"] }); harnesses.push(harness);/' "$codemode"
 sed -i -e '/it("resolves bash calls to structured results/,/harnesses.push(harness);/{ /extensionFactories: \[createCodemodeExtension()\],/d; }' \
     -e '/it("resolves read calls to text/,/harnesses.push(harness);/{ /extensionFactories: \[createCodemodeExtension()\],/d; }' "$codemode"

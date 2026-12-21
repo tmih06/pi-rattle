@@ -14,7 +14,7 @@ type CallReply = extern "C" fn(usize, *const u8, usize);
 type ScriptCall = extern "C" fn(&mut ScriptHost<'_>, *const u8, usize, *const u8, usize, CallReply, usize);
 
 struct ScriptHost<'a> {
-    call: Option<&'a mut dyn FnMut(&str, &Value) -> Result<Value, String>>,
+    call: Option<&'a mut dyn FnMut(&str, &str, &Value) -> Result<Value, String>>,
     catalog: &'a [Value],
     parent: &'a str,
     calls: Vec<Value>,
@@ -41,9 +41,9 @@ extern "C" fn script_call(host: &mut ScriptHost<'_>, name: *const u8, name_size:
             "#describeTool" => describe_tool(host.catalog, &args),
             _ => {
                 let call = host.call.as_deref_mut().ok_or_else(|| String::from("Tools are unavailable"))?;
-                let result = call(name, &args);
-                let failed = result.as_ref().map_or(true, |value| matches!(json::get(value, "isError"), Some(Value::Bool(true))));
                 let id = format!("{}/{}", host.parent, host.calls.len() + 1);
+                let result = call(name, id.as_str(), &args);
+                let failed = result.as_ref().map_or(true, |value| matches!(json::get(value, "isError"), Some(Value::Bool(true))));
                 let mut entry = vec![(String::from("id"), Value::Text(id)), (String::from("name"), text(name)),
                     (String::from("args"), args), (String::from("status"), text(if failed { "error" } else { "ok" }))];
                 if let Err(error) = &result { entry.push((String::from("error"), text(error.as_str()))); }
@@ -415,7 +415,7 @@ pub fn run(code: &str, journal: Option<&mut Journal>) -> Result<(Value, Vec<Valu
 }
 
 pub fn run_tool(args: &Value, journal: Option<&mut Journal>, catalog: &[Value], parent: &str,
-    call: &mut dyn FnMut(&str, &Value) -> Result<Value, String>) -> Result<(Value, Vec<Value>), &'static str> {
+    call: &mut dyn FnMut(&str, &str, &Value) -> Result<Value, String>) -> Result<(Value, Vec<Value>), &'static str> {
     let code = field(args, "code").ok_or("Expected codemode source")?;
     let (mut result, entries) = run_script(code, journal, true, catalog, parent, Some(call))?;
     if let Some(error) = field(&result, "error") {
@@ -433,7 +433,7 @@ pub fn run_tool(args: &Value, journal: Option<&mut Journal>, catalog: &[Value], 
 }
 
 fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog: &'a [Value], parent: &'a str,
-    call: Option<&'a mut dyn FnMut(&str, &Value) -> Result<Value, String>>) -> Result<(Value, Vec<Value>), &'static str> {
+    call: Option<&'a mut dyn FnMut(&str, &str, &Value) -> Result<Value, String>>) -> Result<(Value, Vec<Value>), &'static str> {
     let started = std::time::Instant::now();
     let sessionless = journal.is_none();
     if code.len() > 1024 * 1024 { return Err("Codemode script exceeds 1 MiB"); }
