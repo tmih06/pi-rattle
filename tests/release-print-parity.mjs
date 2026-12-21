@@ -156,6 +156,15 @@ const server = createServer(async (request, response) => {
             return;
         }
         const prompt = messages.at(-1).content?.[0]?.text ?? messages.at(-1).content;
+        if (prompt === "MCP namespace withdrawal fixture") {
+            for (const chunk of [
+                openai({ role: "assistant", tool_calls: [{ index: 0, id: "changing-fixture", type: "function",
+                    function: { name: "codemode", arguments: JSON.stringify({ code: "return await tools.mcp__changing__echo({});" }) } }] }),
+                openai({}, "tool_calls"),
+            ]) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            response.end("data: [DONE]\n\n");
+            return;
+        }
         if (prompt === "MCP tool search fixture" && tools?.some(({ function: definition }) => definition.name === "tool_search")) {
             assert.ok(!tools.some(({ function: definition }) => definition.name === "mcp__http__echo"));
             const chunks = [
@@ -1366,15 +1375,18 @@ try {
     const changingFixture = join(work, "mcp-changing-fixture.mjs");
     await writeFile(changingFixture, `import { createInterface } from "node:readline";
         let lists = 0;
+        const prompt = process.argv[2] === "prompt";
         const change = { jsonrpc: "2.0", method: "notifications/tools/list_changed" };
         for await (const line of createInterface({ input: process.stdin })) {
             const { id, method } = JSON.parse(line);
             if (id === undefined) continue;
             const result = method === "initialize"
                 ? { protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: true } }, serverInfo: { name: "changing", version: "1" } }
-                : { tools: ++lists === 2 ? [] : [{ name: "echo", inputSchema: { type: "object" } }] };
+                : method === "tools/call" ? { content: [{ type: "text", text: "done" }] }
+                    : { tools: ++lists === 2 ? [] : [{ name: "echo", inputSchema: { type: "object" } }] };
             const reply = { jsonrpc: "2.0", id, result };
-            const records = method !== "tools/list" ? [reply] : lists === 1 ? [reply, change]
+            const records = prompt ? method === "tools/call" ? [change, reply] : [reply]
+                : method !== "tools/list" ? [reply] : lists === 1 ? [reply, change]
                 : lists === 2 ? [change, reply] : [reply];
             process.stdout.write(records.map((record) => JSON.stringify(record) + "\\n").join(""));
         }`);
@@ -1388,6 +1400,18 @@ try {
     assert.deepEqual(catalogs.map(({ data }) => data.all), [[], ["mcp__changing__echo"], ["mcp__changing__echo"]]);
     assert.deepEqual(catalogs.map(({ data }) => data.active), catalogs.map(({ data }) => data.all));
     console.log("Native MCP stdio list changes: withdrawn and restored tools appear in RPC catalogs");
+    await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
+        changing: { command: process.execPath, args: [changingFixture, "prompt"], exposure: "codemode" },
+    } }));
+    const beforeWithdrawal = requests.length;
+    await execute(candidate, ["--tools", "codemode", ...mcpArgs, "MCP namespace withdrawal fixture", "hello", "hello again"], options);
+    const prompts = requests.slice(beforeWithdrawal).map(({ body }) => body.messages[0].content);
+    assert.equal(prompts.length, 4);
+    assert.match(prompts[0], /mcp__changing/);
+    assert.match(prompts[1], /mcp__changing/);
+    assert.doesNotMatch(prompts[2], /mcp__changing/);
+    assert.doesNotMatch(prompts[3], /mcp__changing/);
+    console.log("Native MCP prompt updates: a withdrawn namespace is removed on the next prompt");
     await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
         http: { url: origin + "/mcp-fixture", exposure: "deferred", headers: { Authorization: "Bearer ${FIXTURE_KEY}" } },
     } }));

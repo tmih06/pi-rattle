@@ -532,8 +532,9 @@ impl Session {
                 }
             }
         }
-        if let Some(sections) = sections.filter(|_| !self.messages.iter().any(is_system)) {
-            let mut system = object([("role", text("system")), ("content", text("")), ("sections", sections),
+        let has_system = self.messages.iter().any(is_system);
+        if let Some(sections) = sections.as_ref().filter(|_| !has_system) {
+            let mut system = object([("role", text("system")), ("content", text("")), ("sections", sections.clone()),
                 ("timestamp", timestamp.clone())]);
             if self.tool_loadout.is_none() && !self.fixture_tools.is_empty() {
                 if let Value::Object(fields) = &mut system {
@@ -541,6 +542,21 @@ impl Session {
                 }
             }
             current.push(system);
+        } else if has_system && (transport.is_some() || self.mcp_tools.has_connections()) {
+            let mut changed = Vec::new();
+            for name in ["codemode", "mcp_servers"] {
+                let previous = self.messages.iter().rev().filter(|message| is_system(message))
+                    .find_map(|message| json::get(message, "sections").and_then(|sections| json::get(sections, name)))
+                    .and_then(json::text);
+                let next = sections.as_ref().and_then(|sections| json::get(sections, name)).and_then(json::text);
+                if previous != next {
+                    changed.push((String::from(name), next.map(text).unwrap_or(Value::Null)));
+                }
+            }
+            if !changed.is_empty() {
+                current.push(object([("role", text("system")), ("content", text("")),
+                    ("sections", Value::Object(changed)), ("timestamp", timestamp.clone())]));
+            }
         } else if transport.is_none() && self.messages.iter().all(|message| json::get(message, "role").and_then(json::text) == Some("custom")) {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
@@ -1387,7 +1403,14 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
     let mut messages: Vec<Value> = history.iter().chain(input.iter()).filter_map(llm_message).collect();
     if transformed.is_none() { prepare_request_system(&mut messages, control); }
     let live = control.transport.is_some();
-    if live && !prior.iter().any(is_system) && !messages.first().is_some_and(is_system) {
+    if live && messages.iter().filter(|message| is_system(message)).skip(1).any(|message|
+        ["codemode", "mcp_servers"].into_iter().any(|name| json::get(message, "sections")
+            .is_some_and(|sections| json::get(sections, name).is_some()))) {
+        if let Some(system) = replay_system(&messages) {
+            messages.retain(|message| !is_system(message));
+            messages.insert(0, system);
+        }
+    } else if live && !prior.iter().any(is_system) && !messages.first().is_some_and(is_system) {
         if let Some(index) = messages.iter().position(is_system) {
             messages[..=index].rotate_right(1);
         }
