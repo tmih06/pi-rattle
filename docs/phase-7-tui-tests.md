@@ -30,7 +30,7 @@ The table records file-level status, not the number of native assertions. “Par
 | overlay-short-content | 1/1 — `overlay_short_content` |
 | overlay-terminal-image | Partial — `overlay_image_cases`, `overlay_image_coverage`, `fullscreen_kitty_redraw`; cached fullscreen Kitty placement protocol is not fully mapped |
 | program-resume | Unmapped |
-| program-status | 5/5 — `program_status_cases`; interactive reporting not wired |
+| program-status | 5/5 — `program_status_cases`; negotiation and agent lifecycle exercised in `tests/interactive-pty.py` |
 | regression-overlay-cjk-boundary | 4/4 — `overlay_line_cases` |
 | regression-regional-indicator-width | 5/5 — `regional_indicator_width_cases` |
 | regression-sigwinch-kill-eacces | Unmapped |

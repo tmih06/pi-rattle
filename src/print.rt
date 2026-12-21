@@ -6,12 +6,14 @@ use crate::credentials::{resolve_key, resolve_key_with_env, resolve_stored_key};
 use crate::extensions::Extensions;
 use crate::json::{self, Value};
 use crate::session_file::{self, Journal, SessionMatch};
-use crate::terminal::{group_tokens, safe_text, StatusKind, Terminal};
+use crate::terminal::{group_tokens, safe_text, ProgramStatus, StatusKind, Terminal};
 use crate::{context_files, models, provider, settings as config, skill_resources, storage, tools};
+use core::cell::RefCell;
 use std::{env, fs, io};
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::string::{String, ToString};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -404,6 +406,10 @@ struct PrintTransport {
     interactive: bool,
     interactive_messages: Vec<Value>,
     interactive_shell_times: Vec<(String, Instant)>,
+    program_status: Option<Rc<RefCell<ProgramStatus>>>,
+    status_session_name: String,
+    status_error: Option<String>,
+    status_running: bool,
     manual_compaction: bool,
 }
 
@@ -665,6 +671,48 @@ impl LiveTransport for PrintTransport {
     }
 
     fn event(&mut self, event: Value) -> Result<(), &'static str> {
+        if let Some(status) = &self.program_status {
+            match field(&event, "type") {
+                Some("agent_start") => {
+                    self.status_running = true;
+                    self.status_error = None;
+                    status.borrow_mut().report("working", &self.status_session_name)?;
+                }
+                Some("message_end") => {
+                    if let Some(message) = json::get(&event, "message").filter(|message| field(message, "role") == Some("assistant")) {
+                        self.status_error = if field(message, "stopReason") == Some("error") {
+                            Some(program_status_error(field(message, "errorMessage")))
+                        } else { None };
+                    }
+                }
+                Some("compaction_start") => status.borrow_mut().report("working", "Compacting context")?,
+                Some("compaction_end") => {
+                    let aborted = matches!(json::get(&event, "aborted"), Some(Value::Bool(true)));
+                    let error = field(&event, "errorMessage").map(|message| program_status_error(Some(message)));
+                    if self.status_running {
+                        if error.is_some() { self.status_error = error; }
+                        status.borrow_mut().report("working", &self.status_session_name)?;
+                    } else if aborted {
+                        status.borrow_mut().report("idle", "")?;
+                    } else if let Some(error) = error {
+                        status.borrow_mut().report("error", &error)?;
+                    } else if field(&event, "reason") == Some("manual") {
+                        status.borrow_mut().report("done", &self.status_session_name)?;
+                    }
+                }
+                Some("agent_settled") => {
+                    self.status_running = false;
+                    if matches!(json::get(&event, "aborted"), Some(Value::Bool(true))) {
+                        status.borrow_mut().report("idle", "")?;
+                    } else if let Some(error) = &self.status_error {
+                        status.borrow_mut().report("error", error)?;
+                    } else {
+                        status.borrow_mut().report("done", &self.status_session_name)?;
+                    }
+                }
+                _ => (),
+            }
+        }
         if self.interactive && field(&event, "type") == Some("tool_execution_start") &&
             field(&event, "toolName") == Some("bash") {
             if let Some(id) = field(&event, "toolCallId") {
@@ -705,6 +753,11 @@ impl LiveTransport for PrintTransport {
     }
 }
 
+fn program_status_error(message: Option<&str>) -> String {
+    let line = message.unwrap_or("").split('\n').next().unwrap_or("").trim();
+    String::from(if line.is_empty() { "Error" } else { line })
+}
+
 fn write_json(value: &Value) -> Result<(), &'static str> {
     if crate::write(1, json::stringify_record(value).as_str()) { Ok(()) } else { Err("Could not write JSON output") }
 }
@@ -731,7 +784,8 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     let codemode_only = json::get(settings, "codemode").and_then(|codemode| field(codemode, "mode")) == Some("only");
     let transport = PrintTransport { params, tools: Vec::new(), mcp_tools, codemode_only, extensions: Extensions::default(),
         extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false,
-        interactive_messages: Vec::new(), interactive_shell_times: Vec::new(), manual_compaction: false };
+        interactive_messages: Vec::new(), interactive_shell_times: Vec::new(), manual_compaction: false,
+        program_status: None, status_session_name: String::new(), status_error: None, status_running: false };
     Ok((session, model, transport))
 }
 
@@ -829,6 +883,10 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     };
     let (mut session, mut model, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted)?;
     transport.interactive = terminal.is_some();
+    if let Some(terminal) = &terminal {
+        transport.program_status = Some(terminal.program_status.clone());
+        terminal.program_status.borrow_mut().report("idle", "")?;
+    }
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     transport.extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
     let mut memory;
@@ -966,6 +1024,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     continue;
                 }
                 if command == "/compact" || command.starts_with("/compact ") {
+                    transport.status_session_name = String::from(journal.name().unwrap_or(""));
                     transport.manual_compaction = true;
                     let result = session.live_compact(journal, &model, command.strip_prefix("/compact ").map(str::trim),
                         &mut transport);
@@ -1210,6 +1269,9 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 resources.as_ref().unwrap().expand(prompt)?
             } else { String::from(prompt) };
             if let Some(terminal) = terminal.as_mut() { terminal.message(prompt.as_str(), true)?; }
+            if terminal.is_some() {
+                transport.status_session_name = String::from(journal.name().unwrap_or(""));
+            }
             let options = object([("textBlock", Value::Bool(true)), ("systemSections", sections.clone()),
                 ("images", Value::Array(std::mem::take(&mut images)))]);
             state = session.live_prompt(&Value::Array(vec![Value::Text(prompt), options]),

@@ -6,12 +6,15 @@ use crate::json::{self, Value};
 use crate::markdown::Markdown;
 use crate::model_selector::ModelSelector;
 use crate::models::field;
+use crate::program_status;
 use crate::select_list::{Item, SelectList, Style};
 use crate::terminal_image::{self, ImageProtocol, TerminalCapabilities};
 use crate::tui::{editor_border, Box, Component, Container, EditorViewport, Input, Spacer, Text, Tui};
 use crate::{width, wrap};
+use core::cell::RefCell;
 use std::env;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::string::String;
 use std::vec::Vec;
 
@@ -42,6 +45,38 @@ pub struct Terminal {
     show_images: bool,
     image_width: usize,
     cell_dimensions: (u32, u32),
+    pub program_status: Rc<RefCell<ProgramStatus>>,
+}
+
+pub struct ProgramStatus {
+    supported: bool,
+    pending: bool,
+    latest: String,
+}
+
+impl ProgramStatus {
+    pub fn report(&mut self, state: &str, message: &str) -> Result<(), &'static str> {
+        let report = program_status::format_status(state, "pi", "", message);
+        if report != self.latest {
+            self.latest = report;
+            if self.supported { write(&self.latest)?; }
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, input: &[u8]) -> Result<(), &'static str> {
+        if std::str::from_utf8(input).is_ok_and(program_status::is_reply) {
+            if self.pending {
+                self.pending = false;
+                self.supported = true;
+                if !self.latest.is_empty() { write(&self.latest)?; }
+            }
+        } else if input.starts_with(b"\x1b[?") && input.ends_with(b"c") &&
+            input[3..input.len() - 1].iter().all(|byte| byte.is_ascii_digit() || *byte == b';') {
+            self.pending = false;
+        }
+        Ok(())
+    }
 }
 
 enum TranscriptEntry {
@@ -915,14 +950,20 @@ impl Terminal {
             _ => 60,
         };
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
+        let status_override = env::var("PI_PROGRAM_STATUS").ok();
+        let status_pending = !matches!(status_override.as_deref(), Some("0" | "1"));
         let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
             editor: Editor::new(), editor_viewport: EditorViewport::default(),
             escape: Vec::new(), pasted: false, keyboard_pushed: false, expanded: false, lost: false,
-            capabilities, show_images, image_width, cell_dimensions: (9, 18) };
+            capabilities, show_images, image_width, cell_dimensions: (9, 18),
+            program_status: Rc::new(RefCell::new(ProgramStatus {
+                supported: status_override.as_deref() == Some("1"), pending: status_pending, latest: String::new(),
+            })) };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
         terminal.keyboard_pushed = true;
-        terminal.write("\x1b[>7u\x1b[?u")?;
+        let status_query = if status_pending { program_status::QUERY } else { "" };
+        terminal.write(&format!("\x1b[>7u\x1b[?u{}\x1b[c", status_query))?;
         if terminal.capabilities.images.is_some() { terminal.write("\x1b[16t")?; }
         Ok(terminal)
     }
@@ -1055,6 +1096,7 @@ impl Terminal {
     }
 
     pub fn new_session(&mut self, announce: bool) -> Result<(), &'static str> {
+        self.program_status.borrow_mut().report("idle", "")?;
         self.transcript.retain(|entry| matches!(entry, TranscriptEntry::Header(_)));
         if announce { self.transcript.push(TranscriptEntry::NewSession); }
         self.render(None)
@@ -1084,7 +1126,7 @@ impl Terminal {
             let action = if !self.escape.is_empty() || byte == 27 {
                 self.escape.push(byte);
                 if !escape_complete(&self.escape, byte) { continue; }
-                self.take_selector_sequence()
+                self.take_selector_sequence()?
             } else {
                 match byte {
                     3 => Some(Sequence::Clear),
@@ -1156,7 +1198,7 @@ impl Terminal {
             let action = if !self.escape.is_empty() || byte == 27 {
                 self.escape.push(byte);
                 if !escape_complete(&self.escape, byte) { continue; }
-                self.take_selector_sequence()
+                self.take_selector_sequence()?
             } else {
                 match byte {
                     3 => Some(Sequence::Clear),
@@ -1217,7 +1259,7 @@ impl Terminal {
             let action = if !self.escape.is_empty() || byte == 27 {
                 self.escape.push(byte);
                 if !escape_complete(&self.escape, byte) { continue; }
-                self.take_selector_sequence()
+                self.take_selector_sequence()?
             } else {
                 match byte {
                     3 => Some(Sequence::Clear),
@@ -1313,7 +1355,7 @@ impl Terminal {
             let action = if !self.escape.is_empty() || byte == 27 {
                 self.escape.push(byte);
                 if !escape_complete(&self.escape, byte) { continue; }
-                self.take_selector_sequence()
+                self.take_selector_sequence()?
             } else {
                 match byte {
                     3 => Some(Sequence::Clear),
@@ -1371,6 +1413,7 @@ impl Terminal {
             if !self.escape.is_empty() || byte == 27 {
                 self.escape.push(byte);
                 if escape_complete(&self.escape, byte) {
+                    if !self.pasted { self.program_status.borrow_mut().receive(&self.escape)?; }
                     match self.escape.as_slice() {
                         b"\x1b[200~" if !self.pasted => { self.pasted = true; self.editor.start_paste(); }
                         b"\x1b[201~" if self.pasted => { self.pasted = false; self.editor.end_paste(); }
@@ -1431,13 +1474,14 @@ impl Terminal {
         Ok(None)
     }
 
-    fn take_selector_sequence(&mut self) -> Option<Sequence> {
+    fn take_selector_sequence(&mut self) -> Result<Option<Sequence>, &'static str> {
+        self.program_status.borrow_mut().receive(&self.escape)?;
         if let Some(size) = terminal_image::cell_size_response(&self.escape) {
             self.cell_dimensions = size;
         }
         let action = kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit));
         self.escape.clear();
-        action
+        Ok(action)
     }
 
     pub fn lost(&self) -> bool { self.lost || unsafe { pi_terminal_disconnected() != 0 } }
@@ -1471,6 +1515,10 @@ impl Drop for Terminal {
             unsafe { pi_terminal_stop(); }
             return;
         }
+        let status = self.program_status.borrow();
+        if status.supported && !status.latest.is_empty() {
+            let _ = self.write(&program_status::format_status("clear", "", "", ""));
+        }
         if self.keyboard_pushed { let _ = self.write("\x1b[<u"); }
         let _ = self.write("\x1b[?2004l");
         if self.fullscreen { let _ = self.write("\x1b[?1049l\x1b[?25h"); }
@@ -1494,6 +1542,9 @@ pub fn group_tokens(count: u64) -> String {
 }
 
 fn escape_complete(sequence: &[u8], byte: u8) -> bool {
+    if sequence.starts_with(b"\x1b]7501;") || b"\x1b]7501;".starts_with(sequence) && sequence.len() >= 2 {
+        return byte == 7 || sequence.ends_with(b"\x1b\\") || sequence.len() > 4096;
+    }
     if sequence == b"\x1b[[" { return false; }
     (sequence.len() == 2 && byte != b'[' && byte != b'O')
         || (sequence.len() > 2 && (64..=126).contains(&byte)) || sequence.len() > 32

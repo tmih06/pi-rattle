@@ -129,7 +129,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
         verify_redraw=False, editor_keys=False, kitty=False, rows=28, quit_command=False,
-        session=None, shutdown_extension=None, tools=None, cell_size_report=None):
+        session=None, shutdown_extension=None, tools=None, cell_size_report=None, status_reply=None):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (rows, 100))
     original = termios.tcgetattr(slave)
@@ -186,6 +186,9 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
             child.send_signal(exit_signal)
         elif script is not None:
             read_until(b"Press ctrl+o to show full startup help")
+            if status_reply is not None:
+                read_until(b"\x1b]7501;?\x1b\\")
+                os.write(master, status_reply)
             if cell_size_report is not None:
                 read_until(b"\x1b[16t")
                 os.write(master, cell_size_report)
@@ -451,6 +454,23 @@ try:
             revision = subprocess.check_output(["git", "-C", pi_root, "rev-parse", "HEAD"], text=True).strip()
             assert revision == "0d3807b86c1c1a1f2fd97c91e79192ce8fe3a327", revision
             verify_styled_snapshot(pi_root)
+            query = b"\x1b]7501;?\x1b\\"
+            da = b"\x1b[?62;4;52c"
+            statuses = [b"state=idle:app=pi", b"state=working:app=pi", b"state=done:app=pi",
+                        b"state=working:app=pi", b"state=done:app=pi"]
+            for override, reply, expected in [(None, query + da, statuses), (None, da + query, []),
+                                               ("1", None, statuses), ("0", None, [])]:
+                status_env = {key: value for key, value in env.items() if key != "PI_PROGRAM_STATUS"}
+                if override is not None:
+                    status_env["PI_PROGRAM_STATUS"] = override
+                for launch in (["node", str(upstream)], [str(candidate)]):
+                    frames = run(launch, directory, status_env, "regular", status_reply=reply,
+                                 script=[b"hello\r", b"again\r"], quit_command=True)
+                    output = frames[-1]
+                    actual = re.findall(rb"\x1b\]7501;(state=[^\x1b]*)\x1b\\", output)
+                    assert actual == expected, (launch, override, reply, actual)
+                    assert (query in output) == (override is None), (launch, override, output[:300])
+            print("Interactive PTY differential: program status negotiation and lifecycle matched")
             env.pop("NO_COLOR", None)
             env["COLORTERM"] = "truecolor"
             env["PI_PACKAGE_DIR"] = str(upstream.parent.parent)
