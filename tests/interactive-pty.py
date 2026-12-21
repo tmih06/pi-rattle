@@ -651,18 +651,35 @@ try:
                                  "content": [{"type": "text", "text": "Read image file pixel.png [image/png]"},
                                              {"type": "image", "mimeType": "image/png", "data": pixel}]}},
                 ]
-                frames = []
-                for launch in (["node", str(upstream)], [str(candidate)]):
-                    image_path.write_text("".join(json.dumps(entry) + "\n" for entry in image_entries))
-                    frame, = run(launch, directory, {**env, "PI_IMAGE_PROTOCOL": "none"}, mode, session=image_path,
-                                 script=[(b"\x0f", b"[Image: [image/png] 1x1]")])
-                    frames.append(rendered_screen(frame, pi_root))
-                diff = "".join(difflib.unified_diff(*frames, fromfile=f"Pinned Pi ({mode}, read image fallback)",
-                                                   tofile=f"Native Rattle ({mode}, read image fallback)"))
-                if diff:
-                    failures.append(diff)
-                else:
-                    print(f"Interactive PTY differential: read image fallback matched in {mode} mode (1 frame)")
+                (agent / "settings.json").write_text(json.dumps({"terminal": {"imageWidthCells": 12}}))
+                for protocol in ("none", "kitty", "iterm2"):
+                    frames = []
+                    placements = []
+                    for launch in (["node", str(upstream)], [str(candidate)]):
+                        image_path.write_text("".join(json.dumps(entry) + "\n" for entry in image_entries))
+                        fallback = protocol == "none" or (protocol == "iterm2" and mode == "fullscreen")
+                        wait_for = b"[Image: [image/png] 1x1]" if fallback else b"Tool output: expanded"
+                        initial, frame = run(launch, directory, {**env, "PI_IMAGE_PROTOCOL": protocol}, mode,
+                                             session=image_path, script=[(b"", b""), (b"\x0f", wait_for)])
+                        if protocol == "kitty":
+                            matches = re.findall(rb"\x1b_G([^;]+);" + re.escape(pixel.encode()) + rb"\x1b\\", frame)
+                            assert matches, (mode, protocol, launch)
+                            placements.append({tuple(sorted(value for value in match.split(b",")
+                                                            if not value.startswith(b"i="))) for match in matches})
+                        elif protocol == "iterm2":
+                            matches = re.findall(rb"\x1b\]1337;File=([^:]+):" + re.escape(pixel.encode()) + rb"\x07", initial)
+                            assert bool(matches) == (not fallback), (mode, protocol, launch)
+                            placements.append(set(matches))
+                        frames.append(rendered_screen(frame, pi_root))
+                    assert not placements or placements[0] == placements[1], (protocol, placements)
+                    scenario = f"read image {protocol if protocol != 'none' else 'fallback'}"
+                    diff = "".join(difflib.unified_diff(*frames, fromfile=f"Pinned Pi ({mode}, {scenario})",
+                                                       tofile=f"Native Rattle ({mode}, {scenario})"))
+                    if diff:
+                        failures.append(diff)
+                    else:
+                        print(f"Interactive PTY differential: {scenario} matched in {mode} mode (1 frame)")
+                (agent / "settings.json").unlink()
                 for scenario, fixture, marker in [
                     ("branch summary", seed[:2], b"Branch summary"),
                     ("compaction summary", [seed[0], {**seed[2], "parentId": None, "firstKeptEntryId": "compact"}],
