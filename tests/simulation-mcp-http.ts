@@ -7,6 +7,7 @@ export async function serveMcpFixture(
     pair: { client: InMemoryTransport; server: InMemoryTransport },
     onInitialize: () => void,
     listChanges = false,
+    initializeReplyGate?: Promise<void>,
 ) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     if (!state) throw new Error("MCP server fixture used outside a test");
@@ -43,9 +44,13 @@ export async function serveMcpFixture(
             response.writeHead(202).end();
             return;
         }
-        const remove = pair.client.onMessage((reply) => {
+        const remove = pair.client.onMessage(async (reply) => {
             if (!("id" in reply) || reply.id !== message.id) return;
             remove();
+            if (message.method === "initialize" && initializeReplyGate) {
+                await initializeReplyGate;
+                if (response.destroyed) return;
+            }
             response.setHeader("Content-Type", "application/json");
             if (listChanges && message.method === "initialize" && "result" in reply &&
                 reply.result && typeof reply.result === "object") {
