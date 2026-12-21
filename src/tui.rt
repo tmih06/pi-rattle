@@ -248,7 +248,7 @@ impl<'a> Text<'a> {
             let margin = self.padding_x.min(width.saturating_sub(1) / 2);
             let normalized = self.text.replace('\t', "   ");
             let content = wrap::wrap(&normalized, width - margin * 2);
-            padded_rows(content, width, margin, self.padding_y, self.background, &mut lines);
+            padded_rows(&content, width, margin, self.padding_y, self.background, &mut lines);
         }
         let lines = RcSlice::from(lines);
         *self.cache.borrow_mut() = Some((width, lines.clone()));
@@ -343,10 +343,31 @@ impl Component for Loader<'_> {
 }
 
 pub struct Box<'a> {
-    pub children: Container<'a>,
-    pub padding_x: usize,
-    pub padding_y: usize,
-    pub background: Option<&'a dyn Fn(&str) -> String>,
+    children: Container<'a>,
+    padding_x: usize,
+    padding_y: usize,
+    background: Option<&'a dyn Fn(&str) -> String>,
+    cache: RefCell<Option<BoxFrame>>,
+}
+
+struct BoxFrame {
+    width: usize,
+    content: RcSlice<String>,
+    rows: RcSlice<String>,
+}
+
+impl<'a> Box<'a> {
+    pub fn new(children: Vec<&'a dyn Component>, padding_x: usize, padding_y: usize,
+        background: Option<&'a dyn Fn(&str) -> String>) -> Self {
+        Self { children: Container::new(children), padding_x, padding_y, background, cache: RefCell::new(None) }
+    }
+
+    pub fn set_background(&mut self, background: Option<&'a dyn Fn(&str) -> String>) {
+        self.background = background;
+        self.invalidate();
+    }
+
+    pub fn invalidate(&mut self) { *self.cache.get_mut() = None; }
 }
 
 impl Component for Box<'_> {
@@ -356,19 +377,35 @@ impl Component for Box<'_> {
         let mut content = Vec::new();
         self.children.render(width - margin * 2, &mut content);
         if !content.is_empty() {
-            padded_rows(content, width, margin, self.padding_y, self.background, lines);
+            padded_rows(&content, width, margin, self.padding_y, self.background, lines);
         }
+    }
+
+    fn rendered_lines(&self, width: usize) -> RcSlice<String> {
+        let margin = self.padding_x.min(width.saturating_sub(1) / 2);
+        let content = self.children.rendered_lines(width - margin * 2);
+        if let Some(frame) = self.cache.borrow().as_ref()
+            .filter(|frame| frame.width == width && RcSlice::ptr_eq(&frame.content, &content)) {
+            return frame.rows.clone();
+        }
+        let mut rows = Vec::new();
+        if width != 0 && !content.is_empty() {
+            padded_rows(content.as_ref(), width, margin, self.padding_y, self.background, &mut rows);
+        }
+        let rows = RcSlice::from(rows);
+        *self.cache.borrow_mut() = Some(BoxFrame { width, content, rows: rows.clone() });
+        rows
     }
 }
 
-fn padded_rows(content: Vec<String>, width: usize, margin: usize, vertical: usize,
+fn padded_rows(content: &[String], width: usize, margin: usize, vertical: usize,
     background: Option<&dyn Fn(&str) -> String>, lines: &mut Vec<String>) {
     let paint = |row: String| if let Some(background) = background { background(&row) } else { row };
     let blank = paint(" ".repeat(width));
     lines.extend(std::iter::repeat(blank.clone()).take(vertical));
     let left = " ".repeat(margin);
     for line in content {
-        let right = width.saturating_sub(margin + width::visible(&line));
+        let right = width.saturating_sub(margin + width::visible(line));
         let row = format!("{}{}{}", left, line, " ".repeat(right));
         lines.push(paint(row));
     }

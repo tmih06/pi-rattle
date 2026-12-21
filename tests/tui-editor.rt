@@ -8,7 +8,7 @@ use editor_source::settings_list::{self, Action as SettingAction, Binding, Event
 use editor_source::terminal_image::{self, Image, ImageProtocol};
 use editor_source::undo_stack::{UNDO_STACK_LIMIT, UndoStack};
 use editor_source::{grapheme, width, wrap, Editor, Key};
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::fs;
 use std::rc::RcSlice;
 use std::string::String;
@@ -294,12 +294,36 @@ fn text_and_box_layout() {
     assert!(lines.iter().all(|row| width::visible(row) == 3));
     lines.clear();
     let paint = |row: &str| format!("\x1b[44m{}\x1b[49m", row);
-    Box { children: Container::new(vec![&Text::new("x", 0, 0), &Spacer::new(1)]),
-        padding_x: 1, padding_y: 1, background: Some(&paint) }.render(5, &mut lines);
+    Box::new(vec![&Text::new("x", 0, 0), &Spacer::new(1)], 1, 1, Some(&paint)).render(5, &mut lines);
     assert_eq!(lines.join("|"), "\x1b[44m     \x1b[49m|\x1b[44m x   \x1b[49m|\x1b[44m     \x1b[49m|\x1b[44m     \x1b[49m");
     lines.clear();
-    Box { children: Container::new(Vec::new()), padding_x: 1, padding_y: 1, background: None }.render(5, &mut lines);
+    Box::new(Vec::new(), 1, 1, None).render(5, &mut lines);
     assert!(lines.is_empty());
+}
+
+fn box_output_reuse() {
+    let color = Cell::new("red");
+    let calls = Cell::new(0);
+    let paint = |text: &str| {
+        calls.set(calls.get() + 1);
+        format!("<{}>{}", color.get(), text)
+    };
+    let green = |text: &str| format!("<green>{}", text);
+    let child = Text::new("boxed", 0, 0);
+    let mut panel = Box::new(vec![&child], 0, 0, Some(&paint));
+    let first = panel.rendered_lines(20);
+    let before = calls.get();
+    color.set("blue");
+    assert!(RcSlice::ptr_eq(&panel.rendered_lines(20), &first));
+    assert_eq!(calls.get(), before);
+    panel.invalidate();
+    assert!(panel.rendered_lines(20).as_ref()[0].starts_with("<blue>"));
+    color.set("yellow");
+    panel.set_background(Some(&paint));
+    assert!(panel.rendered_lines(20).as_ref()[0].starts_with("<yellow>"));
+    panel.set_background(Some(&green));
+    assert!(panel.rendered_lines(20).as_ref()[0].starts_with("<green>"));
+    assert!(first.as_ref()[0].starts_with("<red>"));
 }
 
 fn select_item(label: &str, description: &str) -> Item {
@@ -1057,6 +1081,7 @@ fn main() {
     text_and_box_layout();
     text_cache_identity();
     container_output_reuse();
+    box_output_reuse();
     ansi_wrapping_cases();
     grapheme_slice_cases();
     println!("Rattle terminal width: grapheme slicing, strict cell bounds, tab width, and ANSI order passed");
@@ -1070,6 +1095,7 @@ fn main() {
     println!("Rattle TUI: Text and Box layout, ANSI/OSC wrapping, CJK and partial flags passed");
     println!("Rattle Text: upstream unchanged wrapped-line identity passed");
     println!("Rattle Container and Spacer: nested reuse, equal replacements, width and child changes passed");
+    println!("Rattle Box: stable output and background invalidation passed");
     select_list_cases();
     select_list_styled_truncation();
     println!("Rattle SelectList: 6 upstream layout and page-navigation cases passed");
