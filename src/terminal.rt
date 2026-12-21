@@ -7,7 +7,7 @@ use crate::markdown::Markdown;
 use crate::models::field;
 use crate::select_list::{Item, SelectList, Style};
 use crate::terminal_image::{self, ImageProtocol, TerminalCapabilities};
-use crate::tui::{Box, Component, Container, Input, Spacer, Text, Tui};
+use crate::tui::{editor_border, Box, Component, Container, EditorViewport, Input, Spacer, Text, Tui};
 use crate::{width, wrap};
 use std::env;
 use std::string::String;
@@ -30,6 +30,7 @@ pub struct Terminal {
     footer: Footer,
     size: u32,
     editor: Editor,
+    editor_viewport: EditorViewport,
     escape: Vec<u8>,
     pasted: bool,
     keyboard_pushed: bool,
@@ -178,7 +179,7 @@ impl Component for EditorRows {
 }
 
 impl EditorRows {
-    fn layout(text: &str, offset: usize, width: usize, height: usize) -> (Self, (usize, usize)) {
+    fn layout(text: &str, offset: usize, width: usize, height: usize, viewport: &mut EditorViewport) -> (Self, (usize, usize)) {
         let inner = width.saturating_sub(1).max(1);
         let mut rows = vec![String::new()];
         let mut cells = 0;
@@ -209,11 +210,9 @@ impl EditorRows {
             index = end;
         }
         if offset == text.len() { cursor = (rows.len() - 1, cells, rows.last().unwrap().len()); }
-        let limit = (height * 3 / 10).max(5);
-        let start = (cursor.0 + 1).saturating_sub(limit);
-        let end = (start + limit).min(rows.len());
-        let border: String = format!("\x1b[2m{}", std::iter::repeat('─').take(width).collect::<String>());
-        let mut frame = vec![border.clone()];
+        let (start, end) = viewport.visible_rows(cursor.0, rows.len(), height);
+        let bottom = editor_border(width, '↓', rows.len() - end);
+        let mut frame = vec![format!("\x1b[2m{}", editor_border(width, '↑', start))];
         for (index, mut row) in rows.drain(start..end).enumerate() {
             pad_row(&mut row, width);
             if start + index == cursor.0 && cursor.2 < row.len() {
@@ -223,7 +222,7 @@ impl EditorRows {
             }
             frame.push(row);
         }
-        frame.push(border);
+        frame.push(format!("\x1b[2m{}", bottom));
         (Self(frame), (end - cursor.0, (cursor.1 + 1).min(width)))
     }
 }
@@ -380,7 +379,8 @@ impl Terminal {
         };
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
         let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
-            editor: Editor::new(), escape: Vec::new(), pasted: false, keyboard_pushed: false, expanded: false, lost: false,
+            editor: Editor::new(), editor_viewport: EditorViewport::default(),
+            escape: Vec::new(), pasted: false, keyboard_pushed: false, expanded: false, lost: false,
             capabilities };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
@@ -412,7 +412,7 @@ impl Terminal {
             hyperlinks: self.capabilities.hyperlinks, true_color: self.capabilities.true_color };
         let columns = if columns == 0 { 80 } else { columns };
         let rows = if rows == 0 { 24 } else { rows };
-        let editor = editor.map(|(text, offset)| EditorRows::layout(text, offset, columns, rows));
+        let editor = editor.map(|(text, offset)| EditorRows::layout(text, offset, columns, rows, &mut self.editor_viewport));
         let mut controls = Container { children: Vec::new() };
         let widget_spacer = Spacer(1);
         if let Some(input) = selector.or_else(|| editor.as_ref().map(|(input, _)| input as &dyn Component)) {
@@ -654,6 +654,7 @@ impl Terminal {
 
     fn submit(&mut self) -> Result<Option<String>, &'static str> {
         let input = self.editor.take();
+        self.editor_viewport = EditorViewport::default();
         self.add_history(input.as_str());
         self.render(None)?;
         Ok(Some(input))

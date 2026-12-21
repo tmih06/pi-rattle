@@ -420,6 +420,7 @@ try:
             env["PI_PACKAGE_DIR"] = str(upstream.parent.parent)
             failures = []
             wrapped_prompt = "one two three four five six seven eight nine ten " * 3 + "done"
+            scrolling_prompt = "\n".join(f"editor row {index}" for index in range(10))
             scenarios = [
                 ("backspace and multiline paste", [b"hexx\x7f\x7fllo\r", b"\x1b[200~two\nlines\x1b[201~\r"],
                  ["hello", "two\nlines"]),
@@ -434,6 +435,8 @@ try:
                  [b"two\\\rlines\r", b"hello\x01\x1d\x1dO\r"], ["two\nlines", "Ohello"]),
                 ("word-wrapped user message", [b"\x1b[200~" + wrapped_prompt.encode() + b"\x1b[201~\r"],
                  [wrapped_prompt]),
+                ("editor scroll indicators", [(b"\x1b[200~" + scrolling_prompt.encode() + b"\x1b[201~", "↑ 2 more".encode()),
+                 (b"\x1b[A" * 8, "↓ 1 more".encode()), b"\r"], [scrolling_prompt]),
                 ("assistant Markdown", [b"markdown fixture\r"], ["markdown fixture"]),
                 ("assistant Markdown blockquote", [b"blockquote fixture\r"], ["blockquote fixture"]),
                 ("assistant Markdown link", [b"link fixture\r"], ["link fixture"]),
