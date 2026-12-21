@@ -448,6 +448,7 @@ pub struct DirectTools {
     connections: Vec<Client>,
     resources: Vec<(String, usize)>,
     namespaces: Vec<(String, String)>,
+    schema_problems: Vec<String>,
     pub disable_auto_codemode: bool,
 }
 
@@ -582,6 +583,11 @@ impl DirectTools {
         self.definitions.iter().any(|tool| tool.exposure == "deferred")
     }
 
+    pub fn schema_warning(&self) -> Option<String> {
+        if self.schema_problems.is_empty() { return None; }
+        Some(format!("MCP servers need attention:\n  {}\nRun /mcp to fix.", self.schema_problems.join("\n  ")))
+    }
+
     pub fn codemode_warning(&self, codemode: bool, tool_search: bool) -> Option<&'static str> {
         if codemode || tool_search { return None; }
         if self.disable_auto_codemode && self.needs_codemode() {
@@ -610,6 +616,7 @@ impl DirectTools {
             .map(|remote| (String::from(remote), tool_name(server.as_str(), remote, false))).collect();
         let connection = direct.connections.len();
         let start = direct.definitions.len();
+        let mut demoted = Vec::new();
         for definition in definitions {
             let Some(remote) = field(&definition, "name").filter(|name| !name.is_empty()) else { continue; };
             let exposure = exposure(&config, remote).unwrap_or("codemode");
@@ -625,7 +632,10 @@ impl DirectTools {
             if !schema.iter().any(|(key, _)| key == "type") { schema.push((String::from("type"), text("object"))); }
             if !schema.iter().any(|(key, _)| key == "properties") { schema.push((String::from("properties"), object([]))); }
             let schema = Value::Object(schema);
-            let exposure = if exposure == "direct" && !declarable(&schema) { "codemode" } else { exposure };
+            let exposure = if exposure == "direct" && !declarable(&schema) {
+                demoted.push(String::from(remote));
+                "codemode"
+            } else { exposure };
             let active = exposure == "direct" && named;
             let description = field(&definition, "description").map(str::trim).filter(|value| !value.is_empty())
                 .or_else(|| field(&definition, "title"))
@@ -641,6 +651,10 @@ impl DirectTools {
             direct.definitions.push(DirectTool { name, description, schema, active, initially_active: active, exposure: String::from(exposure),
                 output_schema: json::get(&definition, "outputSchema").cloned().unwrap_or(Value::Null),
                 annotations, server: server.clone(), remote: String::from(remote), connection: Some(connection) });
+        }
+        if !demoted.is_empty() {
+            direct.schema_problems.push(format!("{}: {} only reachable from codemode (parameter names providers reject)",
+                server, demoted.join(", ")));
         }
         let resources = client.resources && matches!(default, None | Some("direct" | "codemode" | "deferred"));
         if resources {

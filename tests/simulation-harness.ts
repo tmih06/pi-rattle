@@ -85,7 +85,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
     let journal = await native.request("session.open", { path: sessionPath, ...(fixture && { leafId: fixture.getLeafId() }) });
     let nativeMcpTools: {
         all: ReturnType<Harness["session"]["getAllTools"]>; active: string[]; callable: string[];
-        modelTools: Harness["session"]["agent"]["state"]["tools"]; warning: string | null;
+        modelTools: Harness["session"]["agent"]["state"]["tools"]; warning: string | null; schemaWarning: string | null;
     } | undefined =
         options.nativeMcpServers && await native.request("session.configureMcpTools", {
             servers: options.nativeMcpServers, allowed: options.allowedToolNames?.join(","),
@@ -1775,6 +1775,10 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 if (nativeMcpTools?.warning && bindings.uiContext) {
                     bindings.uiContext.notify(nativeMcpTools.warning, "warning");
                     nativeMcpTools.warning = null;
+                }
+                if (nativeMcpTools?.schemaWarning && bindings.uiContext) {
+                    bindings.uiContext.notify(nativeMcpTools.schemaWarning, "warning");
+                    nativeMcpTools.schemaWarning = null;
                 }
                 await write;
                 journal = await native.request("session.state");

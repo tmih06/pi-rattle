@@ -46,6 +46,7 @@ sed -i \
     -e '1i import { serveMcpFixture } from "./simulation-mcp-http.ts";' \
     -e '/^[[:space:]]*it("removes MCP tools with --no-tools"/,/^[[:space:]]*});/s/await setup("direct", undefined, {/await setupNativeDirect({/' \
     -e '/^[[:space:]]*it("declares directly exposed MCP tools to the model"/,/^[[:space:]]*});/s/await setup("direct")/await setupNativeDirect()/' \
+    -e '/^[[:space:]]*it("reaches a direct MCP tool whose parameter names providers reject from codemode, and says so"/,+10s/await setup("direct", () => tools, { builtInTools: \["tool_search"\] })/await setupNativeDirect({ listTools: () => tools, builtInTools: ["tool_search"] })/' \
     -e '/^[[:space:]]*it("does not declare unnamed MCP tools restored from the transcript"/,+10{ s/await setup("direct")/await setupNativeDirect()/; s/await setup("direct", undefined, {/await setupNativeDirect({/; }' \
     -e '/^[[:space:]]*it("rejects direct model calls to codemode-only MCP tools,/,+1s/await setup("codemode")/await setupNativeDirect({}, "codemode")/' \
     -e '/^[[:space:]]*it("keeps codemode-only MCP tools callable across tree navigation"/,/^[[:space:]]*});/s/await setup("codemode")/await setupNativeDirect({}, "codemode")/' \

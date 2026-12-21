@@ -1337,6 +1337,19 @@ try {
         ]);
     }
     assert.ok(mcpRequests.some(({ method, session }) => method === "tools/call" && session === "fixture-session"));
+    const demotedFixture = join(work, "mcp-demoted-fixture.mjs");
+    await writeFile(demotedFixture, (await readFile(stdioFixture, "utf8"))
+        .replace('name: "echo", inputSchema: { type: "object" }', 'name: "echo", inputSchema: { type: "object", properties: { "$value": {} } }'));
+    const mcpConfig = join(agent, "mcp.json");
+    const previousMcpConfig = await readFile(mcpConfig, "utf8");
+    const demotedConfig = JSON.parse(previousMcpConfig);
+    demotedConfig.mcpServers.stdio.args = [demotedFixture];
+    await writeFile(mcpConfig, JSON.stringify(demotedConfig));
+    const demoted = await execute(candidate, [...mcpArgs, "hello"], options);
+    assert.match(demoted.stderr, /stdio: echo only reachable from codemode \(parameter names providers reject\)/);
+    assert.deepEqual(requests.at(-1).body.tools.map(({ function: tool }) => tool.name), ["codemode", "mcp__http__echo"]);
+    await writeFile(mcpConfig, previousMcpConfig);
+    console.log("Native MCP schema demotion: provider-incompatible tool omitted and reported");
     await execute(candidate, ["--tools", "mcp__*__echo", "--exclude-tools", "mcp__stdio__*", ...mcpArgs, "hello"], options);
     assert.deepEqual(requests.at(-1).body.tools.map(({ function: tool }) => tool.name), ["mcp__http__echo"]);
     const beforeNoTools = mcpRequests.length;
