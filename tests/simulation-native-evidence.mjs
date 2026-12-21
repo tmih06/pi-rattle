@@ -24,6 +24,7 @@ certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prom
     "lets tool_search declare unnamed MCP tools when --tools names it",
     "finds nothing to load when every matching tool is already declared",
     "treats codemode MCP tools as reachable through an active tool_search",
+    "describes the server with its configured description and returns its instructions to scripts",
 ]);
 certify("agent-session-mcp-oauth.test.ts", ["rpc.get_tools", "rpc.close"], [
     "closes the session without refreshing an expiring token",
