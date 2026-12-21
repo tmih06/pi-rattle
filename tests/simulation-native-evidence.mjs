@@ -14,6 +14,8 @@ certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prom
     "lists and reads resources with Codex's resource tools",
     "makes the resource tools callable from codemode for codemode servers",
     "does not activate codemode when autoEnableCodemode is false",
+    "reaches deferred MCP tools through codemode when tool_search is not available",
+    "warns when deferred MCP tools have neither tool_search nor codemode",
     "finds tools from scripts with searchTools() and describeTool()",
     "routes tools whose names differ only in - and _ (reverse: false)",
     "routes tools whose names differ only in - and _ (reverse: true)",
@@ -486,7 +488,8 @@ export function nativeEvidence(file, title) {
         return "find.customResult";
     }
     if (file === "agent-session-mcp.test.ts" &&
-        (title === "filters MCP tools by the mcp__ entries of --tools" || title === "removes MCP tools matching --exclude-tools patterns")) {
+        (title === "filters MCP tools by the mcp__ entries of --tools" || title === "removes MCP tools matching --exclude-tools patterns" ||
+            title === "keeps MCP tools when --tools names no MCP tool")) {
         return "session.configureMcpTools";
     }
     const rule = cases.get(file);

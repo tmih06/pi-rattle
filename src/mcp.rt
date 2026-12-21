@@ -545,8 +545,12 @@ impl DirectTools {
     }
 
     pub fn codemode_warning(&self, active: bool) -> Option<&'static str> {
-        (self.disable_auto_codemode && self.needs_codemode() && !active).then_some(
-            "MCP tools are only reachable from the codemode or tool_search tool, but neither is active (autoEnableCodemode is false); they cannot be called.")
+        if active { return None; }
+        if self.disable_auto_codemode && self.needs_codemode() {
+            return Some("MCP tools are only reachable from the codemode or tool_search tool, but neither is active (autoEnableCodemode is false); they cannot be called.");
+        }
+        self.definitions.iter().any(|tool| tool.exposure == "deferred").then_some(
+            "MCP tools are only reachable from the codemode or tool_search tool, but neither is active; they cannot be called.")
     }
 
   pub fn connect_servers(servers: Vec<(String, Value)>, cwd: &PathBuf, agent: Option<&PathBuf>, allowed: Option<&str>, excluded: &str) -> Self {
@@ -561,7 +565,7 @@ impl DirectTools {
         let overrides = json::get(&config, "toolExposure");
         let default = field(&config, "exposure");
         if default == Some("hidden") && !matches!(overrides, Some(Value::Object(fields))
-            if fields.iter().any(|(_, value)| matches!(json::text(value), Some("direct" | "codemode")))) { continue; }
+            if fields.iter().any(|(_, value)| matches!(json::text(value), Some("direct" | "codemode" | "deferred")))) { continue; }
         let Ok(mut client) = connect(&config, cwd, agent.map(|agent| (agent, server.as_str()))) else { continue; };
         let definitions = list_tools(&mut client).unwrap_or_default();
         let plain: Vec<_> = definitions.iter().filter_map(|definition| field(definition, "name"))
@@ -571,7 +575,7 @@ impl DirectTools {
         for definition in definitions {
             let Some(remote) = field(&definition, "name").filter(|name| !name.is_empty()) else { continue; };
             let exposure = exposure(&config, remote).unwrap_or("codemode");
-            if !matches!(exposure, "direct" | "codemode") { continue; }
+            if !matches!(exposure, "direct" | "codemode" | "deferred") { continue; }
             let name = tool_name(server.as_str(), remote, false);
             let taken = plain.iter().any(|(other, plain)| other != remote && plain == &name) ||
                 direct.definitions.iter().any(|tool| tool.name == name);
@@ -599,11 +603,12 @@ impl DirectTools {
             direct.definitions.push(DirectTool { name, description, schema, active, exposure: String::from(exposure),
                 annotations, server: server.clone(), remote: String::from(remote), connection: Some(connection) });
         }
-        let resources = client.resources && matches!(default, None | Some("direct" | "codemode"));
+        let resources = client.resources && matches!(default, None | Some("direct" | "codemode" | "deferred"));
         if resources {
             direct.resources.push((server, connection));
             if default == Some("direct") { resource_exposure = Some("direct"); }
-            else if resource_exposure.is_none() { resource_exposure = Some("codemode"); }
+            else if default != Some("deferred") && resource_exposure != Some("direct") { resource_exposure = Some("codemode"); }
+            else if resource_exposure.is_none() { resource_exposure = Some("deferred"); }
         }
         if direct.definitions.len() != start || resources { direct.connections.push(client); }
     }
@@ -625,7 +630,7 @@ impl DirectTools {
 
     pub fn call(&mut self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
         let tool = self.definitions.iter().find(|tool| tool.name == name)?;
-        if tool.exposure == "codemode" { return Some(Err(Self::codemode_only(name))); }
+        if matches!(tool.exposure.as_str(), "codemode" | "deferred") { return Some(Err(Self::codemode_only(name))); }
         if !tool.active { return None; }
         let Some(connection) = tool.connection else { return Some(self.run_resource(name, arguments)); };
         let client = &mut self.connections[connection];
@@ -634,12 +639,12 @@ impl DirectTools {
     }
 
     pub fn nested_names(&self) -> Vec<Value> {
-        self.definitions.iter().filter(|tool| tool.active || tool.exposure == "codemode")
+        self.definitions.iter().filter(|tool| tool.callable_from_script())
             .map(|tool| text(tool.name.as_str())).collect()
     }
 
     pub fn nested_catalog(&self) -> Vec<Value> {
-        self.definitions.iter().filter(|tool| tool.active || tool.exposure == "codemode").map(|tool| {
+        self.definitions.iter().filter(|tool| tool.callable_from_script()).map(|tool| {
             let mut fields = vec![(String::from("name"), text(tool.name.as_str())), (String::from("description"), text(tool.description.as_str())),
                 (String::from("parameters"), tool.schema.clone())];
             if tool.connection.is_some() {
@@ -650,7 +655,7 @@ impl DirectTools {
     }
 
     pub fn call_nested(&mut self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
-        let tool = self.definitions.iter().find(|tool| tool.name == name && (tool.active || tool.exposure == "codemode"))?;
+        let tool = self.definitions.iter().find(|tool| tool.name == name && tool.callable_from_script())?;
         let Some(connection) = tool.connection else {
             return Some(self.run_resource(name, arguments).map(|result|
                 json::get(&result, "structuredContent").cloned().unwrap_or(Value::Null)));
@@ -661,7 +666,7 @@ impl DirectTools {
     }
 
     pub fn direct_error(&self, name: &str) -> Option<String> {
-        self.definitions.iter().any(|tool| tool.name == name && tool.exposure == "codemode")
+        self.definitions.iter().any(|tool| tool.name == name && matches!(tool.exposure.as_str(), "codemode" | "deferred"))
             .then(|| Self::codemode_only(name))
     }
 
@@ -795,6 +800,10 @@ fn resource_pages(client: &mut Client, server: &str, method: &str, key: &str) ->
 }
 
 impl DirectTool {
+    fn callable_from_script(&self) -> bool {
+        self.active || matches!(self.exposure.as_str(), "codemode" | "deferred")
+    }
+
     pub fn metadata(&self) -> Value {
         let mut fields = vec![(String::from("name"), text(self.name.as_str())),
             (String::from("description"), text(self.description.as_str())),
