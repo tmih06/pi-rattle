@@ -121,6 +121,59 @@ pub fn fit(text: &str, width: usize) -> &str {
     &text[..at]
 }
 
+fn ansi_prefix(text: &str, limit: usize) -> (&str, usize, bool, &str) {
+    let mut at = 0;
+    let mut cells = 0;
+    let mut end = 0;
+    let mut link = "";
+    let mut kept_link = "";
+    while at < text.len() {
+        if text.as_bytes()[at] == 27 {
+            if let Some(next) = ansi_end(text.as_bytes(), at) {
+                let sequence = &text[at..next];
+                if let Some(body) = sequence.strip_prefix("\x1b]8;") {
+                    let (body, close) = if let Some(body) = body.strip_suffix('\x07') {
+                        (body, "\x1b]8;;\x07")
+                    } else { (body.strip_suffix("\x1b\\").unwrap_or(body), "\x1b]8;;\x1b\\") };
+                    if let Some((_, url)) = body.split_once(';') {
+                        link = if url.is_empty() { "" } else { close };
+                    }
+                }
+                at = next;
+                continue;
+            }
+        }
+        let next = grapheme::next(text.as_bytes(), at);
+        let width = cluster(&text[at..next]);
+        if cells + width > limit { return (&text[..end], cells, false, kept_link); }
+        cells += width;
+        at = next;
+        end = at;
+        kept_link = link;
+    }
+    (&text[..end], cells, true, kept_link)
+}
+
+pub fn truncate(text: &str, limit: usize, ellipsis: &str, pad: bool) -> String {
+    if limit == 0 { return String::new(); }
+    let (_, cells, fits, _) = ansi_prefix(text, limit);
+    if fits {
+        let mut result = String::from(text);
+        if pad { result.push_str(&" ".repeat(limit - cells)); }
+        return result;
+    }
+    let (clipped, ellipsis_width, whole, _) = ansi_prefix(ellipsis, limit);
+    if !whole && ellipsis_width == 0 {
+        return if pad { " ".repeat(limit) } else { String::new() };
+    }
+    let suffix = if whole { ellipsis } else { clipped };
+    let (prefix, prefix_width, _, close) = ansi_prefix(text, limit - ellipsis_width);
+    let mut result = format!("{}{}\x1b[0m", prefix, close);
+    if !suffix.is_empty() { result.push_str(suffix); result.push_str("\x1b[0m"); }
+    if pad { result.push_str(&" ".repeat(limit - prefix_width - ellipsis_width)); }
+    result
+}
+
 pub fn normalize_terminal_output(text: &str) -> std::borrow::Cow<'_, str> {
     let normalized = if text.contains(['\u{0e33}', '\u{0eb3}']) {
         std::borrow::Cow::Owned(text.replace('\u{0e33}', "\u{0e4d}\u{0e32}").replace('\u{0eb3}', "\u{0ecd}\u{0eb2}"))
