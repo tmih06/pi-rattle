@@ -10,7 +10,7 @@ The table records file-level status, not the number of native assertions. “Par
 | autocomplete | Unmapped |
 | bug-regression-isimageline-startswith-bug | 11/11 — `image_line_regressions` |
 | colors | Unmapped |
-| container | Partial — `container_output_reuse` |
+| container | Partial — `container_output_reuse`, `container_child_rendering`, and `box_output_reuse` cover cached rows, child updates, nested custom rendering, and Box background invalidation |
 | editor-history-keybindings | 1/1 — `prompt_history_restores_draft` and the configured prompt history scenario in `tests/interactive-pty.py` |
 | editor | Partial — editor cases in `tests/tui-editor.rt`, including CSI-u bracketed paste and atomic undo |
 | exit-restore | Partial — `verify_exit_restore` in `tests/interactive-pty.py` exercises both exit paths, including termios restoration; native mouse and focus reporting are not enabled or tested yet |
