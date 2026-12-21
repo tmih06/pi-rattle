@@ -1197,7 +1197,7 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
         } else { summary = generated; }
         if let Some(next) = json::get(&response, "usage") {
             usage = Some(match usage {
-                Some(previous) => combine_summary_usage(previous, next),
+                Some(previous) => combine_usage(previous, next),
                 None => next.clone(),
             });
         }
@@ -1208,7 +1208,7 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
         .map_err(String::from), false))
 }
 
-fn combine_summary_usage(previous: Value, next: &Value) -> Value {
+fn combine_usage(previous: Value, next: &Value) -> Value {
     fn add_fields(fields: &mut Vec<(String, Value)>, next: &Value) {
         if let Value::Object(values) = next {
             for (key, value) in values {
@@ -1715,7 +1715,8 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
         catalog.retain(|tool| crate::models::field(tool, "name") != Some("codemode"));
         let namespaces = if let Some(transport) = control.transport.as_ref() { transport.nested_mcp_namespaces() }
             else { control.mcp_tools.as_ref().map(|tools| tools.nested_namespaces()).unwrap_or_default() };
-        let (result, entries) = match crate::codemode::run_tool(args, journal.as_deref_mut(), &catalog, &namespaces, id, &mut |name, nested_id, args| {
+        let mut usage = None;
+        let (mut result, entries) = match crate::codemode::run_tool(args, journal.as_deref_mut(), &catalog, &namespaces, id, &mut |name, nested_id, args| {
             if !matches!(args, Value::Object(_)) { return Err(String::from("Expected tool arguments object")); }
             let mut args = args.clone();
             if let Some(Value::Array(hooks)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "beforeTool")).cloned() {
@@ -1754,6 +1755,12 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
             }.ok_or_else(|| format!("Tool {} not found", name))??;
             let mut is_error = matches!(json::get(&result, "isError"), Some(Value::Bool(true)));
             apply_tool_result_hooks(name, nested_id, &args, &mut result, &mut is_error, control).map_err(String::from)?;
+            if let Some(next) = json::get(&result, "usage") {
+                usage = Some(match usage.take() {
+                    Some(previous) => combine_usage(previous, next),
+                    None => next.clone(),
+                });
+            }
             if control.aborted { return Err(String::from("Operation aborted")); }
             if name == "bash" && native.iter().any(|item| json::text(item) == Some(name)) {
                 if let Some(value) = json::get(&result, "structuredContent") { return Ok(value.clone()); }
@@ -1765,6 +1772,9 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
             Ok(result) => result,
             Err(error) => return Ok((Some(Err(String::from(error))), true)),
         };
+        if let (Value::Object(fields), Some(usage)) = (&mut result, usage) {
+            json::set_entry(fields, String::from("usage"), usage);
+        }
         if let Some(journal) = journal {
             for entry in entries {
                 control.emit(object([("type", text("entry_appended")), ("entry", entry), ("session", journal.state())]))?;

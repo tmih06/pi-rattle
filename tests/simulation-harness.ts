@@ -1754,6 +1754,10 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             if (key === "resourceLoader" && resources) return resources;
             if (key === "agent") return agent;
             if (key === "modelRuntime") return modelRuntime;
+            if (key === "getSessionStats") return async () => {
+                await write;
+                return native.request("session.getSessionStats");
+            };
             if (key === "getContextUsage") return async () => {
                 await write;
                 return await native.request("session.getContextUsage") ?? undefined;
