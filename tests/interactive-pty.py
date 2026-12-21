@@ -450,6 +450,8 @@ try:
                  (b"!!exit 7\r", b"(exit 7)"), b"hello\r"], ["hello"]),
                 ("new session command", [b"before\r", (b"/new\r", b"New session started"), b"after\r"],
                  ["before", "after"]),
+                ("clone session command", [b"before\r",
+                 (b"/clone\r", b"Cloned to new session"), b"after\r"], ["before", "after"]),
                 ("quit command", [b"/exit\r"], ["/exit"]),
             ]
             for mode in ["regular", "fullscreen"]:
@@ -473,6 +475,8 @@ try:
                     assert Provider.prompts[start:] == prompts * 2, (mode, scenario, Provider.prompts[start:])
                     if scenario == "new session command":
                         assert Provider.contexts[start:] == [["user"]] * 4, Provider.contexts[start:]
+                    if scenario == "clone session command":
+                        assert Provider.contexts[start:] == [["user"], ["user", "assistant", "user"]] * 2, Provider.contexts[start:]
                     if scenario == "Bash transcript":
                         assert Provider.contexts[start:] == [["user", "user"]] * 2, Provider.contexts[start:]
                     differences = ["".join(difflib.unified_diff(

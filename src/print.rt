@@ -951,6 +951,44 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     terminal.session_info(interactive_session_info(journal, &model, settings))?;
                     continue;
                 }
+                if command == "/clone" {
+                    let Some(leaf) = journal.leaf_entry().and_then(|entry| field(entry, "id")).map(String::from) else {
+                        terminal.status(String::from("Nothing to clone yet"), StatusKind::Replace)?;
+                        continue;
+                    };
+                    let cloned: Result<bool, &'static str> = (|| {
+                        if extension_event(&transport.extensions, journal, object([("type", text("session_before_fork")),
+                            ("entryId", text(&leaf)), ("position", text("at"))]), true, false)? {
+                            return Ok(false);
+                        }
+                        let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
+                        let previous = journal.path().as_path().to_str().filter(|path| !path.is_empty()).map(String::from);
+                        let directory = if previous.is_some() {
+                            Some(session_directories(args, agent_dir, settings, &cwd)?.0)
+                        } else { None };
+                        let (next, _) = journal.fork_for_rpc(Some(&leaf), true, directory.as_ref(), id.trim())?;
+                        let target = next.path().as_path().to_str().filter(|path| !path.is_empty());
+                        extension_session_event(&transport.extensions, journal, "session_shutdown", "fork", target, false)?;
+                        *journal = next;
+                        if field(&transport.params, "opencodeSession").is_some() {
+                            set_param(&mut transport.params, "opencodeSession", text(journal.id()));
+                        }
+                        extension_session_event(&transport.extensions, journal, "session_start", "fork", previous.as_deref(), false)?;
+                        session.restore(journal.messages());
+                        sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+                        Ok(true)
+                    })();
+                    match cloned {
+                        Ok(true) => {
+                            terminal.new_session(false)?;
+                            for message in journal.messages() { render_interactive_message(terminal, message, false)?; }
+                            terminal.status(String::from("Cloned to new session"), StatusKind::Replace)?;
+                        }
+                        Ok(false) => (),
+                        Err(error) => terminal.status(String::from(error), StatusKind::Error)?,
+                    }
+                    continue;
+                }
                 if command == "/thinking" || command.starts_with("/thinking ") {
                     let levels = models::available_thinking_levels(Some(&model), None);
                     let selection = if let Some(requested) = command.strip_prefix("/thinking ").map(str::trim) {
