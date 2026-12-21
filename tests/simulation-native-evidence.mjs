@@ -560,6 +560,9 @@ export function nativeEvidence(file, title) {
         title === "gives up on pi mcp login after --timeout, also while the authorization server hangs")) {
         return "cli.mcpLogin";
     }
+    if (file === "agent-session-mcp-oauth.test.ts" && title === "uses credentials from pi mcp login on the next turn") {
+        return ["cli.mcpLogin", "rpc.prompt", "rpc.get_messages"];
+    }
     const rule = cases.get(file);
     return rule && (!rule.titles || rule.titles.has(title)) ? rule.method : undefined;
 }

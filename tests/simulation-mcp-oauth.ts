@@ -162,3 +162,33 @@ export async function testNativeMcpShutdown() {
         await server.close();
     }
 }
+
+export async function testNativeMcpLoginNextTurn() {
+    const server = await startOAuthMcpServer();
+    try {
+        const tool = "mcp__issues__whoami";
+        const rpc = await startRpc({
+            extension: false, toolArgs: [], toolCall: tool,
+            async env(root) {
+                await writeFile(join(root, "agent", "mcp.json"), JSON.stringify({
+                    mcpServers: { issues: { url: server.url, exposure: "direct" } },
+                }));
+                return {};
+            },
+        });
+        expect((await rpc.send({ type: "get_tools" })).data?.active).not.toContain(tool);
+        expect(server.log).toEqual(["401 none"]);
+        const login = await runNativeLogin(server, rpc.agent, "5", true);
+        expect(login.exitCode, login.stderr).toBe(0);
+        expect(login.output.at(-1)).toBe('Signed in to MCP server "issues" (1 tools).');
+        await rpc.promptOnce("whoami");
+        const reply = await rpc.send({ type: "get_messages" });
+        expect(reply.data?.messages).toEqual(expect.arrayContaining([
+            expect.objectContaining({ role: "toolResult", content: [{ type: "text", text: "token access-1" }] }),
+        ]));
+        expect(server.log.at(-1)).toBe("call access-1");
+        await rpc.close();
+    } finally {
+        await server.close();
+    }
+}

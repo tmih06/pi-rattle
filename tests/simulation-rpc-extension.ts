@@ -16,7 +16,7 @@ type Command = { id?: string; type: string; message?: string; sessionPath?: stri
 
 export async function startRpc(options: { extension?: boolean | ((root: string) => Promise<string>); settings?: object;
     env?: (root: string) => Promise<NodeJS.ProcessEnv>;
-    response?: string; session?: "memory" | "custom"; defaultModel?: boolean; toolArgs?: string[] } = {}) {
+    response?: string; toolCall?: string; session?: "memory" | "custom"; defaultModel?: boolean; toolArgs?: string[] } = {}) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     const binary = process.env.PI_RATTLE_RELEASE;
     if (!state || !binary) throw new Error("Native release RPC fixture unavailable");
@@ -26,11 +26,16 @@ export async function startRpc(options: { extension?: boolean | ((root: string) 
     const agent = join(root, "agent");
     const extension = join(root, "lifecycle.ts");
     const server = createServer(async (request, response) => {
-        for await (const _chunk of request) { /* Drain the simulated provider request. */ }
+        const body = [];
+        for await (const chunk of request) body.push(chunk);
+        const call = options.toolCall && JSON.parse(Buffer.concat(body).toString()).messages.at(-1)?.role === "user"
+            ? options.toolCall : undefined;
         response.writeHead(200, { "Content-Type": "text/event-stream" });
         const chunks = [
-            { id: "fixture", model: "demo", choices: [{ index: 0, delta: { role: "assistant", content: options.response ?? "reply" } }] },
-            { id: "fixture", model: "demo", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+            { id: "fixture", model: "demo", choices: [{ index: 0, delta: call
+                ? { role: "assistant", tool_calls: [{ index: 0, id: "fixture-call", type: "function", function: { name: call, arguments: "{}" } }] }
+                : { role: "assistant", content: options.response ?? "reply" } }] },
+            { id: "fixture", model: "demo", choices: [{ index: 0, delta: {}, finish_reason: call ? "tool_calls" : "stop" }] },
         ];
         for (const chunk of chunks) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
         response.end("data: [DONE]\n\n");

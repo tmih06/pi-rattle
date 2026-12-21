@@ -842,11 +842,20 @@ pub struct DirectTools {
     schema_problems: Vec<String>,
     failed_namespaces: Vec<(String, String)>,
     pending: Vec<PendingConnection>,
+    awaiting_oauth: Vec<AwaitingOAuth>,
     startup_wait_ms: Option<u64>,
     pub disable_auto_codemode: bool,
 }
 
 type Discovery = Result<(Client, Vec<Value>), String>;
+
+struct AwaitingOAuth {
+    server: String,
+    config: Value,
+    cwd: PathBuf,
+    oauth: OAuth,
+    tokens: String,
+}
 
 struct PendingConnection {
     server: String,
@@ -1177,6 +1186,16 @@ impl DirectTools {
             let definitions = list_tools(&mut client).map_err(String::from)?;
             Ok::<_, String>((client, definitions))
         })();
+        if matches!(&connection, Err(error) if error == "MCP server requires sign-in") {
+            let awaiting = agent.and_then(|agent| {
+                let url = field(&config, "url")?;
+                let oauth = OAuth::configured(agent, server.as_str(), url, "")?;
+                let state = oauth.load().ok()?;
+                let tokens = json::stringify(json::get(&state, "tokens").unwrap_or(&Value::Null));
+                Some(AwaitingOAuth { server: server.clone(), config: config.clone(), cwd: cwd.clone(), oauth, tokens })
+            });
+            if let Some(awaiting) = awaiting { direct.awaiting_oauth.push(awaiting); }
+        }
         direct.register_connection(server, config, connection);
     }
     direct.update_resource_definitions();
@@ -1321,6 +1340,35 @@ impl DirectTools {
 
     pub fn refresh_changed_tools(&mut self) -> bool {
         let mut changed = false;
+        let mut waiting = Vec::new();
+        for mut entry in std::mem::take(&mut self.awaiting_oauth) {
+            let tokens = entry.oauth.load().ok().and_then(|state| {
+                let tokens = json::get(&state, "tokens")?;
+                field(tokens, "access_token").filter(|token| valid_bearer(token))?;
+                Some(json::stringify(tokens))
+            });
+            let Some(tokens) = tokens.filter(|tokens| tokens != &entry.tokens) else {
+                waiting.push(entry);
+                continue;
+            };
+            let connection = (|| {
+                let mut client = connect(&entry.config, &entry.cwd, Some((&entry.oauth.agent, entry.server.as_str())), None)?;
+                let definitions = list_tools(&mut client).map_err(String::from)?;
+                Ok::<_, String>((client, definitions))
+            })();
+            let namespace = format!("mcp__{}", entry.server.replace('-', "_"));
+            self.failed_namespaces.retain(|(name, _)| name != &namespace);
+            if matches!(&connection, Err(error) if error == "MCP server requires sign-in") {
+                entry.tokens = tokens;
+                self.register_connection(entry.server.clone(), entry.config.clone(), connection);
+                waiting.push(entry);
+            } else {
+                self.register_connection(entry.server, entry.config, connection);
+            }
+            self.update_resource_definitions();
+            changed = true;
+        }
+        self.awaiting_oauth = waiting;
         let mut index = 0;
         while index < self.pending.len() {
             let pending = &self.pending[index];

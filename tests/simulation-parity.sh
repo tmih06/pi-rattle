@@ -38,10 +38,11 @@ cp "$root/tests/simulation-json-event.ts" "$suite"
 cp "$root/tests/simulation-rpc-extension.ts" "$suite"
 cp "$root/tests/simulation-mcp-http.ts" "$suite"
 oauth_suite="$suite/agent-session-mcp-oauth.test.ts"
-sed -i -e '1i import { testNativeMcpShutdown, testNativeMcpLoginTimeout, testNativeMcpRegisterClient, testNativeMcpCallbackPort } from "./simulation-mcp-oauth.ts";' \
+sed -i -e '1i import { testNativeMcpShutdown, testNativeMcpLoginTimeout, testNativeMcpRegisterClient, testNativeMcpCallbackPort, testNativeMcpLoginNextTurn } from "./simulation-mcp-oauth.ts";' \
     -e '/it("gives up on pi mcp login after --timeout, also while the authorization server hangs"/,/^\s\{1\}});/c\	it("gives up on pi mcp login after --timeout, also while the authorization server hangs", testNativeMcpLoginTimeout);' \
     -e '/it("registers with the configured client name"/,/^\s\{1\}});/c\	it("registers with the configured client name", testNativeMcpRegisterClient);' \
     -e '/it("adds the listening port to a callback URL without one"/,/^\s\{1\}});/c\	it("adds the listening port to a callback URL without one", testNativeMcpCallbackPort);' \
+    -e '/it("uses credentials from pi mcp login on the next turn"/,/^\s\{1\}});/c\	it("uses credentials from pi mcp login on the next turn", testNativeMcpLoginNextTurn);' \
     -e '/it("closes the session without refreshing an expiring token"/,/^\s\{1\}});/c\	it("closes the session without refreshing an expiring token", testNativeMcpShutdown);' "$oauth_suite"
 cp "$root/tests/simulation-mcp-oauth.ts" "$suite"
 mcp_suite="$suite/agent-session-mcp.test.ts"
