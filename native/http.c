@@ -32,7 +32,7 @@ static size_t write_chunk(char *bytes, size_t size, size_t count, void *context)
     return stream->chunk(stream->context, bytes, length, (int32_t)response) ? length : 0;
 }
 
-static int32_t post(const char *url, size_t url_length, const char *body, size_t body_length,
+static int32_t request(const char *url, size_t url_length, const char *body, size_t body_length,
                      const char *headers, size_t headers_length, pi_http_chunk chunk, void *context,
                      pi_http_continue keep_going, pi_http_chunk header, int32_t *status) {
     if (url_length == 0 || url_length == SIZE_MAX || memchr(url, 0, url_length) ||
@@ -91,11 +91,16 @@ static int32_t post(const char *url, size_t url_length, const char *body, size_t
     SET(CURLOPT_SSL_VERIFYPEER, 1L);
     SET(CURLOPT_SSL_VERIFYHOST, 2L);
     SET(CURLOPT_NOSIGNAL, 1L);
-    SET(CURLOPT_CONNECTTIMEOUT_MS, 10000L);
-    SET(CURLOPT_TIMEOUT_MS, 120000L);
     SET(CURLOPT_HTTPHEADER, list);
-    SET(CURLOPT_POSTFIELDS, body);
-    SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_length);
+    if (body) {
+        SET(CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+        SET(CURLOPT_TIMEOUT_MS, 120000L);
+        SET(CURLOPT_POSTFIELDS, body);
+        SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_length);
+    } else {
+        SET(CURLOPT_TIMEOUT_MS, 1000L);
+        SET(CURLOPT_CUSTOMREQUEST, "DELETE");
+    }
     SET(CURLOPT_WRITEFUNCTION, write_chunk);
     SET(CURLOPT_WRITEDATA, &receiver);
     struct stream header_receiver = {curl, header, keep_going, context};
@@ -121,13 +126,13 @@ done:
 int32_t pi_http_post(const char *url, size_t url_length, const char *body, size_t body_length,
                      const char *headers, size_t headers_length, pi_http_chunk chunk, void *context,
                      pi_http_continue keep_going, int32_t *status) {
-    return post(url, url_length, body, body_length, headers, headers_length, chunk, context,
+    return request(url, url_length, body, body_length, headers, headers_length, chunk, context,
                 keep_going, NULL, status);
 }
 
 int32_t pi_http_exchange(const char *url, size_t url_length, const char *body, size_t body_length,
                          const char *headers, size_t headers_length, pi_http_chunk chunk, void *context,
                          pi_http_continue keep_going, pi_http_chunk header, int32_t *status) {
-    return post(url, url_length, body, body_length, headers, headers_length, chunk, context,
+    return request(url, url_length, body, body_length, headers, headers_length, chunk, context,
                 keep_going, header, status);
 }

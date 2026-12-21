@@ -24,6 +24,7 @@ struct Client {
     transport: Transport,
     version: String,
     session: Option<String>,
+    last_token: Option<String>,
     next: u64,
     resources: bool,
     instructions: String,
@@ -212,7 +213,8 @@ impl Client {
         let message = match &mut self.transport {
             Transport::Http { url, headers: configured, oauth } => {
                 headers.push_str(configured.as_str());
-                Self::http(url.as_str(), &mut self.session, headers.as_str(), record.as_str(), method, id.as_str(), notification, oauth.as_ref())?
+                Self::http(url.as_str(), &mut self.session, headers.as_str(), record.as_str(), method, id.as_str(),
+                    notification, oauth.as_ref(), &mut self.last_token)?
             }
             Transport::Stdio(child) => {
                 child.write(record.as_bytes())?;
@@ -241,7 +243,7 @@ impl Client {
     }
 
     fn http(url: &str, session: &mut Option<String>, headers: &str, record: &str, method: &str, id: &str,
-            notification: bool, oauth: Option<&OAuth>) -> Result<Value, &'static str> {
+            notification: bool, oauth: Option<&OAuth>, last_token: &mut Option<String>) -> Result<Value, &'static str> {
         let mut reply = None;
         let mut request = |token: Option<&str>| {
           let mut headers = String::from(headers);
@@ -250,6 +252,7 @@ impl Client {
             headers.push_str("\nAuthorization: Bearer ");
             headers.push_str(token);
           }
+          *last_token = token.map(String::from);
           reply = None;
           http::exchange(url, headers.as_str(), record, &mut |event| {
             if !notification {
@@ -274,6 +277,7 @@ impl Client {
             *session = response.headers.iter().find(|(name, _)| name == "mcp-session-id")
                 .map(|(_, value)| value.clone());
             if session.as_ref().is_some_and(|id| id.is_empty() || !id.as_bytes().iter().all(|byte| (33..=126).contains(byte))) {
+                *session = None;
                 return Err("Invalid MCP session ID");
             }
         }
@@ -286,6 +290,19 @@ impl Client {
             let line = std::str::from_utf8(&response.body).map_err(|_| "Invalid MCP response encoding")?;
             json::parse(line).map_err(|_| "Invalid MCP JSON response")
         }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let Some(session) = self.session.as_ref() else { return; };
+        let Transport::Http { url, headers, .. } = &self.transport else { return; };
+        let mut request = format!("MCP-Protocol-Version: {}\nMcp-Session-Id: {}{}", self.version, session, headers);
+        if let Some(token) = self.last_token.as_ref() {
+            request.push_str("\nAuthorization: Bearer ");
+            request.push_str(token.as_str());
+        }
+        http::delete(url.as_str(), request.as_str());
     }
 }
 
@@ -368,7 +385,7 @@ fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>)
         }
         _ => return Err("Expected exactly one MCP server URL or command"),
     };
-    let mut client = Client { transport, version: String::from(VERSION), session: None, next: 1,
+    let mut client = Client { transport, version: String::from(VERSION), session: None, last_token: None, next: 1,
         resources: false, instructions: String::new() };
     let hello = client.send("initialize", object([("protocolVersion", text(VERSION)),
         ("capabilities", object([])), ("clientInfo", object([("name", text("pi-rattle")), ("version", text("1.10.0"))]))]), false)?;

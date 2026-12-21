@@ -74,6 +74,7 @@ const anthropic = [
     { type: "message_stop" },
 ];
 const oauthRequests = [];
+const oauthDeletes = [];
 let oauthGeneration = 0;
 const server = createServer(async (request, response) => {
     const chunks = [];
@@ -95,6 +96,12 @@ const server = createServer(async (request, response) => {
             token_type: "Bearer", access_token: `access-${oauthGeneration}`,
             refresh_token: `refresh+${oauthGeneration}`, expires_in: 300,
         }));
+        return;
+    }
+    if (request.method === "DELETE" && (path === "/mcp-fixture" || path === "/mcp-oauth-fixture")) {
+        mcpRequests.push({ method: "DELETE", session: request.headers["mcp-session-id"] });
+        if (path === "/mcp-oauth-fixture") oauthDeletes.push(request.headers.authorization);
+        response.writeHead(204).end();
         return;
     }
     const body = JSON.parse(bytes);
@@ -1315,6 +1322,7 @@ try {
             { method: "notifications/initialized", session: "fixture-session" },
             { method: "tools/list", session: "fixture-session" },
             ...(transport === "http" ? [{ method: "tools/call", session: "fixture-session" }] : []),
+            { method: "DELETE", session: "fixture-session" },
         ]);
     }
     assert.ok(mcpRequests.some(({ method, session }) => method === "tools/call" && session === "fixture-session"));
@@ -1324,7 +1332,7 @@ try {
     await execute(candidate, ["--no-tools", ...mcpArgs, "hello"], options);
     assert.ok(!requests.at(-1).body.tools?.length);
     assert.deepEqual(mcpRequests.slice(beforeNoTools).map(({ method }) => method), [
-        "initialize", "notifications/initialized", "tools/list",
+        "initialize", "notifications/initialized", "tools/list", "DELETE",
     ]);
     const beforeDisabled = mcpRequests.length;
     await execute(candidate, ["--no-mcp", ...mcpArgs, "MCP fixture http"], options);
@@ -1382,7 +1390,10 @@ try {
     await execute(candidate, [...mcpArgs, "MCP fixture http"], options);
     assert.deepEqual(oauthRequests, ["refresh", "initialize", "notifications/initialized", "tools/list", "tools/call"]);
     assert.equal(JSON.parse(await readFile(oauthPath, "utf8"))[oauthKey].tokens.refresh_token, "refresh+2");
+    assert.deepEqual(oauthDeletes, ["Bearer access-1", "Bearer access-2"]);
+    assert.equal(mcpRequests.at(-1).session, "fixture-session");
     console.log("Native MCP OAuth: loaded stored credentials, refreshed after HTTP 401 and before expiry, and persisted rotated tokens");
+    console.log("Native MCP shutdown: terminated HTTP sessions with the last access token and without an OAuth refresh");
     const savedAuth = JSON.parse(await readFile(oauthPath, "utf8"));
     savedAuth[`mcp__other|${oauthUrl}`] = savedAuth[oauthKey];
     await writeFile(oauthPath, JSON.stringify(savedAuth));
