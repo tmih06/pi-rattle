@@ -117,6 +117,12 @@ export default function (pi: { on: Function; appendEntry: Function }) {
     await send({ type: "get_state" });
     return {
         send, starts, streamedStartEntries, entries, records, root, agent,
+        async close() {
+            child.stdin.end();
+            await closed;
+            expect(child.exitCode).toBe(0);
+            evidence.replies.add("rpc.close");
+        },
         async promptOnce(message = "hello") {
             const start = records.length;
             await send({ type: "prompt", message });

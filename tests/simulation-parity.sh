@@ -37,6 +37,10 @@ cp "$root/tests/"{simulation-setup.ts,simulation-client.mjs,simulation-find.ts,s
 cp "$root/tests/simulation-json-event.ts" "$suite"
 cp "$root/tests/simulation-rpc-extension.ts" "$suite"
 cp "$root/tests/simulation-mcp-http.ts" "$suite"
+oauth_suite="$suite/agent-session-mcp-oauth.test.ts"
+sed -i -e '1i import { testNativeMcpShutdown } from "./simulation-mcp-oauth.ts";' \
+    -e '/it("closes the session without refreshing an expiring token"/,/^\s\{1\}});/c\	it("closes the session without refreshing an expiring token", testNativeMcpShutdown);' "$oauth_suite"
+cp "$root/tests/simulation-mcp-oauth.ts" "$suite"
 mcp_suite="$suite/agent-session-mcp.test.ts"
 sed -i \
     -e '1i import { serveMcpFixture } from "./simulation-mcp-http.ts";' \

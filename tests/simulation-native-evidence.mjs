@@ -22,6 +22,9 @@ certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prom
     "routes tools whose names differ only in - and _ (reverse: false)",
     "routes tools whose names differ only in - and _ (reverse: true)",
 ]);
+certify("agent-session-mcp-oauth.test.ts", ["rpc.get_tools", "rpc.close"], [
+    "closes the session without refreshing an expiring token",
+]);
 
 // File-wide entries are restricted to suites whose assertions all exercise
 // the same native entry point; mixed suites require individual case titles.
