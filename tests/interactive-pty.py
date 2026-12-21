@@ -183,6 +183,12 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
                 os.write(master, b"\x1b[200~two\nlines\x1b[201~\r")
                 read_until(b"fixture reply", first_end)
                 if differential:
+                    # Let both renderers finish the idle redraw after the streamed reply.
+                    deadline = time.monotonic() + 5
+                    while select.select([master], [], [], 0.25)[0]:
+                        assert time.monotonic() < deadline, "Terminal never settled after reply"
+                        output.extend(os.read(master, 8192))
+                    assert output.rfind(b"\x1b[?2026l") > output.rfind(b"\x1b[?2026h"), output[-800:]
                     frame = bytes(output)
                     child.send_signal(signal.SIGTERM)
                     read_until(b"\x1b[?2004l")
@@ -244,7 +250,7 @@ try:
         screen = run([str(candidate)], directory, env, "regular")
         assert Provider.prompts == ["hello", "two\nlines"], Provider.prompts
         for line in [b" hello", b" two", b" lines", b" fixture reply"]:
-            assert line + b"\x1b[0m" in screen, screen
+            assert line.ljust(100) + b"\x1b[0m" in screen, screen
         print("Native transcript: padded user and assistant messages, including multiline prompts")
         assert directory.encode().removeprefix(os.fsencode(pathlib.Path.home())) in screen, screen
         assert b" (auto)" in screen and b" demo\x1b[0m" in screen, screen

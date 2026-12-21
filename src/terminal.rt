@@ -32,6 +32,7 @@ pub struct Terminal {
 }
 
 enum TranscriptEntry {
+    Header(String),
     Notice(String),
     User(String),
     Assistant(String),
@@ -50,6 +51,10 @@ struct Footer {
 }
 
 fn cell_width(text: &str) -> usize { text.chars().map(char_width).sum() }
+
+fn pad_row(row: &mut String, width: usize) {
+    for _ in cell_width(row.as_str())..width { row.push(' '); }
+}
 
 fn fit(text: &str, width: usize) -> &str {
     let mut cells = 0;
@@ -117,7 +122,10 @@ impl EditorRows {
         let end = (start + limit).min(rows.len());
         let border: String = std::iter::repeat('─').take(width).collect();
         let mut frame = vec![border.clone()];
-        frame.extend(rows.drain(start..end));
+        frame.extend(rows.drain(start..end).map(|mut row| {
+            pad_row(&mut row, width);
+            row
+        }));
         frame.push(border);
         (Self(frame), (end - cursor.0, (cursor.1 + 1).min(width)))
     }
@@ -127,22 +135,32 @@ impl Component for Transcript<'_> {
     fn render(&self, width: usize, lines: &mut Vec<String>) {
         for (index, entry) in self.entries.iter().enumerate() {
             let text = match entry {
+                TranscriptEntry::Header(text) => {
+                    Spacer(1).render(width, lines);
+                    let start = lines.len();
+                    Text(text.as_str()).render(width, lines);
+                    for line in &mut lines[start..] { pad_row(line, width); }
+                    Spacer(1).render(width, lines);
+                    continue;
+                }
                 TranscriptEntry::Notice(text) => { Text(text.as_str()).render(width, lines); continue; }
                 TranscriptEntry::User(text) | TranscriptEntry::Assistant(text) => text.trim(),
             };
             if text.is_empty() { continue; }
             let user = matches!(entry, TranscriptEntry::User(_));
-            if user && index > 0 && !matches!(self.entries[index - 1], TranscriptEntry::Notice(_)) {
+            if user && index > 0 && matches!(self.entries[index - 1], TranscriptEntry::User(_) | TranscriptEntry::Assistant(_)) {
                 lines.push(String::new());
             }
-            Spacer(1).render(width, lines);
+            let empty: String = std::iter::repeat(' ').take(width).collect();
+            lines.push(if user { empty.clone() } else { String::new() });
             let pad = self.pad.min(width.saturating_sub(1) / 2);
             let start = lines.len();
             Text(text).render(width.saturating_sub(pad * 2), lines);
-            if pad != 0 {
-                for line in &mut lines[start..] { line.insert(0, ' '); }
+            for line in &mut lines[start..] {
+                if pad != 0 { line.insert(0, ' '); }
+                pad_row(line, width);
             }
-            if user { lines.push(String::new()); }
+            if user { lines.push(empty); }
         }
     }
 }
@@ -179,7 +197,9 @@ impl Terminal {
         let rows = if rows == 0 { 24 } else { rows };
         let editor = editor.map(|(text, offset)| EditorRows::layout(text, offset, columns, rows));
         let mut controls = Container { children: Vec::new() };
+        let widget_spacer = Spacer(1);
         if let Some((input, _)) = &editor {
+            if rows >= 5 { controls.children.push(&widget_spacer); }
             controls.children.push(input);
         }
         let show_footer = editor.is_some() && rows >= 5 && !self.footer.cwd.is_empty();
@@ -192,6 +212,11 @@ impl Terminal {
 
     pub fn line(&mut self, text: &str) -> Result<(), &'static str> {
         self.transcript.push(TranscriptEntry::Notice(String::from(text)));
+        self.render(None)
+    }
+
+    pub fn header(&mut self, text: String) -> Result<(), &'static str> {
+        self.transcript.push(TranscriptEntry::Header(text));
         self.render(None)
     }
 
