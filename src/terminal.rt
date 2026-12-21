@@ -37,6 +37,7 @@ pub struct Terminal {
     footer: Footer,
     size: u32,
     editor: Editor,
+    history_keys: [Vec<String>; 2],
     editor_viewport: EditorViewport,
     escape: Vec<u8>,
     pasted: bool,
@@ -964,7 +965,7 @@ fn render_bash(command: &str, excluded: bool, result: &Value, columns: usize,
 }
 
 impl Terminal {
-    pub fn start(fullscreen: bool, output_pad: usize, settings: &Value) -> Result<Self, &'static str> {
+    pub fn start(fullscreen: bool, output_pad: usize, settings: &Value, keybindings: &Value) -> Result<Self, &'static str> {
         let autocomplete_max_visible = match json::get(settings, "autocompleteMaxVisible") {
             Some(Value::Number(value)) => value.parse::<f64>().ok().filter(|value| value.is_finite())
                 .map_or(5, |value| (value as usize).clamp(3, 20)),
@@ -1000,6 +1001,13 @@ impl Terminal {
         let status_pending = !matches!(status_override.as_deref(), Some("0" | "1"));
         let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
             editor: Editor::new(), editor_viewport: EditorViewport::default(),
+            history_keys: ["tui.editor.historyPrevious", "tui.editor.historyNext"].map(|action|
+                match json::get(keybindings, action) {
+                    Some(Value::Text(key)) => vec![key.clone()],
+                    Some(Value::Array(keys)) => keys.iter().map(|key| json::text(key).map(String::from))
+                        .collect::<Option<Vec<_>>>().unwrap_or_default(),
+                    _ => Vec::new(),
+                }),
             escape: Vec::new(), pasted: false, expanded: false, lost: false,
             capabilities, show_images, image_width, cell_dimensions: (9, 18),
             slash_commands: Vec::new(), slash_menu: None, slash_cancelled: false, autocomplete_max_visible,
@@ -1528,7 +1536,8 @@ impl Terminal {
                             if let Some(size) = terminal_image::cell_size_response(sequence) {
                                 self.cell_dimensions = size;
                             }
-                            let key = kitty_key(sequence).or_else(|| escape_key(sequence).map(Sequence::Edit));
+                            let key = history_key(&self.history_keys, sequence).map(Sequence::Edit)
+                                .or_else(|| kitty_key(sequence)).or_else(|| escape_key(sequence).map(Sequence::Edit));
                             match key {
                                 Some(Sequence::Edit(Key::Up)) if self.slash_menu.is_some() => {
                                     self.slash_menu.as_mut().unwrap().navigate("\x1b[A");
@@ -1541,7 +1550,7 @@ impl Terminal {
                                 }
                                 Some(Sequence::Cancel) if self.slash_menu.take().is_some() => self.slash_cancelled = true,
                                 Some(Sequence::Tab) => self.tab_complete(),
-                                Some(Sequence::Edit(key)) => { self.editor.edit(key); self.refresh_slash_menu(); }
+                                Some(Sequence::Edit(key)) => self.edit_input(key),
                                 Some(Sequence::Page(up, control)) if control || !self.fullscreen => {
                                     let (columns, rows) = terminal_dimensions(self.size);
                                     self.editor.page(up, columns.saturating_sub(1).max(1), (rows * 3 / 10).max(5));
@@ -1574,6 +1583,11 @@ impl Terminal {
                 }
                 continue;
             }
+            if let Some(key) = (!self.pasted).then(|| history_key(&self.history_keys, &[byte])).flatten() {
+                self.edit_input(key);
+                self.draw_input_frame(&mut redraw_pending)?;
+                continue;
+            }
             match byte {
                 b'\n' => self.editor.insert(b'\n', self.pasted),
                 b'\r' if self.pasted => self.editor.insert(b'\n', true),
@@ -1601,6 +1615,12 @@ impl Terminal {
         }
         if Self::signal() == 0 && !self.lost { self.render(None)?; }
         Ok(None)
+    }
+
+    fn edit_input(&mut self, key: Key) {
+        let history = matches!(key, Key::HistoryPrevious | Key::HistoryNext);
+        self.editor.edit(key);
+        if history { self.slash_menu = None; } else { self.refresh_slash_menu(); }
     }
 
     fn draw_input_frame(&mut self, pending: &mut bool) -> Result<(), &'static str> {
@@ -1766,6 +1786,54 @@ fn kitty_key(bytes: &[u8]) -> Option<Sequence> {
         _ => return None,
     };
     Some(Sequence::Edit(edit))
+}
+
+fn history_key(bindings: &[Vec<String>; 2], input: &[u8]) -> Option<Key> {
+    if bindings.iter().all(Vec::is_empty) { return None; }
+    let mut letters = [0; 1];
+    let (modifiers, name) = match input {
+        [code @ 1..=26] if !matches!(code, 8 | 9 | 10 | 13) => (4, char::from(*code + 96).encode_utf8(&mut letters) as &str),
+        b"\x1b[A" | b"\x1bOA" => (0, "up"),
+        b"\x1b[B" | b"\x1bOB" => (0, "down"),
+        b"\x1b[D" | b"\x1bOD" => (0, "left"),
+        b"\x1b[C" | b"\x1bOC" => (0, "right"),
+        [27, code @ b'a'..=b'z'] => (2, char::from(*code).encode_utf8(&mut letters) as &str),
+        [code @ b'a'..=b'z'] => (0, char::from(*code).encode_utf8(&mut letters) as &str),
+        _ => {
+            let report = std::str::from_utf8(input).ok()?.strip_prefix("\x1b[")?;
+            if !report.as_bytes().last().is_some_and(u8::is_ascii_alphabetic) { return None; }
+            let (fields, kind) = report.split_at(report.len().checked_sub(1)?);
+            let (codes, mods) = fields.split_once(';').unwrap_or((fields, "1"));
+            let (mods, event) = mods.split_once(':').unwrap_or((mods, "1"));
+            if !matches!(event, "1" | "2") { return None; }
+            let mods = mods.parse::<u32>().ok()?.checked_sub(1)? & !(64 | 128);
+            let mut codes = codes.split(':');
+            let code = codes.next()?.parse::<u32>().ok()?;
+            let name = match (kind, code) {
+                ("A", 1) => "up", ("B", 1) => "down", ("C", 1) => "right", ("D", 1) => "left",
+                ("u", code) => {
+                    let code = codes.nth(1).and_then(|base| base.parse::<u32>().ok()).unwrap_or(code);
+                    let letter = char::from_u32(code)?.to_ascii_lowercase();
+                    if !letter.is_ascii_lowercase() { return None; }
+                    letter.encode_utf8(&mut letters)
+                }
+                _ => return None,
+            };
+            (mods, name)
+        }
+    };
+    let matches = |key: &str| {
+        let mut remaining = key;
+        let mut expected = 0;
+        while let Some((prefix, rest)) = remaining.split_once('+') {
+            expected |= match prefix { "shift" => 1, "alt" => 2, "ctrl" => 4, "super" => 8, _ => return false };
+            remaining = rest;
+        }
+        modifiers == expected && name == remaining
+    };
+    if bindings[0].iter().any(|binding| matches(binding)) { Some(Key::HistoryPrevious) }
+    else if bindings[1].iter().any(|binding| matches(binding)) { Some(Key::HistoryNext) }
+    else { None }
 }
 
 fn control_key(byte: u8) -> Option<Key> {

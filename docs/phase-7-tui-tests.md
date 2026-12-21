@@ -11,12 +11,12 @@ The table records file-level status, not the number of native assertions. “Par
 | bug-regression-isimageline-startswith-bug | 11/11 — `image_line_regressions` |
 | colors | Unmapped |
 | container | Partial — `container_output_reuse` |
-| editor-history-keybindings | Partial — `prompt_history_restores_draft` |
+| editor-history-keybindings | 1/1 — `prompt_history_restores_draft` and the configured prompt history scenario in `tests/interactive-pty.py` |
 | editor | Partial — editor cases in `tests/tui-editor.rt` |
 | exit-restore | Partial — `verify_exit_restore` in `tests/interactive-pty.py` exercises both exit paths, including termios restoration; native mouse and focus reporting are not enabled or tested yet |
 | fuzzy | 20/20 — `fuzzy_cases` |
 | input | Partial — `input_layout` |
-| keybindings | 7/7 — `keybinding_cases`; configurable key dispatch is not yet wired |
+| keybindings | 7/7 — `keybinding_cases`; configurable dispatch is wired for prompt-history actions only |
 | keys | Unmapped |
 | latex | Unmapped |
 | layout | Partial — `text_and_box_layout` |
@@ -58,4 +58,4 @@ The table records file-level status, not the number of native assertions. “Par
 | word-navigation | Partial — `word_navigation_boundaries` |
 | wrap-ansi | 25/25 — `ansi_wrapping_cases` |
 
-Audited full-file mappings: **24/51 files, 161/1,252 cases**. Partial matches are not included in this count.
+Audited full-file mappings: **25/51 files, 162/1,252 cases**. Partial matches are not included in this count.

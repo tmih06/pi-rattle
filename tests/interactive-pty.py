@@ -542,6 +542,12 @@ try:
                 ("grapheme movement and deletion", ["e\u0301👨‍👩‍👧‍👦🇻🇳\x7f\x1b[D\x7f\x1b[3~hello\r".encode()],
                  ["hello"]),
                 ("prompt history", [b"hello\r", b"\x1b[A\r"], ["hello", "hello"]),
+                ("configured prompt history", [
+                    b"older prompt\r", b"\x1b[200~newer\nmultiline prompt\x1b[201~\r",
+                    (b"draft\x1b[D\x1b[D\x10", b"multiline prompt"),
+                    (b"\x10", b"lder prompt"), (b"\x1b[110;5u", b"multiline prompt"),
+                    (b"\x0e", b"dra"), b"X\r",
+                ], ["older prompt", "newer\nmultiline prompt", "draXft"]),
                 ("character jumps", [b"hllo\x01\x1dle\r", b"wold\x1b\x1dlr\r"], ["hello", "world"]),
                 ("backslash enter and jump cancellation",
                  [b"two\\\rlines\r", b"hello\x01\x1d\x1dO\r"], ["two\nlines", "Ohello"]),
@@ -643,9 +649,12 @@ try:
                     if scenario in {"changelog command", "slash command autocomplete"}:
                         scenario_env = {**env, "PI_PACKAGE_DIR": str(changelog_package), "PI_HYPERLINKS": "1"}
                         (agent / "settings.json").write_text(json.dumps({"lastChangelogVersion": "1.10.0"}))
-                    if scenario == "hotkeys command":
+                    if scenario in {"hotkeys command", "configured prompt history"}:
                         keybindings = agent / "keybindings.json"
-                        keybindings.write_text(json.dumps({"app.model.select": ["ctrl+shift+m", "alt+f2"]}))
+                        keybindings.write_text(json.dumps(
+                            {"app.model.select": ["ctrl+shift+m", "alt+f2"]} if scenario == "hotkeys command"
+                            else {"tui.editor.historyPrevious": "ctrl+p", "tui.editor.historyNext": ["ctrl+n"]}
+                        ))
                     if scenario in {"copy command", "copy to desktop clipboard"}:
                         scenario_env = {key: value for key, value in env.items() if key not in {
                             "WAYLAND_DISPLAY", "DISPLAY", "TERMUX_VERSION", "SSH_CONNECTION",
@@ -693,10 +702,11 @@ try:
                                  quit_command=quit_command, tools=enabled_tools, cell_size_report=cell_report,
                                  rows=scenario_rows)
                     if scenario == "hotkeys command":
-                        keybindings.unlink()
                         for frames in (expected, actual):
                             screen = "\n".join(rendered_screen(frames[0], pi_root, scenario_rows))
                             assert "Ctrl+Shift+M/Alt+F2" in screen, screen
+                    if scenario in {"hotkeys command", "configured prompt history"}:
+                        keybindings.unlink()
                     if search_tool == "ls":
                         url = search_fixture.as_uri().encode()
                         assert all(b"\x1b]8;;" + url + b"\x1b\\" in frames[0] for frames in (expected, actual))
