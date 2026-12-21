@@ -51,6 +51,7 @@ enum TranscriptEntry {
     User(String),
     Assistant(String),
     ReadTool { id: String, path: String, range: String, result: Option<Value> },
+    WriteTool { id: String, args: Value, result: Option<Value> },
     Custom { label: String, body: String },
     Skill { name: String, body: String },
     Bash { command: String, excluded: bool, result: Value },
@@ -417,6 +418,46 @@ impl Component for Transcript<'_> {
                     }
                     continue;
                 }
+                TranscriptEntry::WriteTool { args, result, .. } => {
+                    let path = json::get(args, "file_path").filter(|value| !matches!(value, Value::Null))
+                        .or_else(|| json::get(args, "path"));
+                    let path = match path {
+                        Some(Value::Text(path)) if !path.is_empty() => format!("\x1b[35m{}\x1b[39m", safe_text(path)),
+                        Some(Value::Text(_) | Value::Null) | None => String::from("\x1b[2m...\x1b[22m"),
+                        _ => String::from("\x1b[31m[invalid arg]\x1b[39m"),
+                    };
+                    let mut call = format!("\x1b[1mwrite\x1b[22m {}", path);
+                    match json::get(args, "content") {
+                        Some(Value::Text(content)) if !content.is_empty() => {
+                            let content = safe_text(content).replace('\r', "");
+                            let rows: Vec<_> = content.trim_end_matches('\n').split('\n').collect();
+                            let preview = if self.expanded { rows.len() } else { rows.len().min(10) };
+                            call.push_str("\n\n");
+                            for (index, row) in rows[..preview].iter().enumerate() {
+                                if index > 0 { call.push('\n'); }
+                                call.push_str(&format!("\x1b[2m{}\x1b[22m", row));
+                            }
+                            if preview < rows.len() {
+                                call.push_str(&format!("\x1b[2m\n... ({} more lines, {} total,\x1b[22m \x1b[2mctrl+o to expand)\x1b[22m",
+                                    rows.len() - preview, rows.len()));
+                            }
+                        }
+                        Some(Value::Text(_) | Value::Null) | None => (),
+                        _ => call.push_str("\n\n\x1b[31m[invalid content arg - expected string]\x1b[39m"),
+                    }
+                    let output = result.as_ref().filter(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))))
+                        .and_then(|value| match json::get(value, "content") {
+                            Some(Value::Array(blocks)) => Some(blocks.iter().filter(|block| field(block, "type") == Some("text"))
+                                .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n")),
+                            _ => None,
+                        }).filter(|output| !output.is_empty())
+                        .map(|output| format!("\n\x1b[31m{}\x1b[39m", safe_text(&output)));
+                    let call = Text::new(&call, 0, 0);
+                    let body = Text::new(output.as_deref().unwrap_or(""), 0, 0);
+                    lines.push(String::new());
+                    Box::new(vec![&call, &body], self.pad, 1, None).render(width, lines);
+                    continue;
+                }
                 TranscriptEntry::Summary { .. } | TranscriptEntry::CompactedHistory(_) => {
                     lines.push(String::new());
                     let (label, description) = match entry {
@@ -451,7 +492,7 @@ impl Component for Transcript<'_> {
             let user = matches!(entry, TranscriptEntry::User(_));
             if user && index > 0 && matches!(self.entries[index - 1],
                 TranscriptEntry::User(_) | TranscriptEntry::Assistant(_) | TranscriptEntry::ReadTool { .. } | TranscriptEntry::Status(_, _) |
-                TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. } |
+                TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. } | TranscriptEntry::WriteTool { .. } |
                 TranscriptEntry::CompactedHistory(_) | TranscriptEntry::Custom { .. } | TranscriptEntry::Skill { .. }) {
                 lines.push(String::new());
             }
@@ -842,12 +883,19 @@ impl Terminal {
         } else { crate::agent::message_text(message) };
         self.message(content.as_str(), false)?;
         if let Some(Value::Array(blocks)) = json::get(message, "content") {
-            for call in blocks.iter().filter(|block| field(block, "type") == Some("toolCall") && field(block, "name") == Some("read")) {
+            for call in blocks.iter().filter(|block| field(block, "type") == Some("toolCall")) {
                 let Some(id) = field(call, "id") else { continue; };
                 let args = json::get(call, "arguments").unwrap_or(&Value::Null);
-                let path = field(args, "file_path").or_else(|| field(args, "path")).unwrap_or("");
-                self.transcript.push(TranscriptEntry::ReadTool { id: String::from(id), path: String::from(path),
-                    range: read_range(args), result: None });
+                let entry = match field(call, "name") {
+                    Some("read") => {
+                        let path = field(args, "file_path").or_else(|| field(args, "path")).unwrap_or("");
+                        TranscriptEntry::ReadTool { id: String::from(id), path: String::from(path),
+                            range: read_range(args), result: None }
+                    }
+                    Some("write") => TranscriptEntry::WriteTool { id: String::from(id), args: args.clone(), result: None },
+                    _ => continue,
+                };
+                self.transcript.push(entry);
             }
         }
         self.render(None)
@@ -855,8 +903,11 @@ impl Terminal {
 
     pub fn tool_result(&mut self, result: Value) -> Result<(), &'static str> {
         if let Some(id) = field(&result, "toolCallId") {
-            if let Some(TranscriptEntry::ReadTool { result: entry, .. }) = self.transcript.iter_mut().rev().find(|entry|
-                matches!(entry, TranscriptEntry::ReadTool { id: key, .. } if key.as_str() == id)) {
+            if let Some(entry) = self.transcript.iter_mut().rev().find_map(|entry| match entry {
+                TranscriptEntry::ReadTool { id: key, result, .. } | TranscriptEntry::WriteTool { id: key, result, .. }
+                    if key.as_str() == id => Some(result),
+                _ => None,
+            }) {
                 *entry = Some(result);
                 return self.render(None);
             }

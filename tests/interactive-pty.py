@@ -87,6 +87,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
             call = {"index": 0, "id": "read-fixture", "type": "function",
                     "function": {"name": "read", "arguments": json.dumps(args)}}
             events = [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]
+        if content == "write fixture":
+            args = {"path": "write-fixture.txt", "content": "\n".join(f"written line {i}" for i in range(1, 13))}
+            call = {"index": 0, "id": "write-fixture", "type": "function",
+                    "function": {"name": "write", "arguments": json.dumps(args)}}
+            events = [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]
         for delta, reason in events:
             chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
                      "model": "demo", "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
@@ -470,6 +475,9 @@ try:
                  (b"\x0f", b"Tool output: collapsed")], ["read fixture", "read fixture output\nlast line"]),
                 ("read tool offset error", [b"read invalid range\r"],
                  ["read invalid range", "Offset 20 is beyond end of file (3 lines total)"]),
+                ("write tool transcript", [b"write fixture\r", (b"\x0f", b"written line 12"),
+                 (b"\x0f", b"Tool output: collapsed")],
+                 ["write fixture", "Successfully wrote to write-fixture.txt"]),
                 ("new session command", [b"before\r", (b"/new\r", b"New session started"), b"after\r"],
                  ["before", "after"]),
                 ("clone session command", [b"before\r",
@@ -514,6 +522,10 @@ try:
                     if scenario == "copy to desktop clipboard":
                         assert capture.read_bytes() == b"fixture reply"
                         capture.unlink()
+                    if scenario == "write tool transcript":
+                        written = pathlib.Path(directory, "write-fixture.txt")
+                        assert written.read_text().splitlines() == [f"written line {i}" for i in range(1, 13)]
+                        written.unlink()
                     if scenario == "session export command":
                         exported = pathlib.Path(directory, "exports", "fixture session.jsonl")
                         expected_export = export_snapshot(exported)
@@ -524,6 +536,9 @@ try:
                         trust_path.unlink()
                     actual = run([str(candidate)], directory, scenario_env, mode, script=keys,
                                  quit_command=quit_command)
+                    if scenario == "write tool transcript":
+                        assert written.read_text().splitlines() == [f"written line {i}" for i in range(1, 13)]
+                        written.unlink()
                     if scenario == "copy to desktop clipboard":
                         assert capture.read_bytes() == b"fixture reply"
                         capture.unlink()
