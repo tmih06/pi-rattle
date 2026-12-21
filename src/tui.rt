@@ -574,14 +574,32 @@ impl Tui {
         let mut out = removed_images(&self.previous, &lines);
         if resized { out.push_str("\x1b[2J"); }
         let count = if resized { lines.len() } else { lines.len().max(self.previous.len()) };
+        let mut kitty_rows = Vec::new();
         for row in 0..count {
             let next = lines.get(row);
-            if !resized && next == self.previous.get(row) { continue; }
+            let changed = resized || next != self.previous.get(row);
+            if let Some(line) = next {
+                if let Some(rows) = terminal_image::kitty_placement_rows(line) {
+                    if changed || (row + 1..row.saturating_add(rows).min(count)).any(|covered|
+                        lines.get(covered) != self.previous.get(covered)) {
+                        kitty_rows.push((row, line));
+                    }
+                    if !changed { continue; }
+                    out.push_str(format!("\x1b[{};1H", row + 1).as_str());
+                    if !resized { out.push_str("\x1b[2K"); }
+                    continue;
+                }
+            }
+            if !changed { continue; }
             out.push_str(format!("\x1b[{};1H", row + 1).as_str());
             if !resized { out.push_str("\x1b[2K"); }
             if let Some(line) = next {
                 write_row(&mut out, line);
             }
+        }
+        for (row, line) in kitty_rows {
+            out.push_str(format!("\x1b[{};1H", row + 1).as_str());
+            write_row(&mut out, line);
         }
         let cursor = cursor.and_then(|(from_end, column)| {
             lines.len().checked_sub(from_end).filter(|row| *row > 0).map(|row| (row, column))
