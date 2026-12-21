@@ -216,7 +216,7 @@ int32_t pi_duplex_open(const char *packed, size_t length, const char *cwd,
     if (actions_ready) posix_spawn_file_actions_destroy(&actions);
     close(fds[1]);
     if (env_length) free(env);
-    if (error) { close(fds[0]); return -1; }
+    if (error) { close(fds[0]); return -error; }
     *child = pid;
     return fds[0];
 }

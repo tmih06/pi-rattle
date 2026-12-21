@@ -20,6 +20,7 @@ certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prom
     "lists servers by the first line of their instructions without a configured description",
     "leaves servers with only direct tools out of the servers section",
     "finds tools from scripts with searchTools() and describeTool()",
+    "fails a script's call to a server that failed to connect, with why",
     "routes tools whose names differ only in - and _ (reverse: false)",
     "routes tools whose names differ only in - and _ (reverse: true)",
     "lets tool_search declare unnamed MCP tools when --tools names it",

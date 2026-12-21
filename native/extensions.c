@@ -771,10 +771,11 @@ static JSValue script_store(JSContext *ctx, JSValueConst self, int argc, JSValue
 }
 
 static const char script_tool_members[] =
-    "(function(tools) {"
+    "(function(tools, failed, callFailed) {"
     " const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, '');"
     " const segments = name => name.split('__').map(comparable);"
     " const entries = Object.keys(tools).map(name => [name, segments(name)]);"
+    " const failures = failed.map(name => [name, segments(name)]).sort((a, b) => b[1].length - a[1].length);"
     " const namespaces = new Map();"
     " function namespace(prefix) {"
     "   if (namespaces.has(prefix)) return namespaces.get(prefix);"
@@ -793,7 +794,15 @@ static const char script_tool_members[] =
     "       Object.defineProperty(members, key, { value: tools[name], enumerable: true });"
     "     }"
     "   }"
-    "   const value = keys.length ? guard(members, keys, prefix) : undefined;"
+    "   let value;"
+    "   if (keys.length) value = guard(members, keys, prefix);"
+    "   else {"
+    "     const below = failures.find(([, path]) => parts.length > path.length && path.every((part, i) => part === parts[i]));"
+    "     if (below || failures.some(([, path]) => parts.every((part, i) => part === path[i]))) {"
+    "       const target = below ? args => callFailed([below[0], ...prefix.split('__').slice(below[1].length)].join('__'), args ?? {}) : members;"
+    "       value = guard(target, keys, prefix);"
+    "     }"
+    "   }"
     "   namespaces.set(prefix, value);"
     "   return value;"
     " }"
@@ -841,7 +850,8 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     JSValue tools = JS_NewObjectProto(ctx, JS_NULL);
     static const char *levels[] = {"log", "info", "warn", "error", "debug"};
     int ready = !JS_IsException(console) && !JS_IsException(tools);
-    JSValue list = JS_ParseJSON(ctx, names, names_size, "<tool names>");
+    JSValue catalog = JS_ParseJSON(ctx, names, names_size, "<tool names>");
+    JSValue list = JS_GetPropertyStr(ctx, catalog, "tools");
     JSValue length = JS_GetPropertyStr(ctx, list, "length");
     uint32_t count = 0;
     ready = ready && JS_ToUint32(ctx, &count, length) == 0;
@@ -859,7 +869,13 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     if (ready) {
         JSValue factory = JS_Eval(ctx, script_tool_members, sizeof(script_tool_members) - 1,
             "<codemode tools>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
-        JSValue members = JS_IsException(factory) ? factory : JS_Call(ctx, factory, JS_UNDEFINED, 1, &tools);
+        JSValue failure = JS_NewString(ctx, "#failed");
+        JSValue member_args[] = {tools, JS_GetPropertyStr(ctx, catalog, "failed"),
+            JS_NewCFunctionData(ctx, script_call, 2, 1, 1, &failure)};
+        JSValue members = JS_IsException(factory) ? factory : JS_Call(ctx, factory, JS_UNDEFINED, 3, member_args);
+        JS_FreeValue(ctx, failure);
+        JS_FreeValue(ctx, member_args[1]);
+        JS_FreeValue(ctx, member_args[2]);
         JS_FreeValue(ctx, factory);
         JS_FreeValue(ctx, tools);
         tools = members;
@@ -933,6 +949,7 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     JS_FreeValue(ctx, console);
     JS_FreeValue(ctx, tools);
     JS_FreeValue(ctx, list);
+    JS_FreeValue(ctx, catalog);
     JS_FreeContext(ctx);
     JS_FreeRuntime(execution.runtime);
     return status;
