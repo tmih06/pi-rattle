@@ -770,6 +770,57 @@ static JSValue script_store(JSContext *ctx, JSValueConst self, int argc, JSValue
     return JS_SetPropertyUint32(ctx, store->changes, store->count++, change) >= 0 ? JS_UNDEFINED : JS_EXCEPTION;
 }
 
+static const char script_tool_members[] =
+    "(function(tools) {"
+    " const comparable = name => name.toLowerCase().replace(/[^a-z0-9]/g, '');"
+    " const segments = name => name.split('__').map(comparable);"
+    " const entries = Object.keys(tools).map(name => [name, segments(name)]);"
+    " const namespaces = new Map();"
+    " function namespace(prefix) {"
+    "   if (namespaces.has(prefix)) return namespaces.get(prefix);"
+    "   const parts = segments(prefix);"
+    "   const keys = [];"
+    "   const label = 'tools.' + prefix;"
+    "   const members = () => {"
+    "     throw new TypeError(label + ' is a namespace, not a tool: call one of its tools, ' +"
+    "       label + '.' + keys[0] + '(args). await api(' + JSON.stringify(prefix) + ') shows them.');"
+    "   };"
+    "   for (const [name, path] of entries) {"
+    "     if (path.length > parts.length && parts.every((part, i) => part === path[i])) {"
+    "       const key = name.split('__').slice(parts.length).join('__');"
+    "       if (keys.includes(key)) continue;"
+    "       keys.push(key);"
+    "       Object.defineProperty(members, key, { value: tools[name], enumerable: true });"
+    "     }"
+    "   }"
+    "   const value = keys.length ? guard(members, keys, prefix) : undefined;"
+    "   namespaces.set(prefix, value);"
+    "   return value;"
+    " }"
+    " function guard(target, keys, prefix) {"
+    "   const label = prefix ? 'tools.' + prefix : 'tools';"
+    "   const names = keys.map(key => [key, comparable(key)]);"
+    "   return new Proxy(Object.freeze(target), { get(object, key, receiver) {"
+    "     if (typeof key !== 'string' || key in object || key in Object.prototype ||"
+    "         key === 'then' || key === 'toJSON') return Reflect.get(object, key, receiver);"
+    "     const wanted = comparable(key);"
+    "     const exact = names.filter(([, name]) => name === wanted);"
+    "     if (exact.length === 1) return object[exact[0][0]];"
+    "     const qualified = prefix ? prefix + '__' + key : key;"
+    "     const found = namespace(qualified);"
+    "     if (found !== undefined) return found;"
+    "     const close = exact.length ? exact : names.filter(([, name]) =>"
+    "       wanted && (name.includes(wanted) || wanted.includes(name)));"
+    "     let message = label + '.' + key + ' does not exist.';"
+    "     if (close.length) message += ' Did you mean ' + close.slice(0, 5).map(([name]) => label + '.' + name).join(', ') + '?';"
+    "     else if (keys.length <= 20) message += ' Available: ' + keys.join(', ') + '.';"
+    "     throw new TypeError(message + ' await api(' + JSON.stringify(qualified) + ') shows the APIs it may mean.' +"
+    "       ' Check for a member with ' + JSON.stringify(key) + ' in ' + label + '.');"
+    "   } });"
+    " }"
+    " return guard(tools, Object.keys(tools), '');"
+    "})";
+
 int pi_script_run(const char *source, size_t size, const char *state, size_t state_size,
                   uint32_t timeout, receive_fn receive, void *output, const char *names, size_t names_size,
                   script_call_fn call, void *host) {
@@ -804,6 +855,15 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
         if (property) JS_FreeCString(ctx, property);
         JS_FreeValue(ctx, name);
         JS_FreeValue(ctx, tool);
+    }
+    if (ready) {
+        JSValue factory = JS_Eval(ctx, script_tool_members, sizeof(script_tool_members) - 1,
+            "<codemode tools>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
+        JSValue members = JS_IsException(factory) ? factory : JS_Call(ctx, factory, JS_UNDEFINED, 1, &tools);
+        JS_FreeValue(ctx, factory);
+        JS_FreeValue(ctx, tools);
+        tools = members;
+        ready = !JS_IsException(tools);
     }
     for (size_t i = 0; ready && i < sizeof(levels) / sizeof(levels[0]); i++) {
         ready = JS_SetPropertyStr(ctx, console, levels[i], JS_NewCFunctionMagic(ctx, script_output,
