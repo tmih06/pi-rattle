@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use editor_source::tui::{Box, Component, Container, Spacer, Text};
+use editor_source::select_list::{Item, SelectList};
 use editor_source::{grapheme, width, wrap, Editor, Key};
 use std::fs;
 use std::string::String;
@@ -215,6 +216,58 @@ fn text_and_box_layout() {
     assert!(lines.is_empty());
 }
 
+fn select_item(label: &str, description: &str) -> Item {
+    Item { value: String::from(label), label: String::from(label), description: String::from(description) }
+}
+
+fn select_list_cases() {
+    let mut rows = Vec::new();
+    let list = SelectList::new(vec![select_item("test", "Line one\nLine two\r\nLine three")], 5);
+    list.render(100, &mut rows);
+    assert!(rows[0].contains("Line one Line two Line three"));
+    assert!(!rows[0].contains('\n'));
+    for (long, bounds, column) in [
+        ("very-long-command-name-that-needs-truncation", (32, 32), 34),
+        ("bb", (12, 20), 14),
+        ("very-long-command-name-that-needs-truncation", (12, 20), 22),
+    ] {
+        let mut list = SelectList::new(vec![select_item(long, "first"), select_item("short", "second")], 5);
+        list.bounds = bounds;
+        rows.clear();
+        list.render(80, &mut rows);
+        assert_eq!(width::visible(&rows[0][..rows[0].find("first").unwrap()]), column);
+        assert_eq!(width::visible(&rows[1][..rows[1].find("second").unwrap()]), column);
+    }
+    let truncate = |item: &Item, _: bool, max: usize, _: usize| {
+        if width::visible(&item.label) > max { format!("{}…", width::fit(&item.label, max.saturating_sub(1))) }
+        else { item.label.clone() }
+    };
+    let mut list = SelectList::new(vec![select_item("very-long-command-name-that-needs-truncation", "first"),
+        select_item("short", "second")], 5);
+    list.bounds = (12, 12);
+    list.truncate = Some(&truncate);
+    rows.clear();
+    list.render(80, &mut rows);
+    assert!(rows[0].contains('…'));
+    assert_eq!(width::visible(&rows[0][..rows[0].find("first").unwrap()]),
+        width::visible(&rows[1][..rows[1].find("second").unwrap()]));
+    let mut list = SelectList::new((0..12).map(|index| select_item(&format!("Item {}", index), "")).collect(), 5);
+    let mut changes = Vec::new();
+    for key in ["\x1b[6~", "\x1b[6~", "\x1b[6~", "\x1b[6~", "\x1b[5~"] {
+        if list.navigate(key) { changes.push(list.selected().unwrap().value.clone()); }
+    }
+    assert_eq!(changes.join("|"), "Item 5|Item 10|Item 11|Item 6");
+    list.filter("no match");
+    assert!(!list.navigate("\x1b[6~"));
+    assert!(list.selected().is_none());
+    rows.clear();
+    list.render(80, &mut rows);
+    assert_eq!(rows.join("|"), "  No matching commands");
+    list.filter("ITEM 1");
+    assert!(list.navigate("\x1b[A"));
+    assert_eq!(list.selected().unwrap().value, "Item 11");
+}
+
 fn ansi_wrapping_cases() {
     for (input, columns, expected) in [
         ("first\nsecond\r\nthird\rfourth", 80, "first|second|third|fourth"),
@@ -255,4 +308,6 @@ fn main() {
     text_and_box_layout();
     ansi_wrapping_cases();
     println!("Rattle TUI: Text and Box layout, ANSI/OSC wrapping, CJK and partial flags passed");
+    select_list_cases();
+    println!("Rattle SelectList: 6 upstream layout and page-navigation cases passed");
 }

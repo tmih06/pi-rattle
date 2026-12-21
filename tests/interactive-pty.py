@@ -147,9 +147,10 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
             idle_frame()
             frames = []
             for keys in script:
+                keys, marker = keys if isinstance(keys, tuple) else (keys, b"fixture reply")
                 start = len(output)
                 os.write(master, keys)
-                read_until(b"fixture reply", start)
+                read_until(marker, start)
                 frames.append(idle_frame())
             child.send_signal(signal.SIGTERM)
             read_until(b"\x1b[?2004l")
@@ -373,6 +374,8 @@ try:
                 ("character jumps", [b"hllo\x01\x1dle\r", b"wold\x1b\x1dlr\r"], ["hello", "world"]),
                 ("word-wrapped user message", [b"\x1b[200~" + wrapped_prompt.encode() + b"\x1b[201~\r"],
                  [wrapped_prompt]),
+                ("thinking command and selector", [(b"/thinking off\r", b"Thinking level: off"),
+                 (b"/thinking\r", b"Thinking Level"), b"\rhello\r"], ["hello"]),
             ]
             for mode in ["regular", "fullscreen"]:
                 for scenario, keys, prompts in scenarios:

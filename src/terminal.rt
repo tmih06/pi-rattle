@@ -2,6 +2,7 @@
 
 use crate::editor::{Editor, Key};
 use crate::grapheme;
+use crate::select_list::{Item, SelectList, Style};
 use crate::tui::{Box, Component, Container, Spacer, Text, Tui};
 use crate::{width, wrap};
 use std::env;
@@ -32,6 +33,7 @@ pub struct Terminal {
 enum TranscriptEntry {
     Header(bool),
     Notice(String),
+    Status(String, bool),
     User(String),
     Assistant(String),
 }
@@ -120,6 +122,29 @@ impl Component for Footer {
 
 struct EditorRows(Vec<String>);
 
+struct ThinkingRows<'a> {
+    list: &'a SelectList<'a>,
+    query: &'a str,
+}
+
+impl Component for ThinkingRows<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        lines.extend([border.clone(), String::new()]);
+        Text::new("Thinking Level", 0, 0).render(columns, lines);
+        lines.push(String::new());
+        Text::new("Shift+Tab cycles thinking levels in-session", 0, 0).render(columns, lines);
+        lines.push(String::new());
+        let mut input = format!("> {}\x1b[7m \x1b[27m", width::fit(self.query, columns.saturating_sub(3)));
+        pad_row(&mut input, columns);
+        lines.extend([input, String::new()]);
+        self.list.render(columns, lines);
+        lines.push(String::new());
+        Text::new("\x1b[2m  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel\x1b[22m", 0, 0).render(columns, lines);
+        lines.push(border);
+    }
+}
+
 impl Component for EditorRows {
     fn render(&self, _width: usize, lines: &mut Vec<String>) {
         lines.extend(self.0.iter().cloned());
@@ -189,11 +214,19 @@ impl Component for Transcript<'_> {
                     lines.extend(wrap::wrap(&safe_text(text).replace('\t', "   "), width));
                     continue;
                 }
+                TranscriptEntry::Status(text, error) => {
+                    lines.push(String::new());
+                    let style = if *error { "\x1b[31m" } else { "\x1b[2m" };
+                    let styled = format!("{}{}\x1b[0m", style, safe_text(text));
+                    Text::new(&styled, 1, 0).render(width, lines);
+                    continue;
+                }
                 TranscriptEntry::User(text) | TranscriptEntry::Assistant(text) => text.trim(),
             };
             if text.is_empty() { continue; }
             let user = matches!(entry, TranscriptEntry::User(_));
-            if user && index > 0 && matches!(self.entries[index - 1], TranscriptEntry::User(_) | TranscriptEntry::Assistant(_)) {
+            if user && index > 0 && matches!(self.entries[index - 1],
+                TranscriptEntry::User(_) | TranscriptEntry::Assistant(_) | TranscriptEntry::Status(_, _)) {
                 lines.push(String::new());
             }
             let text = safe_text(text);
@@ -232,6 +265,10 @@ impl Terminal {
     }
 
     fn render(&mut self, editor: Option<(&str, usize)>) -> Result<(), &'static str> {
+        self.render_controls(editor, None)
+    }
+
+    fn render_controls(&mut self, editor: Option<(&str, usize)>, selector: Option<&dyn Component>) -> Result<(), &'static str> {
         let size = unsafe { pi_terminal_size() };
         self.size = size;
         let columns = (size & 0xffff) as usize;
@@ -248,11 +285,11 @@ impl Terminal {
         let editor = editor.map(|(text, offset)| EditorRows::layout(text, offset, columns, rows));
         let mut controls = Container { children: Vec::new() };
         let widget_spacer = Spacer(1);
-        if let Some((input, _)) = &editor {
+        if let Some(input) = selector.or_else(|| editor.as_ref().map(|(input, _)| input as &dyn Component)) {
             if rows >= 5 { controls.children.push(&widget_spacer); }
             controls.children.push(input);
         }
-        let show_footer = editor.is_some() && rows >= 5 && !self.footer.cwd.is_empty();
+        let show_footer = (editor.is_some() || selector.is_some()) && rows >= 5 && !self.footer.cwd.is_empty();
         let cursor = editor.as_ref().map(|(_, (from_end, column))| {
             (*from_end + if show_footer { 2 } else { 0 }, *column)
         });
@@ -268,6 +305,87 @@ impl Terminal {
     pub fn header(&mut self, details: bool) -> Result<(), &'static str> {
         self.transcript.push(TranscriptEntry::Header(details));
         self.render(None)
+    }
+
+    pub fn status(&mut self, text: String, error: bool) -> Result<(), &'static str> {
+        if !error && matches!(self.transcript.last(), Some(TranscriptEntry::Status(_, false))) {
+            self.transcript.pop();
+        }
+        self.transcript.push(TranscriptEntry::Status(text, error));
+        self.render(None)
+    }
+
+    pub fn select_thinking(&mut self, levels: &[&'static str], current: &str, default: &str)
+        -> Result<Option<(&'static str, bool)>, &'static str> {
+        let paint = |style: Style, text: &str| match style {
+            Style::Selected => format!("\x1b[35m{}\x1b[39m", text),
+            _ => format!("\x1b[2m{}\x1b[22m", text),
+        };
+        let items = levels.iter().map(|&level| {
+            let desc = match level {
+                "off" => "No reasoning", "minimal" => "Very brief reasoning", "low" => "Light reasoning",
+                "medium" => "Moderate reasoning", "high" => "Deep reasoning", "xhigh" => "Extra-high reasoning",
+                _ => "Maximum reasoning",
+            };
+            let description = if default == level { format!("{} · default", desc) } else { String::from(desc) };
+            let label = format!("{}{}", if level == current { "✓ " } else { "  " }, level);
+            Item { value: String::from(level), label, description }
+        }).collect();
+        let mut list = SelectList::new(items, levels.len());
+        list.bounds = (12, 32);
+        list.paint = Some(&paint);
+        list.select(levels.iter().position(|&level| level == current).unwrap_or(0));
+        let mut query = Editor::new();
+        let mut rendered = String::new();
+        loop {
+            self.render_controls(None, Some(&ThinkingRows { list: &list, query: &rendered }))?;
+            if Self::signal() != 0 { break; }
+            let mut byte = 0;
+            match unsafe { pi_terminal_read(&mut byte) } {
+                0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); break; }
+                0 => continue,
+                1 => (),
+                _ if Self::signal() != 0 => break,
+                _ => return Err("Could not read from terminal"),
+            }
+            let action = if !self.escape.is_empty() || byte == 27 {
+                self.escape.push(byte);
+                if !escape_complete(&self.escape, byte) { continue; }
+                let action = kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit));
+                self.escape.clear();
+                action
+            } else {
+                match byte {
+                    3 => Some(Sequence::Clear),
+                    13 => Some(Sequence::Submit),
+                    19 => Some(Sequence::Save),
+                    32..=126 | 128..=255 => { query.insert(byte, false); None }
+                    _ => control_key(byte).map(Sequence::Edit),
+                }
+            };
+            match action {
+                Some(Sequence::Clear | Sequence::Cancel) => break,
+                Some(Sequence::Submit | Sequence::Save) => {
+                    if let Some(item) = list.selected() {
+                        let persist = matches!(action, Some(Sequence::Save));
+                        return Ok(levels.iter().find(|&&level| level == item.value).map(|&level| (level, persist)));
+                    }
+                }
+                Some(Sequence::Edit(Key::Up)) => { list.navigate("\x1b[A"); }
+                Some(Sequence::Edit(Key::Down)) => { list.navigate("\x1b[B"); }
+                Some(Sequence::Edit(key)) => query.edit(key),
+                Some(Sequence::Text(ch)) if !ch.is_control() => {
+                    for &byte in ch.encode_utf8(&mut [0; 4]).as_bytes() { query.insert(byte, false); }
+                }
+                _ => (),
+            }
+            let updated = String::from_utf8_lossy(&query.bytes);
+            if updated.as_ref() != rendered.as_str() {
+                list.filter(updated.as_ref());
+                rendered = updated.into_owned();
+            }
+        }
+        Ok(None)
     }
 
     pub fn message(&mut self, text: &str, user: bool) -> Result<(), &'static str> {
@@ -302,8 +420,7 @@ impl Terminal {
             }
             if !self.escape.is_empty() || byte == 27 {
                 self.escape.push(byte);
-                if (self.escape.len() == 2 && byte != b'[' && byte != b'O')
-                    || (self.escape.len() > 2 && (64..=126).contains(&byte)) || self.escape.len() > 32 {
+                if escape_complete(&self.escape, byte) {
                     match self.escape.as_slice() {
                         b"\x1b[200~" if !self.pasted => { self.pasted = true; self.editor.start_paste(); }
                         b"\x1b[201~" if self.pasted => { self.pasted = false; self.editor.end_paste(); }
@@ -320,7 +437,7 @@ impl Terminal {
                                 Some(Sequence::Clear) => self.editor.clear(),
                                 Some(Sequence::Eof) if self.editor.bytes.is_empty() => break,
                                 Some(Sequence::Eof) => self.editor.edit(Key::Delete),
-                                None => (),
+                                _ => (),
                             }
                         }
                         _ => (),
@@ -368,7 +485,12 @@ impl Drop for Terminal {
 }
 
 enum Sequence {
-    Edit(Key), Text(char), Submit, Clear, Eof,
+    Edit(Key), Text(char), Submit, Clear, Eof, Save, Cancel,
+}
+
+fn escape_complete(sequence: &[u8], byte: u8) -> bool {
+    (sequence.len() == 2 && byte != b'[' && byte != b'O')
+        || (sequence.len() > 2 && (64..=126).contains(&byte)) || sequence.len() > 32
 }
 
 fn kitty_key(bytes: &[u8]) -> Option<Sequence> {
@@ -399,6 +521,8 @@ fn kitty_key(bytes: &[u8]) -> Option<Sequence> {
             (13 | 57414, 0) => return Some(Sequence::Submit),
             (13 | 57414, 1) | (106, 4) => return Some(Sequence::Text('\n')),
             (99, 4) => return Some(Sequence::Clear),
+            (115, 4) => return Some(Sequence::Save),
+            (27 | 57344, 0) => return Some(Sequence::Cancel),
             (100, 4) => return Some(Sequence::Eof),
             (127, 0 | 1) => Key::Backspace,
             (127, 2) => Key::KillWordLeft,

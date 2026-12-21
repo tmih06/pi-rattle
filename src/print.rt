@@ -804,7 +804,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     extension_session_event(&transport.extensions, journal, "session_start", "startup", None, json_output)?;
     let mut sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
     session.restore(journal.messages());
-    let thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
+    let mut thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
+    let mut default_thinking = String::from(field(settings, "defaultThinkingLevel").unwrap_or("medium"));
     let footer_cwd = if terminal.is_some() { interactive_footer_cwd(&cwd, journal) } else { String::new() };
     let state = (|| {
         let mut resources = None;
@@ -838,6 +839,34 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             if terminal.is_some() {
                 if Terminal::signal() != 0 || matches!(prompt.trim(), "/exit" | "/quit") { break; }
                 if prompt.trim().is_empty() { continue; }
+            }
+            if let Some(terminal) = terminal.as_mut() {
+                let command = prompt.trim();
+                if command == "/thinking" || command.starts_with("/thinking ") {
+                    let levels = models::available_thinking_levels(Some(&model), None);
+                    let selection = if let Some(requested) = command.strip_prefix("/thinking ").map(str::trim) {
+                        let level = levels.iter().find(|level| level.eq_ignore_ascii_case(requested)).copied();
+                        if level.is_none() {
+                            terminal.status(format!("Unknown thinking level \"{}\". Available levels: {}.",
+                                requested, levels.join(", ")), true)?;
+                        }
+                        level.map(|level| (level, false))
+                    } else { terminal.select_thinking(&levels, thinking.as_str(), default_thinking.as_str())? };
+                    if let Some((level, persist)) = selection {
+                        if persist {
+                            config::update(agent_dir, &cwd, config::Scope::Global,
+                                vec![config::Update::Field(String::from("defaultThinkingLevel"), text(level))])?;
+                            default_thinking = String::from(level);
+                        }
+                        if level != thinking {
+                            journal.append_thinking_level(level)?;
+                            set_param(&mut transport.params, "thinkingLevel", text(level));
+                            thinking = String::from(level);
+                        }
+                        terminal.status(format!("{}: {}", if persist { "Default thinking level" } else { "Thinking level" }, level), false)?;
+                    }
+                    continue;
+                }
             }
             if let Some(terminal) = terminal.as_mut().filter(|_| !args.has("--no-mcp")) {
                 let mut words = prompt.split_whitespace();
