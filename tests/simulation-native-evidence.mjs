@@ -91,6 +91,7 @@ certify("agent-session-compaction.test.ts", "session.summarize", [
     "persists usage from pi-generated manual compaction",
     "manually compacts with provider-resolved bearer auth",
 ]);
+const compactionStatsTitle = "manually compacts using an extension-provided summary";
 certify("5217-compaction-reason.test.ts", "session.autoCompact", [
     "reports threshold reason for auto-compaction",
     "reports overflow reason and willRetry for overflow recovery",
@@ -205,6 +206,9 @@ certify("lax-message-content.test.ts", "session.prompt", [
 ]);
 
 export function nativeEvidence(file, title) {
+    if (file === "agent-session-compaction.test.ts" && title === compactionStatsTitle) {
+        return ["session.summarize", "session.getSessionStats"];
+    }
     if (file === "5109-exclude-tools.test.ts") return "rpc.get_tools";
     if (file === "5868-rpc-unknown-command-id.test.ts" &&
         title === "preserves the request id on unknown command errors") return "rpc.foobar";
