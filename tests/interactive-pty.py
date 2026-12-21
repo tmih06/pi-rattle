@@ -81,6 +81,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         reply = {"markdown fixture": "**bold** and *italic* fixture reply",
+                 "heading fixture": "# C#\n## F# ##\n\nHeading fixture reply",
                  "link fixture": "[Pi](https://example.com) fixture reply",
                  "angle link fixture": "<https://example.com/中文，路径> fixture reply",
                  "bare link fixture": "https://example.com/中文.，fixture reply",
@@ -723,6 +724,7 @@ try:
                  (b"\x1b[5;5~X", b"editor row 1X"), (b"\x1b[57422;5uY", b"editor row 9Y"), b"\r"],
                  [scrolling_prompt.replace("row 1", "row 1X").replace("row 9", "row 9Y")]),
                 ("assistant Markdown", [b"markdown fixture\r"], ["markdown fixture"]),
+                ("assistant Markdown heading hashes", [(b"heading fixture\r", b"Heading fixture reply")], ["heading fixture"]),
                 ("assistant Markdown blockquote", [b"blockquote fixture\r"], ["blockquote fixture"]),
                 ("assistant Markdown link", [b"link fixture\r"], ["link fixture"]),
                 ("assistant Markdown hyperlink", [b"link fixture\r"], ["link fixture"]),
