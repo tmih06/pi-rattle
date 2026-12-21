@@ -1,0 +1,61 @@
+# Phase 7: upstream TUI unit-suite inventory
+
+Pinned Pi revision: `0d3807b86c1c1a1f2fd97c91e79192ce8fe3a327`.
+Upstream ran 51 files: 1,250 passing cases and 2 skips. Run native counterparts with `bash tests/tui-unit.sh`.
+The table records file-level status, not the number of native assertions. “Partial” means native coverage exists for some behavior in the file but has not been matched case by case. “Unmapped” means no native counterpart has been verified for this inventory.
+
+| Upstream file (suffix `.test.ts` omitted) | Native coverage |
+|---|---|
+| autocomplete-skill-slash | Unmapped |
+| autocomplete | Unmapped |
+| bug-regression-isimageline-startswith-bug | 11/11 — `image_line_regressions` |
+| colors | Unmapped |
+| container | Partial — `container_output_reuse` |
+| editor-history-keybindings | Partial — `prompt_history_restores_draft` |
+| editor | Partial — editor cases in `tests/tui-editor.rt` |
+| exit-restore | Unmapped in unit suite |
+| fuzzy | Partial — `fuzzy_cases` |
+| input | Partial — `input_layout` |
+| keybindings | Unmapped |
+| keys | Unmapped |
+| latex | Unmapped |
+| layout | Partial — `text_and_box_layout` |
+| markdown | Partial — `markdown_cases` |
+| mouse-components | Unmapped |
+| native-clipboard-linux | Unmapped in unit suite |
+| native-module-path | Unmapped |
+| native-platform | Unmapped |
+| overlay-non-capturing | Unmapped |
+| overlay-options | Partial — `overlay_renderer_cases` |
+| overlay-short-content | 1/1 — `overlay_short_content` |
+| overlay-terminal-image | Partial — `overlay_image_cases`, `fullscreen_kitty_redraw` |
+| program-resume | Unmapped |
+| program-status | Unmapped |
+| regression-overlay-cjk-boundary | 4/4 — `overlay_line_cases` |
+| regression-regional-indicator-width | 5/5 — `regional_indicator_width_cases` |
+| regression-sigwinch-kill-eacces | Unmapped |
+| regression-slice-by-column-ansi-order | 2/2 — `grapheme_slice_cases` |
+| select-list | Partial — `select_list_cases`, `select_list_styled_truncation` |
+| settings-list | Partial — `settings_list_cases` |
+| slice-graphemes | Partial — `grapheme_slice_cases` |
+| stdin-buffer | Unmapped |
+| suspend-signal | Unmapped |
+| tab-width | Partial — `tab_width_cases`, `visible_width_cases` |
+| terminal-colors | Partial — `terminal_color_reports` |
+| terminal-image | Partial — `terminal_images`, `terminal_image_sizing`, `terminal_capabilities`, `terminal_image_dimensions`, `terminal_image_fallback` |
+| terminal | Unmapped in unit suite |
+| text | Partial — `text_cache_identity`, `text_and_box_layout` |
+| truncate-to-width | Partial — `truncate_to_width_cases` |
+| truncated-text | 9/9 — `truncated_text_cases` |
+| tui-alt-screen | Unmapped in unit suite |
+| tui-cell-size-input | Unmapped |
+| tui-overlay-style-leak | Partial — `overlay_line_cases` |
+| tui-render | Partial — native TUI renderer cases |
+| tui-shrink | 1/1 — `shrinking_tui_clears_previous_rows` |
+| undo-stack | 2/2 — `undo_stack_cases` |
+| visible-width | Partial — `visible_width_cases`, `truncate_visible_width_cases` |
+| wheel-scroll | Unmapped |
+| word-navigation | Partial — `word_navigation_boundaries` |
+| wrap-ansi | Partial — `ansi_wrapping_cases` |
+
+Audited full-file mappings: **8/51 files, 35/1,252 cases**. Partial matches are not included in this count.
