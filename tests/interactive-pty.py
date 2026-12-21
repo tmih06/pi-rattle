@@ -376,6 +376,9 @@ try:
                  [wrapped_prompt]),
                 ("thinking command and selector", [(b"/thinking off\r", b"Thinking level: off"),
                  (b"/thinking\r", b"Thinking Level"), b"\rhello\r"], ["hello"]),
+                ("session name command", [(b"/name\r", b"Usage: /name <name>"),
+                 (b"/name fixture session\r", b"Session name set: fixture session"),
+                 (b"/name\r", b"Session name: fixture session"), b"hello\r"], ["hello"]),
             ]
             for mode in ["regular", "fullscreen"]:
                 for scenario, keys, prompts in scenarios:
