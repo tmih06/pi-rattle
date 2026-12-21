@@ -438,6 +438,7 @@ try:
                 ("assistant Markdown blockquote", [b"blockquote fixture\r"], ["blockquote fixture"]),
                 ("assistant Markdown link", [b"link fixture\r"], ["link fixture"]),
                 ("assistant Markdown hyperlink", [b"link fixture\r"], ["link fixture"]),
+                ("terminal capability settings", [b"link fixture\r"], ["link fixture"]),
                 ("thinking command and selector", [(b"/thinking off\r", b"Thinking level: off"),
                  (b"/thinking\r", b"Thinking Level"), (b"off\x1b[D", b""), b"\rhello\r"], ["hello"]),
                 ("session name command", [(b"/name\r", b"Usage: /name <name>"),
@@ -458,7 +459,14 @@ try:
                 for scenario, keys, prompts in scenarios:
                     start = len(Provider.prompts)
                     quit_command = scenario == "quit command"
-                    scenario_env = {**env, "PI_HYPERLINKS": "1"} if scenario == "assistant Markdown hyperlink" else env
+                    settings_override = scenario == "terminal capability settings"
+                    scenario_env = ({**env, "PI_HYPERLINKS": "1"}
+                                    if settings_override or scenario == "assistant Markdown hyperlink" else env)
+                    if settings_override:
+                        scenario_env["PI_TRUE_COLOR"] = "1"
+                        (agent / "settings.json").write_text(json.dumps({
+                            "terminal": {"hyperlinks": False, "trueColor": False},
+                        }))
                     expected = run(["node", str(upstream)], directory, scenario_env, mode, script=keys,
                                    quit_command=quit_command)
                     if scenario == "session export command":
@@ -467,6 +475,12 @@ try:
                         exported.unlink()
                     actual = run([str(candidate)], directory, scenario_env, mode, script=keys,
                                  quit_command=quit_command)
+                    if settings_override:
+                        (agent / "settings.json").unlink()
+                        assert all(b"\x1b]8;;https://example.com\x1b\\" not in frames[0]
+                                   and b"(https://example.com)" in frames[0]
+                                   and b"\x1b[38;5;" in frames[0]
+                                   for frames in (expected, actual)), (expected[0], actual[0])
                     if scenario == "assistant Markdown hyperlink":
                         assert all(b"\x1b]8;;https://example.com\x1b\\" in frames[0]
                                    for frames in (expected, actual)), (expected[0], actual[0])

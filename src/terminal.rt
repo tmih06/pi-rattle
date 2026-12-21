@@ -6,7 +6,7 @@ use crate::json::{self, Value};
 use crate::markdown::Markdown;
 use crate::models::field;
 use crate::select_list::{Item, SelectList, Style};
-use crate::terminal_image::{self, TerminalCapabilities};
+use crate::terminal_image::{self, ImageProtocol, TerminalCapabilities};
 use crate::tui::{Box, Component, Container, Input, Spacer, Text, Tui};
 use crate::{width, wrap};
 use std::env;
@@ -361,11 +361,27 @@ fn render_bash(command: &str, excluded: bool, result: &Value, columns: usize,
 }
 
 impl Terminal {
-    pub fn start(fullscreen: bool, output_pad: usize) -> Result<Self, &'static str> {
+    pub fn start(fullscreen: bool, output_pad: usize, settings: &Value) -> Result<Self, &'static str> {
+        let settings = json::get(settings, "terminal").unwrap_or(&Value::Null);
+        let hyperlinks = json::get(settings, "hyperlinks");
+        let mut capabilities = terminal_image::detect_capabilities(|name| env::var(name).ok(), || {
+            match hyperlinks {
+                Some(Value::Bool(enabled)) => *enabled,
+                _ => tmux_hyperlinks(),
+            }
+        });
+        if let Some(Value::Bool(enabled)) = hyperlinks { capabilities.hyperlinks = *enabled; }
+        if let Some(Value::Bool(enabled)) = json::get(settings, "trueColor") { capabilities.true_color = *enabled; }
+        capabilities.images = match json::get(settings, "images") {
+            Some(Value::Bool(false)) => None,
+            Some(Value::Text(name)) if name == "kitty" => Some(ImageProtocol::Kitty { id: None }),
+            Some(Value::Text(name)) if name == "iterm2" => Some(ImageProtocol::ITerm2),
+            _ => capabilities.images,
+        };
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
         let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
             editor: Editor::new(), escape: Vec::new(), pasted: false, keyboard_pushed: false, expanded: false, lost: false,
-            capabilities: terminal_image::detect_capabilities(|name| env::var(name).ok(), tmux_hyperlinks) };
+            capabilities };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
         terminal.keyboard_pushed = true;
