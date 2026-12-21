@@ -154,13 +154,13 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
                 read_until(b"> hello", start)
                 read_until(b"\x1b[?2026l", output.index(b"> hello", start))
                 edit = output[start:]
-                assert b"\x1b[2K" in edit and b"\x1b[2J" not in edit and b"pi v1.10.0" not in edit, edit
+                assert b"\x1b[2K" in edit and b"\x1b[2J" not in edit and b"v1.10.0" not in edit, edit
                 termios.tcsetwinsize(slave, (25, 80))
                 start = len(output)
                 read_until(b"\x1b[2J", start)
                 read_until(b"> hello", start)
                 read_until(b"\x1b[?2026l", output.index(b"> hello", start))
-                assert b"pi v1.10.0" in output[start:], output[start:]
+                assert b"v1.10.0" in output[start:], output[start:]
                 start = len(output)
                 os.write(master, b"\r")
             elif upstream:
@@ -239,8 +239,16 @@ try:
         }}}))
         run([str(candidate)], directory, env, "regular")
         assert Provider.prompts == ["hello", "two\nlines"], Provider.prompts
-        run([str(candidate)], directory, env, "fullscreen", signal.SIGTERM)
+        screen = run([str(candidate)], directory, env, "fullscreen", signal.SIGTERM)
+        assert b"ctrl+o to show full startup help and loaded resources" in screen, screen
         print("Native interactive PTY: edited and pasted prompts reached the mock provider; raw mode restored on EOF key and SIGTERM")
+        for quiet in [True, "header"]:
+            (agent / "settings.json").write_text(json.dumps({"quietStartup": quiet}))
+            screen = run([str(candidate)], directory, env, "regular", signal.SIGTERM)
+            assert (b"Press ctrl+o to show full startup help." in screen) == (quiet == "header"), screen
+            assert b"and loaded resources" not in screen, screen
+        (agent / "settings.json").unlink()
+        print("Native startup header: default header displayed; quietStartup hides the header or its details")
         start = len(Provider.prompts)
         run([str(candidate)], directory, env, "fullscreen", verify_redraw=True)
         assert Provider.prompts[start:] == ["hello", "two\nlines"], Provider.prompts[start:]
