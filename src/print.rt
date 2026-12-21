@@ -6,7 +6,7 @@ use crate::credentials::{resolve_key, resolve_key_with_env, resolve_stored_key};
 use crate::extensions::Extensions;
 use crate::json::{self, Value};
 use crate::session_file::{self, Journal, SessionMatch};
-use crate::terminal::{StatusKind, Terminal};
+use crate::terminal::{group_tokens, safe_text, StatusKind, Terminal};
 use crate::{context_files, models, provider, settings as config, skill_resources, storage, tools};
 use std::{env, fs, io};
 use std::collections::VecDeque;
@@ -945,6 +945,10 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     }
                     continue;
                 }
+                if command == "/session" {
+                    terminal.session_info(interactive_session_info(journal, &model, settings))?;
+                    continue;
+                }
                 if command == "/thinking" || command.starts_with("/thinking ") {
                     let levels = models::available_thinking_levels(Some(&model), None);
                     let selection = if let Some(requested) = command.strip_prefix("/thinking ").map(str::trim) {
@@ -1117,6 +1121,45 @@ fn footer_tokens(count: u64) -> String {
         1000000..=9999999 => format!("{:.1}M", count as f64 / 1000000.0),
         _ => format!("{}M", count.saturating_add(500000) / 1000000),
     }
+}
+
+fn interactive_session_info(journal: &Journal, model: &Value, settings: &Value) -> String {
+    let path = journal.path().as_path().to_str().filter(|path| !path.is_empty());
+    let stats = journal.stats(journal.id(), path, model);
+    let count = |key: &str| footer_number::<u64>(&stats, key).unwrap_or(0);
+    let tokens = json::get(&stats, "tokens").unwrap_or(&Value::Null);
+    let token = |key: &str| footer_number::<u64>(tokens, key).unwrap_or(0);
+    let mut info = String::from("\x1b[1mSession Info\x1b[22m\n\n");
+    if let Some(name) = journal.name() {
+        info.push_str(&format!("\x1b[2mName:\x1b[22m {}\n", safe_text(name)));
+    }
+    info.push_str(&format!("\x1b[2mFile:\x1b[22m {}\n\x1b[2mID:\x1b[22m {}\n\n",
+        safe_text(path.unwrap_or("In-memory")), safe_text(journal.id())));
+    info.push_str(&format!("\x1b[1mMessages\x1b[22m\n\x1b[2mTotal:\x1b[22m {}\n\x1b[2mUser:\x1b[22m {}\n\x1b[2mAssistant:\x1b[22m {}\n\x1b[2mTools:\x1b[22m {} calls, {} results\n\n",
+        count("totalMessages"), count("userMessages"), count("assistantMessages"), count("toolCalls"), count("toolResults")));
+    let read = token("cacheRead");
+    let written = token("cacheWrite");
+    let uncached = token("input").saturating_add(written);
+    let input = uncached.saturating_add(read);
+    info.push_str(&format!("\x1b[1mTokens\x1b[22m\n\x1b[2mInput:\x1b[22m {}\n", group_tokens(input)));
+    if input > 0 && (read > 0 || written > 0) {
+        info.push_str(&format!("  \x1b[2mCached:\x1b[22m {} \x1b[2m({:.1}%)\x1b[22m\n  \x1b[2mUncached:\x1b[22m {}",
+            group_tokens(read), read as f64 * 100.0 / input as f64, group_tokens(uncached)));
+        if written > 0 {
+            info.push_str(&format!(" \x1b[2m({} written to cache)\x1b[22m", group_tokens(written)));
+        }
+        info.push('\n');
+    }
+    info.push_str(&format!("\x1b[2mOutput:\x1b[22m {}\n\x1b[2mTotal:\x1b[22m {}\n\n",
+        group_tokens(token("output")), group_tokens(token("total"))));
+    let mode = field(settings, "cacheWarming").filter(|mode| matches!(*mode, "off" | "streaming" | "idle")).unwrap_or("idle");
+    let reason = if count("assistantMessages") == 0 { "cache warming unavailable" }
+        else if mode == "off" { "cache warming disabled" } else { "cache lifetime unavailable" };
+    info.push_str(&format!("\x1b[1mCache Warming\x1b[22m\n\x1b[2mMode:\x1b[22m {}\n\x1b[2mStatus:\x1b[22m Inactive ({})\n", mode, reason));
+    if let Some(cost) = footer_number::<f64>(&stats, "cost").filter(|cost| *cost > 0.0) {
+        info.push_str(&format!("\n\x1b[1mCost\x1b[22m\n\x1b[2mTotal:\x1b[22m ${:.3}", cost));
+    }
+    info
 }
 
 fn interactive_footer(terminal: &mut Terminal, cwd: &str, journal: &Journal, model: &Value, thinking: &str, settings: &Value) {

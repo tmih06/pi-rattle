@@ -448,6 +448,23 @@ try:
                         failures.extend(differences)
                     else:
                         print(f"Interactive PTY differential: {scenario} matched in {mode} mode ({len(keys)} frames)")
+                stats_path = pathlib.Path(directory, "session-info.jsonl")
+                saved_stats = json.dumps({"type": "session", "version": 3, "id": "session-info-fixture",
+                                         "cwd": directory, "timestamp": "2026-01-01T00:00:00.000Z"}) + "\n"
+                frames = []
+                for command in [["node", str(upstream)], [str(candidate)]]:
+                    stats_path.write_text(saved_stats)
+                    before = len(Provider.prompts)
+                    _, frame = run(command, directory, env, mode, script=[b"hello\r", (b"/session\r", b"Session Info")],
+                                   session=stats_path)
+                    assert Provider.prompts[before:] == ["hello"], Provider.prompts[before:]
+                    frames.append(rendered_screen(frame, pi_root))
+                difference = "".join(difflib.unified_diff(*frames, fromfile=f"Pinned Pi ({mode}, /session)",
+                                                          tofile=f"Native Rattle ({mode}, /session)"))
+                if difference:
+                    failures.append(difference)
+                else:
+                    print(f"Interactive PTY differential: session info command matched in {mode} mode (1 frame)")
                 summary_path = pathlib.Path(directory, "summaries.jsonl")
                 timestamp = "2026-01-01T00:00:00.000Z"
                 seed = [
