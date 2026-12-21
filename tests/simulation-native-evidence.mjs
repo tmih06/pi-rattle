@@ -16,6 +16,8 @@ certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prom
     "does not activate codemode when autoEnableCodemode is false",
     "reaches deferred MCP tools through codemode when tool_search is not available",
     "warns when deferred MCP tools have neither tool_search nor codemode",
+    "lists servers by the first line of their instructions without a configured description",
+    "leaves servers with only direct tools out of the servers section",
     "finds tools from scripts with searchTools() and describeTool()",
     "routes tools whose names differ only in - and _ (reverse: false)",
     "routes tools whose names differ only in - and _ (reverse: true)",

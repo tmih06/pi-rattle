@@ -469,6 +469,17 @@ fn tool_name(server: &str, remote: &str, taken: bool) -> String {
     format!("{}_{:02x}{:02x}{:02x}{:02x}", &name[..name.len().min(55)], digest[0], digest[1], digest[2], digest[3])
 }
 
+fn truncate_summary(summary: &str, max: usize) -> String {
+    if summary.encode_utf16().count() <= max { return String::from(summary); }
+    if max <= 1 { return String::new(); }
+    let mut units = 0;
+    let head: String = summary.chars().take_while(|ch| {
+        units += ch.len_utf16();
+        units < max
+    }).collect();
+    format!("{}…", head.trim_end())
+}
+
 fn declarable(value: &Value) -> bool {
     match value {
         Value::Array(values) => values.iter().all(declarable),
@@ -621,15 +632,7 @@ impl DirectTools {
                 .unwrap_or(client.instructions.trim());
             let summary = source.lines().map(str::trim).find(|line| !line.is_empty() && !line.ends_with(':'))
                 .or_else(|| source.lines().next()).unwrap_or("");
-            let description: String = if summary.encode_utf16().count() > 250 {
-                let mut units = 0;
-                let mut text: String = summary.chars().take_while(|ch| {
-                    units += ch.len_utf16();
-                    units < 250
-                }).collect();
-                text.push('…');
-                text
-            } else { String::from(summary) };
+            let description = truncate_summary(summary, 250);
             direct.namespaces.push((server, description));
             direct.connections.push(client);
         }
@@ -691,6 +694,50 @@ impl DirectTools {
             if !client.instructions.is_empty() { namespace.push((String::from("instructions"), text(client.instructions.as_str()))); }
             Some(Value::Object(namespace))
         }).collect()
+    }
+
+    pub fn servers_section(&self) -> Option<Value> {
+        let mut servers: Vec<(&str, &str, &str)> = self.namespaces.iter().filter_map(|(server, description)| {
+            let codemode = self.definitions.iter().any(|tool| &tool.server == server && tool.exposure == "codemode");
+            let reach = if codemode { "codemode" }
+                else if self.definitions.iter().any(|tool| &tool.server == server && tool.exposure == "deferred") { "tool_search" }
+                else { return None; };
+            Some((server.as_str(), description.as_str(), reach))
+        }).collect();
+        if servers.is_empty() { return None; }
+        servers.sort_by(|left, right| left.0.cmp(right.0));
+        let mut intro = String::from("MCP servers whose tools are not declared to you.");
+        if servers.iter().any(|server| server.2 == "codemode") {
+            intro.push_str(" Call the tools of `codemode` servers from codemode scripts.");
+        }
+        if servers.iter().any(|server| server.2 == "tool_search") {
+            intro.push_str(" Load the tools of `tool_search` servers with `tool_search`.");
+        }
+        let headers: Vec<String> = servers.iter().map(|(server, _, reach)|
+            format!("- mcp__{} ({})", server.replace('-', "_"), reach)).collect();
+        let omitted = |count: usize| if count == 0 { String::new() } else {
+            format!("\n- … {} more server{}; find their tools with api()", count, if count == 1 { "" } else { "s" })
+        };
+        let mut used = intro.encode_utf16().count() + headers.iter().map(|line| 1 + line.encode_utf16().count()).sum::<usize>();
+        let mut kept = servers.len();
+        while kept > 0 && used + omitted(servers.len() - kept).encode_utf16().count() > 4096 {
+            kept -= 1;
+            used -= 1 + headers[kept].encode_utf16().count();
+        }
+        let ending = omitted(servers.len() - kept);
+        let available = 4096usize.saturating_sub(used + ending.encode_utf16().count());
+        let per_server = if kept == 0 { 0 } else { (available / kept).saturating_sub(2).min(250) };
+        for (index, header) in headers[..kept].iter().enumerate() {
+            intro.push('\n');
+            intro.push_str(header.as_str());
+            let description = truncate_summary(servers[index].1, per_server);
+            if !description.is_empty() {
+                intro.push_str(": ");
+                intro.push_str(description.as_str());
+            }
+        }
+        intro.push_str(ending.as_str());
+        Some(Value::Text(format!("<mcp_servers>\n{}\n</mcp_servers>", intro)))
     }
 
     pub fn call_nested(&mut self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
