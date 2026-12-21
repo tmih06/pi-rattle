@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub struct FuzzyQuery {
+    tokens: Vec<Vec<char>>,
+}
+
+impl FuzzyQuery {
+    pub fn new(query: &str) -> Self {
+        let tokens = query.split(|c: char| js_whitespace(c) || c == '/')
+            .filter(|token| !token.is_empty()).map(lowercase).collect();
+        Self { tokens }
+    }
+
+    pub fn is_empty(&self) -> bool { self.tokens.is_empty() }
+
+    pub fn score(&self, text: &str) -> Option<i64> {
+        if self.tokens.is_empty() { return Some(0); }
+        let text = lowercase(text);
+        let offsets = utf16_offsets(&text);
+        let mut total = 0i64;
+        for query in &self.tokens { total = total.saturating_add(token_score(query, &text, &offsets)?); }
+        Some(total)
+    }
+
+    pub fn filter(&self, items: &[&str], penalty: Option<&dyn Fn(usize) -> i64>) -> Vec<usize> {
+        if self.tokens.is_empty() { return (0..items.len()).collect(); }
+        let mut matches: Vec<_> = items.iter().enumerate().filter_map(|(index, value)| {
+            let score = self.score(value)?;
+            Some((index, score.saturating_add(penalty.map_or(0, |cost| cost(index)))))
+        }).collect();
+        matches.sort_by_key(|&(index, score)| (score, index));
+        matches.into_iter().map(|(index, _)| index).collect()
+    }
+}
+
+pub fn fuzzy_match(query: &str, text: &str) -> Option<i64> {
+    let text = lowercase(text);
+    let offsets = utf16_offsets(&text);
+    token_score(&lowercase(query), &text, &offsets)
+}
+
+fn lowercase(text: &str) -> Vec<char> {
+    let lower: String = text.to_lowercase();
+    lower.chars().collect()
+}
+
+fn js_whitespace(c: char) -> bool {
+    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
+}
+
+fn utf16_offsets(text: &[char]) -> Vec<i64> {
+    let mut offsets = Vec::new();
+    let mut offset = 0;
+    for &character in text {
+        offsets.push(offset);
+        offset += if character as u32 > 0xffff { 2 } else { 1 };
+    }
+    offsets
+}
+
+fn token_score(query: &[char], text: &[char], offsets: &[i64]) -> Option<i64> {
+    if query.is_empty() { return Some(0); }
+    let primary = match_score(query, text, offsets);
+    let letters = query[0].is_ascii_alphabetic();
+    if !letters && !query[0].is_ascii_digit() { return primary; }
+    let boundary = query.iter().take_while(|c| if letters { c.is_ascii_alphabetic() } else { c.is_ascii_digit() }).count();
+    if boundary == query.len() || !query[boundary..].iter().all(|c| if letters { c.is_ascii_digit() } else { c.is_ascii_alphabetic() }) {
+        return primary;
+    }
+    let swapped: Vec<_> = query[boundary..].iter().chain(query[..boundary].iter()).copied().collect();
+    match (primary, match_score(&swapped, text, offsets)) {
+        (Some(a), Some(b)) => Some(a.min(b + 50)),
+        (None, Some(b)) => Some(b + 50),
+        (result, None) => result,
+    }
+}
+
+fn match_score(query: &[char], text: &[char], offsets: &[i64]) -> Option<i64> {
+    // Scores are in tenths, with offsets measured in UTF-16 to match terminal search ordering.
+    let align = |start: usize| {
+        let mut next = start;
+        let mut score = 0;
+        let mut consecutive = 0;
+        let mut first = None;
+        let mut previous = -1;
+        for &character in query {
+            let i = next + text[next..].iter().position(|&c| c == character)?;
+            if first.is_none() { first = Some(i); }
+            let offset = offsets[i];
+            if offset == previous + 1 {
+                consecutive += 1;
+                score -= consecutive * 50;
+            } else {
+                consecutive = 0;
+                if previous >= 0 { score += (offset - previous - 1) * 20; }
+            }
+            if i == 0 || js_whitespace(text[i - 1]) || "-_./:".contains(text[i - 1]) { score -= 100; }
+            score += offset;
+            next = i + 1;
+            previous = offset;
+        }
+        first.map(|first| (first, score))
+    };
+    let (first, mut score) = align(0)?;
+    let run = if query[0].is_ascii_alphabetic() {
+        query.iter().take_while(|c| c.is_ascii_alphabetic()).count()
+    } else { query.iter().take_while(|c| c.is_ascii_digit()).count() };
+    let anchor = &query[..if run >= 2 { run } else { query.len() }];
+    for (i, window) in text.windows(anchor.len()).enumerate().skip(first + 1) {
+        if window == anchor {
+            let Some((_, candidate)) = align(i) else { break; };
+            score = score.min(candidate);
+        }
+    }
+    if query == text { score -= 1000; }
+    Some(score)
+}

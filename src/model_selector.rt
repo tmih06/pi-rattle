@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use crate::json::{self, Value};
+use crate::fuzzy::FuzzyQuery;
 use crate::models::{Registry, field};
 use std::string::String;
 use std::vec::Vec;
@@ -90,11 +91,10 @@ impl ModelSelector {
     }
 
     fn filter(&mut self) {
-        let tokens: Vec<_> = self.query.split(|c: char| c.is_whitespace() || c == '/')
-            .filter(|token| !token.is_empty()).map(|token| token.to_lowercase()).collect();
+        let query = FuzzyQuery::new(&self.query);
         let default_search = !self.query.trim().is_empty() && "default".starts_with(self.query.trim().to_lowercase().as_str());
         let mut matches: Vec<_> = self.active().iter().enumerate().filter_map(|(i, model)| {
-            if tokens.is_empty() { return Some((i, false, 0)); }
+            if query.is_empty() { return Some((i, false, 0)); }
             let is_default = same_model(model, self.default.as_ref());
             if is_default && default_search { return Some((i, true, 0)); }
             let provider = field(model, "provider").unwrap_or("");
@@ -102,13 +102,12 @@ impl ModelSelector {
             let name = field(model, "name").unwrap_or("");
             let label = field(model, "label").unwrap_or("");
             let text = format!("{} {}/{} {} {} {} {}{}", provider, provider, id, provider, id, name, label,
-                if is_default { " default" } else { "" }).to_lowercase();
-            let chars: Vec<_> = text.chars().collect();
-            let mut score = match json::get(model, "rank") {
+                if is_default { " default" } else { "" });
+            let penalty = match json::get(model, "rank") {
                 Some(Value::Number(rank)) => rank.as_str().parse::<i64>().unwrap_or(0).saturating_mul(50),
                 _ => 0,
             };
-            for token in &tokens { score = score.saturating_add(fuzzy_score(token.as_str(), &chars)?); }
+            let score = query.score(&text)?.saturating_add(penalty);
             Some((i, false, score))
         }).collect();
         matches.sort_by_key(|item| (!item.1, item.2));
@@ -153,65 +152,6 @@ impl ModelSelector {
         rows.push(Value::Text(self.status.chars().take(width).collect()));
         Value::Array(rows)
     }
-}
-
-fn fuzzy_score(query: &str, text: &[char]) -> Option<i64> {
-    let query: Vec<_> = query.chars().collect();
-    let primary = match_score(&query, text);
-    let Some(first) = query.first() else { return primary; };
-    let letters = first.is_ascii_alphabetic();
-    let digits = first.is_ascii_digit();
-    if !letters && !digits { return primary; }
-    let boundary = query.iter().take_while(|c| if letters { c.is_ascii_alphabetic() } else { c.is_ascii_digit() }).count();
-    if boundary == query.len() || !query[boundary..].iter().all(|c| if letters { c.is_ascii_digit() } else { c.is_ascii_alphabetic() }) {
-        return primary;
-    }
-    let swapped: Vec<_> = query[boundary..].iter().chain(query[..boundary].iter()).copied().collect();
-    match (primary, match_score(&swapped, text)) {
-        (Some(a), Some(b)) => Some(a.min(b + 50)),
-        (None, Some(b)) => Some(b + 50),
-        (result, None) => result,
-    }
-}
-
-fn match_score(query: &[char], text: &[char]) -> Option<i64> {
-    let align = |start: usize| {
-        let mut next = start;
-        let mut score = 0;
-        let mut consecutive = 0;
-        let mut first = None;
-        for &character in query {
-            let i = next + text[next..].iter().position(|&c| c == character)?;
-            if first.is_none() { first = Some(i); }
-            if i == next && next != start {
-                consecutive += 1;
-                score -= consecutive * 50;
-            } else if i == 0 {
-                consecutive = 1;
-                score -= 50;
-            } else {
-                consecutive = 0;
-                if next != start { score += ((i - next) as i64) * 20; }
-            }
-            if i == 0 || text[i - 1].is_whitespace() || "-_./:".contains(text[i - 1]) { score -= 100; }
-            score += i as i64;
-            next = i + 1;
-        }
-        first.map(|first| (first, score))
-    };
-    let (first, mut score) = align(0)?;
-    let run = if query[0].is_ascii_alphabetic() {
-        query.iter().take_while(|c| c.is_ascii_alphabetic()).count()
-    } else { query.iter().take_while(|c| c.is_ascii_digit()).count() };
-    let anchor = &query[..if run >= 2 { run } else { query.len() }];
-    for (i, window) in text.windows(anchor.len()).enumerate().skip(first + 1) {
-        if window == anchor {
-            let Some((_, candidate)) = align(i) else { break; };
-            score = score.min(candidate);
-        }
-    }
-    if query == text { score -= 1000; }
-    Some(score)
 }
 
 fn same_model(model: &Value, current: Option<&Value>) -> bool {

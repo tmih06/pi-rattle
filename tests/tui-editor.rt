@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use editor_source::tui::{Box, Component, Container, Input, Spacer, Text};
+use editor_source::fuzzy::{FuzzyQuery, fuzzy_match};
 use editor_source::select_list::{Item, SelectList};
 use editor_source::terminal_image::{self, Image, ImageProtocol};
 use editor_source::{grapheme, width, wrap, Editor, Key};
@@ -369,6 +370,57 @@ fn terminal_images() {
     assert_eq!(lines[0], "[Image: [image/jpeg] 10x100]");
 }
 
+fn fuzzy_cases() {
+    let score = |query: &str, text: &str| fuzzy_match(query, text).unwrap();
+    assert_eq!(fuzzy_match("", "anything"), Some(0));
+    assert_eq!(fuzzy_match("longquery", "short"), None);
+    assert!(score("test", "test") < 0);
+    assert!(fuzzy_match("abc", "aXbXc").is_some());
+    assert_eq!(fuzzy_match("abc", "cba"), None);
+    assert!(fuzzy_match("ABC", "abc").is_some());
+    assert!(fuzzy_match("abc", "ABC").is_some());
+    assert!(score("foo", "foobar") < score("foo", "f_o_o_bar"));
+    assert!(score("fb", "foo-bar") < score("fb", "afbx"));
+
+    let opus = score("opus", "openrouter openrouter/anthropic/claude-opus-4.1");
+    assert!(opus < score("opus", "openrouter openrouter/anthropic/claude-sonnet-4.5"));
+    assert!(opus < score("opus", "openrouter openrouter/openai/gpt-oss-120b"));
+    assert_eq!(score("opus", "xxopus opus"), score("opus", "xxxxxx opus"));
+    assert!(fuzzy_match("codex52", "gpt-5.2-codex").is_some());
+
+    let opus = "anthropic anthropic/claude-opus-5-5 anthropic claude-opus-5-5 Claude Opus 5.5";
+    let sonnet = "anthropic anthropic/claude-sonnet-5-5 anthropic claude-sonnet-5-5 Claude Sonnet 5.5";
+    for query in ["opus55", "opus5", "55opus"] {
+        assert!(score(query, opus) < score(query, sonnet));
+    }
+    assert_eq!(score("55opus", opus), score("opus55", opus) + 50);
+
+    let fruit = ["apple", "banana", "cherry"];
+    assert_eq!(FuzzyQuery::new("").filter(&fruit, None), vec![0, 1, 2]);
+    assert_eq!(FuzzyQuery::new("an").filter(&fruit, None), vec![1]);
+    assert_eq!(FuzzyQuery::new("app").filter(&["a_p_p", "app", "application"], None)[0], 1);
+    assert_eq!(FuzzyQuery::new("cl").filter(&["clone", "cl"], None), vec![1, 0]);
+    let entries = [("foo", 1), ("bar", 2), ("foobar", 3)];
+    let names: Vec<_> = entries.iter().map(|&(name, _)| name).collect();
+    let matches: Vec<_> = FuzzyQuery::new("foo").filter(&names, None).into_iter().map(|i| entries[i].0).collect();
+    assert_eq!(matches, vec!["foo", "foobar"]);
+
+    let models = [
+        "radius radius/gpt-5.4 radius gpt-5.4 GPT 5.4",
+        "radius radius/agentic radius agentic Agentic",
+        "radius radius/gpt-6-sol radius gpt-6-sol GPT 6 Sol",
+        "radius radius/gpt-6-astra radius gpt-6-astra GPT 6 Astra",
+    ];
+    assert_eq!(FuzzyQuery::new("astra").filter(&models, None)[0], 3);
+    assert_eq!(FuzzyQuery::new("openai-codex/gpt-5.5").filter(&["gpt-5.5 openai-codex"], None), vec![0]);
+    let models = ["qwen3.8-27b-draft", "qwen3.8-27b", "llama-3b"];
+    let penalties = |index: usize| [400i64, 0, 200][index];
+    let qwen = FuzzyQuery::new("qwen");
+    assert_eq!(qwen.filter(&models, None), vec![0, 1]);
+    assert_eq!(qwen.filter(&models, Some(&penalties)), vec![1, 0]);
+    assert_eq!(FuzzyQuery::new("3b").filter(&models, Some(&penalties))[0], 2);
+}
+
 fn main() {
     kill_to_line_end_and_yank();
     yank_with_empty_ring();
@@ -392,6 +444,8 @@ fn main() {
     println!("Rattle TUI: Text and Box layout, ANSI/OSC wrapping, CJK and partial flags passed");
     select_list_cases();
     println!("Rattle SelectList: 6 upstream layout and page-navigation cases passed");
+    fuzzy_cases();
+    println!("Rattle fuzzy search: 20 upstream matching and ranking cases passed");
     input_layout();
     println!("Rattle Input: placeholder styling and wide-text cursor layout passed");
     terminal_images();
