@@ -47,6 +47,8 @@ sed -i \
     -e '/^[[:space:]]*it("exposes codemode-only MCP tools through codemode and hides them from the model"/,+1s/await setup("codemode")/await setupNativeDirect({}, "codemode")/' \
     -e '/^[[:space:]]*it("applies per-tool exposure overrides"/,/^[[:space:]]*});/s/await setup("hidden", undefined, {/await setupNativeDirect({}, "hidden", {/' \
     -e '/^[[:space:]]*it("finds tools from scripts with searchTools() and describeTool()"/,+1s/await setup("codemode")/await setupNativeDirect({}, "codemode")/' \
+    -e '/^[[:space:]]*it("lists and reads resources with Codex.s resource tools"/,+1s/await setup("direct", undefined, {/await setupNativeDirect({/' \
+    -e '/^[[:space:]]*it("makes the resource tools callable from codemode for codemode servers"/,+1s/await setup("codemode", undefined, { resources: true })/await setupNativeDirect({ resources: true }, "codemode")/' \
     -e '/await setup("codemode", () => \[\.\.\.tools, \.\.\.SERVER_TOOLS\])/s/await setup("codemode", () => \[\.\.\.tools, \.\.\.SERVER_TOOLS\])/await setupNativeDirect({ listTools: () => [...tools, ...SERVER_TOOLS] }, "codemode")/' \
     -e '/^[[:space:]]*it("filters MCP tools by the mcp__ entries of --tools"/,+1s/await setup("codemode", undefined, {/await setupNativeDirect({/' \
     -e '/^[[:space:]]*it("removes MCP tools matching --exclude-tools patterns"/,+1s/await setup("codemode", undefined, {/await setupNativeDirect({/' \

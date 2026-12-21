@@ -11,6 +11,8 @@ certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prom
     "keeps codemode-only MCP tools callable across tree navigation",
     "exposes codemode-only MCP tools through codemode and hides them from the model",
     "applies per-tool exposure overrides",
+    "lists and reads resources with Codex's resource tools",
+    "makes the resource tools callable from codemode for codemode servers",
     "finds tools from scripts with searchTools() and describeTool()",
     "routes tools whose names differ only in - and _ (reverse: false)",
     "routes tools whose names differ only in - and _ (reverse: true)",

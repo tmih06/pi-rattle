@@ -10,6 +10,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
 const VERSION: &str = "2025-06-18";
+const RESOURCE_TOOLS: [(&str, &str); 3] = [
+    ("list_mcp_resources", "Lists resources provided by MCP servers. Resources allow servers to share data that provides context to language models, such as files, database schemas, or application-specific information. Prefer resources over web search when possible."),
+    ("list_mcp_resource_templates", "Lists resource templates provided by MCP servers. Parameterized resource templates allow servers to share data that takes parameters and provides context to language models, such as files, database schemas, or application-specific information. Prefer resource templates over web search when possible."),
+    ("read_mcp_resource", "Read a specific resource from an MCP server given the server name and resource URI."),
+];
 
 unsafe extern "C" {
     fn SHA256(bytes: *const u8, len: usize, digest: *mut u8) -> *mut u8;
@@ -20,6 +25,7 @@ struct Client {
     version: String,
     session: Option<String>,
     next: u64,
+    resources: bool,
 }
 
 enum Transport { Http { url: String, headers: String, oauth: Option<OAuth> }, Stdio(Duplex) }
@@ -223,7 +229,13 @@ impl Client {
         if field(&message, "jsonrpc") != Some("2.0") || !matches_id(&message, id.as_str()) {
             return Err("Invalid MCP response envelope");
         }
-        if json::get(&message, "error").is_some() { return Err("MCP JSON-RPC request failed"); }
+        if let Some(error) = json::get(&message, "error") {
+            if method == "resources/templates/list" &&
+                matches!(json::get(error, "code"), Some(Value::Number(code)) if code == "-32601") {
+                return Ok(object([("resourceTemplates", Value::Array(Vec::new()))]));
+            }
+            return Err("MCP JSON-RPC request failed");
+        }
         json::get(&message, "result").cloned().ok_or("Missing MCP result")
     }
 
@@ -355,12 +367,13 @@ fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>)
         }
         _ => return Err("Expected exactly one MCP server URL or command"),
     };
-    let mut client = Client { transport, version: String::from(VERSION), session: None, next: 1 };
+    let mut client = Client { transport, version: String::from(VERSION), session: None, next: 1, resources: false };
     let hello = client.send("initialize", object([("protocolVersion", text(VERSION)),
         ("capabilities", object([])), ("clientInfo", object([("name", text("pi-rattle")), ("version", text("1.10.0"))]))]), false)?;
     let version = field(&hello, "protocolVersion").ok_or("Missing MCP protocol version")?;
     if !matches!(version, "2025-11-25" | "2025-06-18" | "2025-03-26") { return Err("Unsupported MCP protocol version"); }
     client.version = String::from(version);
+    client.resources = matches!(json::get(&hello, "capabilities").and_then(|caps| json::get(caps, "resources")), Some(Value::Object(_)));
     client.send("notifications/initialized", object([]), true)?;
     Ok(client)
 }
@@ -404,13 +417,14 @@ pub struct DirectTool {
     annotations: Value,
     server: String,
     remote: String,
-    connection: usize,
+    connection: Option<usize>,
 }
 
 #[derive(Default)]
 pub struct DirectTools {
     pub definitions: Vec<DirectTool>,
     connections: Vec<Client>,
+    resources: Vec<(String, usize)>,
 }
 
 pub fn tool_name_matches(mut name: &str, pattern: &str) -> bool {
@@ -521,6 +535,9 @@ pub fn logout(agent: &PathBuf, cwd: &PathBuf, name: &str, local: bool,
 impl DirectTools {
   pub fn connect_servers(servers: Vec<(String, Value)>, cwd: &PathBuf, agent: Option<&PathBuf>, allowed: Option<&str>, excluded: &str) -> Self {
     let mut direct = Self::default();
+    let mut resource_exposure = None;
+    let filters_mcp = allowed.is_some_and(|allowed| allowed.trim().is_empty() ||
+        allowed.split(',').any(|item| item.trim().starts_with("mcp__")));
     for (server, config) in servers {
         if matches!(json::get(&config, "enabled"), Some(Value::Bool(false))) {
             continue;
@@ -530,7 +547,7 @@ impl DirectTools {
         if default == Some("hidden") && !matches!(overrides, Some(Value::Object(fields))
             if fields.iter().any(|(_, value)| matches!(json::text(value), Some("direct" | "codemode")))) { continue; }
         let Ok(mut client) = connect(&config, cwd, agent.map(|agent| (agent, server.as_str()))) else { continue; };
-        let Ok(definitions) = list_tools(&mut client) else { continue; };
+        let definitions = list_tools(&mut client).unwrap_or_default();
         let plain: Vec<_> = definitions.iter().filter_map(|definition| field(definition, "name"))
             .map(|remote| (String::from(remote), tool_name(server.as_str(), remote, false))).collect();
         let connection = direct.connections.len();
@@ -544,8 +561,6 @@ impl DirectTools {
                 direct.definitions.iter().any(|tool| tool.name == name);
             let name = if taken { tool_name(server.as_str(), remote, true) } else { name };
             let named = allowed.is_none_or(|allowed| allowed.split(',').any(|item| tool_name_matches(&name, item.trim())));
-            let filters_mcp = allowed.is_some_and(|allowed| allowed.trim().is_empty() ||
-                allowed.split(',').any(|item| item.trim().starts_with("mcp__")));
             if direct.definitions.iter().any(|tool| tool.name == name) ||
                 (!named && filters_mcp) || excluded.split(',').any(|item| tool_name_matches(&name, item.trim())) { continue; }
             let Some(Value::Object(mut schema)) = json::get(&definition, "inputSchema").cloned() else { continue; };
@@ -566,9 +581,28 @@ impl DirectTools {
             }
             let annotations = if hints.is_empty() { Value::Null } else { Value::Object(hints) };
             direct.definitions.push(DirectTool { name, description, schema, active, exposure: String::from(exposure),
-                annotations, server: server.clone(), remote: String::from(remote), connection });
+                annotations, server: server.clone(), remote: String::from(remote), connection: Some(connection) });
         }
-        if direct.definitions.len() != start { direct.connections.push(client); }
+        let resources = client.resources && matches!(default, None | Some("direct" | "codemode"));
+        if resources {
+            direct.resources.push((server, connection));
+            if default == Some("direct") { resource_exposure = Some("direct"); }
+            else if resource_exposure.is_none() { resource_exposure = Some("codemode"); }
+        }
+        if direct.definitions.len() != start || resources { direct.connections.push(client); }
+    }
+    if let Some(exposure) = resource_exposure {
+        direct.resources.sort_by(|left, right| left.0.cmp(&right.0));
+        for (name, description) in RESOURCE_TOOLS {
+            let named = allowed.is_none_or(|allowed| allowed.split(',').any(|item| tool_name_matches(name, item.trim())));
+            if (!named && filters_mcp) ||
+                excluded.split(',').any(|item| tool_name_matches(name, item.trim())) { continue; }
+            let active = exposure == "direct" && named;
+            let schema = resource_schema(name == "read_mcp_resource");
+            direct.definitions.push(DirectTool { name: String::from(name), description: String::from(description), schema,
+                active, exposure: String::from(exposure), annotations: object([("readOnlyHint", Value::Bool(true))]),
+                server: String::new(), remote: String::new(), connection: None });
+        }
     }
     direct
   }
@@ -577,7 +611,8 @@ impl DirectTools {
         let tool = self.definitions.iter().find(|tool| tool.name == name)?;
         if tool.exposure == "codemode" { return Some(Err(Self::codemode_only(name))); }
         if !tool.active { return None; }
-        let client = &mut self.connections[tool.connection];
+        let Some(connection) = tool.connection else { return Some(self.run_resource(name, arguments)); };
+        let client = &mut self.connections[connection];
         let result = client.send("tools/call", object([("name", text(tool.remote.as_str())), ("arguments", arguments.clone())]), false);
         Some(result.map(|result| tool.result(result)).map_err(String::from))
     }
@@ -589,15 +624,22 @@ impl DirectTools {
 
     pub fn nested_catalog(&self) -> Vec<Value> {
         self.definitions.iter().filter(|tool| tool.active || tool.exposure == "codemode").map(|tool| {
-            object([("name", text(tool.name.as_str())), ("description", text(tool.description.as_str())),
-                ("namespace", text(format!("mcp__{}", tool.server.replace('-', "_")).as_str())),
-                ("parameters", tool.schema.clone())])
+            let mut fields = vec![(String::from("name"), text(tool.name.as_str())), (String::from("description"), text(tool.description.as_str())),
+                (String::from("parameters"), tool.schema.clone())];
+            if tool.connection.is_some() {
+                fields.push((String::from("namespace"), Value::Text(format!("mcp__{}", tool.server.replace('-', "_")))));
+            }
+            Value::Object(fields)
         }).collect()
     }
 
     pub fn call_nested(&mut self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
         let tool = self.definitions.iter().find(|tool| tool.name == name && (tool.active || tool.exposure == "codemode"))?;
-        let client = &mut self.connections[tool.connection];
+        let Some(connection) = tool.connection else {
+            return Some(self.run_resource(name, arguments).map(|result|
+                json::get(&result, "structuredContent").cloned().unwrap_or(Value::Null)));
+        };
+        let client = &mut self.connections[connection];
         Some(client.send("tools/call", object([("name", text(tool.remote.as_str())), ("arguments", arguments.clone())]), false)
             .map_err(String::from))
     }
@@ -610,6 +652,130 @@ impl DirectTools {
     fn codemode_only(name: &str) -> String {
         format!("Tool {} is not available as a direct tool call: call it from a codemode script, as `await tools.{}(args)`", name, name)
     }
+
+    fn run_resource(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        let selected = resource_arg(args, "server")?;
+        let find = |name: &str| self.resources.iter().find(|(server, _)| server == name).map(|(_, index)| *index)
+            .ok_or_else(|| {
+                let servers: Vec<&str> = self.resources.iter().map(|(server, _)| server.as_str()).collect();
+                if servers.is_empty() { format!("MCP server \"{}\" has no resources", name) }
+                else { format!("MCP server \"{}\" has no resources. Servers with resources: {}", name, servers.join(", ")) }
+            });
+        if name == "read_mcp_resource" {
+            let server = selected.ok_or_else(|| String::from("server must be provided"))?;
+            let uri = resource_arg(args, "uri")?.ok_or_else(|| String::from("uri must be provided"))?;
+            let index = find(server)?;
+            let result = self.connections[index].send("resources/read", object([("uri", text(uri))]), false).map_err(String::from)?;
+            let Some(Value::Array(items)) = json::get(&result, "contents") else { return Err(String::from("Invalid MCP resource contents")); };
+            let mut contents = Vec::new();
+            let mut blocks = Vec::new();
+            for item in items {
+                let Some(item) = resource_fields(item, None) else { continue; };
+                if let Some(value) = field(&item, "text") {
+                    let value = if items.len() > 1 { format!("{}:\n{}", field(&item, "uri").unwrap_or(uri), value) } else { String::from(value) };
+                    blocks.push(object([("type", text("text")), ("text", Value::Text(value))]));
+                } else if let (Some(data), Some(mime)) = (field(&item, "blob"), field(&item, "mimeType")) {
+                    if matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+                        blocks.push(object([("type", text("image")), ("mimeType", text(mime)), ("data", text(data))]));
+                    }
+                }
+                contents.push(item);
+            }
+            if blocks.is_empty() {
+                blocks.push(object([("type", text("text")), ("text", Value::Text(format!("Resource {} is empty.", uri)))]));
+            }
+            return Ok(resource_result(name, server, object([("server", text(server)), ("uri", text(uri)), ("contents", Value::Array(contents))]), blocks));
+        }
+        let (method, key) = if name == "list_mcp_resources" { ("resources/list", "resources") }
+            else { ("resources/templates/list", "resourceTemplates") };
+        let cursor = resource_arg(args, "cursor")?;
+        let mut payload = Vec::new();
+        if let Some(server) = selected {
+            let index = find(server)?;
+            let (items, next) = resource_page(&mut self.connections[index], server, method, key, cursor).map_err(String::from)?;
+            payload.push((String::from("server"), text(server)));
+            payload.push((String::from(key), Value::Array(items)));
+            if let Some(next) = next { payload.push((String::from("nextCursor"), Value::Text(next))); }
+        } else {
+            if cursor.is_some() { return Err(String::from("cursor can only be used when a server is specified")); }
+            let mut items = Vec::new();
+            let mut errors = Vec::new();
+            for (server, index) in &self.resources {
+                match resource_pages(&mut self.connections[*index], server.as_str(), method, key) {
+                    Ok(list) => items.extend(list),
+                    Err(error) => errors.push(object([("server", text(server.as_str())), ("error", text(error))])),
+                }
+            }
+            payload.push((String::from(key), Value::Array(items)));
+            if !errors.is_empty() { payload.push((String::from("errors"), Value::Array(errors))); }
+        }
+        let payload = Value::Object(payload);
+        let blocks = vec![object([("type", text("text")), ("text", Value::Text(json::stringify(&payload)))])];
+        Ok(resource_result(name, selected.unwrap_or(""), payload, blocks))
+    }
+}
+
+fn resource_schema(read: bool) -> Value {
+    let string = |description| object([("type", text("string")), ("description", text(description))]);
+    let properties = if read {
+        object([("server", string("MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources.")),
+            ("uri", string("Resource URI to read. Must be one of the URIs returned by list_mcp_resources."))])
+    } else {
+        object([("server", string("MCP server name. Omit to list every server with resources.")),
+            ("cursor", string("Opaque cursor from a previous call with the same server; omit for the first page."))])
+    };
+    let mut fields = vec![(String::from("type"), text("object")), (String::from("properties"), properties),
+        (String::from("additionalProperties"), Value::Bool(false))];
+    if read { fields.push((String::from("required"), Value::Array(vec![text("server"), text("uri")]))); }
+    Value::Object(fields)
+}
+
+fn resource_arg<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+    match json::get(args, name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Text(value)) => Ok(Some(value.trim()).filter(|value| !value.is_empty())),
+        _ => Err(format!("{} must be a string", name)),
+    }
+}
+
+fn resource_result(name: &str, server: &str, structured: Value, content: Vec<Value>) -> Value {
+    object([("content", Value::Array(content)), ("structuredContent", structured),
+        ("details", object([("server", text(server)), ("tool", text(name))]))])
+}
+
+fn resource_fields(item: &Value, server: Option<&str>) -> Option<Value> {
+    let Value::Object(item) = item else { return None; };
+    let mut fields = Vec::new();
+    if let Some(server) = server { fields.push((String::from("server"), text(server))); }
+    for (key, value) in item {
+        if key == "_meta" || (server.is_some() && matches!(key.as_str(), "icons" | "server")) { continue; }
+        fields.push((key.clone(), value.clone()));
+    }
+    Some(Value::Object(fields))
+}
+
+fn resource_page(client: &mut Client, server: &str, method: &str, key: &str, cursor: Option<&str>) -> Result<(Vec<Value>, Option<String>), &'static str> {
+    let params = cursor.map_or_else(|| object([]), |cursor| object([("cursor", text(cursor))]));
+    let reply = client.send(method, params, false)?;
+    let Some(Value::Array(items)) = json::get(&reply, key) else { return Err("Invalid MCP resource list"); };
+    let items = items.iter().filter(|item| {
+        !field(item, if key == "resources" { "uri" } else { "uriTemplate" }).is_some_and(|uri| uri.starts_with("ui://")) &&
+            !field(item, "mimeType").is_some_and(|mime| mime.split(';').skip(1).filter_map(|part| part.split_once('='))
+                .any(|(key, value)| key.trim().eq_ignore_ascii_case("profile") && value.trim().trim_matches('"').eq_ignore_ascii_case("mcp-app")))
+    }).filter_map(|item| resource_fields(item, Some(server))).collect();
+    Ok((items, field(&reply, "nextCursor").map(String::from)))
+}
+
+fn resource_pages(client: &mut Client, server: &str, method: &str, key: &str) -> Result<Vec<Value>, &'static str> {
+    let mut result = Vec::new();
+    let mut cursor = None;
+    for _ in 0..100 {
+        let (items, next) = resource_page(client, server, method, key, cursor.as_deref())?;
+        result.extend(items);
+        if next.as_ref().is_none_or(|next| next.is_empty()) { return Ok(result); }
+        cursor = next;
+    }
+    Err("Too many MCP resource pages")
 }
 
 impl DirectTool {
