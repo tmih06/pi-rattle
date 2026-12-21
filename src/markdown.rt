@@ -1,0 +1,145 @@
+#![dialect(Rust)]
+
+use crate::tui::{Component, Text};
+use std::string::String;
+use std::vec::Vec;
+
+pub struct Markdown<'a> {
+    pub text: &'a str,
+    pub padding_x: usize,
+    pub padding_y: usize,
+    pub preserve_escapes: bool,
+    pub text_style: &'a str,
+}
+
+impl<'a> Markdown<'a> {
+    pub fn new(text: &'a str, padding_x: usize, padding_y: usize) -> Self {
+        Self { text, padding_x, padding_y, preserve_escapes: false, text_style: "" }
+    }
+}
+
+impl Component for Markdown<'_> {
+    fn render(&self, width: usize, output: &mut Vec<String>) {
+        let content_width = width.saturating_sub(self.padding_x.saturating_mul(2)).max(1);
+        let source: String = self.text.chars().filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control()).collect();
+        let source = source.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "   ");
+        let source = source.trim_matches('\n');
+        let mut rows = Vec::new();
+        let mut pending_space = false;
+        let mut previous_block = false;
+        let mut fence: Option<(u8, usize)> = None;
+        for line in source.split('\n') {
+            if let Some((byte, length)) = fence {
+                let trimmed = line.trim_start();
+                let count = trimmed.as_bytes().iter().take_while(|&&c| c == byte).count();
+                if count >= length && trimmed[count..].trim().is_empty() {
+                    rows.push(String::from("\x1b[2m```\x1b[22m"));
+                    fence = None;
+                    previous_block = true;
+                } else {
+                    rows.push(format!("  \x1b[32m{}\x1b[39m", line));
+                }
+                continue;
+            }
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() {
+                pending_space = true;
+                continue;
+            }
+            let first = trimmed.as_bytes()[0];
+            let run = trimmed.as_bytes().iter().take_while(|&&c| c == first).count();
+            let heading = first == b'#' && run <= 6 &&
+                trimmed.as_bytes().get(run).is_some_and(|&c| c == b' ');
+            let fence_start = matches!(first, b'`' | b'~') && run >= 3;
+            let divider = matches!(first, b'-' | b'*' | b'_') &&
+                trimmed.bytes().filter(|&c| c == first).count() >= 3 &&
+                trimmed.bytes().all(|c| c == first || c == b' ');
+            if !rows.is_empty() && (pending_space || previous_block || heading || fence_start || divider) {
+                rows.push(String::new());
+            }
+            pending_space = false;
+            previous_block = heading || divider;
+            if heading {
+                let body = trimmed[run..].trim();
+                let body = body.trim_end_matches('#').trim_end();
+                let body = if run >= 3 { format!("{} {}", "#".repeat(run), body) } else { String::from(body) };
+                let style = if run == 1 { "\x1b[33m\x1b[1m\x1b[4m" } else { "\x1b[33m\x1b[1m" };
+                rows.push(format!("{}{}\x1b[0m", style, inline(&body, style, self.preserve_escapes, 0)));
+            } else if fence_start {
+                fence = Some((first, run));
+                let lang = trimmed[run..].split_whitespace().next().unwrap_or("");
+                rows.push(format!("\x1b[2m```{}\x1b[22m", lang));
+            } else if divider {
+                rows.push(format!("\x1b[2m{}\x1b[22m", "─".repeat(content_width.min(80))));
+            } else {
+                let body = inline(line.trim_end(), self.text_style, self.preserve_escapes, 0);
+                if self.text_style.is_empty() || body.is_empty() {
+                    rows.push(body);
+                } else {
+                    rows.push(format!("{}{}\x1b[0m", self.text_style, body));
+                }
+            }
+        }
+        if fence.is_some() { rows.push(String::from("\x1b[2m```\x1b[22m")); }
+        Text::new(&rows.join("\n"), self.padding_x, self.padding_y).render(width, output);
+    }
+}
+
+fn inline(text: &str, style: &str, preserve_escapes: bool, depth: u8) -> String {
+    if depth == 16 { return String::from(text); }
+    let mut rendered = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(escaped) = rest.strip_prefix('\\') {
+            if let Some(ch) = escaped.chars().next().filter(|ch| ch.is_ascii_punctuation()) {
+                if preserve_escapes { rendered.push('\\'); }
+                rendered.push(ch);
+                rest = &escaped[ch.len_utf8()..];
+                continue;
+            }
+        }
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            if let Some((_, after)) = comment.split_once("-->") {
+                rest = if rendered.ends_with(' ') { after.trim_start_matches(' ') } else { after };
+                continue;
+            }
+        }
+        let first = rest.as_bytes()[0];
+        if matches!(first, b'`' | b'*' | b'_' | b'~') {
+            let run = rest.as_bytes().iter().take_while(|&&c| c == first).count();
+            let count = if first == b'`' { run } else { run.min(2) };
+            let marker = &rest[..count];
+            let body = &rest[count..];
+            if first != b'~' || count == 2 {
+                if let Some((content, after)) = body.split_once(marker) {
+                    if !content.is_empty() && (first == b'`' || content.trim() == content) {
+                        if first == b'`' {
+                            let code = if content.starts_with(' ') && content.ends_with(' ') && !content.trim().is_empty() {
+                                &content[1..content.len() - 1]
+                            } else { content };
+                            rendered.push_str("\x1b[0m\x1b[35m");
+                            rendered.push_str(code);
+                        } else {
+                            let decoration = if first == b'~' { "\x1b[9m" }
+                                else if count == 2 { "\x1b[1m" } else { "\x1b[3m" };
+                            rendered.push_str(decoration);
+                            let nested = format!("{}{}", style, decoration);
+                            rendered.push_str(&inline(content, &nested, preserve_escapes, depth + 1));
+                        }
+                        rendered.push_str("\x1b[0m");
+                        rendered.push_str(style);
+                        rest = after;
+                        continue;
+                    }
+                }
+            }
+            rendered.push_str(&rest[..run]);
+            rest = &rest[run..];
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        rendered.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    rendered
+}

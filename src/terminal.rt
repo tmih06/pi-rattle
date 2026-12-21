@@ -3,6 +3,7 @@
 use crate::editor::{Editor, Key};
 use crate::grapheme;
 use crate::json::{self, Value};
+use crate::markdown::Markdown;
 use crate::models::field;
 use crate::select_list::{Item, SelectList, Style};
 use crate::tui::{Box, Component, Container, Input, Spacer, Text, Tui};
@@ -30,6 +31,7 @@ pub struct Terminal {
     escape: Vec<u8>,
     pasted: bool,
     keyboard_pushed: bool,
+    expanded: bool,
 }
 
 enum TranscriptEntry {
@@ -40,7 +42,7 @@ enum TranscriptEntry {
     User(String),
     Assistant(String),
     Bash { command: String, excluded: bool, result: Value },
-    Summary { tokens_before: Option<String> },
+    Summary { tokens_before: Option<String>, body: String },
     CompactedHistory(String),
 }
 
@@ -51,6 +53,7 @@ struct Transcript<'a> {
     entries: &'a [TranscriptEntry],
     pad: usize,
     true_color: bool,
+    expanded: bool,
 }
 
 fn safe_text(text: &str) -> String {
@@ -92,7 +95,7 @@ fn header_row(spans: &[(&str, &str)], width: usize, lines: &mut Vec<String>) {
     lines.push(row);
 }
 
-fn render_header(details: bool, true_color: bool, width: usize, lines: &mut Vec<String>) {
+fn render_header(details: bool, expanded: bool, true_color: bool, width: usize, lines: &mut Vec<String>) {
     let (top, coral, blue, yellow) = if true_color {
         ("\x1b[38;2;228;138;122;48;2;79;142;179m", "\x1b[38;2;228;138;122m", "\x1b[38;2;79;142;179m", "\x1b[38;2;234;182;93m")
     } else {
@@ -100,11 +103,23 @@ fn render_header(details: bool, true_color: bool, width: usize, lines: &mut Vec<
     };
     Spacer(1).render(width, lines);
     header_row(&[(" ", ""), ("▀", top), ("▀█", coral), ("  ", ""), ("v1.10.0", "\x1b[2m")], width, lines);
-    header_row(&[(" ", ""), ("█▀", blue), (" ", ""), ("█", yellow), (" ", ""),
-        ("escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more", "\x1b[2m")], width, lines);
-    let hint = if details { "Press ctrl+o to show full startup help and loaded resources." }
-        else { "Press ctrl+o to show full startup help." };
-    header_row(&[(" ", ""), (hint, "\x1b[2m")], width, lines);
+    let hints = if expanded { "escape to interrupt" }
+        else { "escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more" };
+    header_row(&[(" ", ""), ("█▀", blue), (" ", ""), ("█", yellow), (" ", ""), (hints, "\x1b[2m")], width, lines);
+    if expanded {
+        for hint in ["ctrl+c to clear", "ctrl+c twice to exit", "ctrl+d to exit (empty)", "ctrl+z to suspend",
+            "ctrl+k to delete to end", "shift+tab to cycle thinking level", "ctrl+p/shift+ctrl+p to cycle models",
+            "ctrl+l to select model", "ctrl+o to expand tools", "ctrl+t to expand thinking",
+            "ctrl+g for external editor", "/ for commands", "! to run bash", "!! to run bash (no context)",
+            "alt+enter to queue follow-up", "alt+up to edit all queued messages",
+            "ctrl+v to paste files on macOS, images, or text", "drop files to attach"] {
+            header_row(&[(" ", ""), (hint, "\x1b[2m")], width, lines);
+        }
+    } else {
+        let hint = if details { "Press ctrl+o to show full startup help and loaded resources." }
+            else { "Press ctrl+o to show full startup help." };
+        header_row(&[(" ", ""), (hint, "\x1b[2m")], width, lines);
+    }
     header_row(&[], width, lines);
     header_row(&[(" ", ""), ("Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.", "\x1b[2m")], width, lines);
     Spacer(1).render(width, lines);
@@ -215,7 +230,7 @@ impl Component for Transcript<'_> {
         for (index, entry) in self.entries.iter().enumerate() {
             let text = match entry {
                 TranscriptEntry::Header(details) => {
-                    render_header(*details, self.true_color, width, lines);
+                    render_header(*details, self.expanded, self.true_color, width, lines);
                     continue;
                 }
                 TranscriptEntry::Notice(text) => {
@@ -239,13 +254,13 @@ impl Component for Transcript<'_> {
                     continue;
                 }
                 TranscriptEntry::Bash { command, excluded, result } => {
-                    render_bash(command, *excluded, result, width, self.pad, lines);
+                    render_bash(command, *excluded, result, width, self.pad, self.expanded, lines);
                     continue;
                 }
                 TranscriptEntry::Summary { .. } | TranscriptEntry::CompactedHistory(_) => {
                     lines.push(String::new());
                     let (label, description) = match entry {
-                        TranscriptEntry::Summary { tokens_before: Some(tokens) } =>
+                        TranscriptEntry::Summary { tokens_before: Some(tokens), .. } =>
                             ("compaction", format!("\x1b[2mCompacted from {} tokens (ctrl+o to expand)\x1b[22m", tokens)),
                         TranscriptEntry::CompactedHistory(tokens) => ("earlier messages compacted",
                             format!("\x1b[2mMessages before this point ({} tokens) were compacted into the summary below. /tree shows the full history.\x1b[22m", tokens)),
@@ -253,8 +268,20 @@ impl Component for Transcript<'_> {
                     };
                     let label = format!("\x1b[35m\x1b[1m[{}]\x1b[22;39m", label);
                     let label = Text::new(&label, 0, 0);
-                    let description = Text::new(&description, 0, 0);
-                    Box { children: Container { children: vec![&label, &Spacer(1), &description] },
+                    let markdown_source;
+                    let markdown;
+                    let description_text = Text::new(&description, 0, 0);
+                    let content: &dyn Component = match entry {
+                        TranscriptEntry::Summary { tokens_before, body } if self.expanded => {
+                            let title = tokens_before.as_ref().map_or_else(|| String::from("Branch Summary"),
+                                |tokens| format!("Compacted from {} tokens", tokens));
+                            markdown_source = format!("**{}**\n\n{}", title, body);
+                            markdown = Markdown { text_style: "\x1b[2m", ..Markdown::new(&markdown_source, 0, 0) };
+                            &markdown
+                        }
+                        _ => &description_text,
+                    };
+                    Box { children: Container { children: vec![&label, &Spacer(1), content] },
                         padding_x: self.pad, padding_y: 1, background: None }.render(width, lines);
                     continue;
                 }
@@ -282,7 +309,7 @@ impl Component for Transcript<'_> {
 }
 
 fn render_bash(command: &str, excluded: bool, result: &Value, columns: usize,
-    pad: usize, lines: &mut Vec<String>) {
+    pad: usize, expanded: bool, lines: &mut Vec<String>) {
     let (color, reset) = if excluded { ("\x1b[2m", "\x1b[22m") } else { ("\x1b[32m", "\x1b[39m") };
     let border = format!("{}{}{}", color, "─".repeat(columns), reset);
     lines.push(String::new());
@@ -291,7 +318,7 @@ fn render_bash(command: &str, excluded: bool, result: &Value, columns: usize,
     Text::new(&header, pad, 0).render(columns, lines);
     let output = safe_text(field(result, "output").unwrap_or("")).replace("\r\n", "\n").replace('\r', "\n");
     let mut logical: Vec<_> = if output.is_empty() { Vec::new() } else { output.split('\n').collect() };
-    let hidden = logical.len().saturating_sub(20);
+    let hidden = if expanded { 0 } else { logical.len().saturating_sub(20) };
     if hidden > 0 { logical.drain(..hidden); }
     if !logical.is_empty() {
         let mut styled = String::new();
@@ -300,7 +327,7 @@ fn render_bash(command: &str, excluded: bool, result: &Value, columns: usize,
         }
         let mut preview = Vec::new();
         Text::new(&styled, pad, 0).render(columns, &mut preview);
-        if preview.len() > 20 { preview.drain(..preview.len() - 20); }
+        if !expanded && preview.len() > 20 { preview.drain(..preview.len() - 20); }
         lines.append(&mut preview);
     }
     let mut status = String::new();
@@ -328,7 +355,7 @@ impl Terminal {
     pub fn start(fullscreen: bool, output_pad: usize) -> Result<Self, &'static str> {
         if unsafe { pi_terminal_start() } != 0 { return Err("Could not initialize terminal"); }
         let mut terminal = Self { fullscreen, tui: Tui::new(fullscreen), transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
-            editor: Editor::new(), escape: Vec::new(), pasted: false, keyboard_pushed: false };
+            editor: Editor::new(), escape: Vec::new(), pasted: false, keyboard_pushed: false, expanded: false };
         if fullscreen { terminal.write("\x1b[?1049h")?; }
         terminal.write("\x1b[?2004h")?;
         terminal.keyboard_pushed = true;
@@ -355,7 +382,7 @@ impl Terminal {
         self.size = size;
         let columns = (size & 0xffff) as usize;
         let rows = (size >> 16) as usize;
-        let transcript = Transcript { entries: &self.transcript, pad: self.output_pad,
+        let transcript = Transcript { entries: &self.transcript, pad: self.output_pad, expanded: self.expanded,
             true_color: match env::var("PI_TRUE_COLOR").ok().as_deref() {
                 Some("1") => true,
                 Some("0") => false,
@@ -389,9 +416,9 @@ impl Terminal {
         self.render(None)
     }
 
-    pub fn summary(&mut self, tokens_before: Option<u64>) -> Result<(), &'static str> {
+    pub fn summary(&mut self, tokens_before: Option<u64>, body: &str) -> Result<(), &'static str> {
         let tokens_before = tokens_before.map(group_tokens);
-        self.transcript.push(TranscriptEntry::Summary { tokens_before });
+        self.transcript.push(TranscriptEntry::Summary { tokens_before, body: String::from(body) });
         self.render(None)
     }
 
@@ -400,11 +427,11 @@ impl Terminal {
         self.transcript.push(TranscriptEntry::CompactedHistory(group_tokens(tokens)));
     }
 
-    pub fn end_compacted_history(&mut self, tokens: u64) -> Result<(), &'static str> {
+    pub fn end_compacted_history(&mut self, tokens: u64, body: &str) -> Result<(), &'static str> {
         if matches!(self.transcript.last(), Some(TranscriptEntry::CompactedHistory(_))) {
             self.transcript.pop();
         }
-        self.summary(Some(tokens))
+        self.summary(Some(tokens), body)
     }
 
     pub fn header(&mut self, details: bool) -> Result<(), &'static str> {
@@ -413,11 +440,20 @@ impl Terminal {
     }
 
     pub fn status(&mut self, text: String, kind: StatusKind) -> Result<(), &'static str> {
+        self.push_status(text, kind);
+        self.render(None)
+    }
+
+    fn push_status(&mut self, text: String, kind: StatusKind) {
         if matches!(kind, StatusKind::Replace) && matches!(self.transcript.last(), Some(TranscriptEntry::Status(_, StatusKind::Replace))) {
             self.transcript.pop();
         }
         self.transcript.push(TranscriptEntry::Status(text, kind));
-        self.render(None)
+    }
+
+    fn toggle_expansion(&mut self) {
+        self.expanded = !self.expanded;
+        self.push_status(format!("Tool output: {}", if self.expanded { "expanded" } else { "collapsed" }), StatusKind::Replace);
     }
 
     pub fn new_session(&mut self, announce: bool) -> Result<(), &'static str> {
@@ -553,6 +589,7 @@ impl Terminal {
                                 Some(Sequence::Clear) => self.editor.clear(),
                                 Some(Sequence::Eof) if self.editor.bytes.is_empty() => break,
                                 Some(Sequence::Eof) => self.editor.edit(Key::Delete),
+                                Some(Sequence::Expand) => self.toggle_expansion(),
                                 _ => (),
                             }
                         }
@@ -570,6 +607,7 @@ impl Terminal {
                 b'\r' => (),
                 3 | 4 if !self.pasted && self.editor.bytes.is_empty() => break,
                 3 if !self.pasted => self.editor.clear(),
+                15 if !self.pasted => self.toggle_expansion(),
                 32..=126 | 128..=255 => self.editor.insert(byte, self.pasted),
                 _ if !self.pasted => {
                     if let Some(key) = control_key(byte) { self.editor.edit(key); }
@@ -602,7 +640,7 @@ impl Drop for Terminal {
 }
 
 enum Sequence {
-    Edit(Key), Text(char), Submit, Clear, Eof, Save, Cancel,
+    Edit(Key), Text(char), Submit, Clear, Eof, Save, Cancel, Expand,
 }
 
 fn group_tokens(count: u64) -> String {
@@ -651,6 +689,7 @@ fn kitty_key(bytes: &[u8]) -> Option<Sequence> {
             (115, 4) => return Some(Sequence::Save),
             (27 | 57344, 0) => return Some(Sequence::Cancel),
             (100, 4) => return Some(Sequence::Eof),
+            (111, 4) => return Some(Sequence::Expand),
             (127, 0 | 1) => Key::Backspace,
             (127, 2) => Key::KillWordLeft,
             (45 | 95, 4 | 5) => Key::Undo,

@@ -453,9 +453,9 @@ try:
                 seed = [
                     {"type": "session", "version": 3, "id": "saved-summaries", "cwd": directory, "timestamp": timestamp},
                     {"type": "branch_summary", "id": "branch", "parentId": None, "fromId": "lost",
-                     "summary": "Earlier branch context", "timestamp": timestamp},
+                     "summary": "Earlier **branch** context", "timestamp": timestamp},
                     {"type": "compaction", "id": "compact", "parentId": "branch", "firstKeptEntryId": "branch",
-                     "summary": "Compacted history", "tokensBefore": 1234, "timestamp": timestamp},
+                     "summary": "Compacted `history` here", "tokensBefore": 1234, "timestamp": timestamp},
                 ]
                 for scenario, fixture, marker in [
                     ("branch summary", seed[:2], b"Branch summary"),
@@ -464,9 +464,12 @@ try:
                 ]:
                     serialized = "".join(json.dumps(entry) + "\n" for entry in fixture)
                     summary_path.write_text(serialized)
-                    left, = run(["node", str(upstream)], directory, env, mode, script=[], session=summary_path)
+                    expand = [(b"\x0f", b"Tool output: expanded"), (b"\x0f", b"Tool output: collapsed")]
+                    left, *left_expansion = run(["node", str(upstream)], directory, env, mode, script=[(b"", b""), *expand],
+                                                session=summary_path)
                     summary_path.write_text(serialized)
-                    right, = run([str(candidate)], directory, env, mode, script=[], session=summary_path)
+                    right, *right_expansion = run([str(candidate)], directory, env, mode, script=[(b"", b""), *expand],
+                                                  session=summary_path)
                     assert marker in left and marker in right, (scenario, left[-800:], right[-800:])
                     diff = "".join(difflib.unified_diff(rendered_screen(left, pi_root),
                         rendered_screen(right, pi_root), fromfile=f"Pinned Pi ({mode}, {scenario})",
@@ -475,6 +478,14 @@ try:
                         failures.append(diff)
                     else:
                         print(f"Interactive PTY differential: {scenario} matched in {mode} mode (1 frame)")
+                    for state, upstream_frame, native_frame in zip(["expanded", "collapsed"], left_expansion, right_expansion, strict=True):
+                        diff = "".join(difflib.unified_diff(rendered_screen(upstream_frame, pi_root),
+                            rendered_screen(native_frame, pi_root), fromfile=f"Pinned Pi ({mode}, {state} {scenario})",
+                            tofile=f"Native Rattle ({mode}, {state} {scenario})"))
+                        if diff:
+                            failures.append(diff)
+                        else:
+                            print(f"Interactive PTY differential: {state} {scenario} matched in {mode} mode (1 frame)")
                 settings_path = agent / "settings.json"
                 settings_path.write_text(json.dumps({"compaction": {"keepRecentTokens": 1}}))
                 compact_seed = [seed[0]]
