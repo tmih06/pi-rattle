@@ -1133,6 +1133,63 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     terminal.markdown_panel("Keyboard Shortcuts", interactive_hotkeys(&read_keybindings(agent_dir)))?;
                     continue;
                 }
+                if command == "/logout" {
+                    let path = agent_dir.join("auth.json");
+                    let stored = match storage::read(&path, true) {
+                        Ok(stored) => stored,
+                        Err(error) => {
+                            terminal.status(format!("Could not read stored credentials: {}", error), StatusKind::Error)?;
+                            continue;
+                        }
+                    };
+                    let catalog = Value::Object(storage::read(&agent_dir.join("models.json"), true)?);
+                    let mut options: Vec<_> = stored.iter().filter_map(|(id, value)| {
+                        let oauth = match field(value, "type") {
+                            Some("oauth") => true,
+                            Some("api_key") => false,
+                            _ => return None,
+                        };
+                        let name = match id.as_str() {
+                            "openai" => "OpenAI", "anthropic" => "Anthropic", "google" => "Google",
+                            "openai-codex" => "OpenAI Codex", "opencode-go" => "OpenCode Go",
+                            "radius" => "Radius", "openrouter" => "OpenRouter",
+                            id => configured(&catalog, id).and_then(|spec| field(spec, "name")).unwrap_or(id),
+                        };
+                        let subscription = matches!(id.as_str(), "openai" | "openai-codex" | "anthropic" | "google-ai-ultra");
+                        Some((id.as_str(), name, oauth, subscription))
+                    }).collect();
+                    let rank = |id: &str| match id { "radius" => 0, "openrouter" => 1, _ => 2 };
+                    options.sort_by(|a, b| rank(a.0).cmp(&rank(b.0)).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+                    if options.is_empty() {
+                        terminal.status(String::from("No stored credentials to remove. /logout only removes credentials saved by /login; environment variables and models.json config are unchanged."), StatusKind::Replace)?;
+                    } else if let Some(index) = terminal.select_logout(&options)? {
+                        let (id, name, oauth, _) = options[index];
+                        let removed = storage::locked(agent_dir, "auth.json", true, |path| {
+                            let mut stored = storage::read(path, true)?;
+                            stored.retain(|(key, _)| key.as_str() != id);
+                            storage::replace_private(path, &Value::Object(stored))
+                        });
+                        match removed {
+                            Ok(()) => {
+                                if field(&model, "provider") == Some(id) && args.value("--api-key").is_none() {
+                                    let active = field(&model, "id").unwrap_or("");
+                                    if let Ok((mut params, _)) = provider_model_parameters(&catalog,
+                                        &Value::Null, id, active, None, "", Some(journal.id())) {
+                                        set_param(&mut params, "thinkingLevel", text(&thinking));
+                                        transport.params = params;
+                                    } else if let Value::Object(fields) = &mut transport.params {
+                                        fields.retain(|(key, _)| key != "apiKey" && key != "headers");
+                                    }
+                                }
+                                terminal.status(if oauth { format!("Logged out of {}", name) } else {
+                                    format!("Removed stored API key for {}. Environment variables and models.json config are unchanged.", name)
+                                }, StatusKind::Replace)?;
+                            }
+                            Err(error) => terminal.status(format!("Logout failed: {}", error), StatusKind::Error)?,
+                        }
+                    }
+                    continue;
+                }
                 if command == "/trust" {
                     let path = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
                     match crate::trust::saved_decision(agent_dir, &path) {

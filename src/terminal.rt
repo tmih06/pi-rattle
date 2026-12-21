@@ -10,7 +10,7 @@ use crate::program_status;
 use crate::select_list::{Item, SelectList, Style};
 use crate::slash_completion;
 use crate::terminal_image::{self, ImageProtocol, TerminalCapabilities};
-use crate::tui::{editor_border, Box, Component, Container, EditorViewport, Input, Spacer, Text, Tui};
+use crate::tui::{editor_border, Box, Component, Container, EditorViewport, Input, Spacer, Text, TruncatedText, Tui};
 use crate::{width, wrap};
 use core::cell::RefCell;
 use std::env;
@@ -251,6 +251,51 @@ impl Component for ModelRows<'_> {
 struct ThinkingRows<'a> {
     list: &'a SelectList<'a>,
     input: Input<'a>,
+}
+
+type LogoutProvider<'a> = (&'a str, &'a str, bool, bool);
+
+struct LogoutRows<'a> {
+    options: &'a [LogoutProvider<'a>],
+    filtered: &'a [usize],
+    selected: usize,
+    input: Input<'a>,
+}
+
+impl Component for LogoutRows<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        let row = |text: &str, lines: &mut Vec<String>| {
+            TruncatedText { text, padding_x: 1, padding_y: 0 }.render(columns, lines);
+        };
+        lines.extend([border.clone(), String::new()]);
+        row("\x1b[35m\x1b[1mSelect provider to logout:\x1b[22m\x1b[39m", lines);
+        lines.push(String::new());
+        self.input.render(columns, lines);
+        lines.push(String::new());
+        let start = self.selected.saturating_sub(4).min(self.filtered.len().saturating_sub(8));
+        let end = (start + 8).min(self.filtered.len());
+        let mixed = self.options.iter().any(|option| option.2) && self.options.iter().any(|option| !option.2);
+        for i in start..end {
+            let (id, name, oauth, subscription) = self.options[self.filtered[i]];
+            let name = safe_text(name);
+            let mut text = if i == self.selected { format!("\x1b[35m→ {}\x1b[39m", name) }
+                else { format!("  {}", name) };
+            if matches!(id, "radius" | "openrouter") { text.push_str("\x1b[2m ✦\x1b[22m"); }
+            if mixed {
+                text.push_str(&format!("\x1b[2m [{}]\x1b[22m", if oauth {
+                    if subscription { "subscription" } else { "account" }
+                } else { "API key" }));
+            }
+            text.push_str("\x1b[32m ✓ configured\x1b[39m");
+            row(&text, lines);
+        }
+        if start > 0 || end < self.filtered.len() {
+            row(&format!("\x1b[2m  ({}/{})\x1b[22m", self.selected + 1, self.filtered.len()), lines);
+        }
+        if self.filtered.is_empty() { row("\x1b[2m  No matching providers\x1b[22m", lines); }
+        lines.extend([String::new(), border]);
+    }
 }
 
 impl Component for ThinkingRows<'_> {
@@ -1297,6 +1342,67 @@ impl Terminal {
             let updated = String::from_utf8_lossy(&query.bytes);
             if updated.as_ref() != rendered.as_str() {
                 list.filter(updated.as_ref());
+                rendered = updated.into_owned();
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn select_logout(&mut self, options: &[LogoutProvider<'_>]) -> Result<Option<usize>, &'static str> {
+        let labels: Vec<_> = options.iter().map(|(id, name, oauth, _)| {
+            format!("{} {} {}", name, id, if *oauth { "oauth" } else { "api_key" })
+        }).collect();
+        let labels: Vec<_> = labels.iter().map(String::as_str).collect();
+        let mut filtered: Vec<_> = (0..options.len()).collect();
+        let mut query = Editor::new();
+        let mut rendered = String::new();
+        let mut selected = 0usize;
+        loop {
+            let input = Input { prompt: "> ", value: &rendered,
+                cursor: String::from_utf8_lossy(&query.bytes[..query.cursor]).len(),
+                placeholder: "", placeholder_style: None };
+            self.render_controls(None, Some(&LogoutRows { options, filtered: &filtered, selected, input }))?;
+            if Self::signal() != 0 { break; }
+            let mut byte = 0;
+            match self.read_byte(&mut byte) {
+                0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); break; }
+                0 => continue,
+                1 => (),
+                -2 => { self.lost = true; break; }
+                _ if Self::signal() != 0 => break,
+                _ => return Err("Could not read from terminal"),
+            }
+            let action = if !self.escape.is_empty() || byte == 27 {
+                self.escape.push(byte);
+                if !escape_complete(&self.escape, byte) { continue; }
+                self.take_selector_sequence()?
+            } else {
+                match byte {
+                    3 => Some(Sequence::Clear),
+                    10 | 13 => Some(Sequence::Submit),
+                    32..=126 | 128..=255 => { query.insert(byte, false); None }
+                    _ => control_key(byte).map(Sequence::Edit),
+                }
+            };
+            match action {
+                Some(Sequence::Clear | Sequence::Cancel) => break,
+                Some(Sequence::Submit) if !filtered.is_empty() => return Ok(filtered.get(selected).copied()),
+                Some(Sequence::Edit(Key::Up)) => selected = selected.saturating_sub(1),
+                Some(Sequence::Edit(Key::Down)) => selected = (selected + 1).min(filtered.len().saturating_sub(1)),
+                Some(Sequence::Page(up, _)) => selected = if up { selected.saturating_sub(8) }
+                    else { (selected + 8).min(filtered.len().saturating_sub(1)) },
+                Some(Sequence::Edit(key)) => query.edit(key),
+                Some(Sequence::Text(ch)) if !ch.is_control() => {
+                    for &byte in ch.encode_utf8(&mut [0; 4]).as_bytes() { query.insert(byte, false); }
+                }
+                _ => (),
+            }
+            let updated = String::from_utf8_lossy(&query.bytes);
+            if updated.as_ref() != rendered.as_str() {
+                let empty = updated.is_empty();
+                filtered = if empty { (0..options.len()).collect() }
+                    else { crate::fuzzy::FuzzyQuery::new(&updated).filter(&labels, None) };
+                selected = if empty { selected.min(filtered.len().saturating_sub(1)) } else { 0 };
                 rendered = updated.into_owned();
             }
         }

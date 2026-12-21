@@ -424,6 +424,34 @@ def verify_program_resume(directory, env, upstream):
     print("Interactive PTY differential: program resume report, subprocess token removal and clear-on-quit matched")
 
 
+def verify_logout(directory, env, upstream, pi_root):
+    auth = pathlib.Path(env["PI_CODING_AGENT_DIR"], "auth.json")
+    stored = {"other": {"type": "api_key", "key": "fixture-other"},
+              "fixture": {"type": "api_key", "key": "fixture-stored"}}
+    for mode in ("regular", "fullscreen"):
+        captures = []
+        for launch in (["node", str(upstream)], [str(candidate)]):
+            auth.write_text(json.dumps(stored))
+            frames = run(launch, directory, env, mode, script=[
+                (b"/logout\r", b"Select provider to logout:"),
+                (b"somenonexistent", b"No matching providers"),
+                (b"\x1b", b"\x1b[?2026l"),
+                (b"/logout\r", b"Select provider to logout:"),
+                (b"\r", b"Removed stored API key for fixture."),
+                (b"/logout\r", b"Select provider to logout:"),
+                (b"\r", b"Removed stored API key for other."),
+                (b"/logout\r", b"No stored credentials to remove."),
+                b"hello\r",
+            ], quit_command=True)
+            assert json.loads(auth.read_text()) == {}, launch
+            captures.append([rendered_screen(frame, pi_root) for frame in frames])
+        for index, (expected, actual) in enumerate(zip(*captures, strict=True), 1):
+            assert expected == actual, "".join(difflib.unified_diff(
+                expected, actual, fromfile=f"Pinned Pi {mode} frame {index}", tofile="Native Rattle"))
+        print(f"Interactive PTY differential: logout selector and credential removal matched in {mode} mode")
+    auth.unlink()
+
+
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 try:
@@ -550,15 +578,16 @@ try:
             print("Interactive PTY differential: program status negotiation and lifecycle matched")
             escape_env = {**env, "PI_TUI_ESC_TIMEOUT": "400"}
             for launch in (["node", str(upstream)], [str(candidate)]):
-                Provider.prompts.clear()
+                start = len(Provider.prompts)
                 run(launch, directory, escape_env, "regular", script=[
                     ((b"world\x1b", 0.18, b"bhello \r"), b"fixture reply")
                 ], quit_command=True)
-                assert Provider.prompts == ["hello world"], (launch, Provider.prompts)
+                assert Provider.prompts[start:] == ["hello world"], (launch, Provider.prompts[start:])
             print("Interactive PTY differential: configured Escape timeout preserved a fragmented Alt+Left equivalent")
             env.pop("NO_COLOR", None)
             env["COLORTERM"] = "truecolor"
             env["PI_PACKAGE_DIR"] = str(upstream.parent.parent)
+            verify_logout(directory, env, upstream, pi_root)
             failures = []
             wrapped_prompt = "one two three four five six seven eight nine ten " * 3 + "done"
             scrolling_prompt = "\n".join(f"editor row {index}" for index in range(10))
