@@ -35,8 +35,8 @@ The table records file-level status, not the number of native assertions. “Par
 | regression-regional-indicator-width | 5/5 — `regional_indicator_width_cases` |
 | regression-sigwinch-kill-eacces | Unmapped |
 | regression-slice-by-column-ansi-order | 2/2 — `grapheme_slice_cases` |
-| select-list | Partial — `select_list_cases`, `select_list_styled_truncation` |
-| settings-list | Partial — `settings_list_cases` |
+| select-list | 6/6 — `select_list_cases` |
+| settings-list | 5/5 — `settings_list_cases` |
 | slice-graphemes | Partial — `grapheme_slice_cases` |
 | stdin-buffer | Unmapped |
 | suspend-signal | Unmapped |
@@ -58,4 +58,4 @@ The table records file-level status, not the number of native assertions. “Par
 | word-navigation | Partial — `word_navigation_boundaries` |
 | wrap-ansi | Partial — `ansi_wrapping_cases` |
 
-Audited full-file mappings: **13/51 files, 80/1,252 cases**. Partial matches are not included in this count.
+Audited full-file mappings: **15/51 files, 91/1,252 cases**. Partial matches are not included in this count.
