@@ -368,6 +368,8 @@ try:
                 ("kill and yank", [b"replace\x01\x0b\x19\r"], ["replace"]),
                 ("grapheme movement and deletion", ["e\u0301👨‍👩‍👧‍👦🇻🇳\x7f\x1b[D\x7f\x1b[3~hello\r".encode()],
                  ["hello"]),
+                ("prompt history", [b"hello\r", b"\x1b[A\r"], ["hello", "hello"]),
+                ("character jumps", [b"hllo\x01\x1dle\r", b"wold\x1b\x1dlr\r"], ["hello", "world"]),
             ]
             for mode in ["regular", "fullscreen"]:
                 for scenario, keys, prompts in scenarios:

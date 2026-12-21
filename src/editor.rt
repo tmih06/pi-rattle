@@ -10,6 +10,7 @@ enum Action { Other, Insert, Kill, Yank }
 pub enum Key {
     Left, Right, Up, Down, Home, End, WordLeft, WordRight, Backspace, Delete,
     KillStart, KillEnd, KillWordLeft, KillWordRight, Yank, YankPop, Undo,
+    HistoryPrevious, HistoryNext, JumpForward, JumpBackward,
 }
 
 pub struct Editor {
@@ -19,14 +20,23 @@ pub struct Editor {
     kills: Vec<Vec<u8>>,
     action: Action,
     preferred_column: Option<usize>,
+    history: Vec<Vec<u8>>,
+    history_index: Option<usize>,
+    history_draft: Option<(Vec<u8>, usize)>,
+    jump: Option<bool>,
+    jump_bytes: Vec<u8>,
 }
 
 impl Editor {
     pub fn new() -> Self {
-        Self { bytes: Vec::new(), cursor: 0, undo: Vec::new(), kills: Vec::new(), action: Action::Other, preferred_column: None }
+        Self { bytes: Vec::new(), cursor: 0, undo: Vec::new(), kills: Vec::new(), action: Action::Other,
+            preferred_column: None, history: Vec::new(), history_index: None, history_draft: None,
+            jump: None, jump_bytes: Vec::new() }
     }
 
     pub fn take(&mut self) -> String {
+        self.exit_history();
+        self.cancel_jump();
         self.cursor = 0;
         self.preferred_column = None;
         self.undo.clear();
@@ -35,6 +45,8 @@ impl Editor {
     }
 
     pub fn clear(&mut self) {
+        self.exit_history();
+        self.cancel_jump();
         self.preferred_column = None;
         self.snapshot();
         self.bytes.clear();
@@ -43,6 +55,8 @@ impl Editor {
     }
 
     pub fn start_paste(&mut self) {
+        self.exit_history();
+        self.cancel_jump();
         self.snapshot();
         self.action = Action::Insert;
     }
@@ -50,12 +64,91 @@ impl Editor {
     pub fn end_paste(&mut self) { self.action = Action::Other; }
 
     pub fn insert(&mut self, byte: u8, pasted: bool) {
+        if let Some(forward) = self.jump {
+            if !pasted && (byte >= 32 && byte != 127) {
+                self.jump_bytes.push(byte);
+                match std::str::from_utf8(&self.jump_bytes) {
+                    Ok(_) => {
+                        let needle = std::mem::take(&mut self.jump_bytes);
+                        self.cancel_jump();
+                        self.jump_to(&needle, forward);
+                    }
+                    Err(error) if error.error_len().is_none() => (),
+                    Err(_) => self.cancel_jump(),
+                }
+                return;
+            }
+            self.cancel_jump();
+        }
+        self.exit_history();
         self.preferred_column = None;
         if !pasted && (self.action != Action::Insert || byte.is_ascii_whitespace()) { self.snapshot(); }
         if self.cursor == self.bytes.len() { self.bytes.push(byte); }
         else { self.bytes.insert(self.cursor, byte); }
         self.cursor += 1;
         self.action = Action::Insert;
+    }
+
+    pub fn add_history(&mut self, prompt: &str) {
+        let prompt = prompt.trim().as_bytes();
+        if prompt.is_empty() { return; }
+        if let Some(at) = self.history.iter().position(|entry| entry.as_slice() == prompt) {
+            self.history.remove(at);
+        }
+        if self.history.len() >= 100 { self.history.remove(0); }
+        self.history.push(prompt.to_vec());
+    }
+
+    fn exit_history(&mut self) {
+        self.history_index = None;
+        self.history_draft = None;
+    }
+
+    fn navigate_history(&mut self, previous: bool) {
+        self.action = Action::Other;
+        if self.history.is_empty() { return; }
+        let index = match self.history_index {
+            Some(0) if previous => return,
+            Some(index) if previous => index - 1,
+            Some(index) if index + 1 < self.history.len() => index + 1,
+            Some(_) => {
+                self.history_index = None;
+                if let Some((bytes, cursor)) = self.history_draft.take() {
+                    self.bytes = bytes;
+                    self.cursor = cursor;
+                }
+                self.preferred_column = None;
+                return;
+            }
+            None if previous => {
+                self.snapshot();
+                self.history_draft = Some((std::mem::take(&mut self.bytes), self.cursor));
+                self.history.len() - 1
+            }
+            None => return,
+        };
+        self.history_index = Some(index);
+        self.bytes = self.history[index].clone();
+        self.cursor = if previous { 0 } else { self.bytes.len() };
+        self.preferred_column = None;
+    }
+
+    fn cancel_jump(&mut self) {
+        self.jump = None;
+        self.jump_bytes.clear();
+    }
+
+    fn jump_to(&mut self, needle: &[u8], forward: bool) {
+        self.action = Action::Other;
+        self.preferred_column = None;
+        let mut at = self.cursor;
+        while if forward { at < self.bytes.len() } else { at > 0 } {
+            at = if forward { self.next(at) } else { self.prev(at) };
+            if self.bytes[at..].starts_with(needle) {
+                self.cursor = at;
+                break;
+            }
+        }
     }
 
     fn snapshot(&mut self) {
@@ -134,6 +227,7 @@ impl Editor {
     }
 
     fn remove(&mut self, start: usize, end: usize, kill: bool) {
+        self.exit_history();
         if start == end { return; }
         self.snapshot();
         if kill {
@@ -152,6 +246,7 @@ impl Editor {
     }
 
     fn yank(&mut self, rotate: bool) {
+        self.exit_history();
         let Some(last) = self.kills.last() else { return; };
         let len = last.len();
         if rotate && (self.action != Action::Yank || self.kills.len() < 2) { return; }
@@ -170,8 +265,21 @@ impl Editor {
     }
 
     pub fn edit(&mut self, key: Key) {
+        let was_jumping = self.jump.is_some();
+        self.cancel_jump();
         if !matches!(key, Key::Up | Key::Down) { self.preferred_column = None; }
         match key {
+            Key::JumpForward | Key::JumpBackward => {
+                if !was_jumping { self.jump = Some(matches!(key, Key::JumpForward)); }
+            }
+            Key::HistoryPrevious => self.navigate_history(true),
+            Key::HistoryNext => self.navigate_history(false),
+            Key::Up if self.home() == 0 && (self.cursor == 0 || self.history_index.is_some()) => {
+                self.navigate_history(true);
+            }
+            Key::Down if self.history_index.is_some() && self.end() == self.bytes.len() => {
+                self.navigate_history(false);
+            }
             Key::Backspace => self.remove(self.prev(self.cursor), self.cursor, false),
             Key::Delete => self.remove(self.cursor, self.next(self.cursor), false),
             Key::KillStart => self.remove(if self.home() == self.cursor { self.prev(self.cursor) } else { self.home() }, self.cursor, true),
@@ -181,6 +289,7 @@ impl Editor {
             Key::Yank => self.yank(false),
             Key::YankPop => self.yank(true),
             Key::Undo => {
+                self.exit_history();
                 if let Some((bytes, cursor)) = self.undo.pop() { self.bytes = bytes; self.cursor = cursor; }
                 self.action = Action::Other;
             }
