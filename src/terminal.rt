@@ -44,7 +44,7 @@ pub struct Terminal {
     escape: Vec<u8>,
     escape_timeout: i32,
     keyboard_protocol: crate::terminal_input::KeyboardProtocol,
-    pasted: bool,
+    paste: Option<Vec<u8>>,
     expanded: bool,
     lost: bool,
     capabilities: TerminalCapabilities,
@@ -1091,7 +1091,7 @@ impl Terminal {
                 env::var("PI_TUI_ESC_TIMEOUT").ok().as_deref(),
                 env::var("SSH_CONNECTION").ok().as_deref(), env::var("SSH_TTY").ok().as_deref()),
             keyboard_protocol: crate::terminal_input::KeyboardProtocol::start(),
-            pasted: false, expanded: false, lost: false,
+            paste: None, expanded: false, lost: false,
             capabilities, show_images, image_width, cell_dimensions: (9, 18),
             slash_commands: Vec::new(), slash_menu: None, slash_cancelled: false, autocomplete_max_visible,
             program_status: Rc::new(RefCell::new(ProgramStatus {
@@ -1107,7 +1107,7 @@ impl Terminal {
     pub fn signal() -> u8 { unsafe { pi_terminal_signal() as u8 } }
 
     fn read_byte(&self, byte: &mut u8) -> i32 {
-        let timeout = if !self.pasted && self.escape.as_slice() == b"\x1b" { self.escape_timeout } else { 0 };
+        let timeout = if self.escape.as_slice() == b"\x1b" { self.escape_timeout } else { 0 };
         unsafe { pi_terminal_read(byte, timeout) }
     }
 
@@ -1686,18 +1686,25 @@ impl Terminal {
                 _ if Self::signal() != 0 => break,
                 _ => return Err("Could not read from terminal"),
             }
+            if let Some(paste) = self.paste.as_mut() {
+                paste.push(byte);
+                if paste.ends_with(b"\x1b[201~") {
+                    let paste = self.paste.take().unwrap();
+                    self.editor.paste(&paste[..paste.len() - 6]);
+                    self.draw_input_frame(&mut redraw_pending)?;
+                }
+                continue;
+            }
             if !self.escape.is_empty() || byte == 27 {
                 self.escape.push(byte);
                 if escape_complete(&self.escape, byte) {
-                    if !self.pasted { self.receive_terminal_reply()?; }
+                    self.receive_terminal_reply()?;
                     match self.escape.as_slice() {
-                        b"\x1b[200~" if !self.pasted => {
-                            self.pasted = true;
+                        b"\x1b[200~" => {
+                            self.paste = Some(Vec::new());
                             self.slash_menu = None;
-                            self.editor.start_paste();
                         }
-                        b"\x1b[201~" if self.pasted => { self.pasted = false; self.editor.end_paste(); }
-                        sequence if !self.pasted => {
+                        sequence => {
                             if let Some(size) = terminal_image::cell_size_response(sequence) {
                                 self.cell_dimensions = size;
                             }
@@ -1741,42 +1748,37 @@ impl Terminal {
                                 _ => (),
                             }
                         }
-                        _ => (),
                     }
                     self.escape.clear();
-                    if !self.pasted { self.draw_input_frame(&mut redraw_pending)?; }
+                    if self.paste.is_none() { self.draw_input_frame(&mut redraw_pending)?; }
                 }
                 continue;
             }
-            if let Some(key) = (!self.pasted).then(|| history_key(&self.history_keys, &[byte])).flatten() {
+            if let Some(key) = history_key(&self.history_keys, &[byte]) {
                 self.edit_input(key);
                 self.draw_input_frame(&mut redraw_pending)?;
                 continue;
             }
             match byte {
-                b'\n' => self.editor.insert(b'\n', self.pasted),
-                b'\r' if self.pasted => self.editor.insert(b'\n', true),
+                b'\n' => self.editor.insert(b'\n', false),
                 b'\r' if !self.editor.backslash_newline() => { self.complete_slash(); return self.submit(); }
                 b'\r' => (),
-                3 | 4 if !self.pasted && self.editor.bytes.is_empty() => break,
-                3 if !self.pasted => { self.editor.clear(); self.slash_menu = None; self.slash_cancelled = false; }
-                15 if !self.pasted => self.toggle_expansion(),
-                9 if !self.pasted => self.tab_complete(),
+                3 | 4 if self.editor.bytes.is_empty() => break,
+                3 => { self.editor.clear(); self.slash_menu = None; self.slash_cancelled = false; }
+                15 => self.toggle_expansion(),
+                9 => self.tab_complete(),
                 32..=126 | 128..=255 => {
                     let empty = self.editor.bytes.is_empty();
-                    self.editor.insert(byte, self.pasted);
-                    if !self.pasted {
-                        if empty { self.slash_cancelled = false; }
-                        self.refresh_slash_menu();
-                    }
+                    self.editor.insert(byte, false);
+                    if empty { self.slash_cancelled = false; }
+                    self.refresh_slash_menu();
                 }
-                _ if !self.pasted => {
+                _ => {
                     if let Some(key) = control_key(byte) { self.editor.edit(key); self.refresh_slash_menu(); }
                     else { continue; }
                 }
-                _ => continue,
             }
-            if !self.pasted { self.draw_input_frame(&mut redraw_pending)?; }
+            self.draw_input_frame(&mut redraw_pending)?;
         }
         if Self::signal() == 0 && !self.lost { self.render(None)?; }
         Ok(None)

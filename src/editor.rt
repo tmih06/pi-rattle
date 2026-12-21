@@ -29,6 +29,15 @@ pub struct Editor {
     jump_bytes: Vec<u8>,
 }
 
+fn paste_control(input: &[u8]) -> Option<(u8, &[u8])> {
+    let body = input.strip_prefix(b"[")?;
+    let digits = body.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    let rest = body[digits..].strip_prefix(b";5u")?;
+    let code = std::str::from_utf8(&body[..digits]).ok()?.trim_start_matches('0').parse::<u8>().ok()?;
+    if !code.is_ascii_alphabetic() { return None; }
+    Some((code.to_ascii_lowercase() - b'a' + 1, rest))
+}
+
 impl Editor {
     pub fn new() -> Self {
         Self { bytes: Vec::new(), cursor: 0, undo: UndoStack::new(), kills: Vec::new(), action: Action::Other,
@@ -56,14 +65,29 @@ impl Editor {
         self.action = Action::Other;
     }
 
-    pub fn start_paste(&mut self) {
+    pub fn paste(&mut self, mut input: &[u8]) {
         self.exit_history();
         self.cancel_jump();
         self.snapshot();
-        self.action = Action::Insert;
+        let mut carriage_return = false;
+        while let Some((&byte, rest)) = input.split_first() {
+            let (byte, rest) = if byte == 27 {
+                paste_control(rest).unwrap_or((byte, rest))
+            } else { (byte, rest) };
+            input = rest;
+            match byte {
+                b'\r' => self.insert(b'\n', true),
+                b'\n' if carriage_return => (),
+                b'\t' => {
+                    for _ in 0..4 { self.insert(b' ', true); }
+                }
+                b'\n' | 32..=255 => self.insert(byte, true),
+                _ => (),
+            }
+            carriage_return = byte == b'\r';
+        }
+        self.action = Action::Other;
     }
-
-    pub fn end_paste(&mut self) { self.action = Action::Other; }
 
     pub fn replace_completion(&mut self, text: String, cursor: usize) {
         self.exit_history();

@@ -12,7 +12,7 @@ The table records file-level status, not the number of native assertions. “Par
 | colors | Unmapped |
 | container | Partial — `container_output_reuse` |
 | editor-history-keybindings | 1/1 — `prompt_history_restores_draft` and the configured prompt history scenario in `tests/interactive-pty.py` |
-| editor | Partial — editor cases in `tests/tui-editor.rt` |
+| editor | Partial — editor cases in `tests/tui-editor.rt`, including CSI-u bracketed paste and atomic undo |
 | exit-restore | Partial — `verify_exit_restore` in `tests/interactive-pty.py` exercises both exit paths, including termios restoration; native mouse and focus reporting are not enabled or tested yet |
 | fuzzy | 20/20 — `fuzzy_cases` |
 | input | Partial — `input_layout` |
@@ -38,7 +38,7 @@ The table records file-level status, not the number of native assertions. “Par
 | select-list | 6/6 — `select_list_cases` |
 | settings-list | 5/5 — `settings_list_cases` |
 | slice-graphemes | 4/4 — `grapheme_slice_cases` |
-| stdin-buffer | Unmapped |
+| stdin-buffer | Partial — multiline and fragmented bracketed-paste scenarios in `tests/interactive-pty.py` |
 | suspend-signal | Unmapped |
 | tab-width | 6/6 — `tab_width_cases`, `grapheme_slice_cases` |
 | terminal-colors | 6/6 — `terminal_color_reports`, `terminal_color_queries`; delayed-fragment handling also exercised in `tests/interactive-pty.py`. Color queries are not yet requested by the interactive theme logic. |
