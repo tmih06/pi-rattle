@@ -361,27 +361,30 @@ fn inline(text: &str, style: &str, markdown: &Markdown<'_>, depth: u8) -> String
             let count = if first == b'`' { run } else { run.min(2) };
             let marker = &rest[..count];
             let body = &rest[count..];
-            if first != b'~' || count == 2 {
-                if let Some((content, after)) = body.split_once(marker) {
-                    if !content.is_empty() && (first == b'`' || content.trim() == content) {
-                        if first == b'`' {
-                            let code = if content.starts_with(' ') && content.ends_with(' ') && !content.trim().is_empty() {
-                                &content[1..content.len() - 1]
-                            } else { content };
-                            rendered.push_str("\x1b[0m\x1b[35m");
-                            rendered.push_str(code);
-                        } else {
-                            let decoration = if first == b'~' { "\x1b[9m" }
-                                else if count == 2 { "\x1b[1m" } else { "\x1b[3m" };
-                            rendered.push_str(decoration);
-                            let nested = format!("{}{}", style, decoration);
-                            rendered.push_str(&inline(content, &nested, markdown, depth + 1));
-                        }
-                        rendered.push_str("\x1b[0m");
-                        rendered.push_str(style);
-                        rest = after;
-                        continue;
+            let delimited = match first {
+                b'~' if run == 2 => strikethrough(body),
+                b'~' => None,
+                _ => body.split_once(marker),
+            };
+            if let Some((content, after)) = delimited {
+                if !content.is_empty() && (matches!(first, b'`' | b'~') || content.trim() == content) {
+                    if first == b'`' {
+                        let code = if content.starts_with(' ') && content.ends_with(' ') && !content.trim().is_empty() {
+                            &content[1..content.len() - 1]
+                        } else { content };
+                        rendered.push_str("\x1b[0m\x1b[35m");
+                        rendered.push_str(code);
+                    } else {
+                        let decoration = if first == b'~' { "\x1b[9m" }
+                            else if count == 2 { "\x1b[1m" } else { "\x1b[3m" };
+                        rendered.push_str(decoration);
+                        let nested = format!("{}{}", style, decoration);
+                        rendered.push_str(&inline(content, &nested, markdown, depth + 1));
                     }
+                    rendered.push_str("\x1b[0m");
+                    rendered.push_str(style);
+                    rest = after;
+                    continue;
                 }
             }
             rendered.push_str(&rest[..run]);
@@ -393,6 +396,29 @@ fn inline(text: &str, style: &str, markdown: &Markdown<'_>, depth: u8) -> String
         rest = &rest[ch.len_utf8()..];
     }
     rendered
+}
+
+fn strikethrough(body: &str) -> Option<(&str, &str)> {
+    if body.chars().next().is_none_or(|ch| ch.is_whitespace() || ch == '~') { return None; }
+    let mut escaped = false;
+    let mut can_close = false;
+    for (index, ch) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            can_close = true;
+        } else if ch == '\\' {
+            escaped = true;
+            can_close = false;
+        } else {
+            if can_close && ch == '~' {
+                if let Some(after) = body[index..].strip_prefix("~~").filter(|tail| !tail.starts_with('~')) {
+                    return Some((&body[..index], after));
+                }
+            }
+            can_close = !ch.is_whitespace() && ch != '~';
+        }
+    }
+    None
 }
 
 fn link_scheme(url: &str) -> bool {

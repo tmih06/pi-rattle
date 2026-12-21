@@ -89,6 +89,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
                  "table fixture": "| Name | Age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |",
                  "single table fixture": "$$\nx^2\n\nValue\n| --- |\n1",
                  "strike fixture": "Use ~~strikethrough~~ here and ~single tildes~ literally",
+                 "escaped strike fixture": r"~~escaped \~~ sign~~ and ~~~word~~~ fixture reply",
                  "fence fixture": "```\npartial fence body\n``",
                  "comment fixture": "<!--\nhidden block\n-->\nShown <!-- hidden inline --> text",
                  "blockquote fixture": "> Quoted fixture reply"}.get(content, "fixture reply")
@@ -694,6 +695,7 @@ try:
                 ("assistant Markdown table", [(b"table fixture\r", "└".encode())], ["table fixture"]),
                 ("assistant Markdown pipe-free table", [(b"single table fixture\r", "└".encode())], ["single table fixture"]),
                 ("assistant Markdown strikethrough", [(b"strike fixture\r", b"literally")], ["strike fixture"]),
+                ("assistant Markdown escaped strikethrough", [b"escaped strike fixture\r"], ["escaped strike fixture"]),
                 ("assistant Markdown partial fence", [(b"fence fixture\r", b"partial fence body")], ["fence fixture"]),
                 ("assistant Markdown HTML comments", [(b"comment fixture\r", b"Shown text")], ["comment fixture"]),
                 ("hotkeys command", [(b"/hotkeys\r", b"Run bash command (excluded from context)")], []),
