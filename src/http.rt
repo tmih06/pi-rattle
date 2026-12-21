@@ -30,6 +30,8 @@ pub struct Response {
     pub status: i32,
     pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
+    pub last_event_id: Option<String>,
+    pub retry_ms: Option<u64>,
 }
 
 struct Exchange<'a> {
@@ -98,15 +100,16 @@ pub fn delete(url: &str, headers: &str) {
     let _ = request(url, headers, None, &mut |_| false, None);
 }
 
-pub fn events(url: &str, headers: &str, on_event: &mut dyn FnMut(Event) -> bool, should_continue: &mut dyn FnMut() -> bool) {
-    let _ = request(url, headers, None, on_event, Some(should_continue));
+pub fn events(url: &str, headers: &str, on_event: &mut dyn FnMut(Event) -> bool,
+              should_continue: &mut dyn FnMut() -> bool) -> Result<Response, i32> {
+    request(url, headers, None, on_event, Some(should_continue))
 }
 
 fn request<'a>(url: &str, headers: &str, body: Option<&str>, on_event: &'a mut dyn FnMut(Event) -> bool,
                should_continue: Option<&'a mut dyn FnMut() -> bool>) -> Result<Response, i32> {
     let get = body.is_none() && should_continue.is_some();
     let mut exchange = Exchange {
-        response: Response { status: 0, body: Vec::new(), headers: Vec::new() },
+        response: Response { status: 0, body: Vec::new(), headers: Vec::new(), last_event_id: None, retry_ms: None },
         on_event, should_continue, decoder: Decoder::new(), header_bytes: 0, body_bytes: 0, streaming: false, stopped: false,
     };
     let mut status = 0;
@@ -121,12 +124,16 @@ fn request<'a>(url: &str, headers: &str, body: Option<&str>, on_event: &'a mut d
         }
     };
     if exchange.stopped { return Ok(exchange.response); }
-    if code != 0 { return Err(code); }
+    if code != 0 && (!get || status == 0) { return Err(code); }
     exchange.response.status = status;
     if exchange.streaming && (200..300).contains(&status) {
-        for event in exchange.decoder.end() {
-            if !(exchange.on_event)(event) { break; }
+        if code == 0 {
+            for event in exchange.decoder.end() {
+                if !(exchange.on_event)(event) { break; }
+            }
         }
+        exchange.response.last_event_id = exchange.decoder.last_event_id;
+        exchange.response.retry_ms = exchange.decoder.retry_ms;
     }
     Ok(exchange.response)
 }

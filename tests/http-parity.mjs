@@ -15,9 +15,36 @@ const chunks = [Buffer.from(": ping\r"), Buffer.from("\nevent: delta\n"), Buffer
 const requests = [];
 const mcpRequests = [];
 const mcpDeletes = [];
+const notificationGets = [];
+let notificationTools = ["before"];
+let notifyReconnected;
+const reconnected = new Promise((done) => { notifyReconnected = done; });
 const server = createServer(async (request, response) => {
     const payload = [];
     for await (const bytes of request) payload.push(bytes);
+    if (request.url === "/mcp-notifications") {
+        if (request.method === "DELETE") { response.writeHead(204).end(); return; }
+        if (request.method === "GET") {
+            notificationGets.push({ id: request.headers["last-event-id"], session: request.headers["mcp-session-id"] });
+            response.writeHead(200, { "Content-Type": "text/event-stream" }).flushHeaders();
+            if (notificationGets.length === 1) {
+                response.end("id: fixture-event\nretry: 10\n\n");
+            } else {
+                notificationTools = ["after"];
+                response.write('data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n');
+                notifyReconnected();
+            }
+            return;
+        }
+        const message = JSON.parse(Buffer.concat(payload).toString());
+        if (message.id === undefined) { response.writeHead(202).end(); return; }
+        const result = message.method === "initialize" ? { protocolVersion: "2025-03-26",
+            capabilities: { tools: { listChanged: true } }, serverInfo: { name: "test", version: "1" } }
+            : { tools: notificationTools.map((name) => ({ name, inputSchema: { type: "object" } })) };
+        response.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "notifications" });
+        response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+        return;
+    }
     if (request.url === "/mcp") {
         if (request.method === "DELETE") {
             mcpDeletes.push(request.headers["mcp-session-id"]);
@@ -98,6 +125,32 @@ try {
     assert.deepEqual(await native.request("mcp.tools", stdio), [{ name: "echo", inputSchema: { type: "object" } }]);
     assert.deepEqual(await native.request("mcp.tools", { ...stdio, name: "echo", arguments: { text: "hello" } }),
         { content: [{ type: "text", text: "hello" }] });
+    const connected = await native.request("session.configureMcpTools", {
+        servers: { reconnect: { url: endpoint + "-notifications", exposure: "direct" } },
+    });
+    assert.ok(connected.active.includes("mcp__reconnect__before"));
+    const deadline = Date.now() + 3000;
+    let timeout;
+    try {
+        await Promise.race([reconnected, new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error("MCP notification stream did not reconnect")), 3000);
+        })]);
+    } finally {
+        clearTimeout(timeout);
+    }
+    assert.deepEqual(notificationGets, [
+        { id: undefined, session: "notifications" },
+        { id: "fixture-event", session: "notifications" },
+    ]);
+    let active;
+    do {
+        ({ active } = await native.request("session.refreshMcpTools"));
+        if (active.includes("mcp__reconnect__after")) break;
+        await new Promise((done) => setTimeout(done, 10));
+    } while (Date.now() < deadline);
+    assert.ok(active.includes("mcp__reconnect__after"));
+    assert.ok(!active.includes("mcp__reconnect__before"));
+    console.log("MCP HTTP notifications: reconnected with Last-Event-ID and refreshed the native tool catalog");
     const agentDir = await mkdtemp(join(process.cwd(), "build", "mcp-list-"));
     try {
         await writeFile(join(agentDir, "mcp.json"), JSON.stringify({

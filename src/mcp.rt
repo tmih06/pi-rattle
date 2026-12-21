@@ -222,14 +222,7 @@ impl Client {
         let url = url.clone();
         let (changed, changes) = mpsc::sync_channel(1);
         let (stop, stopped) = mpsc::sync_channel(1);
-        let thread = thread::spawn(move || {
-            http::events(url.as_str(), headers.as_str(), &mut |event| {
-                if json::parse(event.data.as_str()).is_ok_and(|message| is_tools_changed(&message)) {
-                    let _ = changed.try_send(());
-                }
-                true
-            }, &mut || matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        });
+        let thread = thread::spawn(move || notification_loop(url.as_str(), headers.as_str(), changed, stopped));
         self.notification_stream = Some(NotificationStream { changes, stop, thread });
     }
 
@@ -338,6 +331,50 @@ impl Client {
             let line = std::str::from_utf8(&response.body).map_err(|_| "Invalid MCP response encoding")?;
             json::parse(line).map_err(|_| "Invalid MCP JSON response")
         }
+    }
+}
+
+fn notification_loop(url: &str, headers: &str, changed: mpsc::SyncSender<()>, stopped: mpsc::Receiver<()>) {
+    let mut cursor = None;
+    let mut retry_ms = None;
+    let mut attempt = 0;
+    loop {
+        let mut request = String::from(headers);
+        if let Some(id) = cursor.as_deref() {
+            request.push_str("\nLast-Event-ID: ");
+            request.push_str(id);
+        }
+        let mut received = false;
+        let mut stopping = false;
+        let start = Instant::now();
+        let result = http::events(url, request.as_str(), &mut |event| {
+            received = true;
+            if event.event.as_deref().is_none_or(|kind| kind == "message") &&
+                json::parse(event.data.as_str()).is_ok_and(|message| is_tools_changed(&message)) {
+                let _ = changed.try_send(());
+            }
+            true
+        }, &mut || {
+            stopping |= !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty));
+            !stopping
+        });
+        if stopping { break; }
+        if let Ok(response) = result {
+            if response.status == 200 && response.headers.iter().any(|(name, value)| name == "content-type" &&
+                value.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream"))) {
+                if let Some(id) = response.last_event_id { cursor = (!id.is_empty()).then_some(id); }
+                retry_ms = response.retry_ms.or(retry_ms);
+                if received || start.elapsed() > Duration::from_secs(30) { attempt = 0; }
+            } else if !matches!(response.status, 408 | 429 | 500..) {
+                break;
+            }
+        }
+        if attempt >= 5 { break; }
+        let delay = retry_ms.unwrap_or_else(|| (1000u64 << attempt).min(30_000));
+        if !matches!(stopped.recv_timeout(Duration::from_millis(delay)), Err(mpsc::RecvTimeoutError::Timeout)) {
+            break;
+        }
+        attempt += 1;
     }
 }
 

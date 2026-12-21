@@ -126,6 +126,7 @@ static int32_t request(const char *url, size_t url_length, const char *body, siz
 #undef SET
     result = curl_easy_perform(curl);
     if (result == CURLE_OK) result = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
+    else if (get) curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
 done:
     *status = (int32_t)response;
     curl_easy_cleanup(curl);
