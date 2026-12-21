@@ -522,6 +522,7 @@ export function nativeEvidence(file, title) {
         if (title === "does not hold the first prompt for codemode servers that are still connecting" ||
             title === "answers a search across namespaces without waiting for a connecting server, and says so" ||
             title === "does not wait for servers a codemode script does not name" ||
+            title === "waits for servers before tool_search searches" ||
             /^holds the first prompt for servers with direct tools(?: only up to startupWaitMs)?$/.test(title)) {
             return ["session.configureMcpTools", "session.prompt"];
         }

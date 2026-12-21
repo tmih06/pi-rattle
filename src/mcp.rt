@@ -522,6 +522,7 @@ struct PendingConnection {
     config: Value,
     direct: bool,
     codemode: bool,
+    deferred: bool,
     ready: mpsc::Receiver<()>,
     finished: bool,
     cancellation: Arc<AtomicU32>,
@@ -680,7 +681,8 @@ impl DirectTools {
     }
 
     pub fn needs_tool_search(&self) -> bool {
-        self.definitions.iter().any(|tool| tool.exposure == "deferred")
+        self.pending.iter().any(|pending| pending.deferred) ||
+            self.definitions.iter().any(|tool| tool.exposure == "deferred")
     }
 
     pub fn schema_warning(&self) -> Option<String> {
@@ -736,7 +738,8 @@ impl DirectTools {
                 let _ = signal.send(());
                 result
             });
-            direct.pending.push(PendingConnection { server, config, direct: waits, codemode, ready,
+            let deferred = has_exposure("deferred");
+            direct.pending.push(PendingConnection { server, config, direct: waits, codemode, deferred, ready,
                 finished: false, cancellation, worker: Some(worker) });
             continue;
         }
@@ -984,6 +987,14 @@ impl DirectTools {
                 .map(|limit| limit as usize).ok_or_else(|| String::from("limit must be a positive integer"))?,
             _ => return Err(String::from("limit must be a positive integer")),
         };
+        if !self.pending.is_empty() {
+            for pending in &mut self.pending {
+                if pending.finished || pending.worker.as_ref().is_some_and(|worker| worker.is_finished()) { continue; }
+                let _ = pending.ready.recv();
+                pending.finished = true;
+            }
+            self.refresh_changed_tools();
+        }
         let catalog: Vec<Value> = self.definitions.iter().filter(|tool| !tool.active && tool.searchable_exposure()
             && declarable(&tool.schema)).map(DirectTool::catalog_entry).collect();
         let hits = crate::codemode::rank_tools(&catalog, query, limit, None);
