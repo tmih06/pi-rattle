@@ -297,6 +297,8 @@ export function nativeEvidence(file, title) {
         return ["session.setThinkingLevel", "session.appendThinkingLevelChange", "session.prompt"];
     }
     if (file === "agent-session-codemode.test.ts") {
+        if (title === "summarizes union and multi-line output types instead of inlining them" ||
+            title === "summarizes output fields behind local schema references") return "session.setToolLoadout";
         if (title === "adds the usage of nested results to the codemode result") {
             return ["session.setToolLoadout", "session.prompt", "session.getSessionStats"];
         }

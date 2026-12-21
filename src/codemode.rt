@@ -158,7 +158,7 @@ fn api(catalog: &[Value], namespaces: &[Value], args: &Value) -> String {
             let desc = field(tool, "description").unwrap_or("");
             let mut lines: Vec<String> = desc.trim().lines().filter(|line| !line.trim().is_empty())
                 .map(|line| format!("// {}", line)).collect();
-            lines.push(format!("tools.{}(args: {}): Promise<unknown>;", name, input));
+            lines.push(format!("tools.{}(args: {}): Promise<{}>;", name, input, tool_output(tool)));
             blocks.push(lines.join("\n"));
         }
     }
@@ -304,26 +304,126 @@ fn tool_sample(tool: &Value) -> String {
     let name = field(tool, "name").unwrap_or("");
     let description = field(tool, "description").unwrap_or("").trim();
     let input = json::get(tool, "parameters").map_or_else(|| String::from("unknown"), |schema| schema_type(schema, 0));
-    format!("{}\n\ncodemode tool declaration:\n```ts\ndeclare const tools: {{ {}(args: {}): Promise<unknown>; }};\n```", description, name, input)
+    format!("{}\n\ncodemode tool declaration:\n```ts\ndeclare const tools: {{ {}(args: {}): Promise<{}>; }};\n```",
+        description, name, input, tool_output(tool))
+}
+
+fn tool_output(tool: &Value) -> String {
+    json::get(tool, "outputSchema").map_or_else(|| String::from("unknown"), |schema| render_schema_type(schema, schema, 0))
+}
+
+pub fn describe_output(name: &str, schema: &Value) -> Option<String> {
+    let resolved = follow_schema_ref(schema, schema);
+    if field(resolved, "type") == Some("string") && json::get(resolved, "const").is_none() &&
+        json::get(resolved, "enum").is_none() { return None; }
+    let fields = describe_fields(resolved, schema, 1).or_else(|| {
+        let Value::Array(variants) = json::get(resolved, "anyOf").or_else(|| json::get(resolved, "oneOf"))? else { return None; };
+        if variants.is_empty() { return None; }
+        let parts: Option<Vec<String>> = variants.iter().map(|variant| describe_fields(variant, schema, 0)).collect();
+        parts.map(|parts| parts.join(" | "))
+    });
+    let output = fields.unwrap_or_else(|| render_schema_type(resolved, schema, 0));
+    if output.contains('\n') {
+        Some(format!("a value; `await api({})` shows its type", json::stringify(&text(name))))
+    } else {
+        Some(format!("`{}`", output))
+    }
+}
+
+fn follow_schema_ref<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
+    let mut current = schema;
+    let mut seen = Vec::new();
+    while let Some(reference) = field(current, "$ref") {
+        if seen.contains(&reference) { break; }
+        let target = if reference == "#" { Some(root) } else {
+            reference.strip_prefix("#/").and_then(|path| {
+                let mut target = root;
+                for segment in path.split('/') {
+                    let bytes = segment.as_bytes();
+                    let mut decoded = Vec::new();
+                    let mut at = 0;
+                    while at < bytes.len() {
+                        if bytes[at] == b'%' {
+                            let high = (*bytes.get(at + 1)? as char).to_digit(16)?;
+                            let low = (*bytes.get(at + 2)? as char).to_digit(16)?;
+                            decoded.push((high * 16 + low) as u8);
+                            at += 3;
+                        } else {
+                            decoded.push(bytes[at]);
+                            at += 1;
+                        }
+                    }
+                    let key = str::from_utf8(&decoded).ok()?.replace("~1", "/").replace("~0", "~");
+                    target = json::get(target, key.as_str())?;
+                }
+                Some(target)
+            })
+        };
+        let Some(target) = target else { break; };
+        seen.push(reference);
+        current = target;
+    }
+    current
+}
+
+pub fn describe_fields(schema: &Value, root: &Value, depth: usize) -> Option<String> {
+    let schema = follow_schema_ref(schema, root);
+    if field(schema, "type") != Some("object") { return None; }
+    let Value::Object(properties) = json::get(schema, "properties")? else { return None; };
+    if properties.is_empty() { return Some(String::from("{}")); }
+    let fields: Vec<String> = properties.iter().map(|(name, property)| {
+        let required = matches!(json::get(schema, "required"), Some(Value::Array(keys))
+            if keys.iter().any(|key| json::text(key) == Some(name.as_str())));
+        let mut field = format!("{}{}", name, if required { "" } else { "?" });
+        let inner = json::get(follow_schema_ref(property, root), "const").map(json::stringify).or_else(|| {
+            if depth == 0 { None } else { describe_fields(property, root, depth - 1) }
+        });
+        if let Some(inner) = inner { field.push_str(format!(": {}", inner).as_str()); }
+        field
+    }).collect();
+    Some(format!("{{ {} }}", fields.join(", ")))
 }
 
 fn schema_type(schema: &Value, depth: usize) -> String {
+    render_schema_type(schema, schema, depth)
+}
+
+fn render_schema_type(schema: &Value, root: &Value, depth: usize) -> String {
     if depth >= 8 { return String::from("unknown"); }
+    let schema = follow_schema_ref(schema, root);
+    if let Some(value) = json::get(schema, "const") { return json::stringify(value); }
+    if let Some(Value::Array(values)) = json::get(schema, "enum") {
+        return values.iter().map(json::stringify).collect::<Vec<_>>().join(" | ");
+    }
+    if let Some(Value::Array(variants)) = json::get(schema, "anyOf").or_else(|| json::get(schema, "oneOf")) {
+        return variants.iter().map(|variant| render_schema_type(variant, root, depth + 1)).collect::<Vec<_>>().join(" | ");
+    }
     match field(schema, "type") {
         Some("object") => {
             let Some(Value::Object(properties)) = json::get(schema, "properties") else { return String::from("Record<string, unknown>"); };
             if properties.is_empty() { return String::from("{}"); }
             let parts: Vec<String> = properties.iter().map(|(name, property)| {
                 let required = matches!(json::get(schema, "required"), Some(Value::Array(names)) if names.iter().any(|key| json::text(key) == Some(name.as_str())));
-                format!("{}{}: {}", json::stringify(&text(name.as_str())), if required { "" } else { "?" }, schema_type(property, depth + 1))
+                format!("{}{}: {}", json::stringify(&text(name.as_str())), if required { "" } else { "?" },
+                    render_schema_type(property, root, depth + 1))
             }).collect();
+            if depth > 0 { return format!("{{\n  {};\n}}", parts.join(";\n  ")); }
             format!("{{ {} }}", parts.join("; "))
         }
-        Some("array") => format!("Array<{}>", json::get(schema, "items").map_or_else(|| String::from("unknown"), |items| schema_type(items, depth + 1))),
+        Some("array") => format!("Array<{}>", json::get(schema, "items").map_or_else(|| String::from("unknown"),
+            |items| render_schema_type(items, root, depth + 1))),
         Some("integer" | "number") => String::from("number"),
         Some(kind @ ("string" | "boolean" | "null")) => kind.to_string(),
         _ => String::from("unknown"),
     }
+}
+
+pub fn model_tool_description(tool: &Value) -> Option<String> {
+    let schema = json::get(tool, "outputSchema")?;
+    let name = field(tool, "name")?;
+    let output = describe_output(name, schema)?;
+    Some(format!("{}\n\nCodemode: `tools.{}(args)` resolves to {}.",
+        field(tool, "description").unwrap_or("").trim(), name, output))
 }
 
 pub fn store_state(branch: Value) -> Value {

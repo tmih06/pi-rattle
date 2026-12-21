@@ -467,8 +467,8 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         }
         declaredTools = loadout.declared.map((tool) => ({ ...tool, description: descriptions.get(tool.name) ?? tool.description }));
         const declarations = declaredTools.map((tool) => {
-            const { name, description, parameters, executionMode } = tool;
-            return { name, description, parameters, executionMode, builtin: !options.tools && !extensionTools.has(name) && builtins.has(name) };
+            const { name, description, parameters, executionMode, outputSchema } = tool;
+            return { name, description, parameters, executionMode, outputSchema, builtin: !options.tools && !extensionTools.has(name) && builtins.has(name) };
         });
         basePromptOptions = buildPromptOptions();
         systemPrompt = buildSystemPrompt({ ...basePromptOptions, selectedTools: declarations.map(({ name }) => name) });
@@ -478,7 +478,14 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             systemPrompt, missingTool: missingToolCallback, ...toolHookIds,
             turnStart: turnStartCallback, turnEnd: turnEndCallback, beforeSettle: beforeSettleCallback,
             agentStart: agentStartCallback, agentEnd: agentEndCallback, context: contextCallbacks, routeModel: routeModelCallback };
-        write = write.then(() => native.request("session.setToolLoadout", params));
+        write = write.then(async () => {
+            const modelTools = await native.request("session.setToolLoadout", params);
+            if (options.nativeCodemode && modelTools) {
+                declaredTools = declaredTools.map((tool) => ({
+                    ...tool, description: modelTools.find(({ name }: { name: string }) => name === tool.name)?.description ?? tool.description,
+                }));
+            }
+        });
         void write.catch(() => {});
     }
     function setActiveTools(names: string[]) {
@@ -487,6 +494,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         activeToolNames = [...new Set([...activeToolNames.filter((name) => requested.has(name)), ...names])].filter((name) => activatable(name) &&
             (extensionTools.has(name) || tools.has(name) || (!options.tools && builtins.has(name))));
         applyToolLoadout();
+        return write;
     }
     const nested = new NestedToolCallRunner({
         getTools: () => getToolLoadout().callable,

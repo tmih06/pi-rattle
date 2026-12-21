@@ -297,6 +297,10 @@ sed -i '/it("reports script failures as results that keep partial output and the
         s/harness.session.getSessionStats().cost/(await harness.session.getSessionStats()).cost/
     };
     /it("keeps structured content that tool_result handlers replace along with the content"/,/^[[:space:]]*\]);/s/^[[:space:]]*\]);$/        ], true);/;
+    /it("summarizes \(union and multi-line output types instead of inlining them\|output fields behind local schema references\)"/,/^[[:space:]]*const description =/{
+        s/^[[:space:]]*\]);$/        ], true);/
+        s/harness.session.setActiveToolsByName(/await harness.session.setActiveToolsByName(/
+    };
     s/async function setup(extensionFactories?: HarnessOptions\["extensionFactories"\])/async function setup(extensionFactories?: HarnessOptions["extensionFactories"], nativeCodemode = false)/;
     s/extensionFactories: \[createCodemodeExtension(), registerTools/nativeCodemode, extensionFactories: [...(nativeCodemode ? [] : [createCodemodeExtension()]), registerTools/' "$codemode"
 sed -i '/it("marks where each text item starts/,/const harness = await setup();/s/const harness = await setup();/const harness = await createHarness({ initialActiveToolNames: ["codemode"] }); harnesses.push(harness);/' "$codemode"
