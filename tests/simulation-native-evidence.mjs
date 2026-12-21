@@ -519,7 +519,8 @@ export function nativeEvidence(file, title) {
         return "session.configureMcpTools";
     }
     if (file === "agent-session-mcp.test.ts") {
-        if (title === "does not hold the first prompt for codemode servers that are still connecting") {
+        if (title === "does not hold the first prompt for codemode servers that are still connecting" ||
+            /^holds the first prompt for servers with direct tools(?: only up to startupWaitMs)?$/.test(title)) {
             return ["session.configureMcpTools", "session.prompt"];
         }
         if (title === "keeps the codemode description unchanged when the server connects") {

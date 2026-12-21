@@ -31,7 +31,7 @@ export {
 } from "./harness-fixtures.ts";
 export type { Harness, HarnessOptions } from "./harness-fixtures.ts";
 
-export async function createHarness(options: HarnessOptions & { nativeCodemode?: boolean; nativeMcpServers?: Record<string, object>; nativeMcpAutoEnableCodemode?: boolean; nativeMcpAllowSearch?: boolean; nativeMcpBackground?: boolean } = {}): Promise<Harness> {
+export async function createHarness(options: HarnessOptions & { nativeCodemode?: boolean; nativeMcpServers?: Record<string, object>; nativeMcpAutoEnableCodemode?: boolean; nativeMcpAllowSearch?: boolean; nativeMcpBackground?: boolean; nativeMcpStartupWaitMs?: number } = {}): Promise<Harness> {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     if (!state) throw new Error("Native simulation harness used outside a test");
     const tempDir = mkdtempSync(join(tmpdir(), "pi-rattle-suite-"));
@@ -91,6 +91,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             servers: options.nativeMcpServers, allowed: options.allowedToolNames?.join(","),
             excluded: options.excludedToolNames?.join(","), autoEnableCodemode: options.nativeMcpAutoEnableCodemode,
             allowSearch: options.nativeMcpAllowSearch, background: options.nativeMcpBackground,
+            startupWaitMs: options.nativeMcpStartupWaitMs,
         });
     type SessionEntry = ReturnType<Harness["sessionManager"]["getEntries"]>[number];
     const pendingEntries = new Map<string, SessionEntry>();
@@ -642,7 +643,12 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         { type: "journal_delta"; delta: { entries: SessionEntry[]; leafId: string | null } } |
         { type: "session_info_changed"; name: string | null; session: typeof journal } |
         { type: "message_start" | "message_end"; message: Harness["session"]["messages"][number]; session: typeof journal } |
-        { type: "extension_error"; event: string; error: string }) => {
+        { type: "extension_error"; event: string; error: string } |
+        { type: "mcp_startup_notice"; message: string }) => {
+        if (event.type === "mcp_startup_notice") {
+            extensionBindings?.uiContext?.notify(event.message, "info");
+            return;
+        }
         if (event.type === "extension_error") {
             reportExtensionError(event.event, event.error);
             return;
