@@ -47,7 +47,7 @@ The table records file-level status, not the number of native assertions. “Par
 | text | 1/1 — `text_cache_identity` |
 | truncate-to-width | 16/16 — `truncate_to_width_cases`, `truncate_visible_width_cases`, `visible_width_cases` |
 | truncated-text | 9/9 — `truncated_text_cases` |
-| tui-alt-screen | Unmapped in unit suite |
+| tui-alt-screen | Partial — `verify_fullscreen_exit_output` in `tests/interactive-pty.py` verifies keyboard restoration before leaving the alternate screen and transcript replay on quit; mouse cleanup and the other exit assertions are not mapped |
 | tui-cell-size-input | 2/2 — cell-size response and Escape scenarios in `tests/interactive-pty.py`, parsing in `terminal_images` |
 | tui-overlay-style-leak | 2/2 — `overlay_italic_does_not_leak` |
 | tui-render | Partial — native TUI renderer cases, including `prompt_markers_stay_internal`, `cursor_markers_stay_internal`, `bounded_inline_writes`, and `inline_resize_cases` (including Termux height changes) |

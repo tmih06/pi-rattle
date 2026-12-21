@@ -33,6 +33,7 @@ unsafe extern "C" {
 
 pub struct Terminal {
     fullscreen: bool,
+    print_transcript_on_exit: bool,
     tui: Tui,
     transcript: Vec<TranscriptEntry>,
     output_pad: usize,
@@ -1084,7 +1085,7 @@ impl Terminal {
         let status_override = env::var("PI_PROGRAM_STATUS").ok();
         let status_pending = !matches!(status_override.as_deref(), Some("0" | "1"));
         let tui = Tui::new(fullscreen).preserve_inline_height(env::var("TERMUX_VERSION").is_ok_and(|value| !value.is_empty()));
-        let mut terminal = Self { fullscreen, tui, transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
+        let mut terminal = Self { fullscreen, print_transcript_on_exit: false, tui, transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
             editor: Editor::new(), editor_viewport: EditorViewport::default(),
             history_keys: Self::history_bindings(keybindings),
             escape: Vec::new(), escape_timeout: crate::terminal_input::escape_timeout(
@@ -1113,6 +1114,11 @@ impl Terminal {
 
     pub fn write(&self, text: &str) -> Result<(), &'static str> {
         write(text)
+    }
+
+    pub fn finish(mut self, settings: &Value) {
+        self.print_transcript_on_exit = self.fullscreen
+            && json::get(settings, "fullscreenExitOutput").and_then(json::text) != Some("resume-hint");
     }
 
     pub fn copy_reply(&mut self, text: &str) -> Result<(), &'static str> {
@@ -1882,6 +1888,13 @@ impl Drop for Terminal {
         }
         let finish = if self.fullscreen { String::new() } else { self.tui.finish_inline() };
         unsafe { pi_terminal_stop(1, finish.as_bytes().as_ptr(), finish.len()); }
+        drop(status);
+        if self.print_transcript_on_exit && !self.transcript.is_empty() {
+            self.tui = Tui::new(false);
+            if self.render(None).is_ok() {
+                let _ = self.write(&self.tui.finish_inline());
+            }
+        }
     }
 }
 

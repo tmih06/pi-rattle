@@ -240,6 +240,9 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
                 assert status == 0, output
                 if mode == "fullscreen":
                     read_until(b"\x1b[?1049l")
+            if capture_shutdown:
+                while select.select([master], [], [], 0)[0]:
+                    output.extend(os.read(master, 8192))
             assert termios.tcgetattr(slave) == original, "Raw mode was not restored"
             return (frames, bytes(output), child.pid) if capture_shutdown else frames
         else:
@@ -505,6 +508,37 @@ def verify_reload(directory, env, upstream, pi_root):
         settings.write_bytes(original)
 
 
+def verify_fullscreen_exit_output(directory, env, upstream):
+    settings = pathlib.Path(env["PI_CODING_AGENT_DIR"], "settings.json")
+    original = settings.read_bytes() if settings.exists() else None
+    markers = [b"fullscreen exit first", b"fullscreen exit last"]
+    try:
+        for mode in (None, "resume-hint"):
+            config = json.loads(original or "{}")
+            if mode:
+                config["fullscreenExitOutput"] = mode
+            else:
+                config.pop("fullscreenExitOutput", None)
+            settings.write_text(json.dumps(config))
+            for launch in (["node", str(upstream)], [str(candidate)]):
+                _, output, _ = run(launch, directory, env, "fullscreen",
+                                   script=[marker + b"\r" for marker in markers],
+                                   quit_command=True, capture_shutdown=True)
+                restored = output.index(b"\x1b[?1049l")
+                assert 0 <= output.index(b"\x1b[<u") < restored, (launch, output[-1500:])
+                after = output[restored:]
+                if mode:
+                    assert not any(marker in after for marker in markers), (launch, after)
+                else:
+                    assert 0 <= after.index(markers[0]) < after.index(markers[1]), (launch, after)
+            print(f"Interactive PTY differential: fullscreen {mode or 'transcript'} exit output matched")
+    finally:
+        if original is None:
+            settings.unlink()
+        else:
+            settings.write_bytes(original)
+
+
 def verify_terminal_progress(directory, env, upstream):
     settings = pathlib.Path(env["PI_CODING_AGENT_DIR"], "settings.json")
     original = settings.read_bytes() if settings.exists() else None
@@ -634,6 +668,7 @@ try:
             revision = subprocess.check_output(["git", "-C", pi_root, "rev-parse", "HEAD"], text=True).strip()
             assert revision == "0d3807b86c1c1a1f2fd97c91e79192ce8fe3a327", revision
             verify_styled_snapshot(pi_root)
+            verify_fullscreen_exit_output(directory, env, upstream)
             verify_program_resume(directory, env, upstream)
             query = b"\x1b]7501;?\x1b\\"
             da = b"\x1b[?62;4;52c"
