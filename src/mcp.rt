@@ -696,7 +696,37 @@ impl DirectTools {
         }).collect()
     }
 
-    pub fn servers_section(&self) -> Option<Value> {
+    pub fn prompt_section(&self, codemode: bool) -> Option<(&'static str, Value)> {
+        if codemode {
+            let mut namespaces: Vec<(&str, &str)> = self.namespaces.iter().filter_map(|(server, description)| {
+                self.definitions.iter().any(|tool| &tool.server == server &&
+                    matches!(tool.exposure.as_str(), "codemode" | "deferred"))
+                    .then_some((server.as_str(), description.as_str()))
+            }).collect();
+            namespaces.sort_by(|left, right| left.0.cmp(right.0));
+            let names: Vec<String> = namespaces.iter().map(|(server, _)| format!("mcp__{}", server.replace('-', "_"))).collect();
+            let standalone: Vec<&str> = self.definitions.iter().filter(|tool| tool.server.is_empty() &&
+                tool.exposure == "codemode").map(|tool| tool.name.as_str()).collect();
+            let mut lines = Vec::new();
+            if !standalone.is_empty() {
+                lines.push(format!("Tools scripts can call: {}", standalone.join(", ")));
+            }
+            if !names.is_empty() {
+                lines.push(String::from("Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:"));
+                let used: usize = names.iter().map(|name| name.encode_utf16().count() + 3).sum();
+                let per_line = (4096usize.saturating_sub(used) / names.len()).saturating_sub(2);
+                for (name, (_, description)) in names.iter().zip(namespaces.iter()) {
+                    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let summary = truncate_summary(description.as_str(), per_line);
+                    lines.push(if summary.is_empty() { format!("- {}", name) } else { format!("- {}: {}", name, summary) });
+                }
+            }
+            return (!lines.is_empty()).then(|| ("codemode", Value::Text(format!("<codemode>\n{}\n</codemode>", lines.join("\n")))));
+        }
+        self.servers_section().map(|value| ("mcp_servers", value))
+    }
+
+    fn servers_section(&self) -> Option<Value> {
         let mut servers: Vec<(&str, &str, &str)> = self.namespaces.iter().filter_map(|(server, description)| {
             let codemode = self.definitions.iter().any(|tool| &tool.server == server && tool.exposure == "codemode");
             let reach = if codemode { "codemode" }

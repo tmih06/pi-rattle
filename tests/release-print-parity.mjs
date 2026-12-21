@@ -1338,7 +1338,9 @@ try {
     const failure = await execute(candidate, ["--mode", "json", ...mcpArgs, "MCP codemode failure fixture"], options);
     const system = requests.findLast(({ body }) => body.messages?.at(-1)?.content?.[0]?.text === "MCP codemode failure fixture")
         .body.messages.find(({ role }) => role === "system");
-    assert.match(typeof system.content === "string" ? system.content : system.content[0].text, /- mcp__http \(codemode\): Fixture tools/);
+    const systemText = typeof system.content === "string" ? system.content : system.content[0].text;
+    assert.match(systemText, /<codemode>\n[^\n]+\n- mcp__http: Fixture tools\n<\/codemode>/);
+    assert.doesNotMatch(systemText, /<mcp_servers>/);
     const execution = failure.stdout.trim().split("\n").map((line) => JSON.parse(line))
         .find(({ type, toolName }) => type === "tool_execution_end" && toolName === "codemode");
     assert.equal(execution.isError, true);
