@@ -462,6 +462,11 @@ try:
                  ["before", "after"]),
                 ("clone session command", [b"before\r",
                  (b"/clone\r", b"Cloned to new session"), b"after\r"], ["before", "after"]),
+                ("fork command and message selector", [(b"/fork\r", b"No messages to fork from"),
+                 b"before\r", b"draft\r", (b"/fork\r", b"Fork from Message"),
+                 (b"\x1b", b""), (b"/fork\r", b"Fork from Message"),
+                 (b"\r", b"Forked to new session"), b" edited\r"],
+                 ["before", "draft", "draft edited"]),
                 ("quit command", [b"hello\r"], ["hello"]),
             ]
             for mode in ["regular", "fullscreen"]:
@@ -507,6 +512,9 @@ try:
                         assert Provider.contexts[start:] == [["user"]] * 4, Provider.contexts[start:]
                     if scenario == "clone session command":
                         assert Provider.contexts[start:] == [["user"], ["user", "assistant", "user"]] * 2, Provider.contexts[start:]
+                    if scenario == "fork command and message selector":
+                        assert Provider.contexts[start:] == [["user"], ["user", "assistant", "user"],
+                                                            ["user", "assistant", "user"]] * 2, Provider.contexts[start:]
                     if scenario == "Bash transcript":
                         assert Provider.contexts[start:] == [["user", "user"]] * 2, Provider.contexts[start:]
                     differences = ["".join(difflib.unified_diff(

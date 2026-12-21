@@ -967,22 +967,39 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     }
                     continue;
                 }
-                if command == "/clone" {
-                    let Some(leaf) = journal.leaf_entry().and_then(|entry| field(entry, "id")).map(String::from) else {
-                        terminal.status(String::from("Nothing to clone yet"), StatusKind::Replace)?;
-                        continue;
+                if matches!(command, "/clone" | "/fork") {
+                    let at = command == "/clone";
+                    let target = if at {
+                        let Some(leaf) = journal.leaf_entry().and_then(|entry| field(entry, "id")) else {
+                            terminal.status(String::from("Nothing to clone yet"), StatusKind::Replace)?;
+                            continue;
+                        };
+                        String::from(leaf)
+                    } else {
+                        let snapshot = journal.fork_messages();
+                        let candidates: Vec<_> = match json::get(&snapshot, "messages") {
+                            Some(Value::Array(entries)) => entries.iter()
+                                .filter_map(|entry| Some((field(entry, "entryId")?, field(entry, "text")?))).collect(),
+                            _ => Vec::new(),
+                        };
+                        if candidates.is_empty() {
+                            terminal.status(String::from("No messages to fork from"), StatusKind::Replace)?;
+                            continue;
+                        }
+                        let Some(index) = terminal.select_fork(&candidates)? else { continue; };
+                        String::from(candidates[index].0)
                     };
-                    let cloned: Result<bool, &'static str> = (|| {
+                    let forked: Result<Option<Option<String>>, &'static str> = (|| {
                         if extension_event(&transport.extensions, journal, object([("type", text("session_before_fork")),
-                            ("entryId", text(&leaf)), ("position", text("at"))]), true, false)? {
-                            return Ok(false);
+                            ("entryId", text(&target)), ("position", text(if at { "at" } else { "before" }))]), true, false)? {
+                            return Ok(None);
                         }
                         let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
                         let previous = journal.path().as_path().to_str().filter(|path| !path.is_empty()).map(String::from);
                         let directory = if previous.is_some() {
                             Some(session_directories(args, agent_dir, settings, &cwd)?.0)
                         } else { None };
-                        let (next, _) = journal.fork_for_rpc(Some(&leaf), true, directory.as_ref(), id.trim())?;
+                        let (next, draft) = journal.fork_for_rpc(Some(&target), at, directory.as_ref(), id.trim())?;
                         let target = next.path().as_path().to_str().filter(|path| !path.is_empty());
                         extension_session_event(&transport.extensions, journal, "session_shutdown", "fork", target, false)?;
                         *journal = next;
@@ -992,15 +1009,16 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         extension_session_event(&transport.extensions, journal, "session_start", "fork", previous.as_deref(), false)?;
                         session.restore(journal.messages());
                         sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
-                        Ok(true)
+                        Ok(Some(draft))
                     })();
-                    match cloned {
-                        Ok(true) => {
+                    match forked {
+                        Ok(Some(draft)) => {
                             terminal.new_session(false)?;
                             for message in journal.messages() { render_interactive_message(terminal, message, false)?; }
-                            terminal.status(String::from("Cloned to new session"), StatusKind::Replace)?;
+                            terminal.status(String::from(if at { "Cloned to new session" } else { "Forked to new session" }), StatusKind::Replace)?;
+                            if let Some(draft) = draft { terminal.set_draft(draft); }
                         }
-                        Ok(false) => (),
+                        Ok(None) => (),
                         Err(error) => terminal.status(String::from(error), StatusKind::Error)?,
                     }
                     continue;

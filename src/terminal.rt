@@ -216,6 +216,37 @@ pub fn trust_label(trusted: bool) -> &'static str {
     if trusted { "trusted" } else { "untrusted" }
 }
 
+struct ForkRows<'a> {
+    messages: &'a [(&'a str, &'a str)],
+    index: usize,
+}
+
+impl Component for ForkRows<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        lines.push(String::new());
+        Text::new("\x1b[1mFork from Message\x1b[22m", 1, 0).render(columns, lines);
+        Text::new("\x1b[2mSelect a user message to copy the active path up to that point into a new session\x1b[22m",
+            1, 0).render(columns, lines);
+        lines.extend([String::new(), border.clone(), String::new()]);
+        let start = self.index.saturating_sub(5).min(self.messages.len().saturating_sub(10));
+        let end = (start + 10).min(self.messages.len());
+        for index in start..end {
+            let body = safe_text(self.messages[index].1).replace('\n', " ");
+            let body = width::truncate(body.trim(), columns.saturating_sub(2), "…", false);
+            lines.push(if index == self.index {
+                format!("\x1b[35m› \x1b[39m\x1b[1m{}\x1b[22m", body)
+            } else { format!("  {}", body) });
+            lines.push(format!("\x1b[2m  Message {} of {}\x1b[22m", index + 1, self.messages.len()));
+            lines.push(String::new());
+        }
+        if self.messages.len() > 10 {
+            lines.push(format!("\x1b[2m  ({}/{})\x1b[22m", self.index + 1, self.messages.len()));
+        }
+        lines.extend([String::new(), border]);
+    }
+}
+
 impl Component for EditorRows {
     fn render(&self, _width: usize, lines: &mut Vec<String>) {
         lines.extend(self.0.iter().cloned());
@@ -664,6 +695,50 @@ impl Terminal {
         let text = String::from(text);
         self.transcript.push(if user { TranscriptEntry::User(text) } else { TranscriptEntry::Assistant(text) });
         self.render(None)
+    }
+
+    pub fn select_fork(&mut self, messages: &[(&str, &str)]) -> Result<Option<usize>, &'static str> {
+        let Some(mut index) = messages.len().checked_sub(1) else { return Ok(None); };
+        loop {
+            self.render_controls(None, Some(&ForkRows { messages, index }))?;
+            if Self::signal() != 0 { return Ok(None); }
+            let mut byte = 0;
+            match unsafe { pi_terminal_read(&mut byte) } {
+                0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); return Ok(None); }
+                0 => continue,
+                1 => (),
+                -2 => { self.lost = true; return Ok(None); }
+                _ if Self::signal() != 0 => return Ok(None),
+                _ => return Err("Could not read from terminal"),
+            }
+            let action = if !self.escape.is_empty() || byte == 27 {
+                self.escape.push(byte);
+                if !escape_complete(&self.escape, byte) { continue; }
+                let action = kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit));
+                self.escape.clear();
+                action
+            } else {
+                match byte {
+                    3 => Some(Sequence::Clear),
+                    10 | 13 => Some(Sequence::Submit),
+                    _ => None,
+                }
+            };
+            match action {
+                Some(Sequence::Clear | Sequence::Cancel) => return Ok(None),
+                Some(Sequence::Edit(Key::Up)) => index = index.checked_sub(1).unwrap_or(messages.len() - 1),
+                Some(Sequence::Edit(Key::Down)) => index = (index + 1) % messages.len(),
+                Some(Sequence::Page(true, _)) => index = index.saturating_sub(10),
+                Some(Sequence::Page(false, _)) => index = (index + 10).min(messages.len() - 1),
+                Some(Sequence::Submit | Sequence::Text('\n')) => return Ok(Some(index)),
+                _ => (),
+            }
+        }
+    }
+
+    pub fn set_draft(&mut self, text: String) {
+        self.editor.bytes = text.into_bytes();
+        self.editor.cursor = self.editor.bytes.len();
     }
 
     pub fn add_history(&mut self, text: &str) { self.editor.add_history(text); }
