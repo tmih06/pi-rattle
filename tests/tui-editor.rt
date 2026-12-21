@@ -533,6 +533,21 @@ fn image_line_regressions() {
     for path in ["/path/to/1337/image.jpg", "/usr/local/bin/File_converter", "~/Documents/1337File_backup.png", "./_G_test_file.txt"] {
         assert!(!terminal_image::is_image_line(path));
     }
+    for (line, expected) in [
+        ("\x1b]1337;File=:\x07", true),
+        ("\x1b_Ga=T,f=100:data...\x1b\\\x1b[0m reset", true),
+        ("Kitty: \x1b_Ga=T...\x1b\\ iTerm2: \x1b]1337;File=inline=1:data==\x07", true),
+        ("Start \x1b]1337;File=img1==\x07 middle \x1b]1337;File=img2==\x07 end", true),
+        ("This is just a regular text line without any escape sequences", false),
+        ("\x1b[31mRed text\x1b[0m and \x1b[32mgreen text\x1b[0m", false),
+        ("\x1b[1A\x1b[2KLine cleared and moved up", false),
+        ("Some text with ]1337;File but missing ESC at start", false),
+        ("Some text with _G but missing ESC at start", false),
+        ("\n", false),
+        ("\n\n", false),
+    ] {
+        assert_eq!(terminal_image::is_image_line(line), expected, "{:?}", line);
+    }
 }
 
 fn terminal_images() {
@@ -575,6 +590,37 @@ fn terminal_images() {
     lines.clear();
     image.render(40, &mut lines);
     assert_eq!(lines[0], "[Image: [image/jpeg] 10x100]");
+}
+
+fn terminal_image_sizing() {
+    for (cells, dimensions, max_width, max_height, columns, rows) in [
+        ((9, 18), (1200, 12), 60, None, 60, 1),
+        ((15, 28), (615, 86), 60, None, 60, 5),
+        ((1, 1), (1, 1000), 30, Some(10), 1, 10),
+        ((1, 1), (140, 1000), 30, Some(10), 1, 10),
+        ((1, 1), (149, 1000), 30, Some(10), 2, 10),
+        ((10, 10), (10, 100), 10, Some(5), 1, 5),
+    ] {
+        let image = Image { data: "AAAA", mime_type: "image/png", dimensions,
+            cell_dimensions: cells, protocol: Some(ImageProtocol::Kitty { id: Some(42) }), max_width, max_height };
+        let mut lines = Vec::new();
+        image.render(max_width + 2, &mut lines);
+        assert_eq!(lines.len(), rows);
+        assert_eq!(lines[0], format!("\x1b_Ga=T,f=100,q=2,C=1,c={},r={},i=42;AAAA\x1b\\", columns, rows));
+        assert!(lines[1..].iter().all(|line| line.is_empty()));
+    }
+    for (cells, dimensions, max_width, max_height, columns, rows) in [
+        ((9, 18), (615, 86), 60, None, 60, 5),
+        ((14, 28), (400, 900), 30, Some(15), 14, 15),
+    ] {
+        let image = Image { data: "AAAA", mime_type: "image/png", dimensions,
+            cell_dimensions: cells, protocol: Some(ImageProtocol::ITerm2), max_width, max_height };
+        let mut lines = Vec::new();
+        image.render(max_width + 2, &mut lines);
+        assert_eq!(lines.len(), rows);
+        assert!(lines[..rows - 1].iter().all(|line| line.is_empty()));
+        assert_eq!(lines[rows - 1], format!("\x1b[{}A\x1b]1337;File=inline=1;size=3;width={};height=auto:AAAA\x07", rows - 1, columns));
+    }
 }
 
 fn fuzzy_cases() {
@@ -834,8 +880,10 @@ fn main() {
     println!("Rattle Input: placeholder styling and wide-text cursor layout passed");
     terminal_images();
     println!("Rattle Image: Kitty and iTerm2 framing, placement and text fallback passed");
+    terminal_image_sizing();
+    println!("Rattle Image: upstream Kitty and iTerm2 cell sizing and reserved rows passed");
     image_line_regressions();
-    println!("Rattle Image: 10 upstream image-line detection cases passed");
+    println!("Rattle Image: upstream image-line detection and negative cases passed");
     loader_cases();
     println!("Rattle Loader: default and custom frames, timing, stop, and hidden indicator passed");
 }
