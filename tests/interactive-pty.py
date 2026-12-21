@@ -78,6 +78,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
             chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
                      "model": "demo", "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        if request.get("stream_options", {}).get("include_usage"):
+            chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
+                     "model": "demo", "choices": [],
+                     "usage": {"prompt_tokens": 22, "completion_tokens": 3, "total_tokens": 25}}
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
         self.wfile.write(b"data: [DONE]\n\n")
 
     def log_message(self, *args):
@@ -253,7 +258,7 @@ try:
             assert line.ljust(100) + b"\x1b[0m" in screen, screen
         print("Native transcript: padded user and assistant messages, including multiline prompts")
         assert directory.encode().removeprefix(os.fsencode(pathlib.Path.home())) in screen, screen
-        assert b" (auto)" in screen and b" demo\x1b[0m" in screen, screen
+        assert "↑44 ↓6 ".encode() in screen and b" (auto)" in screen and b" demo\x1b[0m" in screen, screen
         print("Native footer: working directory, context usage, and selected model displayed")
         screen = run([str(candidate)], directory, env, "fullscreen", signal.SIGTERM)
         assert b"ctrl+o to show full startup help and loaded resources" in screen, screen

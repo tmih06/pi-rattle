@@ -172,6 +172,12 @@ pub fn chat_turn(params: &Value, transcript: &[Value], tools: &[Value],
     let mut body = if google { vec![entry("contents", Value::Array(messages))] } else {
         vec![entry("model", text(model)), entry("stream", Value::Bool(true)), entry("messages", Value::Array(messages))]
     };
+    if !anthropic && !google && !matches!(
+        json::get(params, "compat").and_then(|compat| json::get(compat, "supportsUsageInStreaming")),
+        Some(Value::Bool(false))
+    ) {
+        body.push(entry("stream_options", object([("include_usage", Value::Bool(true))])));
+    }
     if !tools.is_empty() {
         let definitions = Value::Array(tools.to_vec());
         body.push(entry("tools", if google { Value::Array(vec![object([("functionDeclarations", definitions)])]) } else { definitions }));
@@ -202,7 +208,7 @@ pub fn chat_turn(params: &Value, transcript: &[Value], tools: &[Value],
     }
     let mut response = ChatResponse { content: String::new(), text_deltas: Vec::new(), tools: Vec::new(),
         reason: None, raw_reason: None, id: None, response_model: None, anthropic_usage: None, anth_text_index: None,
-        google_usage: None };
+        google_usage: None, openai_usage: None };
     let mut stream_error = None;
     let url = if anthropic {
         format!("{}{}/messages", base_url, if base_url.ends_with("/v1") { "" } else { "/v1" })
@@ -406,6 +412,7 @@ struct ChatResponse {
     anthropic_usage: Option<([u64; 5], [u64; 5])>,
     anth_text_index: Option<usize>,
     google_usage: Option<Value>,
+    openai_usage: Option<Value>,
 }
 
 struct ChatCall {
@@ -529,6 +536,22 @@ impl ChatResponse {
         if json::get(&payload, "error").is_some() { return Err("provider stream returned an error"); }
         if self.id.is_none() { self.id = field(&payload, "id").ok().map(String::from); }
         if self.response_model.is_none() { self.response_model = field(&payload, "model").ok().map(String::from); }
+        if let Some(usage @ Value::Object(_)) = json::get(&payload, "usage")
+            .filter(|usage| matches!(usage, Value::Object(_)))
+            .or_else(|| first(&payload, "choices").and_then(|choice| json::get(choice, "usage"))) {
+            let details = json::get(usage, "prompt_tokens_details");
+            let read = numeric(details.and_then(|details| json::get(details, "cached_tokens")))
+                .or_else(|| numeric(json::get(usage, "prompt_cache_hit_tokens")))
+                .or_else(|| numeric(json::get(usage, "cached_tokens"))).unwrap_or(0);
+            let write = numeric(details.and_then(|details| json::get(details, "cache_write_tokens"))).unwrap_or(0);
+            let input = numeric(json::get(usage, "prompt_tokens")).unwrap_or(0).saturating_sub(read).saturating_sub(write);
+            let output = numeric(json::get(usage, "completion_tokens")).unwrap_or(0);
+            let reasoning = numeric(json::get(usage, "completion_tokens_details").and_then(|details| json::get(details, "reasoning_tokens")))
+                .filter(|count| *count != 0).or_else(|| numeric(json::get(usage, "reasoning_tokens"))).unwrap_or(0);
+            let mut parsed = usage_value([input, output, read, write, 0], false);
+            if let Value::Object(fields) = &mut parsed { fields.push(entry("reasoning", integer(reasoning))); }
+            self.openai_usage = Some(parsed);
+        }
         let Some(choice) = first(&payload, "choices") else { return Ok(()); };
         if let Ok(reason) = field(choice, "finish_reason") {
             self.raw_reason = Some(String::from(reason));
@@ -576,7 +599,7 @@ impl ChatResponse {
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis()).unwrap_or(0);
         let (initial, usage) = match self.anthropic_usage {
             Some((initial, usage)) => (usage_value(initial, true), usage_value(usage, true)),
-            None => (usage_value([0; 5], false), self.google_usage.unwrap_or_else(|| usage_value([0; 5], false))),
+            None => (usage_value([0; 5], false), self.google_usage.or(self.openai_usage).unwrap_or_else(|| usage_value([0; 5], false))),
         };
         let mut fields = vec![entry("role", text("assistant")), entry("content", Value::Array(blocks)),
             entry("usage", usage), entry("stopReason", text(reason)), entry("timestamp", Value::Number(timestamp.to_string()))];
