@@ -154,6 +154,67 @@ pub fn fit(text: &str, width: usize) -> &str {
     &text[..at]
 }
 
+pub fn slice_cells(text: &str, start: usize, length: usize, strict: bool) -> (String, usize) {
+    let end = start.saturating_add(length);
+    let mut output = String::new();
+    let mut pending = String::new();
+    let mut cells = 0;
+    for item in CellRuns::new(text) {
+        if item.start >= end || length == 0 { break; }
+        if item.escape {
+            if item.start >= start {
+                output.push_str(&pending);
+                pending.clear();
+                output.push_str(item.text);
+            } else if !item.text.starts_with("\x1b_") {
+                pending.push_str(item.text);
+            }
+        } else if item.start >= start && (!strict || item.end <= end) {
+            output.push_str(&pending);
+            pending.clear();
+            output.push_str(item.text);
+            cells += item.end - item.start;
+        }
+    }
+    (output, cells)
+}
+
+pub fn cell_range(text: &str, column: usize) -> Option<(usize, usize)> {
+    CellRuns::new(text).find(|item| item.start <= column && column < item.end)
+        .map(|item| (item.start, item.end))
+}
+
+struct CellRun<'a> {
+    text: &'a str,
+    start: usize,
+    end: usize,
+    escape: bool,
+}
+
+struct CellRuns<'a> {
+    rest: &'a str,
+    column: usize,
+}
+
+impl<'a> CellRuns<'a> {
+    fn new(rest: &'a str) -> Self { Self { rest, column: 0 } }
+}
+
+impl<'a> Iterator for CellRuns<'a> {
+    type Item = CellRun<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let first = *self.rest.as_bytes().first()?;
+        let escape = if first == 27 { ansi_end(self.rest.as_bytes(), 0) } else { None };
+        let bytes = escape.unwrap_or_else(|| grapheme::next(self.rest.as_bytes(), 0));
+        let text = &self.rest[..bytes];
+        self.rest = &self.rest[bytes..];
+        let start = self.column;
+        if escape.is_none() { self.column += cluster(text); }
+        Some(CellRun { text, start, end: self.column, escape: escape.is_some() })
+    }
+}
+
 fn ansi_prefix(text: &str, limit: usize) -> (&str, usize, bool, &str) {
     let mut at = 0;
     let mut cells = 0;
