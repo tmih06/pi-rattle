@@ -89,7 +89,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def run(command, cwd, env, mode, exit_signal=None, login=False, differential=False, upstream=False,
+def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
         verify_redraw=False, editor_keys=False, kitty=False, rows=28):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (rows, 100))
@@ -107,6 +107,14 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
             if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
                 raise AssertionError(f"Missing {marker!r}: {output[-800:]!r}")
             output.extend(os.read(master, 8192))
+
+    def idle_frame():
+        deadline = time.monotonic() + 5
+        while select.select([master], [], [], 0.25)[0]:
+            assert time.monotonic() < deadline, "Terminal never settled"
+            output.extend(os.read(master, 8192))
+        assert output.rfind(b"\x1b[?2026l") > output.rfind(b"\x1b[?2026h"), output[-800:]
+        return bytes(output)
 
     try:
         read_until(b"\x1b[?2004h")
@@ -134,6 +142,20 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
                 assert Provider.disconnected.wait(3), output
         elif exit_signal is not None:
             child.send_signal(exit_signal)
+        elif script is not None:
+            read_until(b"Press ctrl+o to show full startup help")
+            idle_frame()
+            frames = []
+            for keys in script:
+                start = len(output)
+                os.write(master, keys)
+                read_until(b"fixture reply", start)
+                frames.append(idle_frame())
+            child.send_signal(signal.SIGTERM)
+            read_until(b"\x1b[?2004l")
+            child.wait(timeout=10)
+            assert termios.tcgetattr(slave) == original, "Raw mode was not restored"
+            return frames
         else:
             if kitty:
                 read_until(b"\x1b[>7u\x1b[?u")
@@ -172,13 +194,6 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
                 assert b"v1.10.0" in output[start:], output[start:]
                 start = len(output)
                 os.write(master, b"\r")
-            elif upstream:
-                read_until(b"Press ctrl+o to show full startup help")
-                start = len(output)
-                os.write(master, b"hexx\x7f\x7fllo")
-                read_until(b"hello", start)
-                start = len(output)
-                os.write(master, b"\r")
             else:
                 start = len(output)
                 os.write(master, b"hexx\x7f\x7fllo\r")
@@ -187,18 +202,6 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
                 first_end = len(output)
                 os.write(master, b"\x1b[200~two\nlines\x1b[201~\r")
                 read_until(b"fixture reply", first_end)
-                if differential:
-                    # Let both renderers finish the idle redraw after the streamed reply.
-                    deadline = time.monotonic() + 5
-                    while select.select([master], [], [], 0.25)[0]:
-                        assert time.monotonic() < deadline, "Terminal never settled after reply"
-                        output.extend(os.read(master, 8192))
-                    assert output.rfind(b"\x1b[?2026l") > output.rfind(b"\x1b[?2026h"), output[-800:]
-                    frame = bytes(output)
-                    child.send_signal(signal.SIGTERM)
-                    read_until(b"\x1b[?2004l")
-                    child.wait(timeout=10)
-                    return frame
                 os.write(master, b"\x04")
         read_until(b"\x1b[?2004l")
         assert child.wait(timeout=10) == (128 + exit_signal if exit_signal is not None else 0), output
@@ -315,19 +318,28 @@ try:
             assert revision == "0d3807b86c1c1a1f2fd97c91e79192ce8fe3a327", revision
             env["PI_PACKAGE_DIR"] = str(upstream.parent.parent)
             failures = []
+            scenarios = [
+                ("backspace and multiline paste", [b"hexx\x7f\x7fllo\r", b"\x1b[200~two\nlines\x1b[201~\r"],
+                 ["hello", "two\nlines"]),
+                ("cursor insertion and multibyte backspace", [b"heo\x1b[Dll\r", "caféx\x7f\x7fé\r".encode()],
+                 ["hello", "café"]),
+                ("kill and yank", [b"replace\x01\x0b\x19\r"], ["replace"]),
+            ]
             for mode in ["regular", "fullscreen"]:
-                start = len(Provider.prompts)
-                expected = run(["node", str(upstream)], directory, env, mode, differential=True, upstream=True)
-                actual = run([str(candidate)], directory, env, mode, differential=True)
-                assert Provider.prompts[start:] == ["hello", "two\nlines"] * 2, Provider.prompts[start:]
-                difference = "".join(difflib.unified_diff(
-                    rendered_screen(expected, pi_root), rendered_screen(actual, pi_root),
-                    fromfile=f"Pinned Pi ({mode})", tofile=f"Native Rattle ({mode})",
-                ))
-                if difference:
-                    failures.append(difference)
-                else:
-                    print(f"Interactive PTY differential: edited and pasted prompts matched in {mode} mode")
+                for scenario, keys, prompts in scenarios:
+                    start = len(Provider.prompts)
+                    expected = run(["node", str(upstream)], directory, env, mode, script=keys)
+                    actual = run([str(candidate)], directory, env, mode, script=keys)
+                    assert Provider.prompts[start:] == prompts * 2, (mode, scenario, Provider.prompts[start:])
+                    differences = ["".join(difflib.unified_diff(
+                        rendered_screen(left, pi_root), rendered_screen(right, pi_root),
+                        fromfile=f"Pinned Pi ({mode}, {scenario}, turn {index})",
+                        tofile=f"Native Rattle ({mode}, {scenario}, turn {index})",
+                    )) for index, (left, right) in enumerate(zip(expected, actual, strict=True), 1)]
+                    if any(differences):
+                        failures.extend(differences)
+                    else:
+                        print(f"Interactive PTY differential: {scenario} matched in {mode} mode ({len(keys)} frames)")
             assert not failures, "\n" + "\n".join(failures)
 finally:
     server.shutdown()
