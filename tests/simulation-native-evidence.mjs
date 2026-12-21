@@ -220,6 +220,9 @@ export function nativeEvidence(file, title) {
             title === "signal-triggered shutdown does not print a resume hint") return "interactive.shutdown.signal";
         if (title === "interactive quit stops the TUI before emitting session_shutdown" ||
             title === "interactive quit prints a resume hint for persisted sessions") return "interactive.shutdown.quit";
+        if (title.startsWith("stdin ") && title.endsWith("records a lost terminal, runs session cleanup, then exits with 129")) {
+            return "interactive.shutdown.lost";
+        }
     }
     if (file === "agent-session-compaction.test.ts" && title === compactionStatsTitle) {
         return ["session.summarize", "session.getSessionStats"];

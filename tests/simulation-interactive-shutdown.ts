@@ -4,15 +4,22 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 
-export async function interactiveShutdown(mode: "signal" | "quit"): Promise<string> {
+interface LostTerminalResult {
+    crashes: { kind: string }[];
+    entries: { customType?: string }[];
+}
+
+export function interactiveShutdown(mode: "signal" | "quit"): Promise<string>;
+export function interactiveShutdown(mode: "lost"): Promise<LostTerminalResult>;
+export async function interactiveShutdown(mode: "signal" | "quit" | "lost"): Promise<string | LostTerminalResult> {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     const binary = process.env.PI_RATTLE_RELEASE;
     if (!state || !binary) throw new Error("Native interactive fixture unavailable");
     const fixture = fileURLToPath(new URL("simulation-interactive-shutdown.py", import.meta.url));
     const { stdout } = await run("python3", [fixture, binary, mode], { timeout: 10000 });
-    const transcript: string = JSON.parse(stdout);
+    const result: string | LostTerminalResult = JSON.parse(stdout);
     state.sessions.push({ operations: 1, replies: new Set([`interactive.shutdown.${mode}`]) });
-    return transcript;
+    return result;
 }
 
 export function shutdownOrder(transcript: string): string[] {
