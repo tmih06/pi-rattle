@@ -30,7 +30,7 @@ The table records file-level status, not the number of native assertions. “Par
 | overlay-short-content | 1/1 — `overlay_short_content` |
 | overlay-terminal-image | Partial — `overlay_image_cases`, `overlay_image_coverage`, `fullscreen_kitty_redraw`; cached fullscreen Kitty placement protocol is not fully mapped |
 | program-resume | Unmapped |
-| program-status | Unmapped |
+| program-status | 5/5 — `program_status_cases`; interactive reporting not wired |
 | regression-overlay-cjk-boundary | 4/4 — `overlay_line_cases` |
 | regression-regional-indicator-width | 5/5 — `regional_indicator_width_cases` |
 | regression-sigwinch-kill-eacces | Unmapped |
@@ -58,4 +58,4 @@ The table records file-level status, not the number of native assertions. “Par
 | word-navigation | Partial — `word_navigation_boundaries` |
 | wrap-ansi | 25/25 — `ansi_wrapping_cases` |
 
-Audited full-file mappings: **20/51 files, 136/1,252 cases**. Partial matches are not included in this count.
+Audited full-file mappings: **21/51 files, 141/1,252 cases**. Partial matches are not included in this count.
