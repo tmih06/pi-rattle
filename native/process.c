@@ -254,6 +254,12 @@ int32_t pi_duplex_read(int32_t fd, char *bytes, size_t size) {
     return -1;
 }
 
+int32_t pi_duplex_try_read(int32_t fd, char *bytes, size_t size) {
+    ssize_t count;
+    do { count = recv(fd, bytes, size, MSG_DONTWAIT); } while (count < 0 && errno == EINTR);
+    return count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : (int32_t)count;
+}
+
 void pi_duplex_close(int32_t fd, int32_t child) {
     close(fd);
     kill(-child, SIGKILL);

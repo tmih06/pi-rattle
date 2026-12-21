@@ -1363,6 +1363,31 @@ try {
     assert.equal(mcpRequests.length, beforeDisabled);
     assert.ok(!requests.at(-1).body.tools?.length);
     console.log("Native direct MCP: authenticated HTTP handles JSON and open SSE replies; configured stdio reuses its process; --no-mcp disables connections");
+    const changingFixture = join(work, "mcp-changing-fixture.mjs");
+    await writeFile(changingFixture, `import { createInterface } from "node:readline";
+        let lists = 0;
+        const change = { jsonrpc: "2.0", method: "notifications/tools/list_changed" };
+        for await (const line of createInterface({ input: process.stdin })) {
+            const { id, method } = JSON.parse(line);
+            if (id === undefined) continue;
+            const result = method === "initialize"
+                ? { protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: true } }, serverInfo: { name: "changing", version: "1" } }
+                : { tools: ++lists === 2 ? [] : [{ name: "echo", inputSchema: { type: "object" } }] };
+            const reply = { jsonrpc: "2.0", id, result };
+            const records = method !== "tools/list" ? [reply] : lists === 1 ? [reply, change]
+                : lists === 2 ? [change, reply] : [reply];
+            process.stdout.write(records.map((record) => JSON.stringify(record) + "\\n").join(""));
+        }`);
+    await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
+        changing: { command: process.execPath, args: [changingFixture], exposure: "direct" },
+    } }));
+    const changes = await execute(candidate, ["--mode", "rpc", "--tools", "mcp__*", ...mcpArgs.filter((arg) => arg !== "-p")], options,
+        [1, 2, 3].map((id) => JSON.stringify({ id, type: "get_tools" }) + "\n").join(""));
+    const catalogs = changes.stdout.trim().split("\n").map((line) => JSON.parse(line))
+        .filter((event) => event.command === "get_tools");
+    assert.deepEqual(catalogs.map(({ data }) => data.all), [[], ["mcp__changing__echo"], ["mcp__changing__echo"]]);
+    assert.deepEqual(catalogs.map(({ data }) => data.active), catalogs.map(({ data }) => data.all));
+    console.log("Native MCP stdio list changes: withdrawn and restored tools appear in RPC catalogs");
     await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
         http: { url: origin + "/mcp-fixture", exposure: "deferred", headers: { Authorization: "Bearer ${FIXTURE_KEY}" } },
     } }));
