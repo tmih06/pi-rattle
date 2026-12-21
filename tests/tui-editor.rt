@@ -630,6 +630,68 @@ fn overlay_overflow_cases() {
     println!("Rattle overlays: six upstream overflow scenarios passed in inline and fullscreen renderers");
 }
 
+fn overlay_geometry_cases() {
+    struct Rows<'a> {
+        text: &'a [&'a str],
+        width: std::cell::Cell<usize>,
+    }
+    impl Component for Rows<'_> {
+        fn render(&self, width: usize, lines: &mut Vec<String>) {
+            self.width.set(width);
+            lines.extend(self.text.iter().map(|row| String::from(*row)));
+        }
+    }
+    let empty = Container::new(Vec::new());
+    let start = || OverlayOptions {
+        width: Some(OverlaySize::Cells(10)), horizontal: OverlayAlign::Start,
+        vertical: OverlayAlign::Start, ..OverlayOptions::default()
+    };
+    let end = || OverlayOptions { horizontal: OverlayAlign::End, vertical: OverlayAlign::End, ..start() };
+    let terminal_row = |percent| OverlayOptions { row: Some(OverlaySize::Percent(percent)), ..start() };
+    for (options, row, col) in [
+        (start(), 0, 0),
+        (end(), 23, 70),
+        (OverlayOptions { horizontal: OverlayAlign::Center, ..start() }, 0, 35),
+        (OverlayOptions { margin: [5; 4], ..start() }, 5, 5),
+        (OverlayOptions { margin: [2, 0, 0, 3], ..start() }, 2, 3),
+        (OverlayOptions { offset_x: 10, offset_y: 5, ..start() }, 5, 10),
+        (OverlayOptions { column: Some(OverlaySize::Percent(50.0)), ..terminal_row(50.0) }, 11, 35),
+        (terminal_row(0.0), 0, 0),
+        (terminal_row(100.0), 23, 0),
+        (OverlayOptions { row: Some(OverlaySize::Cells(3)), column: Some(OverlaySize::Cells(5)), ..end() }, 3, 5),
+    ] {
+        let content = Rows { text: &["OVERLAY"], width: std::cell::Cell::new(0) };
+        let mut output = String::new();
+        Tui::new(true).render_with_overlays(80, 24, &empty, &empty, None, &[Overlay {
+            content: &content, options,
+        }], |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert_eq!(content.width.get(), 10);
+        let expected = format!("\x1b[{};1H{}", row + 1, composite_line("", "OVERLAY", col, 10, 80));
+        assert!(output.contains(&expected));
+    }
+    for (percent, min_width, expected) in [(50.0, 0, 50), (10.0, 30, 30)] {
+        let content = Rows { text: &["test"], width: std::cell::Cell::new(0) };
+        Tui::new(true).render_with_overlays(100, 24, &empty, &empty, None, &[Overlay {
+            content: &content, options: OverlayOptions {
+                width: Some(OverlaySize::Percent(percent)), min_width, ..OverlayOptions::default()
+            },
+        }], |_| Ok(())).unwrap();
+        assert_eq!(content.width.get(), expected);
+    }
+    for (limit, height, count) in [(OverlaySize::Cells(3), 24, 3), (OverlaySize::Percent(50.0), 10, 5)] {
+        let rows = ["Line1", "Line2", "Line3", "Line4", "Line5", "Line6", "Line7", "Line8", "Line9", "Line10"];
+        let content = Rows { text: &rows, width: std::cell::Cell::new(0) };
+        let mut output = String::new();
+        Tui::new(true).render_with_overlays(80, height, &empty, &empty, None, &[Overlay {
+            content: &content, options: OverlayOptions { max_height: Some(limit), ..OverlayOptions::default() },
+        }], |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(output.contains(&format!("{} ", row)), index < count);
+        }
+    }
+    println!("Rattle overlays: fourteen upstream width, anchor, margin, offset, and height scenarios passed");
+}
+
 fn overlay_renderer_cases() {
     let empty = Container::new(Vec::new());
     let base = Text::new("short", 0, 0);
@@ -2084,6 +2146,7 @@ fn main() {
     inline_resize_cases();
     overlay_line_cases();
     overlay_overflow_cases();
+    overlay_geometry_cases();
     overlay_renderer_cases();
     overlay_short_content();
     overlay_italic_does_not_leak();
