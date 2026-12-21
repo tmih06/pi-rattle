@@ -280,25 +280,28 @@ fn inline(text: &str, style: &str, markdown: &Markdown<'_>, depth: u8) -> String
                 continue;
             }
         }
-        if rest.starts_with('[') && !rendered.ends_with('!') {
-            if let Some((label, href, after)) = explicit_link(rest) {
-                let openable = href.split_once(':').is_some_and(|(scheme, _)|
-                    ["http", "https", "mailto", "file"].iter().any(|candidate| scheme.eq_ignore_ascii_case(candidate)));
-                let clickable = openable && markdown.hyperlinks;
-                let emit_link = clickable && href.encode_utf16().count() <= 8192;
-                if emit_link { rendered.push_str(&format!("\x1b]8;;{}\x1b\\", href)); }
-                if openable { rendered.push_str("\x1b[34m\x1b[4m"); }
-                let label_style = if openable { format!("{}\x1b[34m\x1b[4m", style) } else { String::from(style) };
-                rendered.push_str(&inline(label, &label_style, markdown, depth + 1));
-                if openable { rendered.push_str("\x1b[24m\x1b[39m"); }
-                if emit_link { rendered.push_str("\x1b]8;;\x1b\\"); }
-                if !clickable && label != href && href.strip_prefix("mailto:") != Some(label) {
-                    rendered.push_str(&format!("\x1b[2m ({})\x1b[22m", href));
-                }
-                rendered.push_str(style);
-                rest = after;
-                continue;
+        let link = if rest.starts_with('[') && !rendered.ends_with('!') {
+            explicit_link(rest).map(|(label, href, after)| (label, href, after, false))
+        } else {
+            angle_link(rest).map(|(url, after)| (url, url, after, true))
+        };
+        if let Some((label, href, after, literal)) = link {
+            let openable = link_scheme(href);
+            let clickable = openable && markdown.hyperlinks;
+            let label_style = if openable { format!("{}\x1b[34m\x1b[4m", style) } else { String::from(style) };
+            let label_text = if literal { String::from(label) } else { inline(label, &label_style, markdown, depth + 1) };
+            let styled = if openable { format!("\x1b[34m\x1b[4m{}\x1b[24m\x1b[39m", label_text) } else { label_text };
+            if clickable {
+                rendered.push_str(&crate::terminal_image::hyperlink(&styled, href));
+            } else {
+                rendered.push_str(&styled);
             }
+            if !clickable && label != href && href.strip_prefix("mailto:") != Some(label) {
+                rendered.push_str(&format!("\x1b[2m ({})\x1b[22m", href));
+            }
+            rendered.push_str(style);
+            rest = after;
+            continue;
         }
         let first = rest.as_bytes()[0];
         if matches!(first, b'`' | b'*' | b'_' | b'~') {
@@ -338,6 +341,16 @@ fn inline(text: &str, style: &str, markdown: &Markdown<'_>, depth: u8) -> String
         rest = &rest[ch.len_utf8()..];
     }
     rendered
+}
+
+fn link_scheme(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)|
+        ["http", "https", "mailto", "file"].iter().any(|candidate| scheme.eq_ignore_ascii_case(candidate)))
+}
+
+fn angle_link(text: &str) -> Option<(&str, &str)> {
+    let (url, after) = text.strip_prefix('<')?.split_once('>')?;
+    (link_scheme(url) && !url.chars().any(|ch| ch.is_whitespace() || ch == '<')).then_some((url, after))
 }
 
 fn explicit_link(text: &str) -> Option<(&str, &str, &str)> {
