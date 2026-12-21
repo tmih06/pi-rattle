@@ -12,6 +12,12 @@ const RESET: &str = "\x1b[0m\x1b]8;;\x07";
 
 pub trait Component {
     fn render(&self, width: usize, lines: &mut Vec<String>);
+
+    fn rendered_lines(&self, width: usize) -> RcSlice<String> {
+        let mut lines = Vec::new();
+        self.render(width, &mut lines);
+        RcSlice::from(lines)
+    }
 }
 
 #[derive(Default)]
@@ -119,20 +125,85 @@ impl Component for Input<'_> {
 }
 
 pub struct Container<'a> {
-    pub children: Vec<&'a dyn Component>,
+    children: Vec<&'a dyn Component>,
+    cache: RefCell<Option<ContainerFrame>>,
+}
+
+struct ContainerFrame {
+    width: usize,
+    children: Vec<RcSlice<String>>,
+    joined: RcSlice<String>,
+}
+
+impl<'a> Container<'a> {
+    pub fn new(children: Vec<&'a dyn Component>) -> Self {
+        Self { children, cache: RefCell::new(None) }
+    }
+
+    pub fn add_child(&mut self, child: &'a dyn Component) {
+        self.children.push(child);
+        *self.cache.get_mut() = None;
+    }
 }
 
 impl Component for Container<'_> {
     fn render(&self, width: usize, lines: &mut Vec<String>) {
         for child in &self.children { child.render(width, lines); }
     }
+
+    fn rendered_lines(&self, width: usize) -> RcSlice<String> {
+        let mut cache = self.cache.borrow_mut();
+        if let Some(frame) = cache.as_mut().filter(|frame| frame.width == width) {
+            let mut changed = false;
+            for (child, previous) in self.children.iter().zip(frame.children.iter_mut()) {
+                let next = child.rendered_lines(width);
+                if !RcSlice::ptr_eq(previous, &next) {
+                    changed |= previous.as_ref() != next.as_ref();
+                    *previous = next;
+                }
+            }
+            if changed { frame.joined = join_rows(&frame.children); }
+            return frame.joined.clone();
+        }
+        let children: Vec<_> = self.children.iter().map(|child| child.rendered_lines(width)).collect();
+        let joined = join_rows(&children);
+        *cache = Some(ContainerFrame { width, children, joined: joined.clone() });
+        joined
+    }
 }
 
-pub struct Spacer(pub usize);
+fn join_rows(children: &[RcSlice<String>]) -> RcSlice<String> {
+    let mut rows = Vec::new();
+    for child in children { rows.extend_from_slice(child.as_ref()); }
+    RcSlice::from(rows)
+}
+
+pub struct Spacer {
+    count: usize,
+    cache: RefCell<Option<RcSlice<String>>>,
+}
+
+impl Spacer {
+    pub fn new(count: usize) -> Self {
+        Self { count, cache: RefCell::new(None) }
+    }
+
+    pub fn set_lines(&mut self, count: usize) {
+        if count != self.count {
+            self.count = count;
+            *self.cache.get_mut() = None;
+        }
+    }
+}
 
 impl Component for Spacer {
     fn render(&self, _width: usize, lines: &mut Vec<String>) {
-        lines.resize(lines.len() + self.0, String::new());
+        lines.resize(lines.len() + self.count, String::new());
+    }
+
+    fn rendered_lines(&self, _width: usize) -> RcSlice<String> {
+        let mut cache = self.cache.borrow_mut();
+        cache.get_or_insert_with(|| RcSlice::from(vec![String::new(); self.count])).clone()
     }
 }
 
@@ -189,6 +260,8 @@ impl Component for Text<'_> {
     fn render(&self, width: usize, lines: &mut Vec<String>) {
         lines.extend_from_slice(self.rendered_lines(width).as_ref());
     }
+
+    fn rendered_lines(&self, width: usize) -> RcSlice<String> { Text::rendered_lines(self, width) }
 }
 
 pub struct TruncatedText<'a> {
@@ -264,7 +337,7 @@ impl Component for Loader<'_> {
         };
         let message = (self.message_style)(self.message);
         let text = if indicator.is_empty() { message } else { format!("{} {}", indicator, message) };
-        Spacer(1).render(width, lines);
+        lines.push(String::new());
         Text::new(&text, 1, 0).render(width, lines);
     }
 }

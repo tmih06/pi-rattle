@@ -8,6 +8,7 @@ use editor_source::settings_list::{self, Action as SettingAction, Binding, Event
 use editor_source::terminal_image::{self, Image, ImageProtocol};
 use editor_source::undo_stack::{UNDO_STACK_LIMIT, UndoStack};
 use editor_source::{grapheme, width, wrap, Editor, Key};
+use core::cell::RefCell;
 use std::fs;
 use std::rc::RcSlice;
 use std::string::String;
@@ -252,6 +253,37 @@ fn text_cache_identity() {
     assert_eq!(lines.as_ref()[0], "hello");
 }
 
+fn container_output_reuse() {
+    struct MutableRows(RefCell<RcSlice<String>>);
+    impl Component for MutableRows {
+        fn render(&self, _width: usize, lines: &mut Vec<String>) {
+            lines.extend_from_slice(self.0.borrow().as_ref());
+        }
+        fn rendered_lines(&self, _width: usize) -> RcSlice<String> { self.0.borrow().clone() }
+    }
+    let text = MutableRows(RefCell::new(RcSlice::from([String::from("head")])));
+    let tail = Text::new("tail", 0, 0);
+    let inner = Container::new(vec![&text]);
+    let mut spacer = Spacer::new(1);
+    let blank = spacer.rendered_lines(10);
+    assert!(RcSlice::ptr_eq(&spacer.rendered_lines(20), &blank));
+    spacer.set_lines(2);
+    assert_eq!(spacer.rendered_lines(20).len(), 2);
+    assert_eq!(blank.len(), 1);
+    let mut outer = Container::new(vec![&inner, &spacer]);
+    let first = outer.rendered_lines(20);
+    assert!(RcSlice::ptr_eq(&outer.rendered_lines(20), &first));
+    *text.0.borrow_mut() = RcSlice::from([String::from("head")]);
+    assert!(RcSlice::ptr_eq(&outer.rendered_lines(20), &first));
+    *text.0.borrow_mut() = RcSlice::from([String::from("new"), String::from("lines")]);
+    let changed = outer.rendered_lines(20);
+    assert_eq!(changed.as_ref().join("|"), "new|lines||");
+    assert_eq!(first.as_ref().join("|"), "head||");
+    outer.add_child(&tail);
+    assert_eq!(outer.rendered_lines(20).as_ref().join("|").trim_end(), "new|lines|||tail");
+    assert!(!RcSlice::ptr_eq(&outer.rendered_lines(10), &changed));
+}
+
 fn text_and_box_layout() {
     let mut lines = Vec::new();
     Text::new("hello world", 1, 1).render(7, &mut lines);
@@ -262,11 +294,11 @@ fn text_and_box_layout() {
     assert!(lines.iter().all(|row| width::visible(row) == 3));
     lines.clear();
     let paint = |row: &str| format!("\x1b[44m{}\x1b[49m", row);
-    Box { children: Container { children: vec![&Text::new("x", 0, 0), &Spacer(1)] },
+    Box { children: Container::new(vec![&Text::new("x", 0, 0), &Spacer::new(1)]),
         padding_x: 1, padding_y: 1, background: Some(&paint) }.render(5, &mut lines);
     assert_eq!(lines.join("|"), "\x1b[44m     \x1b[49m|\x1b[44m x   \x1b[49m|\x1b[44m     \x1b[49m|\x1b[44m     \x1b[49m");
     lines.clear();
-    Box { children: Container { children: Vec::new() }, padding_x: 1, padding_y: 1, background: None }.render(5, &mut lines);
+    Box { children: Container::new(Vec::new()), padding_x: 1, padding_y: 1, background: None }.render(5, &mut lines);
     assert!(lines.is_empty());
 }
 
@@ -1024,6 +1056,7 @@ fn main() {
     println!("Rattle editor: prompt history draft restoration and character jumps passed");
     text_and_box_layout();
     text_cache_identity();
+    container_output_reuse();
     ansi_wrapping_cases();
     grapheme_slice_cases();
     println!("Rattle terminal width: grapheme slicing, strict cell bounds, tab width, and ANSI order passed");
@@ -1036,6 +1069,7 @@ fn main() {
     println!("Rattle TruncatedText: 9 upstream cases passed");
     println!("Rattle TUI: Text and Box layout, ANSI/OSC wrapping, CJK and partial flags passed");
     println!("Rattle Text: upstream unchanged wrapped-line identity passed");
+    println!("Rattle Container and Spacer: nested reuse, equal replacements, width and child changes passed");
     select_list_cases();
     select_list_styled_truncation();
     println!("Rattle SelectList: 6 upstream layout and page-navigation cases passed");
