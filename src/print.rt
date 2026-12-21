@@ -819,6 +819,12 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 terminal.header(details)?;
             }
             for message in journal.messages() {
+                if field(&message, "role") == Some("bashExecution") {
+                    let command = String::from(field(&message, "command").unwrap_or(""));
+                    let excluded = matches!(json::get(&message, "excludeFromContext"), Some(Value::Bool(true)));
+                    terminal.bash(&command, excluded, message)?;
+                    continue;
+                }
                 if let Some(role @ ("assistant" | "user")) = field(&message, "role") {
                     let content = crate::agent::message_text(&message);
                     if role == "user" { terminal.add_history(content.as_str()); }
@@ -842,6 +848,40 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             }
             if let Some(terminal) = terminal.as_mut() {
                 let command = prompt.trim();
+                if let Some(shell_command) = command.strip_prefix('!') {
+                    let (excluded, shell_command) = if let Some(excluded) = shell_command.strip_prefix('!') {
+                        (true, excluded.trim())
+                    } else { (false, shell_command.trim()) };
+                    if !shell_command.is_empty() {
+                        let event = object([("type", text("user_bash")), ("command", text(shell_command)),
+                            ("excludeFromContext", Value::Bool(excluded)), ("cwd", text(cwd.as_path().to_str().unwrap_or("")))]);
+                        let (actions, supplied) = match transport.extensions.user_bash(&event) {
+                            Ok(result) => result,
+                            Err(error) => {
+                                terminal.status(error, StatusKind::Error)?;
+                                continue;
+                            }
+                        };
+                        journal.append_boundary(&actions)?;
+                        let mut cancel = || Terminal::signal() != 0;
+                        let result = match supplied {
+                            crate::extensions::UserBash::Result(result) => Ok(result),
+                            crate::extensions::UserBash::Local =>
+                                tools::run_session_bash(shell_command, settings, None, Some(&mut cancel)),
+                            crate::extensions::UserBash::Operations(index) => transport.extensions.run_bash_operations(index,
+                                shell_command, cwd.as_path().to_str().unwrap_or(""), &mut |_| (), &mut cancel),
+                        };
+                        match result {
+                            Ok(result) => {
+                                session.record_bash_result(&object([("command", text(shell_command)),
+                                    ("result", result.clone()), ("excludeFromContext", Value::Bool(excluded))]), Some(journal))?;
+                                terminal.bash(shell_command, excluded, result)?;
+                            }
+                            Err(error) => terminal.status(format!("Bash command failed: {}", error), StatusKind::Error)?,
+                        }
+                        continue;
+                    }
+                }
                 if command == "/export" || command.starts_with("/export ") {
                     let output = path_command_argument(command, "/export").filter(|path| !path.is_empty());
                     let exported: Result<String, &'static str> = (|| {

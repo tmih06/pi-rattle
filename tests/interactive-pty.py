@@ -412,6 +412,8 @@ try:
                 ("session export command", [b"hello\r",
                  (b'/export "exports/fixture session.jsonl"\r', b"Session exported to:"),
                  (b"/export\r", b"Cannot export in-memory session to HTML")], ["hello"]),
+                ("Bash transcript", [(b"!printf '%s' shell-output\r", b"shell-output"),
+                 (b"!!exit 7\r", b"(exit 7)"), b"hello\r"], ["hello"]),
                 ("new session command", [b"before\r", (b"/new\r", b"New session started"), b"after\r"],
                  ["before", "after"]),
                 ("quit command", [b"/exit\r"], ["/exit"]),
@@ -433,6 +435,8 @@ try:
                     assert Provider.prompts[start:] == prompts * 2, (mode, scenario, Provider.prompts[start:])
                     if scenario == "new session command":
                         assert Provider.contexts[start:] == [["user"]] * 4, Provider.contexts[start:]
+                    if scenario == "Bash transcript":
+                        assert Provider.contexts[start:] == [["user", "user"]] * 2, Provider.contexts[start:]
                     differences = ["".join(difflib.unified_diff(
                         rendered_screen(left, pi_root), rendered_screen(right, pi_root),
                         fromfile=f"Pinned Pi ({mode}, {scenario}, turn {index})",
