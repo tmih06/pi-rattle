@@ -366,6 +366,8 @@ try:
                 ("cursor insertion and multibyte backspace", [b"heo\x1b[Dll\r", "caféx\x7f\x7fé\r".encode()],
                  ["hello", "café"]),
                 ("kill and yank", [b"replace\x01\x0b\x19\r"], ["replace"]),
+                ("grapheme movement and deletion", ["e\u0301👨‍👩‍👧‍👦🇻🇳\x7f\x1b[D\x7f\x1b[3~hello\r".encode()],
+                 ["hello"]),
             ]
             for mode in ["regular", "fullscreen"]:
                 for scenario, keys, prompts in scenarios:

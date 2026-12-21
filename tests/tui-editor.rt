@@ -1,6 +1,9 @@
 #![dialect(Rust)]
 
-use editor_source::{Editor, Key};
+use editor_source::{grapheme, width, Editor, Key};
+use std::fs;
+use std::string::String;
+use std::vec::Vec;
 
 fn insert(editor: &mut Editor, text: &str) {
     for &byte in text.as_bytes() { editor.insert(byte, false); }
@@ -90,6 +93,73 @@ fn vertical_movement_preserves_column_across_short_line() {
     assert_eq!(editor.cursor, end);
 }
 
+fn editor_graphemes() {
+    let mut editor = Editor::new();
+    insert(&mut editor, "😀👍🎉");
+    editor.edit(Key::Left);
+    editor.edit(Key::Left);
+    insert(&mut editor, "x");
+    assert_eq!(editor.take(), "😀x👍🎉");
+
+    for cluster in ["é", "e\u{301}", "👍🏽", "🇻🇳", "👨\u{200d}👩\u{200d}👧\u{200d}👦", "क्ष"] {
+        insert(&mut editor, "x");
+        insert(&mut editor, cluster);
+        editor.edit(Key::Backspace);
+        assert_eq!(editor.take(), "x");
+        insert(&mut editor, cluster);
+        insert(&mut editor, "x");
+        editor.edit(Key::Home);
+        editor.edit(Key::Delete);
+        assert_eq!(editor.take(), "x");
+    }
+}
+
+fn grapheme_conformance() {
+    let fixture = fs::read_to_string("tests/grapheme-17.txt").ok().unwrap();
+    let mut count = 0;
+    for (line_no, line) in fixture.lines().enumerate() {
+        if line.starts_with('#') || line.is_empty() { continue; }
+        let mut text = String::new();
+        let mut breaks = Vec::new();
+        for field in line.split_whitespace() {
+            match field {
+                "÷" => breaks.push(text.len()),
+                "×" => (),
+                hex => text.push(char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap()),
+            }
+        }
+        for pair in breaks.windows(2) {
+            assert_eq!(grapheme::next(text.as_bytes(), pair[0]), pair[1], "line {}", line_no + 1);
+            assert_eq!(grapheme::previous(text.as_bytes(), pair[1]), pair[0], "line {}", line_no + 1);
+        }
+        count += 1;
+    }
+    println!("Rattle grapheme segmentation: {} Unicode 17 conformance cases passed in both directions", count);
+}
+
+fn visible_width_cases() {
+    for (text, columns) in [
+        ("\x1b[38;5;4mhello\x1b[39m world", 11), ("\x1b]8;;https://example.com\x07link\x1b]8;;\x07", 4),
+        ("\x1b]133;A\x1b\\prompt", 6), ("\x1b_pi:c\x07cursor", 6), ("\x1b[1ma\tb\x1b[22m", 5),
+        ("\x1b[31m日本\x1b[39m ok", 7), ("\x1b[31m─→\x1b[39m", 2), ("\x1b[31", 3), ("a\x1b", 1),
+        ("╭─╮\t█░", 8), ("│\u{0301}│", 2), ("─\u{093e}", 2), ("│日本│", 6),
+        ("│👩\u{200d}💻│", 4), ("│❤\u{fe0f}│", 4), ("café e\u{0301} →", 8),
+        ("🇨", 2), ("      - 🇨", 10), ("🇨🇳", 2), ("🇯🇵", 2), ("🇬🇧", 2),
+        ("👍🏻", 2), ("✅", 2), ("⚡\u{fe0f}", 2), ("🏳\u{fe0f}\u{200d}🌈", 2),
+    ] {
+        assert_eq!(width::visible(text), columns, "{}", text);
+    }
+    for code in 0x2500..=0x259f {
+        assert_eq!(width::visible(char::from_u32(code).unwrap().encode_utf8(&mut [0; 4])), 1);
+    }
+    for code in 0x1f1e6..=0x1f1ff {
+        assert_eq!(width::visible(char::from_u32(code).unwrap().encode_utf8(&mut [0; 4])), 2);
+    }
+    assert_eq!(width::fit("X👩\u{200d}💻!", 2), "X");
+    assert_eq!(width::fit("X👩\u{200d}💻!", 3), "X👩\u{200d}💻");
+    println!("Rattle terminal width: ANSI, tabs, spacing marks, CJK, emoji, flags and cluster-safe fit passed");
+}
+
 fn main() {
     kill_to_line_end_and_yank();
     yank_with_empty_ring();
@@ -99,4 +169,8 @@ fn main() {
     kill_word_at_line_end();
     vertical_movement_preserves_column_across_short_line();
     println!("Rattle editor: 6 upstream kill ring tests and 1 vertical movement test passed");
+    editor_graphemes();
+    println!("Rattle editor: grapheme movement and whole-cluster Backspace/Delete passed");
+    grapheme_conformance();
+    visible_width_cases();
 }

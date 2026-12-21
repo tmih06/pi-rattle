@@ -1,0 +1,124 @@
+#![dialect(Rust)]
+
+use crate::grapheme_data::{BREAK, CONJUNCT, PICTOGRAPHIC};
+
+const CR: u8 = 1;
+const LF: u8 = 2;
+const CONTROL: u8 = 3;
+const EXTEND: u8 = 4;
+const ZWJ: u8 = 5;
+const REGIONAL: u8 = 6;
+const PREPEND: u8 = 7;
+const SPACING_MARK: u8 = 8;
+const L: u8 = 9;
+const V: u8 = 10;
+const T: u8 = 11;
+const LV: u8 = 12;
+const LVT: u8 = 13;
+
+pub(crate) fn property(ch: char, table: &[(u32, u32, u8)]) -> u8 {
+    let code = ch as u32;
+    let mut lo = 0;
+    let mut hi = table.len();
+    while lo < hi {
+        let center = lo + (hi - lo) / 2;
+        let (start, end, kind) = table[center];
+        if code < start { hi = center; }
+        else if code > end { lo = center + 1; }
+        else { return kind; }
+    }
+    0
+}
+
+fn break_kind(ch: char) -> u8 {
+    let code = ch as u32;
+    if code < 0x7f {
+        return match ch { '\r' => CR, '\n' => LF, '\0'..='\x1f' => CONTROL, _ => 0 };
+    }
+    if (0xac00..=0xd7a3).contains(&code) {
+        return if (code - 0xac00) % 28 == 0 { LV } else { LVT };
+    }
+    property(ch, BREAK)
+}
+
+fn decode(bytes: &[u8], at: usize) -> (char, usize) {
+    let first = bytes[at];
+    if first.is_ascii() { return (first as char, at + 1); }
+    let len = match first { 0xc2..=0xdf => 2, 0xe0..=0xef => 3, 0xf0..=0xf4 => 4, _ => 1 };
+    let end = at + len;
+    if let Some(ch) = bytes.get(at..end).and_then(|part| std::str::from_utf8(part).ok())
+        .and_then(|text| text.chars().next()) { return (ch, end); }
+    ('\u{fffd}', at + 1)
+}
+
+fn decode_back(bytes: &[u8], end: usize) -> (char, usize) {
+    let mut at = end - 1;
+    while at > 0 && end - at < 4 && bytes[at] & 0xc0 == 0x80 { at -= 1; }
+    let (ch, next) = decode(&bytes[..end], at);
+    if next == end { (ch, at) } else { ('\u{fffd}', end - 1) }
+}
+
+fn reverse(prefix: &[u8]) -> impl Iterator<Item = char> + '_ {
+    let mut end = prefix.len();
+    std::iter::from_fn(move || {
+        if end == 0 { return None; }
+        let (ch, at) = decode_back(prefix, end);
+        end = at;
+        Some(ch)
+    })
+}
+
+fn boundary(prefix: &[u8], right: char) -> bool {
+    let mut left = reverse(prefix);
+    let Some(last) = left.next() else { return true; };
+    let before = break_kind(last);
+    let after = break_kind(right);
+    if before == CR && after == LF { return false; }
+    if matches!(before, CR | LF | CONTROL) || matches!(after, CR | LF | CONTROL) { return true; }
+    if (before == L && matches!(after, L | V | LV | LVT))
+        || (matches!(before, LV | V) && matches!(after, V | T))
+        || (matches!(before, LVT | T) && after == T) { return false; }
+    if matches!(after, EXTEND | ZWJ | SPACING_MARK) || before == PREPEND { return false; }
+    if right.is_ascii() { return true; }
+    if property(right, CONJUNCT) == 1 {
+        let mut linked = false;
+        for ch in reverse(prefix) {
+            match property(ch, CONJUNCT) {
+                1 if linked => return false,
+                2 => (),
+                3 => linked = true,
+                _ => break,
+            }
+        }
+    }
+    if before == ZWJ && property(right, PICTOGRAPHIC) != 0 {
+        if left.find(|&ch| break_kind(ch) != EXTEND).is_some_and(|ch| property(ch, PICTOGRAPHIC) != 0) {
+            return false;
+        }
+    }
+    if before == REGIONAL && after == REGIONAL {
+        return left.take_while(|&ch| break_kind(ch) == REGIONAL).count() % 2 != 0;
+    }
+    true
+}
+
+pub fn next(bytes: &[u8], at: usize) -> usize {
+    if at == bytes.len() { return at; }
+    let (_, mut index) = decode(bytes, at);
+    while index < bytes.len() {
+        let (ch, end) = decode(bytes, index);
+        if boundary(&bytes[..index], ch) { return index; }
+        index = end;
+    }
+    bytes.len()
+}
+
+pub fn previous(bytes: &[u8], at: usize) -> usize {
+    let mut end = at;
+    while end != 0 {
+        let (ch, index) = decode_back(bytes, end);
+        if boundary(&bytes[..index], ch) { return index; }
+        end = index;
+    }
+    0
+}

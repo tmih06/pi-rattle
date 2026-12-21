@@ -18,6 +18,6 @@ trap 'rm -rf -- "$work"' EXIT
     "global=$library/global/src/lib.rt,core" \
     "alloc=$library/alloc/src/lib.rt,core,global" \
     "std=$library/std/src/lib.rt,core,os,access,heap,global,alloc" \
-    editor_source=src/editor.rt,core,std \
+    editor_source=src/tui_editor_lib.rt,core,std \
     tui_tests=tests/tui-editor.rt,core,std,editor_source
 "$work/tui-tests"

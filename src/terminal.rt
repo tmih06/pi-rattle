@@ -1,7 +1,9 @@
 #![dialect(Rust)]
 
 use crate::editor::{Editor, Key};
+use crate::grapheme;
 use crate::tui::{Component, Container, Spacer, Text, Tui};
+use crate::width;
 use std::env;
 use std::string::String;
 use std::vec::Vec;
@@ -12,11 +14,6 @@ unsafe extern "C" {
     fn pi_terminal_signal() -> i32;
     fn pi_terminal_read(byte: &mut u8) -> i32;
     fn pi_terminal_size() -> u32;
-    fn pi_terminal_char_width(codepoint: u32) -> u32;
-}
-
-pub fn char_width(ch: char) -> usize {
-    unsafe { pi_terminal_char_width(ch as u32) as usize }
 }
 
 pub struct Terminal {
@@ -52,10 +49,8 @@ struct Footer {
     model: String,
 }
 
-fn cell_width(text: &str) -> usize { text.chars().map(char_width).sum() }
-
 fn pad_row(row: &mut String, width: usize) {
-    for _ in cell_width(row.as_str())..width { row.push(' '); }
+    for _ in width::visible(row.as_str())..width { row.push(' '); }
 }
 
 fn header_row(spans: &[(&str, &str)], width: usize, lines: &mut Vec<String>) {
@@ -65,7 +60,7 @@ fn header_row(spans: &[(&str, &str)], width: usize, lines: &mut Vec<String>) {
         if text.is_empty() { continue; }
         row.push_str(style);
         for ch in text.chars() {
-            let size = char_width(ch);
+            let size = width::cluster(ch.encode_utf8(&mut [0; 4]));
             if size > width { continue; }
             if cells + size > width {
                 row.push_str("\x1b[0m");
@@ -100,28 +95,19 @@ fn render_header(details: bool, true_color: bool, width: usize, lines: &mut Vec<
     Spacer(1).render(width, lines);
 }
 
-fn fit(text: &str, width: usize) -> &str {
-    let mut cells = 0;
-    for (index, ch) in text.char_indices() {
-        if cells + char_width(ch) > width { return &text[..index]; }
-        cells += char_width(ch);
-    }
-    text
-}
-
 impl Component for Footer {
     fn render(&self, width: usize, lines: &mut Vec<String>) {
         if self.cwd.is_empty() { return; }
-        let mut path = String::from(fit(self.cwd.as_str(), width));
+        let mut path = String::from(width::fit(self.cwd.as_str(), width));
         if path.len() < self.cwd.len() && width >= 3 {
-            path = format!("{}...", fit(self.cwd.as_str(), width - 3));
+            path = format!("{}...", width::fit(self.cwd.as_str(), width - 3));
         }
         lines.push(format!("\x1b[2m{}", path));
-        let mut stats = String::from(fit(self.stats.as_str(), width));
-        let left = cell_width(stats.as_str());
-        let model = fit(self.model.as_str(), width.saturating_sub(left + 2));
+        let mut stats = String::from(width::fit(self.stats.as_str(), width));
+        let left = width::visible(stats.as_str());
+        let model = width::fit(self.model.as_str(), width.saturating_sub(left + 2));
         if !model.is_empty() {
-            for _ in 0..width.saturating_sub(left + cell_width(model)) { stats.push(' '); }
+            for _ in 0..width.saturating_sub(left + width::visible(model)) { stats.push(' '); }
             stats.push_str(model);
         }
         lines.push(format!("\x1b[2m{}", stats));
@@ -141,26 +127,33 @@ impl EditorRows {
         let inner = width.saturating_sub(1).max(1);
         let mut rows = vec![String::new()];
         let mut cells = 0;
-        let mut cursor = (0, 0);
-        for (index, ch) in text.char_indices() {
-            let size = if ch == '\t' { 3 } else if ch.is_control() { 0 } else { char_width(ch) };
-            if ch != '\n' && cells > 0 && cells + size > inner {
+        let mut cursor = (0, 0, 0);
+        let mut index = 0;
+        while index < text.len() {
+            let end = grapheme::next(text.as_bytes(), index);
+            let cluster = &text[index..end];
+            let newline = cluster == "\n" || cluster == "\r\n";
+            let size = width::cluster(cluster);
+            if !newline && cells > 0 && cells + size > inner {
                 rows.push(String::new());
                 cells = 0;
             }
-            if index == offset { cursor = (rows.len() - 1, cells); }
-            if ch == '\n' {
+            if (index..end).contains(&offset) {
+                cursor = (rows.len() - 1, cells, rows.last().unwrap().len());
+            }
+            if newline {
                 rows.push(String::new());
                 cells = 0;
-            } else if size <= inner && !ch.is_control() {
-                rows.last_mut().unwrap().push(ch);
-                cells += size;
-            } else if ch == '\t' && size <= inner {
+            } else if size <= inner && cluster == "\t" {
                 rows.last_mut().unwrap().push_str("   ");
                 cells += size;
+            } else if size <= inner && !cluster.chars().any(char::is_control) {
+                rows.last_mut().unwrap().push_str(cluster);
+                cells += size;
             }
+            index = end;
         }
-        if offset == text.len() { cursor = (rows.len() - 1, cells); }
+        if offset == text.len() { cursor = (rows.len() - 1, cells, rows.last().unwrap().len()); }
         let limit = (height * 3 / 10).max(5);
         let start = (cursor.0 + 1).saturating_sub(limit);
         let end = (start + limit).min(rows.len());
@@ -168,16 +161,10 @@ impl EditorRows {
         let mut frame = vec![border.clone()];
         for (index, mut row) in rows.drain(start..end).enumerate() {
             pad_row(&mut row, width);
-            if start + index == cursor.0 {
-                let mut cells = 0;
-                for (at, ch) in row.char_indices() {
-                    if cells == cursor.1 {
-                        row.insert_str(at + ch.len_utf8(), "\x1b[27m");
-                        row.insert_str(at, "\x1b[7m");
-                        break;
-                    }
-                    cells += char_width(ch);
-                }
+            if start + index == cursor.0 && cursor.2 < row.len() {
+                let end = grapheme::next(row.as_bytes(), cursor.2);
+                row.insert_str(end, "\x1b[27m");
+                row.insert_str(cursor.2, "\x1b[7m");
             }
             frame.push(row);
         }
