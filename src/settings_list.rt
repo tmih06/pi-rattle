@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+use crate::editor::{Editor, Key};
+use crate::fuzzy::FuzzyQuery;
+use crate::tui::{Component, Input};
+use crate::{width, wrap};
+use std::string::String;
+use std::vec::Vec;
+
+pub struct Item<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+    pub description: &'a str,
+    pub value: String,
+    pub values: &'a [&'a str],
+}
+
+#[derive(Clone, Copy)]
+pub enum Style { Label(bool), Value(bool), Description, Hint }
+
+#[derive(Clone, Copy)]
+pub enum Action { Up, Down, PageUp, PageDown, Confirm, Cancel }
+
+pub struct Binding<'a> {
+    pub action: Action,
+    pub key: &'a str,
+    pub label: &'a str,
+}
+
+pub const DEFAULT_BINDINGS: &[Binding<'static>] = &[
+    Binding { action: Action::Up, key: "\x1b[A", label: "up" },
+    Binding { action: Action::Down, key: "\x1b[B", label: "down" },
+    Binding { action: Action::PageUp, key: "\x1b[5~", label: "pageUp" },
+    Binding { action: Action::PageDown, key: "\x1b[6~", label: "pageDown" },
+    Binding { action: Action::Confirm, key: "\r", label: "enter" },
+    Binding { action: Action::Cancel, key: "\x1b", label: "escape" },
+    Binding { action: Action::Cancel, key: "\x03", label: "ctrl+c" },
+];
+
+pub enum Event<'a> { None, Cancel, Change(&'a str, String) }
+
+pub struct SettingsList<'a> {
+    items: Vec<Item<'a>>,
+    filtered: Vec<usize>,
+    selected: usize,
+    max_visible: usize,
+    search: Option<Editor>,
+    pub bindings: &'a [Binding<'a>],
+    pub cursor: &'a str,
+    pub paint: Option<&'a dyn Fn(Style, &str) -> String>,
+}
+
+impl<'a> SettingsList<'a> {
+    pub fn new(items: Vec<Item<'a>>, max_visible: usize, search: bool) -> Self {
+        let filtered = (0..items.len()).collect();
+        Self { items, filtered, selected: 0, max_visible: max_visible.max(1),
+            search: if search { Some(Editor::new()) } else { None },
+            bindings: DEFAULT_BINDINGS, cursor: "> ", paint: None }
+    }
+
+    pub fn select_item(&mut self, id: &str) {
+        if let Some(index) = self.filtered.iter().position(|&i| self.items[i].id == id) {
+            self.selected = index;
+        }
+    }
+
+    pub fn update_value(&mut self, id: &str, value: &str) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+            item.value = String::from(value);
+        }
+    }
+
+    pub fn input(&mut self, input: &str) -> Event<'a> {
+        let count = self.filtered.len();
+        let action = self.bindings.iter().find(|binding| binding.key == input).map(|binding| binding.action);
+        match action {
+            Some(Action::Cancel) => return Event::Cancel,
+            Some(Action::Up) if count != 0 =>
+                self.selected = self.selected.checked_sub(1).unwrap_or(count - 1),
+            Some(Action::Down) if count != 0 => self.selected = (self.selected + 1) % count,
+            Some(Action::PageUp) => self.selected = self.selected.saturating_sub(self.max_visible),
+            Some(Action::PageDown) =>
+                self.selected = self.selected.saturating_add(self.max_visible).min(count.saturating_sub(1)),
+            Some(Action::Confirm) => return self.activate(),
+            Some(_) => (),
+            None if input == " " && self.search.as_ref().is_none_or(|editor| editor.bytes.is_empty()) =>
+                return self.activate(),
+            None => {
+                let Some(search) = self.search.as_mut() else { return Event::None; };
+                let before = search.bytes.clone();
+                match input {
+                    "\x1b[D" | "\x02" => search.edit(Key::Left),
+                    "\x1b[C" | "\x06" => search.edit(Key::Right),
+                    "\x1b[H" | "\x01" => search.edit(Key::Home),
+                    "\x1b[F" | "\x05" => search.edit(Key::End),
+                    "\x7f" | "\x08" => search.edit(Key::Backspace),
+                    "\x1b[3~" | "\x04" => search.edit(Key::Delete),
+                    _ if input.chars().all(|character| !character.is_control()) => {
+                        for &byte in input.as_bytes() { search.insert(byte, false); }
+                    }
+                    _ => (),
+                }
+                if before != search.bytes {
+                    let labels: Vec<_> = self.items.iter().map(|item| item.label).collect();
+                    self.filtered = FuzzyQuery::new(&String::from_utf8_lossy(&search.bytes)).filter(&labels, None);
+                    self.selected = 0;
+                }
+            }
+        }
+        Event::None
+    }
+
+    fn activate(&mut self) -> Event<'a> {
+        let Some(&index) = self.filtered.get(self.selected) else { return Event::None; };
+        let item = &mut self.items[index];
+        if item.values.is_empty() { return Event::None; }
+        let next = item.values.iter().position(|&value| value == item.value)
+            .map_or(0, |index| (index + 1) % item.values.len());
+        item.value = String::from(item.values[next]);
+        Event::Change(item.id, item.value.clone())
+    }
+
+    fn styled(&self, style: Style, text: &str) -> String {
+        if let Some(paint) = self.paint { paint(style, text) } else { String::from(text) }
+    }
+
+    fn hint(&self, columns: usize, lines: &mut Vec<String>) {
+        let key_labels = |action: Action| self.bindings.iter().filter_map(|binding| {
+            match (action, binding.action) {
+                (Action::Confirm, Action::Confirm) | (Action::Cancel, Action::Cancel) => Some(binding.label),
+                _ => None,
+            }
+        }).collect::<Vec<_>>();
+        let mut confirm = key_labels(Action::Confirm);
+        confirm.push("space");
+        let cancel = key_labels(Action::Cancel);
+        let hint = format!("  {}{} to change · {} to cancel",
+            if self.search.is_some() { "Type to search · " } else { "" }, confirm.join("/"), cancel.join("/"));
+        lines.push(String::new());
+        lines.push(self.styled(Style::Hint, width::fit(&hint, columns)));
+    }
+}
+
+impl Component for SettingsList<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        if let Some(search) = self.search.as_ref() {
+            let value = String::from_utf8_lossy(&search.bytes);
+            Input { prompt: "> ", value: value.as_ref(), cursor: search.cursor,
+                placeholder: "", placeholder_style: None }.render(columns, lines);
+            lines.push(String::new());
+        }
+        if self.filtered.is_empty() {
+            let hint = if self.items.is_empty() { "  No settings available" } else { "  No matching settings" };
+            lines.push(self.styled(Style::Hint, width::fit(hint, columns)));
+            if self.search.is_some() { self.hint(columns, lines); }
+            return;
+        }
+        let count = self.filtered.len();
+        let start = self.selected.saturating_sub(self.max_visible / 2).min(count.saturating_sub(self.max_visible));
+        let end = (start + self.max_visible).min(count);
+        let label_width = self.items.iter().map(|item| width::visible(item.label)).max().unwrap_or(0).min(36);
+        for index in start..end {
+            let item = &self.items[self.filtered[index]];
+            let selected = index == self.selected;
+            let prefix = if selected { self.cursor } else { "  " };
+            let prefix = if width::visible(prefix) > columns { width::fit("  ", columns) } else { prefix };
+            let label_room = columns.saturating_sub(width::visible(prefix));
+            let label = width::fit(item.label, label_room);
+            let padding = label_width.min(label_room).saturating_sub(width::visible(label));
+            let label = format!("{}{}", label, " ".repeat(padding));
+            let room = label_room.saturating_sub(width::visible(&label));
+            let separator = width::fit("  ", room);
+            let value = width::fit(&item.value, columns.saturating_sub(width::visible(prefix) + label_width + 4)
+                .min(room.saturating_sub(width::visible(separator))));
+            lines.push(format!("{}{}{}{}", prefix, self.styled(Style::Label(selected), &label), separator,
+                self.styled(Style::Value(selected), value)));
+        }
+        if start > 0 || end < count {
+            let info = format!("  ({}/{})", self.selected + 1, count);
+            lines.push(self.styled(Style::Hint, width::fit(&info, columns.saturating_sub(2))));
+        }
+        if let Some(item) = self.filtered.get(self.selected).map(|&index| &self.items[index]) {
+            if !item.description.is_empty() {
+                lines.push(String::new());
+                for line in wrap::wrap(item.description, columns.saturating_sub(4)) {
+                    let prefix = width::fit("  ", columns);
+                    lines.push(self.styled(Style::Description, &format!("{}{}", prefix, line)));
+                }
+            }
+        }
+        self.hint(columns, lines);
+    }
+}

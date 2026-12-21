@@ -3,6 +3,7 @@
 use editor_source::tui::{Box, Component, Container, Input, Spacer, Text};
 use editor_source::fuzzy::{FuzzyQuery, fuzzy_match};
 use editor_source::select_list::{Item, SelectList};
+use editor_source::settings_list::{self, Action as SettingAction, Binding, Event as SettingEvent, SettingsList};
 use editor_source::terminal_image::{self, Image, ImageProtocol};
 use editor_source::{grapheme, width, wrap, Editor, Key};
 use std::fs;
@@ -421,6 +422,67 @@ fn fuzzy_cases() {
     assert_eq!(FuzzyQuery::new("3b").filter(&models, Some(&penalties))[0], 2);
 }
 
+fn settings_list_cases() {
+    let toggle = |label: &'static str| settings_list::Item {
+        id: label, label, description: "", value: String::from("off"), values: &["off", "on"],
+    };
+    let mode = || settings_list::Item {
+        id: "tui-mode", label: "TUI mode", description: "", value: String::from("regular"),
+        values: &["regular", "fullscreen"],
+    };
+    let render = |list: &SettingsList<'_>| {
+        let mut lines = Vec::new();
+        list.render(80, &mut lines);
+        lines
+    };
+    let changed = |event: SettingEvent<'_>| match event {
+        SettingEvent::Change(id, value) => (String::from(id), value),
+        _ => panic!("Expected a settings change"),
+    };
+    let mut list = SettingsList::new(vec![mode()], 10, true);
+    for key in ["T", "U", "I", " ", "m", "o", "d", "e"] {
+        assert!(matches!(list.input(key), SettingEvent::None));
+    }
+    assert!(render(&list)[0].contains("TUI mode"));
+    assert_eq!(changed(list.input("\r")), (String::from("tui-mode"), String::from("fullscreen")));
+
+    let mut list = SettingsList::new(vec![toggle("Alpha mode"), toggle("Beta mode"), toggle("Other")], 10, true);
+    for key in ["m", "o", "d", "e", "\x1b[B"] { list.input(key); }
+    let row = |list: &SettingsList<'_>| render(list).into_iter().skip(1).find(|line| line.starts_with("> ")).unwrap();
+    let browsed = row(&list);
+    list.input("\x1b[D");
+    list.input("\x1b[H");
+    assert_eq!(row(&list), browsed);
+    let (id, _) = changed(list.input("\r"));
+    assert!(browsed.contains(id.as_str()));
+
+    let mut list = SettingsList::new(vec![mode()], 10, true);
+    assert_eq!(changed(list.input(" ")), (String::from("tui-mode"), String::from("fullscreen")));
+
+    let labels: Vec<_> = (0..12).map(|index| format!("Setting {}", index)).collect();
+    let items = labels.iter().enumerate().map(|(index, label)| settings_list::Item {
+        id: label, label, description: "", value: index.to_string(), values: &[],
+    }).collect();
+    let mut list = SettingsList::new(items, 5, false);
+    list.input("\x1b[6~");
+    assert!(render(&list).join("\n").contains("> Setting 5"));
+    list.input("\x1b[6~");
+    list.input("\x1b[6~");
+    assert!(render(&list).join("\n").contains("> Setting 11"));
+    list.input("\x1b[5~");
+    assert!(render(&list).join("\n").contains("> Setting 6"));
+
+    let bindings = [
+        Binding { action: SettingAction::Confirm, key: "\x19", label: "ctrl+y" },
+        Binding { action: SettingAction::Cancel, key: "\x11", label: "ctrl+q" },
+    ];
+    let mut list = SettingsList::new(vec![mode()], 10, false);
+    list.bindings = &bindings;
+    assert!(render(&list).join("\n").contains("ctrl+y/space to change · ctrl+q to cancel"));
+    assert!(matches!(list.input("\x11"), SettingEvent::Cancel));
+    assert_eq!(changed(list.input("\x19")), (String::from("tui-mode"), String::from("fullscreen")));
+}
+
 fn main() {
     kill_to_line_end_and_yank();
     yank_with_empty_ring();
@@ -446,6 +508,8 @@ fn main() {
     println!("Rattle SelectList: 6 upstream layout and page-navigation cases passed");
     fuzzy_cases();
     println!("Rattle fuzzy search: 20 upstream matching and ranking cases passed");
+    settings_list_cases();
+    println!("Rattle SettingsList: 5 upstream search, navigation, and configurable binding cases passed");
     input_layout();
     println!("Rattle Input: placeholder styling and wide-text cursor layout passed");
     terminal_images();
