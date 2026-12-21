@@ -266,7 +266,7 @@ sed -i '/it("marks where each text item starts/,/const harness = await setup();/
 sed -i -e '/it("resolves bash calls to structured results/,/harnesses.push(harness);/{ /extensionFactories: \[createCodemodeExtension()\],/d; }' \
     -e '/it("resolves read calls to text/,/harnesses.push(harness);/{ /extensionFactories: \[createCodemodeExtension()\],/d; }' "$codemode"
 sed -i '/^\s*it("applies the timeout_ms option/,/^\s*it("resolves bash calls/{ /^\s*it("resolves bash calls/!d; }' "$codemode"
-sed -i '/^\s*it("persists store() writes as custom entries for later calls"/,/^\s*it("runs without a session/{ /^\s*it("runs without a session/!d; }; /^\s*it("loads the values written on the current branch"/,/^\s*it("folds store entries/{ /^\s*it("folds store entries/!d; }' "$codemode"
+sed -i '/^describe("codemode options and store"/,$ { /extensionFactories: \[createCodemodeExtension()\],/d; }' "$codemode"
 sed -i -e 's|from "../../src/extensions/codemode/execute.ts"|from "./simulation-codemode-store.ts"|' \
     -e '/runs without a session/,/^\s*});/{ /const tool = createCodemodeTool();/d; s/await tool.execute("direct", { code: increment })/await runSessionless(increment)/; }' \
     -e 's/it("folds store entries from the root, ignoring malformed data", () => {/it("folds store entries from the root, ignoring malformed data", async () => {/' \

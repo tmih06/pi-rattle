@@ -62,11 +62,9 @@ const runtimeFork = new Map([
     ["updates the runtime session cwd on cross-cwd session replacement", ["rpc.switch_session", "rpc.bash", "rpc.fork"]],
     ["restores model and thinking state from the destination session", ["rpc.switch_session", "rpc.get_state"]],
 ]);
-certify("agent-session-codemode.test.ts", ["rpc.codemode", "rpc.get_entries"], [
+certify("agent-session-codemode.test.ts", "session.prompt", [
     "persists store() writes as custom entries for later calls",
     "appends nothing for failed scripts or scripts without writes",
-]);
-certify("agent-session-codemode.test.ts", "session.prompt", [
     "marks where each text item starts and puts console lines last in one text block",
     "resolves bash calls to structured results, also for non-zero exit codes",
     "resolves read calls to text for text files and to image blocks that image() shows",
@@ -285,7 +283,7 @@ export function nativeEvidence(file, title) {
     if (file === "agent-session-codemode.test.ts") {
         if (title === "runs without a session, starting from an empty store") return ["rpc.codemode", "rpc.get_entries"];
         if (title === "folds store entries from the root, ignoring malformed data") return "rpc.codemode_read_store";
-        if (title === "loads the values written on the current branch") return ["rpc.codemode", "rpc.fork"];
+        if (title === "loads the values written on the current branch") return ["session.prompt", "session.moveLeaf"];
         if (title === "truncates output to the token budget and spills the full text" ||
             title === "formats output at the item limit in linear time" ||
             title === "applies the timeout_ms option and rejects invalid options" ||

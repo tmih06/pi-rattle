@@ -3,7 +3,6 @@ import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
 import { startRpc } from "./simulation-rpc-extension.ts";
 
-const increment = 'const next = (load("count") ?? 0) + 1;\nstore("count", next);\nreturn next;';
 const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
 export async function runSessionless(code: string) {
@@ -26,9 +25,6 @@ async function setup() {
         async run(code: string) {
             return (await rpc.send({ type: "codemode", code })).data;
         },
-        async storeEntries() {
-            return (await rpc.entries()).filter((entry) => entry.customType === "codemode-store").map((entry) => entry.data);
-        },
     };
 }
 
@@ -46,6 +42,12 @@ describe("codemode options and store", () => {
         });
         expect(await rpc.run('// @options: {"timeout_ms": 1.5}\nreturn 1;')).toEqual({
             isError: true, error: "@options field `timeout_ms` must be a positive integer up to 2147483647",
+        });
+        const result = await rpc.run('text("one\\ntwo");\nconsole.log("a");\nconsole.log("b", { x: 2 });\ntext("three\\n");\nreturn 4;');
+        expect(result).toEqual({
+            isError: false,
+            value: 4,
+            output: "==> text 1/3 <==\none\ntwo\n==> text 2/3 <==\nthree\n==> text 3/3 <==\n4\n<console_output>\na\nb {\"x\":2}\n</console_output>",
         });
     });
 
@@ -117,40 +119,4 @@ describe("codemode options and store", () => {
         }
     });
 
-    it("persists store() writes as custom entries for later calls", async () => {
-        const rpc = await setup();
-        expect((await rpc.run(increment))?.value).toBe(1);
-        expect((await rpc.run(increment))?.value).toBe(2);
-        expect(await rpc.storeEntries()).toEqual([
-            { set: { count: 1 }, delete: [] },
-            { set: { count: 2 }, delete: [] },
-        ]);
-        const appended = rpc.records.filter((entry) =>
-            entry.type === "entry_appended" && entry.entry?.customType === "codemode-store");
-        expect(appended).toHaveLength(2);
-        expect((await rpc.run('store("count", undefined);\nreturn load("count") === undefined;'))?.value).toBe(true);
-        expect((await rpc.storeEntries()).at(-1)).toEqual({ set: {}, delete: ["count"] });
-        const result = await rpc.run('text("one\\ntwo");\nconsole.log("a");\nconsole.log("b", { x: 2 });\ntext("three\\n");\nreturn 4;');
-        expect(result).toEqual({
-            isError: false,
-            value: 4,
-            output: "==> text 1/3 <==\none\ntwo\n==> text 2/3 <==\nthree\n==> text 3/3 <==\n4\n<console_output>\na\nb {\"x\":2}\n</console_output>",
-        });
-    });
-
-    it("appends nothing for failed scripts or scripts without writes", async () => {
-        const rpc = await setup();
-        expect((await rpc.run('store("count", 5);\nthrow new Error("boom");'))?.isError).toBe(true);
-        expect((await rpc.run('return load("count") ?? "missing";'))?.isError).toBe(false);
-        expect(await rpc.storeEntries()).toEqual([]);
-    });
-
-    it("loads the values written on the current branch", async () => {
-        const rpc = await setup();
-        const firstPrompt = await rpc.promptOnce("go");
-        expect((await rpc.run(increment))?.value).toBe(1);
-        expect((await rpc.run(increment))?.value).toBe(2);
-        await rpc.send({ type: "fork", entryId: firstPrompt, position: "at" });
-        expect((await rpc.run(increment))?.value).toBe(1);
-    });
 });
