@@ -842,6 +842,29 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             }
             if let Some(terminal) = terminal.as_mut() {
                 let command = prompt.trim();
+                if command == "/export" || command.starts_with("/export ") {
+                    let output = path_command_argument(command, "/export").filter(|path| !path.is_empty());
+                    let exported: Result<String, &'static str> = (|| {
+                        let path = if let Some(output) = output {
+                            let joined = if let Some(relative) = output.strip_prefix("~/") {
+                                env::home_dir().ok_or("Could not resolve home directory")?.join(relative)
+                            } else { cwd.join(output) };
+                            Some(tools::normalize_absolute_find_root(joined.as_path().to_str().ok_or("Invalid export path")?))
+                        } else { None };
+                        if output.is_some_and(|path| path.ends_with(".jsonl")) {
+                            let path = path.ok_or("Invalid export path")?;
+                            journal.export_jsonl(&PathBuf::from(path.as_str()))?;
+                            return Ok(path);
+                        }
+                        let exported = crate::export_html::write(journal, args, agent_dir, &cwd, &cwd, trusted, settings, path.as_deref())?;
+                        Ok(tools::normalize_absolute_find_root(cwd.join(exported).as_path().to_str().ok_or("Invalid export path")?))
+                    })();
+                    match exported {
+                        Ok(path) => terminal.status(format!("Session exported to: {}", path), StatusKind::Replace)?,
+                        Err(error) => terminal.status(format!("Failed to export session: {}", error), StatusKind::Error)?,
+                    }
+                    continue;
+                }
                 if command == "/name" || command.starts_with("/name ") {
                     if let Some(name) = command.strip_prefix("/name ").map(str::trim) {
                         let normalized = session_file::sanitize_name(name);
@@ -972,6 +995,15 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         }
     }
     Ok(json::get(&state, "lastAssistantText").cloned().filter(|value| json::text(value).is_some()).unwrap_or_else(|| text("")))
+}
+
+fn path_command_argument<'a>(text: &'a str, command: &str) -> Option<&'a str> {
+    let argument = text.strip_prefix(command)?.strip_prefix(' ')?.trim_start();
+    if let Some(quoted) = argument.strip_prefix('"') {
+        quoted.split_once('"').map(|(value, _)| value)
+    } else if let Some(quoted) = argument.strip_prefix('\'') {
+        quoted.split_once('\'').map(|(value, _)| value)
+    } else { argument.split_whitespace().next() }
 }
 
 fn interactive_footer_cwd(cwd: &PathBuf, journal: &Journal) -> String {

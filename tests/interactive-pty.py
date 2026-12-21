@@ -275,6 +275,25 @@ process.stdin.on("end", () => terminal.write(Buffer.concat(chunks), () => {
     ).decode().splitlines(keepends=True)
 
 
+def export_snapshot(path):
+    header, *entries = [json.loads(line) for line in path.read_text().splitlines()]
+    previous = None
+    messages = []
+    for entry in entries:
+        assert entry["parentId"] == previous, entry
+        previous = entry["id"]
+        if entry["type"] == "message":
+            message = entry["message"]
+            if message["role"] == "system":
+                continue
+            content = message["content"]
+            if isinstance(content, list):
+                content = "".join(block.get("text", "") for block in content)
+            messages.append((message["role"], content))
+    assert messages == [("user", "hello"), ("assistant", "fixture reply")], messages
+    return header["type"], header["version"], header["cwd"], messages
+
+
 def verify_styled_snapshot(pi_root):
     plain = rendered_screen(b"fixture ", pi_root)
     styled = rendered_screen(b"\x1b[1;38;2;18;52;86mfixture\x1b[0;48;5;42m ", pi_root)
@@ -383,6 +402,9 @@ try:
                 ("session name command", [(b"/name\r", b"Usage: /name <name>"),
                  (b"/name fixture session\r", b"Session name set: fixture session"),
                  (b"/name\r", b"Session name: fixture session"), b"hello\r"], ["hello"]),
+                ("session export command", [b"hello\r",
+                 (b'/export "exports/fixture session.jsonl"\r', b"Session exported to:"),
+                 (b"/export\r", b"Cannot export in-memory session to HTML")], ["hello"]),
                 ("new session command", [b"before\r", (b"/new\r", b"New session started"), b"after\r"],
                  ["before", "after"]),
             ]
@@ -390,7 +412,13 @@ try:
                 for scenario, keys, prompts in scenarios:
                     start = len(Provider.prompts)
                     expected = run(["node", str(upstream)], directory, env, mode, script=keys)
+                    if scenario == "session export command":
+                        exported = pathlib.Path(directory, "exports", "fixture session.jsonl")
+                        expected_export = export_snapshot(exported)
+                        exported.unlink()
                     actual = run([str(candidate)], directory, env, mode, script=keys)
+                    if scenario == "session export command":
+                        assert export_snapshot(exported) == expected_export
                     assert Provider.prompts[start:] == prompts * 2, (mode, scenario, Provider.prompts[start:])
                     if scenario == "new session command":
                         assert Provider.contexts[start:] == [["user"]] * 4, Provider.contexts[start:]
