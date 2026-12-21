@@ -19,7 +19,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut trusted: bool, interactive: bool) -> Result<u8, &'static str> {
+pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut trusted: bool, interactive: bool,
+           resume_token: Option<String>) -> Result<u8, &'static str> {
     let rpc = args.value("--mode") == Some("rpc");
     if args.has("--resume") { return Err("Session selection is not supported in this mode"); }
     let mut stdin = Vec::new();
@@ -45,6 +46,9 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
         prompts.extend(args.messages.iter().skip(1).copied());
     }
     let prompt = first.as_str();
+    let resume_cwd = if resume_token.is_some() && interactive {
+        Some(env::current_dir().map_err(|_| "Could not read working directory")?)
+    } else { None };
     let mut saved = if args.has("--no-session") { None } else {
         match open_saved_session(args, agent_dir, &settings)? {
             Ok(saved) => Some(saved),
@@ -117,8 +121,9 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
         let fullscreen = args.value("--tui-mode").or_else(|| field(&settings, "tuiMode")) != Some("regular");
         let output_pad = usize::from(!matches!(json::get(&settings, "outputPad"), Some(Value::Number(value)) if value == "0"));
         let terminal = Terminal::start(fullscreen, output_pad, &settings, &read_keybindings(agent_dir))?;
+        let resume = resume_token.zip(resume_cwd).map(|(token, cwd)| (crate::program_resume::Reporter::new(token), cwd));
         let result = run_agent(args, agent_dir, params, &settings, &prompts, images, false,
-            saved.as_mut().map(|(_, journal)| journal), trusted, Some((terminal, rpc_model)));
+            saved.as_mut().map(|(_, journal)| journal), trusted, Some((terminal, rpc_model, resume)));
         let signal = Terminal::signal();
         return if signal != 0 { Ok(128 + signal) }
             else if matches!(&result, Err("Terminal lost")) { Ok(129) }
@@ -876,10 +881,11 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
 }
 
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompts: &[&str], images: Vec<Value>, json_output: bool,
-             journal: Option<&mut Journal>, trusted: bool, interactive: Option<(Terminal, Value)>) -> Result<Value, &'static str> {
-    let (mut terminal, mut footer_model) = match interactive {
-        Some((terminal, model)) => (Some(terminal), model),
-        None => (None, Value::Null),
+             journal: Option<&mut Journal>, trusted: bool,
+             interactive: Option<(Terminal, Value, Option<(crate::program_resume::Reporter, PathBuf)>)>) -> Result<Value, &'static str> {
+    let (mut terminal, mut footer_model, mut resume) = match interactive {
+        Some((terminal, model, resume)) => (Some(terminal), model, resume),
+        None => (None, Value::Null, None),
     };
     let (mut session, mut model, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted)?;
     transport.interactive = terminal.is_some();
@@ -931,6 +937,15 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             }
         }
         loop {
+            if let (Some(terminal), Some((resume, launch_cwd))) = (terminal.as_ref(), resume.as_mut()) {
+                let next = if args.resume_flags.is_empty() || *launch_cwd == cwd {
+                    interactive_resume_args(args, agent_dir, settings, journal, &cwd)?.map(|mut argv| {
+                        argv.extend(args.resume_flags.iter().map(|flag| String::from(*flag)));
+                        (argv, String::from(field(journal.header(), "cwd").unwrap_or(cwd.to_str().unwrap_or(""))))
+                    })
+                } else { None };
+                if let Some(sequence) = resume.update(next) { terminal.write(&sequence)?; }
+            }
             let owned;
             let prompt = if let Some(&prompt) = initial.next() {
                 prompt
@@ -1294,7 +1309,12 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     let terminal_lost = terminal.as_ref().is_some_and(|terminal| terminal.lost());
     if terminal_lost { record_terminal_loss(agent_dir, journal, &cwd); }
     let interactive_quit = terminal.is_some() && !terminal_lost && Terminal::signal() == 0 && state.is_ok();
-    if interactive_quit { drop(terminal.take()); }
+    if interactive_quit {
+        if let Some(sequence) = resume.as_mut().and_then(|(resume, _)| resume.update(None)) {
+            if let Some(terminal) = terminal.as_ref() { let _ = terminal.write(&sequence); }
+        }
+        drop(terminal.take());
+    }
     let shutdown = extension_session_event(&transport.extensions, journal, "session_shutdown", "quit", None, json_output);
     if terminal_lost { return Err("Terminal lost"); }
     let state: Value = state?;
@@ -1602,8 +1622,8 @@ fn record_terminal_loss(agent_dir: &PathBuf, journal: &Journal, cwd: &PathBuf) {
     let _ = storage::replace(&path, &format!("{}\n", json::stringify(&Value::Array(records))));
 }
 
-fn interactive_resume_command(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal: &Journal, cwd: &PathBuf)
-    -> Result<Option<String>, &'static str> {
+fn interactive_resume_args(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal: &Journal, cwd: &PathBuf)
+    -> Result<Option<Vec<String>>, &'static str> {
     if !journal.path().is_file() { return Ok(None); }
     let (directory, _, custom) = session_directories(args, agent_dir, settings, cwd)?;
     let path = journal.path().as_path();
@@ -1615,9 +1635,15 @@ fn interactive_resume_command(args: &Args<'_>, agent_dir: &PathBuf, settings: &V
     if custom { argv.extend(["--session-dir", directory.to_str().ok_or("Invalid session directory")?]); }
     argv.extend(["--session", if path.parent() == Some(directory.as_path()) { journal.id() }
         else { path.to_str().ok_or("Invalid session path")? }]);
+    Ok(Some(argv.into_iter().map(String::from).collect()))
+}
+
+fn interactive_resume_command(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal: &Journal, cwd: &PathBuf)
+    -> Result<Option<String>, &'static str> {
+    let Some(argv) = interactive_resume_args(args, agent_dir, settings, journal, cwd)? else { return Ok(None); };
     let quoted: Vec<_> = argv.into_iter().map(|arg| {
         if !arg.is_empty() && arg.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-./~:@".contains(&byte)) {
-            String::from(arg)
+            arg
         } else {
             format!("'{}'", arg.replace('\'', "'\\''"))
         }

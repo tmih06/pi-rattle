@@ -1,4 +1,6 @@
+import base64
 import difflib
+import hashlib
 import http.server
 import json
 import os
@@ -131,7 +133,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
         verify_redraw=False, editor_keys=False, kitty=False, rows=28, quit_command=False,
-        session=None, shutdown_extension=None, tools=None, cell_size_report=None, status_reply=None, columns=100):
+        session=None, shutdown_extension=None, tools=None, cell_size_report=None, status_reply=None, columns=100,
+        capture_shutdown=False):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (rows, columns))
     original = termios.tcgetattr(slave)
@@ -217,7 +220,7 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
                 if mode == "fullscreen":
                     read_until(b"\x1b[?1049l")
             assert termios.tcgetattr(slave) == original, "Raw mode was not restored"
-            return frames
+            return (frames, bytes(output), child.pid) if capture_shutdown else frames
         else:
             if kitty:
                 read_until(b"\x1b[>7u\x1b[?u")
@@ -388,6 +391,33 @@ def verify_exit_restore(directory):
     print("Native terminal exit: raw mode, Kitty, bracketed paste, alternate screen and cursor restored once")
 
 
+def verify_program_resume(directory, env, upstream):
+    session = pathlib.Path(directory, "resume-report.jsonl")
+    header = {"type": "session", "version": 3, "id": "resume-report",
+              "cwd": directory, "timestamp": "2026-01-01T00:00:00.000Z"}
+    token = "dummy-resume-protocol-fixture"
+    reports = rb"\x1b\]7577;(pid=\d+:time=\d+:[^\x1b]*):mac=([0-9a-f]{64})\x1b\\"
+    for launch in (["node", str(upstream)], [str(candidate)]):
+        for quit_command in (True, False):
+            session.write_text(json.dumps(header) + "\n")
+            _, output, pid = run(launch, directory, {**env, "OSC7577_TOKEN": token},
+                                 "regular", script=[(b'!test -z "$OSC7577_TOKEN" && echo resume-token-r""emoved\r',
+                                                     b"resume-token-removed")],
+                                 session=session, quit_command=quit_command, capture_shutdown=True)
+            messages = []
+            for body, mac in re.findall(reports, output):
+                assert mac.decode() == hashlib.sha256(body + b":" + token.encode()).hexdigest()
+                origin, timestamp, body = body.decode().split(":", 2)
+                assert origin == f"pid={pid}" and abs(int(timestamp.removeprefix("time=")) - time.time()) <= 30
+                messages.append(body)
+            argv = ["pi", "--agent-dir", env["PI_CODING_AGENT_DIR"], "--session", str(session),
+                    "--no-extensions", "--no-mcp"]
+            encode = lambda value: base64.b64encode(value.encode()).decode()
+            report = "argv=" + ",".join(map(encode, argv)) + ":cwd=" + encode(directory)
+            assert messages == ([report, "clear=1"] if quit_command else [report]), (launch, messages)
+    print("Interactive PTY differential: program resume report, subprocess token removal and clear-on-quit matched")
+
+
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 try:
@@ -494,6 +524,7 @@ try:
             revision = subprocess.check_output(["git", "-C", pi_root, "rev-parse", "HEAD"], text=True).strip()
             assert revision == "0d3807b86c1c1a1f2fd97c91e79192ce8fe3a327", revision
             verify_styled_snapshot(pi_root)
+            verify_program_resume(directory, env, upstream)
             query = b"\x1b]7501;?\x1b\\"
             da = b"\x1b[?62;4;52c"
             statuses = [b"state=idle:app=pi", b"state=working:app=pi", b"state=done:app=pi",

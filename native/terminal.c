@@ -17,6 +17,12 @@ static struct sigaction previous[sizeof(signals) / sizeof(*signals)];
 
 static void interrupt(int signal) { interrupted = signal; }
 
+void pi_terminal_take_resume_token(void (*receive)(void *, const char *, size_t), void *output) {
+    const char *token = getenv("OSC7577_TOKEN");
+    if (token && *token) receive(output, token, strlen(token));
+    unsetenv("OSC7577_TOKEN");
+}
+
 static int terminal_write_bytes(const char *text, size_t left) {
     while (left) {
         ssize_t count = write(STDOUT_FILENO, text, left);
