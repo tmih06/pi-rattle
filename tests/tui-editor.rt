@@ -584,6 +584,52 @@ fn overlay_line_cases() {
     assert_eq!(composite_line(&image, "OVR", 0, 3, 10), image);
 }
 
+fn overlay_overflow_cases() {
+    struct Row<'a>(&'a str);
+    impl Component for Row<'_> {
+        fn render(&self, _: usize, lines: &mut Vec<String>) {
+            lines.push(String::from(self.0));
+        }
+    }
+    let wide = "中文日本語한글テスト漢字";
+    let long = "X".repeat(100);
+    let styled = format!("\x1b[48;2;40;50;40m \x1b[38;2;128;128;128mSome styled content\x1b[39m\x1b[49m\x1b]8;;http://example.com\x07link\x1b]8;;\x07{}", " more content ".repeat(10));
+    let background = format!("\x1b[1m\x1b[38;2;255;0;0m{}\x1b[0m", "X".repeat(80));
+    let link = "See \x1b]8;;file:///path/to/file.ts\x07file.ts\x1b]8;;\x07 for details";
+    for (base, overlay, column, columns, expected) in [
+        ("", long.as_str(), 30, 20, "XXXXXXXXXXXXXXXXXXXX"),
+        ("", styled.as_str(), 10, 60, "Some styled content"),
+        (background.as_str(), "OVERLAY", 30, 20, "OVERLAY"),
+        ("", wide, 32, 15, "中文日本語한글"),
+        ("", long.as_str(), 60, 20, "XXXXXXXXXXXXXXXXXXXX"),
+        (link, "OVERLAY-TEXT", 30, 20, "OVERLAY-TEXT"),
+    ] {
+        let composite = composite_line(base, overlay, column, columns, 80);
+        assert_eq!(width::visible(&composite), 80);
+        let (slice, cells) = width::slice_cells(&composite, column, columns, true);
+        assert_eq!(cells, columns);
+        assert!(slice.contains(expected));
+        if overlay == wide { assert!(!slice.contains('テ')); }
+        if base == link { assert!(composite.contains(link)); }
+        if base == background {
+            assert!(composite.starts_with("\x1b[1m\x1b[38;2;255;0;0m"));
+            assert!(composite.ends_with(&format!("\x1b[1;38;2;255;0;0m{}", "X".repeat(30))));
+        }
+        if overlay == styled { assert!(slice.contains("\x1b]8;;http://example.com\x07link")); }
+        let overlays = [Overlay { content: &Row(overlay), options: OverlayOptions {
+            width: Some(OverlaySize::Cells(columns)), column: Some(OverlaySize::Cells(column)),
+            row: Some(OverlaySize::Cells(0)), ..OverlayOptions::default()
+        }}];
+        for fullscreen in [false, true] {
+            let mut output = String::new();
+            Tui::new(fullscreen).render_with_overlays(80, 24, &Row(base), &Container::new(Vec::new()),
+                None, &overlays, |frame| { output.push_str(frame); Ok(()) }).unwrap();
+            assert!(output.contains(width::normalize_terminal_output(&composite).as_ref()));
+        }
+    }
+    println!("Rattle overlays: six upstream overflow scenarios passed in inline and fullscreen renderers");
+}
+
 fn overlay_renderer_cases() {
     let empty = Container::new(Vec::new());
     let base = Text::new("short", 0, 0);
@@ -2037,6 +2083,7 @@ fn main() {
     shrinking_tui_clears_previous_rows();
     inline_resize_cases();
     overlay_line_cases();
+    overlay_overflow_cases();
     overlay_renderer_cases();
     overlay_short_content();
     overlay_italic_does_not_leak();
