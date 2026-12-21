@@ -1052,9 +1052,16 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         }
         Ok(state)
     })();
+    let interactive_quit = terminal.is_some() && Terminal::signal() == 0 && state.is_ok();
+    if interactive_quit { drop(terminal.take()); }
     let shutdown = extension_session_event(&transport.extensions, journal, "session_shutdown", "quit", None, json_output);
     let state: Value = state?;
     shutdown?;
+    if interactive_quit {
+        if let Some(command) = interactive_resume_command(args, agent_dir, settings, journal, &cwd)? {
+            crate::write(1, &format!("\x1b[2mTo resume this session:\x1b[22m\n{}\n", command));
+        }
+    }
     if let Some(Value::Array(messages)) = json::get(&state, "messages") {
         if let Some(last) = messages.last().filter(|message| field(message, "role") == Some("assistant")) {
             if !transport.interactive && field(last, "stopReason") == Some("error") { return Err("Provider request failed"); }
@@ -1196,6 +1203,29 @@ fn session_id(args: &Args<'_>) -> Result<String, &'static str> {
         Some(id) => Ok(String::from(id)),
         None => fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID"),
     }
+}
+
+fn interactive_resume_command(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal: &Journal, cwd: &PathBuf)
+    -> Result<Option<String>, &'static str> {
+    if !journal.path().is_file() { return Ok(None); }
+    let (directory, _, custom) = session_directories(args, agent_dir, settings, cwd)?;
+    let path = journal.path().as_path();
+    let agent_dir = cwd.join(agent_dir);
+    let mut argv = vec!["pi"];
+    if !env::home_dir().is_some_and(|home| home.join(".pi/agent") == agent_dir) {
+        argv.extend(["--agent-dir", agent_dir.to_str().ok_or("Invalid agent directory")?]);
+    }
+    if custom { argv.extend(["--session-dir", directory.to_str().ok_or("Invalid session directory")?]); }
+    argv.extend(["--session", if path.parent() == Some(directory.as_path()) { journal.id() }
+        else { path.to_str().ok_or("Invalid session path")? }]);
+    let quoted: Vec<_> = argv.into_iter().map(|arg| {
+        if !arg.is_empty() && arg.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-./~:@".contains(&byte)) {
+            String::from(arg)
+        } else {
+            format!("'{}'", arg.replace('\'', "'\\''"))
+        }
+    }).collect();
+    Ok(Some(quoted.join(" ")))
 }
 
 fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>, &str>) -> Result<(), &'static str> {

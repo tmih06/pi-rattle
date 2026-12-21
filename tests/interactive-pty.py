@@ -93,12 +93,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
 def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
         verify_redraw=False, editor_keys=False, kitty=False, rows=28, quit_command=False,
-        session=None):
+        session=None, shutdown_extension=None):
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (rows, 100))
     original = termios.tcgetattr(slave)
     session_args = ["--no-session"] if session is None else ["--session", str(session)]
-    child = subprocess.Popen([*command, "--model", "fixture/demo", *session_args, "--no-extensions",
+    extensions = ["--no-extensions"] if shutdown_extension is None else ["--extension", str(shutdown_extension)]
+    child = subprocess.Popen([*command, "--model", "fixture/demo", *session_args, *extensions,
                               "--tui-mode", mode, *([] if login else ["--no-mcp"])],
                              stdin=slave, stdout=slave, stderr=slave,
                              cwd=cwd, env=env)
@@ -224,6 +225,9 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
         if kitty:
             assert output.count(b"\x1b[<u") == 1
             assert output.index(b"\x1b[<u") < output.index(b"\x1b[?1049l")
+        if shutdown_extension is not None:
+            while select.select([master], [], [], 0)[0]:
+                output.extend(os.read(master, 8192))
         return bytes(output)
     finally:
         if child.poll() is None:
@@ -336,6 +340,21 @@ try:
         screen = run([str(candidate)], directory, env, "fullscreen", signal.SIGTERM)
         assert b"ctrl+o to show full startup help and loaded resources" in screen, screen
         print("Native interactive PTY: edited and pasted prompts reached the mock provider; raw mode restored on EOF key and SIGTERM")
+        shutdown_extension = pathlib.Path(directory, "shutdown.js")
+        shutdown_extension.write_text('export default pi => pi.on("session_shutdown", () => { throw new Error("shutdown-order-marker"); });')
+        shutdown_session = pathlib.Path(directory, "shutdown session.jsonl")
+        shutdown_session.write_text(json.dumps({"type": "session", "version": 3, "id": "shutdown-fixture",
+                                                "cwd": directory, "timestamp": "2026-01-01T00:00:00.000Z"}) + "\n")
+        quit_output = run([str(candidate)], directory, env, "fullscreen",
+                          session=shutdown_session, shutdown_extension=shutdown_extension)
+        marker = b"Extension error: Extension event handler failed"
+        assert quit_output.index(b"\x1b[?1049l") < quit_output.index(marker), quit_output
+        assert b"To resume this session:" in quit_output and b"--session '" in quit_output, quit_output
+        signal_output = run([str(candidate)], directory, env, "fullscreen", signal.SIGTERM,
+                            session=shutdown_session, shutdown_extension=shutdown_extension)
+        assert signal_output.index(marker) < signal_output.index(b"\x1b[?1049l"), signal_output
+        assert b"To resume this session:" not in signal_output, signal_output
+        print("Native interactive shutdown: terminal restoration precedes quit hooks and follows signal hooks; persisted resume hint only on quit")
         for quiet in [True, "header"]:
             (agent / "settings.json").write_text(json.dumps({"quietStartup": quiet}))
             screen = run([str(candidate)], directory, env, "regular", signal.SIGTERM)
