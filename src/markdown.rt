@@ -11,11 +11,12 @@ pub struct Markdown<'a> {
     pub padding_y: usize,
     pub preserve_escapes: bool,
     pub text_style: &'a str,
+    pub hyperlinks: bool,
 }
 
 impl<'a> Markdown<'a> {
     pub fn new(text: &'a str, padding_x: usize, padding_y: usize) -> Self {
-        Self { text, padding_x, padding_y, preserve_escapes: false, text_style: "" }
+        Self { text, padding_x, padding_y, preserve_escapes: false, text_style: "", hyperlinks: false }
     }
 }
 
@@ -70,7 +71,7 @@ impl Component for Markdown<'_> {
                     lines.next();
                 }
                 let style = "\x1b[2m\x1b[3m";
-                let body = inline(&quoted, style, self.preserve_escapes, 0);
+                let body = inline(&quoted, style, self, 0);
                 if content_width < 3 {
                     rows.push(body);
                 } else {
@@ -84,7 +85,7 @@ impl Component for Markdown<'_> {
                 let body = body.trim_end_matches('#').trim_end();
                 let body = if run >= 3 { format!("{} {}", "#".repeat(run), body) } else { String::from(body) };
                 let style = if run == 1 { "\x1b[33m\x1b[1m\x1b[4m" } else { "\x1b[33m\x1b[1m" };
-                rows.push(format!("{}{}\x1b[0m", style, inline(&body, style, self.preserve_escapes, 0)));
+                rows.push(format!("{}{}\x1b[0m", style, inline(&body, style, self, 0)));
             } else if fence_start {
                 fence = Some((first, run));
                 let lang = trimmed[run..].split_whitespace().next().unwrap_or("");
@@ -92,7 +93,7 @@ impl Component for Markdown<'_> {
             } else if divider {
                 rows.push(format!("\x1b[2m{}\x1b[22m", "─".repeat(content_width.min(80))));
             } else {
-                let body = inline(line.trim_end(), self.text_style, self.preserve_escapes, 0);
+                let body = inline(line.trim_end(), self.text_style, self, 0);
                 if self.text_style.is_empty() || body.is_empty() {
                     rows.push(body);
                 } else {
@@ -112,14 +113,14 @@ fn quote_content(line: &str) -> Option<&str> {
     Some(body.strip_prefix(' ').unwrap_or(body))
 }
 
-fn inline(text: &str, style: &str, preserve_escapes: bool, depth: u8) -> String {
+fn inline(text: &str, style: &str, markdown: &Markdown<'_>, depth: u8) -> String {
     if depth == 16 { return String::from(text); }
     let mut rendered = String::new();
     let mut rest = text;
     while !rest.is_empty() {
         if let Some(escaped) = rest.strip_prefix('\\') {
             if let Some(ch) = escaped.chars().next().filter(|ch| ch.is_ascii_punctuation()) {
-                if preserve_escapes { rendered.push('\\'); }
+                if markdown.preserve_escapes { rendered.push('\\'); }
                 rendered.push(ch);
                 rest = &escaped[ch.len_utf8()..];
                 continue;
@@ -135,10 +136,15 @@ fn inline(text: &str, style: &str, preserve_escapes: bool, depth: u8) -> String 
             if let Some((label, href, after)) = explicit_link(rest) {
                 let openable = href.split_once(':').is_some_and(|(scheme, _)|
                     ["http", "https", "mailto", "file"].iter().any(|candidate| scheme.eq_ignore_ascii_case(candidate)));
+                let clickable = openable && markdown.hyperlinks;
+                let emit_link = clickable && href.encode_utf16().count() <= 8192;
+                if emit_link { rendered.push_str(&format!("\x1b]8;;{}\x1b\\", href)); }
                 if openable { rendered.push_str("\x1b[34m\x1b[4m"); }
-                rendered.push_str(&inline(label, style, preserve_escapes, depth + 1));
+                let label_style = if openable { format!("{}\x1b[34m\x1b[4m", style) } else { String::from(style) };
+                rendered.push_str(&inline(label, &label_style, markdown, depth + 1));
                 if openable { rendered.push_str("\x1b[24m\x1b[39m"); }
-                if label != href && href.strip_prefix("mailto:") != Some(label) {
+                if emit_link { rendered.push_str("\x1b]8;;\x1b\\"); }
+                if !clickable && label != href && href.strip_prefix("mailto:") != Some(label) {
                     rendered.push_str(&format!("\x1b[2m ({})\x1b[22m", href));
                 }
                 rendered.push_str(style);
@@ -166,7 +172,7 @@ fn inline(text: &str, style: &str, preserve_escapes: bool, depth: u8) -> String 
                                 else if count == 2 { "\x1b[1m" } else { "\x1b[3m" };
                             rendered.push_str(decoration);
                             let nested = format!("{}{}", style, decoration);
-                            rendered.push_str(&inline(content, &nested, preserve_escapes, depth + 1));
+                            rendered.push_str(&inline(content, &nested, markdown, depth + 1));
                         }
                         rendered.push_str("\x1b[0m");
                         rendered.push_str(style);

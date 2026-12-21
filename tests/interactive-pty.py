@@ -437,6 +437,7 @@ try:
                 ("assistant Markdown", [b"markdown fixture\r"], ["markdown fixture"]),
                 ("assistant Markdown blockquote", [b"blockquote fixture\r"], ["blockquote fixture"]),
                 ("assistant Markdown link", [b"link fixture\r"], ["link fixture"]),
+                ("assistant Markdown hyperlink", [b"link fixture\r"], ["link fixture"]),
                 ("thinking command and selector", [(b"/thinking off\r", b"Thinking level: off"),
                  (b"/thinking\r", b"Thinking Level"), (b"off\x1b[D", b""), b"\rhello\r"], ["hello"]),
                 ("session name command", [(b"/name\r", b"Usage: /name <name>"),
@@ -455,14 +456,18 @@ try:
                 for scenario, keys, prompts in scenarios:
                     start = len(Provider.prompts)
                     quit_command = scenario == "quit command"
-                    expected = run(["node", str(upstream)], directory, env, mode, script=keys,
+                    scenario_env = {**env, "PI_HYPERLINKS": "1"} if scenario == "assistant Markdown hyperlink" else env
+                    expected = run(["node", str(upstream)], directory, scenario_env, mode, script=keys,
                                    quit_command=quit_command)
                     if scenario == "session export command":
                         exported = pathlib.Path(directory, "exports", "fixture session.jsonl")
                         expected_export = export_snapshot(exported)
                         exported.unlink()
-                    actual = run([str(candidate)], directory, env, mode, script=keys,
+                    actual = run([str(candidate)], directory, scenario_env, mode, script=keys,
                                  quit_command=quit_command)
+                    if scenario == "assistant Markdown hyperlink":
+                        assert all(b"\x1b]8;;https://example.com\x1b\\" in frames[0]
+                                   for frames in (expected, actual)), (expected[0], actual[0])
                     if scenario == "session export command":
                         assert export_snapshot(exported) == expected_export
                     assert Provider.prompts[start:] == prompts * 2, (mode, scenario, Provider.prompts[start:])
