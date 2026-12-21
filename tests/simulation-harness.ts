@@ -83,7 +83,7 @@ export async function createHarness(options: HarnessOptions & { nativeMcpServers
             { mode: 0o600 });
     }
     let journal = await native.request("session.open", { path: sessionPath, ...(fixture && { leafId: fixture.getLeafId() }) });
-    const nativeMcpTools: {
+    let nativeMcpTools: {
         all: ReturnType<Harness["session"]["getAllTools"]>; active: string[]; callable: string[];
         modelTools: Harness["session"]["agent"]["state"]["tools"]; warning: string | null;
     } | undefined =
@@ -1795,7 +1795,13 @@ export async function createHarness(options: HarnessOptions & { nativeMcpServers
                 }
                 await write;
             };
-            if (key === "setActiveToolsByName") return setActiveTools;
+            if (key === "setActiveToolsByName") return nativeMcpTools ? (names: string[]) => {
+                write = write.then(async () => {
+                    nativeMcpTools = await native.request("session.setActiveMcpTools", { names });
+                });
+                void write.catch(() => {});
+                return write;
+            } : setActiveTools;
             if (key === "systemPrompt" && (bridgedTools || runSystemPrompt !== undefined)) return runSystemPrompt ?? systemPrompt;
             if (key === "getLastAssistantText") return () => lastAssistantText;
             if (key === "refreshContext") return () => {

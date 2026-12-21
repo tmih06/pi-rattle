@@ -83,14 +83,37 @@ impl Session {
     }
 
     pub fn configure_mcp_tools(&mut self, tools: crate::mcp::DirectTools) -> Result<Value, &'static str> {
-        let all = tools.definitions.iter().map(|tool| tool.metadata()).collect();
         self.native_tools.retain(|name| json::text(name).is_some_and(|name| crate::tools::definition(name).is_some()));
         if tools.needs_codemode() && !tools.disable_auto_codemode &&
             !self.native_tools.iter().any(|tool| json::text(tool) == Some("codemode")) {
             self.native_tools.push(text("codemode"));
         }
+        self.mcp_tools = tools;
+        self.mcp_tool_loadout()
+    }
+
+    pub fn set_active_mcp_tools(&mut self, params: &Value) -> Result<Value, &'static str> {
+        let Some(Value::Array(names)) = json::get(params, "names") else { return Err("Expected active tool names"); };
+        let mut builtins = Vec::new();
+        for name in names {
+            let name = json::text(name).ok_or("Expected active tool name")?;
+            if crate::tools::definition(name).is_some() && !builtins.iter().any(|item| json::text(item) == Some(name)) {
+                builtins.push(text(name));
+            }
+        }
+        self.native_tools = builtins;
+        for tool in &mut self.mcp_tools.definitions {
+            tool.active = tool.exposure == "direct" && names.iter().any(|name| json::text(name) == Some(tool.name.as_str()));
+        }
+        self.mcp_tool_loadout()
+    }
+
+    fn mcp_tool_loadout(&mut self) -> Result<Value, &'static str> {
+        let tools = &self.mcp_tools;
+        let all = tools.definitions.iter().map(|tool| tool.metadata()).collect();
+        let codemode = self.native_tools.iter().any(|name| json::text(name) == Some("codemode"));
         let mut active = self.native_tools.clone();
-        let warning = tools.codemode_warning(active.iter().any(|name| json::text(name) == Some("codemode")));
+        let warning = tools.codemode_warning(codemode);
         active.extend(tools.definitions.iter().filter(|tool| tool.active).map(|tool| text(tool.name.as_str())));
         let mut declarations: Vec<Value> = self.native_tools.iter().filter_map(|name| {
             let name = json::text(name)?;
@@ -98,13 +121,18 @@ impl Session {
             Some(object([("name", text(name)), ("description", text(description)),
                 ("parameters", schema), ("builtin", Value::Bool(true))]))
         }).collect();
-        declarations.extend(tools.definitions.iter().filter(|tool| tool.active).map(|tool| tool.metadata()));
+        declarations.extend(tools.definitions.iter().filter(|tool| tool.active).map(|tool| {
+            let mut metadata = tool.metadata();
+            if let Value::Object(fields) = &mut metadata {
+                json::set_entry(fields, String::from("description"), Value::Text(tool.model_description(codemode)));
+            }
+            metadata
+        }));
         let model_tools = Value::Array(declarations.clone());
         let mut callable: Vec<Value> = self.native_tools.iter().filter(|name| json::text(name) != Some("codemode")).cloned().collect();
         callable.extend(tools.nested_names());
         self.set_tool_loadout(&object([("tools", Value::Array(declarations)),
             ("persistToolDeclarations", Value::Bool(true))]))?;
-        self.mcp_tools = tools;
         Ok(object([("all", Value::Array(all)), ("active", Value::Array(active)), ("callable", Value::Array(callable)),
             ("modelTools", model_tools), ("warning", warning.map(text).unwrap_or(Value::Null))]))
     }

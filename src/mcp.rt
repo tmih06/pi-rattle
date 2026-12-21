@@ -414,6 +414,7 @@ pub struct DirectTool {
     pub schema: Value,
     pub active: bool,
     pub exposure: String,
+    output_schema: Value,
     annotations: Value,
     server: String,
     remote: String,
@@ -601,6 +602,7 @@ impl DirectTools {
             }
             let annotations = if hints.is_empty() { Value::Null } else { Value::Object(hints) };
             direct.definitions.push(DirectTool { name, description, schema, active, exposure: String::from(exposure),
+                output_schema: json::get(&definition, "outputSchema").cloned().unwrap_or(Value::Null),
                 annotations, server: server.clone(), remote: String::from(remote), connection: Some(connection) });
         }
         let resources = client.resources && matches!(default, None | Some("direct" | "codemode" | "deferred"));
@@ -622,7 +624,7 @@ impl DirectTools {
             let schema = resource_schema(name == "read_mcp_resource");
             direct.definitions.push(DirectTool { name: String::from(name), description: String::from(description), schema,
                 active, exposure: String::from(exposure), annotations: object([("readOnlyHint", Value::Bool(true))]),
-                server: String::new(), remote: String::new(), connection: None });
+                output_schema: Value::Null, server: String::new(), remote: String::new(), connection: None });
         }
     }
     direct
@@ -812,6 +814,15 @@ impl DirectTool {
         Value::Object(fields)
     }
 
+    pub fn model_description(&self, codemode: bool) -> String {
+        if !codemode || self.connection.is_none() { return self.description.clone(); }
+        let output = describe_fields(&self.output_schema, 1);
+        let structured = output.map_or_else(|| String::from("structuredContent?"), |fields|
+            format!("structuredContent?: {}", fields));
+        format!("{}\n\nCodemode: `tools.{}(args)` resolves to `{{ content, {}, isError? }}`.",
+            self.description.trim(), self.name, structured)
+    }
+
     fn result(&self, result: Value) -> Value {
         let mut content: Vec<Value> = match json::get(&result, "content") {
             Some(Value::Array(blocks)) => blocks.iter().filter_map(|block| match field(block, "type") {
@@ -829,6 +840,23 @@ impl DirectTool {
         object([("content", Value::Array(content)), ("isError", Value::Bool(error)),
             ("details", object([("server", text(self.server.as_str())), ("tool", text(self.remote.as_str()))]))])
     }
+}
+
+fn describe_fields(schema: &Value, depth: usize) -> Option<String> {
+    if field(schema, "type") != Some("object") { return None; }
+    let Value::Object(properties) = json::get(schema, "properties")? else { return None; };
+    if properties.is_empty() { return Some(String::from("{}")); }
+    let fields: Vec<String> = properties.iter().map(|(name, property)| {
+        let required = matches!(json::get(schema, "required"), Some(Value::Array(keys))
+            if keys.iter().any(|key| json::text(key) == Some(name.as_str())));
+        let mut field = format!("{}{}", name, if required { "" } else { "?" });
+        let inner = json::get(property, "const").map(json::stringify).or_else(|| {
+            if depth == 0 { None } else { describe_fields(property, depth - 1) }
+        });
+        if let Some(inner) = inner { field.push_str(format!(": {}", inner).as_str()); }
+        field
+    }).collect();
+    Some(format!("{{ {} }}", fields.join(", ")))
 }
 
 pub fn list(agent: &PathBuf, cwd: &PathBuf, as_json: bool, write: &mut dyn FnMut(u32, &str) -> bool) -> u8 {

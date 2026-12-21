@@ -492,6 +492,14 @@ export function nativeEvidence(file, title) {
             title === "keeps MCP tools when --tools names no MCP tool")) {
         return "session.configureMcpTools";
     }
+    if (file === "agent-session-mcp.test.ts") {
+        if (title === "tells scripts what directly exposed MCP tools resolve to") {
+            return ["session.configureMcpTools", "session.setActiveMcpTools"];
+        }
+        if (title === "does not let codemode call itself or inactive direct tools") {
+            return ["session.configureMcpTools", "session.prompt", "session.setActiveMcpTools"];
+        }
+    }
     const rule = cases.get(file);
     return rule && (!rule.titles || rule.titles.has(title)) ? rule.method : undefined;
 }
