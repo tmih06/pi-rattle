@@ -10,6 +10,7 @@ use crate::terminal_image::{self, ImageProtocol, TerminalCapabilities};
 use crate::tui::{editor_border, Box, Component, Container, EditorViewport, Input, Spacer, Text, Tui};
 use crate::{width, wrap};
 use std::env;
+use std::path::PathBuf;
 use std::string::String;
 use std::vec::Vec;
 
@@ -171,6 +172,48 @@ impl Component for ThinkingRows<'_> {
         Text::new("\x1b[2m  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel\x1b[22m", 0, 0).render(columns, lines);
         lines.push(border);
     }
+}
+
+struct TrustRows<'a> {
+    cwd: &'a PathBuf,
+    saved: Option<&'a (PathBuf, bool)>,
+    trusted: bool,
+    options: &'a [(String, &'a PathBuf, bool)],
+    index: usize,
+}
+
+impl Component for TrustRows<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        lines.extend([border.clone(), String::new()]);
+        Text::new("\x1b[35m\x1b[1mProject trust\x1b[22;39m", 1, 0).render(columns, lines);
+        let decision = self.saved.map_or_else(|| String::from("none"), |(path, trusted)| {
+            format!("{} ({}{})", trust_label(*trusted), if path != self.cwd { "inherited from " } else { "" },
+                safe_text(path.to_str().unwrap_or("")))
+        });
+        let cwd = safe_text(self.cwd.to_str().unwrap_or(""));
+        Text::new(&format!("\x1b[2m{}\x1b[22m", cwd), 1, 0).render(columns, lines);
+        lines.push(String::new());
+        Text::new(&format!("\x1b[2mSaved decision: {}\x1b[22m\n\x1b[2mCurrent session: {}\x1b[22m",
+            decision, trust_label(self.trusted)), 1, 0).render(columns, lines);
+        lines.push(String::new());
+        for (index, (label, path, trusted)) in self.options.iter().enumerate() {
+            let current = if self.saved.is_some_and(|(saved_path, decision)| saved_path == *path && decision == trusted) {
+                "\x1b[35m✓ \x1b[39m"
+            } else { "  " };
+            let row = if index == self.index { format!("\x1b[35m→ \x1b[39m{}\x1b[35m{}\x1b[39m", current, label) }
+                else { format!("  {}{}", current, label) };
+            Text::new(&row, 1, 0).render(columns, lines);
+        }
+        lines.push(String::new());
+        Text::new("\x1b[2m↑↓ navigate\x1b[22m  \x1b[2menter save\x1b[22m  \x1b[2mescape/ctrl+c cancel\x1b[22m",
+            1, 0).render(columns, lines);
+        lines.extend([String::new(), border]);
+    }
+}
+
+pub fn trust_label(trusted: bool) -> &'static str {
+    if trusted { "trusted" } else { "untrusted" }
 }
 
 impl Component for EditorRows {
@@ -565,6 +608,58 @@ impl Terminal {
             }
         }
         Ok(None)
+    }
+
+    pub fn select_trust(&mut self, cwd: &PathBuf, saved: Option<&(PathBuf, bool)>, trusted: bool)
+        -> Result<Option<Vec<(PathBuf, Option<bool>)>>, &'static str> {
+        let parent = cwd.parent().map(|path| path.to_path_buf());
+        let mut options = vec![(String::from("Trust"), cwd, true)];
+        if let Some(parent) = parent.as_ref() {
+            options.push((format!("Trust parent folder ({})", safe_text(parent.to_str().unwrap_or(""))), parent, true));
+        }
+        options.push((String::from("Do not trust"), cwd, false));
+        let mut index = options.iter().position(|(_, path, trusted)| {
+            saved.is_some_and(|(saved_path, decision)| saved_path == *path && decision == trusted)
+        }).unwrap_or(0);
+        loop {
+            self.render_controls(None, Some(&TrustRows { cwd, saved, trusted, options: &options, index }))?;
+            if Self::signal() != 0 { return Ok(None); }
+            let mut byte = 0;
+            match unsafe { pi_terminal_read(&mut byte) } {
+                0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); return Ok(None); }
+                0 => continue,
+                1 => (),
+                -2 => { self.lost = true; return Ok(None); }
+                _ if Self::signal() != 0 => return Ok(None),
+                _ => return Err("Could not read from terminal"),
+            }
+            let action = if !self.escape.is_empty() || byte == 27 {
+                self.escape.push(byte);
+                if !escape_complete(&self.escape, byte) { continue; }
+                let action = kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit));
+                self.escape.clear();
+                action
+            } else {
+                match byte {
+                    3 => Some(Sequence::Clear),
+                    10 | 13 => Some(Sequence::Submit),
+                    b'j' | b'k' => Some(Sequence::Text(byte as char)),
+                    _ => None,
+                }
+            };
+            match action {
+                Some(Sequence::Clear | Sequence::Cancel) => return Ok(None),
+                Some(Sequence::Edit(Key::Up) | Sequence::Text('k')) => index = index.saturating_sub(1),
+                Some(Sequence::Edit(Key::Down) | Sequence::Text('j')) => index = (index + 1).min(options.len() - 1),
+                Some(Sequence::Submit | Sequence::Text('\n')) => {
+                    let (_, path, trusted) = &options[index];
+                    let mut updates = vec![((*path).clone(), Some(*trusted))];
+                    if *path != cwd { updates.push((cwd.clone(), None)); }
+                    return Ok(Some(updates));
+                }
+                _ => (),
+            }
+        }
     }
 
     pub fn message(&mut self, text: &str, user: bool) -> Result<(), &'static str> {

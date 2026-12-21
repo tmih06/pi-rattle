@@ -450,6 +450,9 @@ try:
                 ("session name command", [(b"/name\r", b"Usage: /name <name>"),
                  (b"/name fixture session\r", b"Session name set: fixture session"),
                  (b"/name\r", b"Session name: fixture session"), b"hello\r"], ["hello"]),
+                ("project trust command and selector", [(b"/trust\r", b"Project trust"),
+                 (b"j\r", b"Saved trust decision: trusted"), (b"/trust\r", b"inherited from"),
+                 (b"\x1b", b"")], []),
                 ("session export command", [b"hello\r",
                  (b'/export "exports/fixture session.jsonl"\r', b"Session exported to:"),
                  (b"/export\r", b"Cannot export in-memory session to HTML")], ["hello"]),
@@ -479,6 +482,10 @@ try:
                         exported = pathlib.Path(directory, "exports", "fixture session.jsonl")
                         expected_export = export_snapshot(exported)
                         exported.unlink()
+                    if scenario == "project trust command and selector":
+                        trust_path = agent / "trust.json"
+                        assert json.loads(trust_path.read_text()) == {str(pathlib.Path(directory).parent): True}
+                        trust_path.unlink()
                     actual = run([str(candidate)], directory, scenario_env, mode, script=keys,
                                  quit_command=quit_command)
                     if settings_override:
@@ -492,6 +499,9 @@ try:
                                    for frames in (expected, actual)), (expected[0], actual[0])
                     if scenario == "session export command":
                         assert export_snapshot(exported) == expected_export
+                    if scenario == "project trust command and selector":
+                        assert json.loads(trust_path.read_text()) == {str(pathlib.Path(directory).parent): True}
+                        trust_path.unlink()
                     assert Provider.prompts[start:] == prompts * 2, (mode, scenario, Provider.prompts[start:])
                     if scenario == "new session command":
                         assert Provider.contexts[start:] == [["user"]] * 4, Provider.contexts[start:]
