@@ -387,6 +387,7 @@ struct PrintTransport {
     json_output: bool,
     rpc: Option<RpcInput>,
     interactive: bool,
+    interactive_messages: Vec<Value>,
     manual_compaction: bool,
 }
 
@@ -658,6 +659,12 @@ impl LiveTransport for PrintTransport {
             }
         }
         if field(&event, "type") == Some("message_end") {
+            if self.interactive {
+                if let Some(message) = json::get(&event, "message").filter(|message|
+                    matches!(field(message, "role"), Some("assistant" | "toolResult"))) {
+                    self.interactive_messages.push(message.clone());
+                }
+            }
             if let Some(Value::Object(state)) = self.rpc.as_mut().and_then(|rpc| rpc.state.as_mut()) {
                 if let Some((_, Value::Number(count))) = state.iter_mut().find(|(name, _)| name.as_str() == "messageCount") {
                     *count = count.as_str().parse::<usize>().unwrap_or(0).saturating_add(1).to_string();
@@ -695,7 +702,7 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     let codemode_only = json::get(settings, "codemode").and_then(|codemode| field(codemode, "mode")) == Some("only");
     let transport = PrintTransport { params, tools: Vec::new(), mcp_tools, codemode_only, extensions: Extensions::default(),
         extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false,
-        manual_compaction: false };
+        interactive_messages: Vec::new(), manual_compaction: false };
     Ok((session, model, transport))
 }
 
@@ -1122,13 +1129,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             state = session.live_prompt(&Value::Array(vec![Value::Text(prompt), options]),
                 &model, thinking.as_str(), &mut transport, Some(&mut *journal))?;
             if let Some(terminal) = terminal.as_mut() {
-                if let Some(Value::Array(messages)) = json::get(&state, "messages") {
-                    if let Some(last) = messages.last().filter(|message| field(message, "role") == Some("assistant")) {
-                        let message = if field(last, "stopReason") == Some("error") {
-                            String::from(field(last, "errorMessage").unwrap_or("Provider request failed"))
-                        } else { crate::agent::message_text(last) };
-                        terminal.message(message.as_str(), false)?;
-                    }
+                for message in transport.interactive_messages.drain(..) {
+                    render_interactive_message(terminal, message, false)?;
                 }
             }
         }
@@ -1186,10 +1188,12 @@ fn render_interactive_message(terminal: &mut Terminal, message: Value, populate_
             };
             terminal.custom_message(field(&message, "customType").unwrap_or(""), body)
         }
-        Some(role @ ("assistant" | "user")) => {
+        Some("assistant") => terminal.assistant_message(&message),
+        Some("toolResult") => terminal.tool_result(message),
+        Some("user") => {
             let content = crate::agent::message_text(&message);
-            if role == "user" && populate_history { terminal.add_history(content.as_str()); }
-            terminal.message(content.as_str(), role == "user")
+            if populate_history { terminal.add_history(content.as_str()); }
+            terminal.message(content.as_str(), true)
         }
         _ => Ok(()),
     }

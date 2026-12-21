@@ -48,6 +48,7 @@ enum TranscriptEntry {
     SessionInfo(String),
     User(String),
     Assistant(String),
+    ReadTool { id: String, path: String, result: Option<Value> },
     Custom { label: String, body: String },
     Skill { name: String, body: String },
     Bash { command: String, excluded: bool, result: Value },
@@ -356,6 +357,32 @@ impl Component for Transcript<'_> {
                     render_bash(command, *excluded, result, width, self.pad, self.expanded, lines);
                     continue;
                 }
+                TranscriptEntry::ReadTool { path, result, .. } => {
+                    lines.push(String::new());
+                    let title = format!("\x1b[1mread\x1b[22m \x1b[35m{}\x1b[39m", safe_text(path));
+                    let title = Text::new(&title, 0, 0);
+                    let error = result.as_ref().is_some_and(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))));
+                    let output = result.as_ref().filter(|_| self.expanded || error)
+                        .and_then(|value| json::get(value, "content")).and_then(|value| match value {
+                            Value::Array(blocks) => Some(blocks.iter().filter_map(|block| field(block, "text"))
+                                .collect::<Vec<_>>().join("\n")),
+                            _ => None,
+                        }).unwrap_or_default();
+                    let mut decoder = crate::bash_output::Decoder::default();
+                    let mut output = decoder.push(output.as_bytes());
+                    output.push_str(&decoder.finish());
+                    let output = output.trim_end_matches('\n').split('\n').take(if self.expanded { usize::MAX } else { 10 })
+                        .map(|line| format!("\x1b[2m{}\x1b[22m", safe_text(line))).collect::<Vec<_>>().join("\n");
+                    let gap = Spacer::new(1);
+                    let body = Text::new(&output, 0, 0);
+                    let mut children: Vec<&dyn Component> = vec![&title];
+                    if self.expanded || error {
+                        children.push(&gap);
+                        children.push(&body);
+                    }
+                    Box::new(children, self.pad, 1, None).render(width, lines);
+                    continue;
+                }
                 TranscriptEntry::Summary { .. } | TranscriptEntry::CompactedHistory(_) => {
                     lines.push(String::new());
                     let (label, description) = match entry {
@@ -389,7 +416,7 @@ impl Component for Transcript<'_> {
             if text.is_empty() { continue; }
             let user = matches!(entry, TranscriptEntry::User(_));
             if user && index > 0 && matches!(self.entries[index - 1],
-                TranscriptEntry::User(_) | TranscriptEntry::Assistant(_) | TranscriptEntry::Status(_, _) |
+                TranscriptEntry::User(_) | TranscriptEntry::Assistant(_) | TranscriptEntry::ReadTool { .. } | TranscriptEntry::Status(_, _) |
                 TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. } |
                 TranscriptEntry::CompactedHistory(_) | TranscriptEntry::Custom { .. } | TranscriptEntry::Skill { .. }) {
                 lines.push(String::new());
@@ -746,6 +773,33 @@ impl Terminal {
         let text = String::from(text);
         self.transcript.push(if user { TranscriptEntry::User(text) } else { TranscriptEntry::Assistant(text) });
         self.render(None)
+    }
+
+    pub fn assistant_message(&mut self, message: &Value) -> Result<(), &'static str> {
+        let content = if field(message, "stopReason") == Some("error") {
+            String::from(field(message, "errorMessage").unwrap_or("Provider request failed"))
+        } else { crate::agent::message_text(message) };
+        self.message(content.as_str(), false)?;
+        if let Some(Value::Array(blocks)) = json::get(message, "content") {
+            for call in blocks.iter().filter(|block| field(block, "type") == Some("toolCall") && field(block, "name") == Some("read")) {
+                let Some(id) = field(call, "id") else { continue; };
+                let path = json::get(call, "arguments").and_then(|args|
+                    field(args, "file_path").or_else(|| field(args, "path"))).filter(|path| !path.is_empty()).unwrap_or("...");
+                self.transcript.push(TranscriptEntry::ReadTool { id: String::from(id), path: String::from(path), result: None });
+            }
+        }
+        self.render(None)
+    }
+
+    pub fn tool_result(&mut self, result: Value) -> Result<(), &'static str> {
+        if let Some(id) = field(&result, "toolCallId") {
+            if let Some(TranscriptEntry::ReadTool { result: entry, .. }) = self.transcript.iter_mut().rev().find(|entry|
+                matches!(entry, TranscriptEntry::ReadTool { id: key, .. } if key.as_str() == id)) {
+                *entry = Some(result);
+                return self.render(None);
+            }
+        }
+        Ok(())
     }
 
     pub fn select_fork(&mut self, messages: &[(&str, &str)]) -> Result<Option<usize>, &'static str> {

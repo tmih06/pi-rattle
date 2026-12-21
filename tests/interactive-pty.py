@@ -80,7 +80,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
         reply = {"markdown fixture": "**bold** and *italic* fixture reply",
                  "link fixture": "[Pi](https://example.com) fixture reply",
                  "blockquote fixture": "> Quoted fixture reply"}.get(content, "fixture reply")
-        for delta, reason in [({"role": "assistant", "content": reply}, None), ({}, "stop")]:
+        events = [({"role": "assistant", "content": reply}, None), ({}, "stop")]
+        if content == "read fixture":
+            call = {"index": 0, "id": "read-fixture", "type": "function",
+                    "function": {"name": "read", "arguments": '{"path":"fixture.txt"}'}}
+            events = [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]
+        for delta, reason in events:
             chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
                      "model": "demo", "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
@@ -421,6 +426,7 @@ try:
             failures = []
             wrapped_prompt = "one two three four five six seven eight nine ten " * 3 + "done"
             scrolling_prompt = "\n".join(f"editor row {index}" for index in range(10))
+            pathlib.Path(directory, "fixture.txt").write_text("read fixture output")
             scenarios = [
                 ("backspace and multiline paste", [b"hexx\x7f\x7fllo\r", b"\x1b[200~two\nlines\x1b[201~\r"],
                  ["hello", "two\nlines"]),
@@ -458,6 +464,8 @@ try:
                  (b"/export\r", b"Cannot export in-memory session to HTML")], ["hello"]),
                 ("Bash transcript", [(b"!printf '%s' shell-output\r", b"shell-output"),
                  (b"!!exit 7\r", b"(exit 7)"), b"hello\r"], ["hello"]),
+                ("read tool transcript", [b"read fixture\r", (b"\x0f", b"read fixture output"),
+                 (b"\x0f", b"Tool output: collapsed")], ["read fixture", "read fixture output"]),
                 ("new session command", [b"before\r", (b"/new\r", b"New session started"), b"after\r"],
                  ["before", "after"]),
                 ("clone session command", [b"before\r",
