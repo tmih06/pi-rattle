@@ -111,8 +111,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
             call = {"index": 0, "id": "bash-fixture", "type": "function",
                     "function": {"name": "bash", "arguments": json.dumps(args)}}
             events = [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]
-        if content == "edit fixture":
-            args = {"path": "edit-fixture.txt", "edits": [{"oldText": "old", "newText": "new"}]}
+        if content in ("edit fixture", "edit missing text"):
+            old = "old" if content == "edit fixture" else "missing"
+            args = {"path": "edit-fixture.txt", "edits": [{"oldText": old, "newText": "new"}]}
             call = {"index": 0, "id": "edit-fixture", "type": "function",
                     "function": {"name": "edit", "arguments": json.dumps(args)}}
             events = [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]
@@ -706,6 +707,8 @@ try:
                  ["write fixture", "Successfully wrote to write-fixture.txt"]),
                 ("edit tool transcript", [b"edit fixture\r"], ["edit fixture",
                  "Successfully replaced 1 block(s) in edit-fixture.txt."]),
+                ("edit tool missing text", [b"edit missing text\r"], ["edit missing text",
+                 "Could not find the exact text in edit-fixture.txt. The old text must match exactly including all whitespace and newlines."]),
                 ("model command and selector", [(b"/model\r", b"Model catalogs refreshed."),
                  (b"alt", b"Model Name: Alternate fixture"), (b"\x13", b"Default model: fixture/alternate"),
                  (b"/model fixture/demo\r", b"Model: demo"), b"hello\r"], ["hello"]),
@@ -741,11 +744,12 @@ try:
                         "ls tool transcript", "find tool transcript", "grep tool transcript",
                     } else None
                     enabled_tools = "bash" if scenario == "Bash tool transcript" else search_tool
-                    edit_fixture = scenario == "edit tool transcript"
+                    edit_fixture = scenario in {"edit tool transcript", "edit tool missing text"}
                     if edit_fixture:
                         enabled_tools = "edit"
                         edited = pathlib.Path(directory, "edit-fixture.txt")
                         source = "".join(f"context row {i}\n" if i != 7 else "change old token\n" for i in range(1, 14))
+                        expected_edit = source.replace("old", "new") if scenario == "edit tool transcript" else source
                         edited.write_text(source)
                     if model_picker:
                         catalog_path = agent / "models.json"
@@ -803,7 +807,7 @@ try:
                         assert written.read_text().splitlines() == [f"written line {i}" for i in range(1, 13)]
                         written.unlink()
                     if edit_fixture:
-                        assert edited.read_text() == source.replace("old", "new")
+                        assert edited.read_text() == expected_edit
                         edited.write_text(source)
                     if scenario == "session export command":
                         exported = pathlib.Path(directory, "exports", "fixture session.jsonl")
@@ -836,7 +840,7 @@ try:
                         url = pathlib.Path(directory, path).as_uri().encode()
                         assert all(b"\x1b]8;;" + url + b"\x1b\\" in frames[0] for frames in (expected, actual))
                     if edit_fixture:
-                        assert edited.read_text() == source.replace("old", "new")
+                        assert edited.read_text() == expected_edit
                         url = edited.as_uri().encode()
                         assert all(b"\x1b]8;;" + url + b"\x1b\\" in frames[0] for frames in (expected, actual))
                     if model_picker:
