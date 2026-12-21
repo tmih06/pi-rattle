@@ -55,6 +55,7 @@ enum TranscriptEntry {
     ReadTool { id: String, path: String, range: String, result: Option<Value> },
     WriteTool { id: String, args: Value, result: Option<Value> },
     SearchTool { id: String, name: &'static str, args: Value, result: Option<Value> },
+    ShellTool { id: String, args: Value, result: Option<Value> },
     Custom { label: String, body: String },
     Skill { name: String, body: String },
     Bash { command: String, excluded: bool, result: Value },
@@ -501,6 +502,10 @@ impl Component for Transcript<'_> {
                     Box::new(vec![&call, &body], self.pad, 1, None).render(width, lines);
                     continue;
                 }
+                TranscriptEntry::ShellTool { args, result, .. } => {
+                    render_shell_tool(args, result.as_ref(), self.expanded, width, self.pad, lines);
+                    continue;
+                }
                 TranscriptEntry::Summary { .. } | TranscriptEntry::CompactedHistory(_) => {
                     lines.push(String::new());
                     let (label, description) = match entry {
@@ -536,7 +541,8 @@ impl Component for Transcript<'_> {
             if user && index > 0 && matches!(self.entries[index - 1],
                 TranscriptEntry::User(_) | TranscriptEntry::Assistant(_) | TranscriptEntry::ReadTool { .. } | TranscriptEntry::Status(_, _) |
                 TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. } | TranscriptEntry::WriteTool { .. } |
-                TranscriptEntry::CompactedHistory(_) | TranscriptEntry::Custom { .. } | TranscriptEntry::Skill { .. }) {
+                TranscriptEntry::CompactedHistory(_) | TranscriptEntry::Custom { .. } | TranscriptEntry::Skill { .. } |
+                TranscriptEntry::SearchTool { .. } | TranscriptEntry::ShellTool { .. }) {
                 lines.push(String::new());
             }
             let text = safe_text(text);
@@ -608,10 +614,7 @@ fn search_tool_output(name: &str, result: &Value, expanded: bool) -> String {
     if let Some(Value::Array(blocks)) = json::get(result, "content") {
         let blocks = blocks.iter().filter(|block| field(block, "type") == Some("text"))
             .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n");
-        let mut decoder = crate::bash_output::Decoder::default();
-        let mut text = decoder.push(blocks.as_bytes());
-        text.push_str(&decoder.finish());
-        let text = text.replace('\r', "");
+        let text = cleaned_tool_text(&blocks);
         let text = text.trim();
         if !text.is_empty() {
             let rows: Vec<_> = text.split('\n').collect();
@@ -646,6 +649,71 @@ fn search_tool_output(name: &str, result: &Value, expanded: bool) -> String {
         if !warnings.is_empty() { output.push_str(&format!("\n\x1b[33m[Truncated: {}]\x1b[39m", warnings.join(", "))); }
     }
     output
+}
+
+fn cleaned_tool_text(text: &str) -> String {
+    let mut decoder = crate::bash_output::Decoder::default();
+    let mut cleaned = decoder.push(text.as_bytes());
+    cleaned.push_str(&decoder.finish());
+    cleaned.replace('\r', "")
+}
+
+struct ShellPreview<'a>(&'a str);
+
+impl Component for ShellPreview<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let rows = Text::new(self.0, 0, 0).rendered_lines(columns);
+        let hidden = rows.len().saturating_sub(5);
+        if hidden != 0 {
+            let hint = format!("\x1b[2m... ({} earlier lines,\x1b[22m \x1b[2mctrl+o to expand)\x1b[22m", hidden);
+            lines.push(width::truncate(&hint, columns, "...", false));
+        }
+        lines.extend_from_slice(&rows.as_ref()[hidden..]);
+    }
+}
+
+fn render_shell_tool(args: &Value, result: Option<&Value>, expanded: bool, columns: usize, pad: usize,
+    lines: &mut Vec<String>) {
+    let command = match json::get(args, "command") {
+        Some(Value::Text(command)) if !command.is_empty() => safe_text(command),
+        None | Some(Value::Null | Value::Text(_)) => String::from("\x1b[2m...\x1b[22m"),
+        _ => String::from("\x1b[31m[invalid arg]\x1b[39m"),
+    };
+    let mut header = format!("\x1b[1m$ {}\x1b[22m", command);
+    if let Some(Value::Number(timeout)) = json::get(args, "timeout").filter(|v| !matches!(v, Value::Number(t) if t == "0")) {
+        header.push_str(&format!("\x1b[2m (timeout {}s)\x1b[22m", timeout));
+    }
+    let header = Text::new(&header, 0, 0);
+    let mut children: Vec<&dyn Component> = vec![&header];
+    let blocks = match result.and_then(|result| json::get(result, "content")) {
+        Some(Value::Array(blocks)) => blocks.iter().filter(|block| field(block, "type") == Some("text"))
+            .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    };
+    let cleaned = cleaned_tool_text(&blocks);
+    let mut styled = cleaned.trim().split('\n')
+        .map(|row| format!("\x1b[2m{}\x1b[22m", row)).collect::<Vec<_>>().join("\n");
+    if expanded { styled.insert(0, '\n'); }
+    let body = Text::new(&styled, 0, 0);
+    let preview = ShellPreview(&styled);
+    let gap = Spacer::new(1);
+    if !cleaned.trim().is_empty() {
+        if expanded { children.push(&body); }
+        else { children.push(&gap); children.push(&preview); }
+    }
+    let duration = result.and_then(|message| json::get(message, "durationMs"))
+        .and_then(|value| match value { Value::Number(ms) => ms.parse::<u64>().ok(), _ => None })
+        .map(|ms| {
+            let seconds = ms / 1000;
+            let shown = if seconds < 60 { format!("{:.1}s", ms as f64 / 1000.0) }
+                else if seconds < 3600 { format!("{}m {}s", seconds / 60, seconds % 60) }
+                else { format!("{}h {}m {}s", seconds / 3600, seconds / 60 % 60, seconds % 60) };
+            format!("\n\x1b[2mTook {}\x1b[22m", shown)
+        }).unwrap_or_default();
+    let timer = Text::new(&duration, 0, 0);
+    children.push(&timer);
+    lines.push(String::new());
+    Box::new(children, pad, 1, None).render(columns, lines);
 }
 
 fn read_range(args: &Value) -> String {
@@ -1087,6 +1155,7 @@ impl Terminal {
                             range: read_range(args), result: None }
                     }
                     Some("write") => TranscriptEntry::WriteTool { id: String::from(id), args: args.clone(), result: None },
+                    Some("bash") => TranscriptEntry::ShellTool { id: String::from(id), args: args.clone(), result: None },
                     Some("ls" | "find" | "grep") => TranscriptEntry::SearchTool { id: String::from(id),
                         name: match field(call, "name") { Some("ls") => "ls", Some("find") => "find", _ => "grep" },
                         args: args.clone(), result: None },
@@ -1102,7 +1171,7 @@ impl Terminal {
         if let Some(id) = field(&result, "toolCallId") {
             if let Some(entry) = self.transcript.iter_mut().rev().find_map(|entry| match entry {
                 TranscriptEntry::ReadTool { id: key, result, .. } | TranscriptEntry::WriteTool { id: key, result, .. }
-                    | TranscriptEntry::SearchTool { id: key, result, .. }
+                    | TranscriptEntry::SearchTool { id: key, result, .. } | TranscriptEntry::ShellTool { id: key, result, .. }
                     if key.as_str() == id => Some(result),
                 _ => None,
             }) {

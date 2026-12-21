@@ -102,6 +102,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
             call = {"index": 0, "id": f"{name}-fixture", "type": "function",
                     "function": {"name": name, "arguments": json.dumps(args)}}
             events = [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]
+        if content == "bash fixture":
+            args = {"command": "printf '%s\u005cn' shell-output-{1..8}", "timeout": 5}
+            call = {"index": 0, "id": "bash-fixture", "type": "function",
+                    "function": {"name": "bash", "arguments": json.dumps(args)}}
+            events = [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]
         for delta, reason in events:
             chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
                      "model": request["model"], "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
@@ -491,6 +496,9 @@ try:
                  (b"/export\r", b"Cannot export in-memory session to HTML")], ["hello"]),
                 ("Bash transcript", [(b"!printf '%s' shell-output\r", b"shell-output"),
                  (b"!!exit 7\r", b"(exit 7)"), b"hello\r"], ["hello"]),
+                ("Bash tool transcript", [b"bash fixture\r", (b"\x0f", b"shell-output-1"),
+                 (b"\x0f", b"Tool output: collapsed")], ["bash fixture",
+                 "".join(f"shell-output-{i}\n" for i in range(1, 9))]),
                 ("read tool transcript", [b"read fixture\r", (b"\x0f", b"read fixture output"),
                  (b"\x0f", b"Tool output: collapsed")], ["read fixture", "read fixture output\nlast line"]),
                 ("read tool offset error", [b"read invalid range\r"],
@@ -531,6 +539,7 @@ try:
                     search_tool = scenario.split()[0] if scenario in {
                         "ls tool transcript", "find tool transcript", "grep tool transcript",
                     } else None
+                    enabled_tools = "bash" if scenario == "Bash tool transcript" else search_tool
                     if model_picker:
                         catalog_path = agent / "models.json"
                         original_catalog = catalog_path.read_text()
@@ -560,7 +569,7 @@ try:
                             "terminal": {"hyperlinks": False, "trueColor": False},
                         }))
                     expected = run(["node", str(upstream)], directory, scenario_env, mode, script=keys,
-                                   quit_command=quit_command, tools=search_tool, cell_size_report=cell_report)
+                                   quit_command=quit_command, tools=enabled_tools, cell_size_report=cell_report)
                     if model_picker:
                         saved_settings = agent / "settings.json"
                         defaults = json.loads(saved_settings.read_text())
@@ -582,7 +591,7 @@ try:
                         assert json.loads(trust_path.read_text()) == {str(pathlib.Path(directory).parent): True}
                         trust_path.unlink()
                     actual = run([str(candidate)], directory, scenario_env, mode, script=keys,
-                                 quit_command=quit_command, tools=search_tool, cell_size_report=cell_report)
+                                 quit_command=quit_command, tools=enabled_tools, cell_size_report=cell_report)
                     if search_tool == "ls":
                         url = search_fixture.as_uri().encode()
                         assert all(b"\x1b]8;;" + url + b"\x1b\\" in frames[0] for frames in (expected, actual))

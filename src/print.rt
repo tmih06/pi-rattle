@@ -403,6 +403,7 @@ struct PrintTransport {
     rpc: Option<RpcInput>,
     interactive: bool,
     interactive_messages: Vec<Value>,
+    interactive_shell_times: Vec<(String, Instant)>,
     manual_compaction: bool,
 }
 
@@ -664,6 +665,12 @@ impl LiveTransport for PrintTransport {
     }
 
     fn event(&mut self, event: Value) -> Result<(), &'static str> {
+        if self.interactive && field(&event, "type") == Some("tool_execution_start") &&
+            field(&event, "toolName") == Some("bash") {
+            if let Some(id) = field(&event, "toolCallId") {
+                self.interactive_shell_times.push((String::from(id), Instant::now()));
+            }
+        }
         if field(&event, "type") == Some("queue_update") {
             if let Some(rpc) = self.rpc.as_mut() {
                 let count = ["steering", "followUp"].iter().map(|key| match json::get(&event, key) {
@@ -677,7 +684,14 @@ impl LiveTransport for PrintTransport {
             if self.interactive {
                 if let Some(message) = json::get(&event, "message").filter(|message|
                     matches!(field(message, "role"), Some("assistant" | "toolResult"))) {
-                    self.interactive_messages.push(message.clone());
+                    let mut message = message.clone();
+                    if let Some(id) = field(&message, "toolCallId") {
+                        if let Some(index) = self.interactive_shell_times.iter().position(|(key, _)| key == id) {
+                            let (_, start) = self.interactive_shell_times.swap_remove(index);
+                            set_param(&mut message, "durationMs", Value::Number(start.elapsed().as_millis().to_string()));
+                        }
+                    }
+                    self.interactive_messages.push(message);
                 }
             }
             if let Some(Value::Object(state)) = self.rpc.as_mut().and_then(|rpc| rpc.state.as_mut()) {
@@ -717,7 +731,7 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     let codemode_only = json::get(settings, "codemode").and_then(|codemode| field(codemode, "mode")) == Some("only");
     let transport = PrintTransport { params, tools: Vec::new(), mcp_tools, codemode_only, extensions: Extensions::default(),
         extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false,
-        interactive_messages: Vec::new(), manual_compaction: false };
+        interactive_messages: Vec::new(), interactive_shell_times: Vec::new(), manual_compaction: false };
     Ok((session, model, transport))
 }
 
