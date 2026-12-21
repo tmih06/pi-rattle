@@ -41,6 +41,50 @@ struct Transcript<'a> {
     pad: usize,
 }
 
+struct EditorRows(Vec<String>);
+
+impl Component for EditorRows {
+    fn render(&self, _width: usize, lines: &mut Vec<String>) {
+        lines.extend(self.0.iter().cloned());
+    }
+}
+
+impl EditorRows {
+    fn layout(text: &str, offset: usize, width: usize, height: usize) -> (Self, (usize, usize)) {
+        let inner = width.saturating_sub(1).max(1);
+        let mut rows = vec![String::new()];
+        let mut cells = 0;
+        let mut cursor = (0, 0);
+        for (index, ch) in text.char_indices() {
+            let size = if ch == '\t' { 3 } else if ch.is_control() { 0 } else { char_width(ch) };
+            if ch != '\n' && cells > 0 && cells + size > inner {
+                rows.push(String::new());
+                cells = 0;
+            }
+            if index == offset { cursor = (rows.len() - 1, cells); }
+            if ch == '\n' {
+                rows.push(String::new());
+                cells = 0;
+            } else if size <= inner && !ch.is_control() {
+                rows.last_mut().unwrap().push(ch);
+                cells += size;
+            } else if ch == '\t' && size <= inner {
+                rows.last_mut().unwrap().push_str("   ");
+                cells += size;
+            }
+        }
+        if offset == text.len() { cursor = (rows.len() - 1, cells); }
+        let limit = (height * 3 / 10).max(5);
+        let start = (cursor.0 + 1).saturating_sub(limit);
+        let end = (start + limit).min(rows.len());
+        let border: String = std::iter::repeat('─').take(width).collect();
+        let mut frame = vec![border.clone()];
+        frame.extend(rows.drain(start..end));
+        frame.push(border);
+        (Self(frame), (end - cursor.0, (cursor.1 + 1).min(width)))
+    }
+}
+
 impl Component for Transcript<'_> {
     fn render(&self, width: usize, lines: &mut Vec<String>) {
         for (index, entry) in self.entries.iter().enumerate() {
@@ -53,7 +97,7 @@ impl Component for Transcript<'_> {
             if user && index > 0 && !matches!(self.entries[index - 1], TranscriptEntry::Notice(_)) {
                 lines.push(String::new());
             }
-            lines.push(String::new());
+            Spacer(1).render(width, lines);
             let pad = self.pad.min(width.saturating_sub(1) / 2);
             let start = lines.len();
             Text(text).render(width.saturating_sub(pad * 2), lines);
@@ -89,24 +133,15 @@ impl Terminal {
         let columns = (size & 0xffff) as usize;
         let rows = (size >> 16) as usize;
         let transcript = Transcript { entries: &self.transcript, pad: self.output_pad };
-        let separator = Spacer(1);
         let columns = if columns == 0 { 80 } else { columns };
-        let input = Text(editor.map_or("", |(text, _)| text));
+        let rows = if rows == 0 { 24 } else { rows };
+        let editor = editor.map(|(text, offset)| EditorRows::layout(text, offset, columns, rows));
         let mut root = Container { children: Vec::new() };
         if !self.transcript.is_empty() { root.children.push(&transcript); }
-        if editor.is_some() {
-            if !root.children.is_empty() { root.children.push(&separator); }
-            root.children.push(&input);
+        if let Some((input, _)) = &editor {
+            root.children.push(input);
         }
-        let cursor = editor.map(|(text, offset)| {
-            let mut lines = Vec::new();
-            input.render(columns, &mut lines);
-            let mut prefix = Vec::new();
-            Text(&text[..offset]).render(columns, &mut prefix);
-            let column = prefix.last().map_or(0, |line| line.chars().map(char_width).sum::<usize>());
-            (lines.len() - prefix.len(), (column + 1).min(columns))
-        });
-        self.tui.render(columns, if rows == 0 { 24 } else { rows }, &root, cursor, write)
+        self.tui.render(columns, rows, &root, editor.as_ref().map(|(_, cursor)| *cursor), write)
     }
 
     pub fn line(&mut self, text: &str) -> Result<(), &'static str> {
@@ -122,10 +157,9 @@ impl Terminal {
     }
 
     fn draw_editor(&mut self) -> Result<(), &'static str> {
-        let mut buffer = String::from("> ");
-        editor_display(&mut buffer, &self.editor.bytes[..self.editor.cursor]);
+        let mut buffer = String::from_utf8_lossy(&self.editor.bytes[..self.editor.cursor]).into_owned();
         let cursor = buffer.len();
-        editor_display(&mut buffer, &self.editor.bytes[self.editor.cursor..]);
+        buffer.push_str(&String::from_utf8_lossy(&self.editor.bytes[self.editor.cursor..]));
         self.render(Some((buffer.as_str(), cursor)))
     }
 
@@ -259,13 +293,6 @@ fn kitty_key(bytes: &[u8]) -> Option<Sequence> {
         _ => return None,
     };
     Some(Sequence::Edit(edit))
-}
-
-fn editor_display(output: &mut String, bytes: &[u8]) {
-    for ch in String::from_utf8_lossy(bytes).chars() {
-        if ch == '\n' { output.push_str("\n  "); }
-        else if !ch.is_control() { output.push(ch); }
-    }
 }
 
 fn control_key(byte: u8) -> Option<Key> {

@@ -152,17 +152,18 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, differential=Fal
                 os.write(master, b"\x04")
             elif verify_redraw:
                 read_until(b"\x1b[?2026l")
+                read_until("─".encode() * 100)
                 start = len(output)
                 os.write(master, b"hexx\x7f\x7fllo")
-                read_until(b"> hello", start)
-                read_until(b"\x1b[?2026l", output.index(b"> hello", start))
+                read_until(b"hello", start)
+                read_until(b"\x1b[?2026l", output.index(b"hello", start))
                 edit = output[start:]
-                assert b"\x1b[2K" in edit and b"\x1b[2J" not in edit and b"v1.10.0" not in edit, edit
+                assert b"\x1b[2K" in edit and b"\x1b[2J" not in edit and b"v1.10.0" not in edit and "─".encode() not in edit, edit
                 termios.tcsetwinsize(slave, (25, 80))
                 start = len(output)
                 read_until(b"\x1b[2J", start)
-                read_until(b"> hello", start)
-                read_until(b"\x1b[?2026l", output.index(b"> hello", start))
+                read_until(b"hello", start)
+                read_until(b"\x1b[?2026l", output.index(b"hello", start))
                 assert b"v1.10.0" in output[start:], output[start:]
                 start = len(output)
                 os.write(master, b"\r")
