@@ -693,6 +693,8 @@ try:
                 ("grapheme movement and deletion", ["e\u0301👨‍👩‍👧‍👦🇻🇳\x7f\x1b[D\x7f\x1b[3~hello\r".encode()],
                  ["hello"]),
                 ("prompt history", [b"hello\r", b"\x1b[A\r"], ["hello", "hello"]),
+                ("Kitty keypad editing", [b"\x1b[57400u\x1b[57415u\x1b[57401u\x1b[57423u"
+                    b"\x1b[57418u\x1b[57426u\x1b[57424u\x1b[57417u\x1b[57413u\x1b[57414u"], ["1+2"]),
                 ("configured prompt history", [
                     b"older prompt\r", b"\x1b[200~newer\nmultiline prompt\x1b[201~\r",
                     (b"draft\x1b[D\x1b[D\x10", b"multiline prompt"),

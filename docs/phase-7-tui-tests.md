@@ -17,7 +17,7 @@ The table records file-level status, not the number of native assertions. “Par
 | fuzzy | 20/20 — `fuzzy_cases` |
 | input | Partial — `input_layout` |
 | keybindings | 7/7 — `keybinding_cases`; configurable dispatch is wired for prompt-history actions only |
-| keys | Unmapped |
+| keys | Partial — Kitty keypad printable codes in `kitty_keypad_cases`; keypad editing and submission in `tests/interactive-pty.py` |
 | latex | Unmapped |
 | layout | Partial — `text_and_box_layout` |
 | markdown | Partial — `markdown_cases` and `markdown_table_cases` |
