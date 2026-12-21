@@ -1,4 +1,4 @@
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import { createServer as createSocketServer, type Socket } from "node:net";
 import { createInterface } from "node:readline";
 import type { InMemoryTransport } from "@earendil-works/pi-mcp/testing";
@@ -6,12 +6,34 @@ import type { InMemoryTransport } from "@earendil-works/pi-mcp/testing";
 export async function serveMcpFixture(
     pair: { client: InMemoryTransport; server: InMemoryTransport },
     onInitialize: () => void,
+    listChanges = false,
 ) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     if (!state) throw new Error("MCP server fixture used outside a test");
     await pair.server.start();
     await pair.client.start();
+    let stream: ServerResponse | undefined;
+    const pending: string[] = [];
+    const removeChanges = listChanges ? pair.client.onMessage((message) => {
+        if (!("method" in message) || message.method !== "notifications/tools/list_changed") return;
+        const frame = "data: " + JSON.stringify(message) + "\n\n";
+        if (stream) stream.write(frame);
+        else pending.push(frame);
+    }) : undefined;
     const http = createServer(async (request, response) => {
+        if (request.method === "DELETE") { response.writeHead(204).end(); return; }
+        if (request.method === "GET") {
+            if (!listChanges) { response.writeHead(405).end(); return; }
+            if (request.headers["mcp-session-id"] !== "list-changes" || request.headers.accept !== "text/event-stream") {
+                response.writeHead(400).end();
+                return;
+            }
+            response.writeHead(200, { "Content-Type": "text/event-stream" }).flushHeaders();
+            stream = response;
+            response.on("close", () => { if (stream === response) stream = undefined; });
+            for (const frame of pending.splice(0)) response.write(frame);
+            return;
+        }
         const chunks: Buffer[] = [];
         for await (const chunk of request) chunks.push(chunk);
         const message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -24,12 +46,22 @@ export async function serveMcpFixture(
         const remove = pair.client.onMessage((reply) => {
             if (!("id" in reply) || reply.id !== message.id) return;
             remove();
-            response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(reply));
+            response.setHeader("Content-Type", "application/json");
+            if (listChanges && message.method === "initialize" && "result" in reply &&
+                reply.result && typeof reply.result === "object") {
+                response.setHeader("Mcp-Session-Id", "list-changes");
+                response.end(JSON.stringify({ ...reply, result: {
+                    ...reply.result, capabilities: { tools: { listChanged: true } },
+                } }));
+            } else {
+                response.end(JSON.stringify(reply));
+            }
         });
         response.once("close", remove);
         await pair.client.send(message);
     });
     state.cleanups.push(async () => {
+        removeChanges?.();
         http.closeAllConnections();
         http.close();
         await pair.client.close();

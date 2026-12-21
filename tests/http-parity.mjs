@@ -14,10 +14,16 @@ const { SseDecoder } = await import(pathToFileURL(resolve(
 const chunks = [Buffer.from(": ping\r"), Buffer.from("\nevent: delta\n"), Buffer.from("data: é\n\ndata: tail")];
 const requests = [];
 const mcpRequests = [];
+const mcpDeletes = [];
 const server = createServer(async (request, response) => {
     const payload = [];
     for await (const bytes of request) payload.push(bytes);
     if (request.url === "/mcp") {
+        if (request.method === "DELETE") {
+            mcpDeletes.push(request.headers["mcp-session-id"]);
+            response.writeHead(204).end();
+            return;
+        }
         const message = JSON.parse(Buffer.concat(payload).toString());
         mcpRequests.push({ message, headers: request.headers });
         if (message.method === "notifications/initialized") {
@@ -68,6 +74,7 @@ try {
     await assert.rejects(native.request("mcp.tools", { url: endpoint, headers: { "X-Fixture": "one\nX-Other: two" } }),
         /Invalid MCP HTTP header/);
     assert.equal(mcpRequests.length, 7);
+    assert.deepEqual(mcpDeletes, ["fixture-session", "fixture-session"]);
     for (const { message, headers } of mcpRequests.filter(({ message }) => message.method !== "initialize")) {
         assert.equal(headers["mcp-protocol-version"], "2025-03-26");
         assert.equal(headers["mcp-session-id"], "fixture-session");

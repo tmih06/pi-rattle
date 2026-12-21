@@ -1,4 +1,5 @@
 #include <curl/curl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,14 +33,22 @@ static size_t write_chunk(char *bytes, size_t size, size_t count, void *context)
     return stream->chunk(stream->context, bytes, length, (int32_t)response) ? length : 0;
 }
 
+static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
+static CURLcode curl_initialization;
+
+static void initialize_curl(void) {
+    curl_initialization = curl_global_init(CURL_GLOBAL_DEFAULT);
+}
+
 static int32_t request(const char *url, size_t url_length, const char *body, size_t body_length,
                      const char *headers, size_t headers_length, pi_http_chunk chunk, void *context,
-                     pi_http_continue keep_going, pi_http_chunk header, int32_t *status) {
+                     pi_http_continue keep_going, pi_http_chunk header, int32_t *status, int get) {
     if (url_length == 0 || url_length == SIZE_MAX || memchr(url, 0, url_length) ||
         memchr(headers, 0, headers_length) || memchr(headers, '\r', headers_length)) {
         return CURLE_BAD_FUNCTION_ARGUMENT;
     }
-    CURLcode result = curl_global_init(CURL_GLOBAL_DEFAULT);
+    if (pthread_once(&curl_once, initialize_curl) != 0) return CURLE_FAILED_INIT;
+    CURLcode result = curl_initialization;
     if (result != CURLE_OK) return result;
     CURL *curl = curl_easy_init();
     char *target = malloc(url_length + 1);
@@ -92,7 +101,10 @@ static int32_t request(const char *url, size_t url_length, const char *body, siz
     SET(CURLOPT_SSL_VERIFYHOST, 2L);
     SET(CURLOPT_NOSIGNAL, 1L);
     SET(CURLOPT_HTTPHEADER, list);
-    if (body) {
+    if (get) {
+        SET(CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+        SET(CURLOPT_HTTPGET, 1L);
+    } else if (body) {
         SET(CURLOPT_CONNECTTIMEOUT_MS, 10000L);
         SET(CURLOPT_TIMEOUT_MS, 120000L);
         SET(CURLOPT_POSTFIELDS, body);
@@ -119,7 +131,6 @@ done:
     curl_easy_cleanup(curl);
     curl_slist_free_all(list);
     free(target);
-    curl_global_cleanup();
     return result;
 }
 
@@ -127,12 +138,19 @@ int32_t pi_http_post(const char *url, size_t url_length, const char *body, size_
                      const char *headers, size_t headers_length, pi_http_chunk chunk, void *context,
                      pi_http_continue keep_going, int32_t *status) {
     return request(url, url_length, body, body_length, headers, headers_length, chunk, context,
-                keep_going, NULL, status);
+                keep_going, NULL, status, 0);
 }
 
 int32_t pi_http_exchange(const char *url, size_t url_length, const char *body, size_t body_length,
                          const char *headers, size_t headers_length, pi_http_chunk chunk, void *context,
                          pi_http_continue keep_going, pi_http_chunk header, int32_t *status) {
     return request(url, url_length, body, body_length, headers, headers_length, chunk, context,
-                keep_going, header, status);
+                keep_going, header, status, 0);
+}
+
+int32_t pi_http_get(const char *url, size_t url_length, const char *headers, size_t headers_length,
+                    pi_http_chunk chunk, void *context, pi_http_continue keep_going,
+                    pi_http_chunk header, int32_t *status) {
+    return request(url, url_length, NULL, 0, headers, headers_length, chunk, context,
+                   keep_going, header, status, 1);
 }

@@ -6,6 +6,8 @@ use crate::models::field;
 use std::env;
 use std::string::{String, ToString};
 use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
@@ -29,9 +31,16 @@ struct Client {
     resources: bool,
     instructions: String,
     tools_changed: bool,
+    notification_stream: Option<NotificationStream>,
 }
 
 enum Transport { Http { url: String, headers: String, oauth: Option<OAuth> }, Stdio(Duplex) }
+
+struct NotificationStream {
+    changes: mpsc::Receiver<()>,
+    stop: mpsc::SyncSender<()>,
+    thread: thread::JoinHandle<()>,
+}
 
 struct OAuth {
     agent: PathBuf,
@@ -197,6 +206,31 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 impl Client {
+    fn start_notification_stream(&mut self) {
+        let Transport::Http { url, headers: configured, .. } = &self.transport else { return; };
+        let mut headers = format!("Accept: text/event-stream\nMCP-Protocol-Version: {}{}", self.version, configured);
+        if let Some(session) = &self.session {
+            headers.push_str("\nMcp-Session-Id: ");
+            headers.push_str(session.as_str());
+        }
+        if let Some(token) = &self.last_token {
+            headers.push_str("\nAuthorization: Bearer ");
+            headers.push_str(token.as_str());
+        }
+        let url = url.clone();
+        let (changed, changes) = mpsc::sync_channel(1);
+        let (stop, stopped) = mpsc::sync_channel(1);
+        let thread = thread::spawn(move || {
+            http::events(url.as_str(), headers.as_str(), &mut |event| {
+                if json::parse(event.data.as_str()).is_ok_and(|message| is_tools_changed(&message)) {
+                    let _ = changed.try_send(());
+                }
+                true
+            }, &mut || matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        });
+        self.notification_stream = Some(NotificationStream { changes, stop, thread });
+    }
+
     fn send(&mut self, method: &str, params: Value, notification: bool) -> Result<Value, &'static str> {
         let mut headers = format!("Content-Type: application/json\nAccept: application/json, text/event-stream\nMCP-Protocol-Version: {}", self.version);
         if let Some(session) = &self.session {
@@ -299,6 +333,10 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
+        if let Some(stream) = self.notification_stream.take() {
+            let _ = stream.stop.try_send(());
+            let _ = stream.thread.join();
+        }
         let Some(session) = self.session.as_ref() else { return; };
         let Transport::Http { url, headers, .. } = &self.transport else { return; };
         let mut request = format!("MCP-Protocol-Version: {}\nMcp-Session-Id: {}{}", self.version, session, headers);
@@ -390,7 +428,7 @@ fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>)
         _ => return Err(String::from("Expected exactly one MCP server URL or command")),
     };
     let mut client = Client { transport, version: String::from(VERSION), session: None, last_token: None, next: 1,
-        resources: false, instructions: String::new(), tools_changed: false };
+        resources: false, instructions: String::new(), tools_changed: false, notification_stream: None };
     let hello = client.send("initialize", object([("protocolVersion", text(VERSION)),
         ("capabilities", object([])), ("clientInfo", object([("name", text("pi-rattle")), ("version", text("1.10.0"))]))]), false)?;
     let version = field(&hello, "protocolVersion").ok_or("Missing MCP protocol version")?;
@@ -399,6 +437,10 @@ fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>)
     client.instructions = String::from(field(&hello, "instructions").unwrap_or(""));
     client.resources = matches!(json::get(&hello, "capabilities").and_then(|caps| json::get(caps, "resources")), Some(Value::Object(_)));
     client.send("notifications/initialized", object([]), true)?;
+    if matches!(json::get(&hello, "capabilities").and_then(|caps| json::get(caps, "tools"))
+        .and_then(|tools| json::get(tools, "listChanged")), Some(Value::Bool(true))) {
+        client.start_notification_stream();
+    }
     Ok(client)
 }
 
@@ -652,7 +694,8 @@ impl DirectTools {
             else if default != Some("deferred") && resource_exposure != Some("direct") { resource_exposure = Some("codemode"); }
             else if resource_exposure.is_none() { resource_exposure = Some("deferred"); }
         }
-        if direct.definitions.len() != start || resources || matches!(&client.transport, Transport::Stdio(_)) {
+        if direct.definitions.len() != start || resources || client.notification_stream.is_some() ||
+            matches!(&client.transport, Transport::Stdio(_)) {
             let source = field(&config, "description").map(str::trim).filter(|description| !description.is_empty())
                 .unwrap_or(client.instructions.trim());
             let summary = source.lines().map(str::trim).find(|line| !line.is_empty() && !line.ends_with(':'))
@@ -731,6 +774,9 @@ impl DirectTools {
         let mut changed = false;
         for index in 0..self.connections.len() {
             let client = &mut self.connections[index];
+            if let Some(stream) = &client.notification_stream {
+                client.tools_changed |= stream.changes.try_recv().is_ok();
+            }
             if let Transport::Stdio(child) = &mut client.transport {
                 for _ in 0..256 {
                     let Ok(Some(line)) = child.try_read_record() else { break; };
