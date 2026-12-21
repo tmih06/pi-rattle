@@ -115,7 +115,8 @@ const server = createServer(async (request, response) => {
             ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
             : body.method === "tools/list"
                 ? { tools: [{ name: "echo", inputSchema: { type: "object", properties: { value: { type: "string" } } } }] }
-                : { content: [{ type: "text", text: "http:" + body.params.arguments.value }] };
+                : { content: [{ type: "text", text: "http:" + body.params.arguments.value }],
+                    structuredContent: { value: body.params.arguments.value }, _meta: { fixture: true } };
         const reply = JSON.stringify({ jsonrpc: "2.0", id: body.id, result });
         if (body.method === "tools/list") {
             response.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "fixture-session" });
@@ -148,7 +149,7 @@ const server = createServer(async (request, response) => {
         }
         const prompt = messages.at(-1).content?.[0]?.text ?? messages.at(-1).content;
         if (prompt === "MCP codemode failure fixture" && tools?.some(({ function: definition }) => definition.name === "codemode")) {
-            const code = 'text("partial");\nconsole.log("log");\nawait tools.mcp__http__echo({ value: "sample" });\nthrow new Error("boom");';
+            const code = 'text("partial");\nconsole.log("log");\nconst result = await tools.mcp__http__echo({ value: "sample" }); if (result._meta !== undefined || result.structuredContent.value !== "sample") throw new Error("unexpected MCP result");\nthrow new Error("boom");';
             const chunks = [
                 openai({ role: "assistant", tool_calls: [{ index: 0, id: "codemode-fixture", type: "function",
                     function: { name: "codemode", arguments: JSON.stringify({ code }) } }] }),
