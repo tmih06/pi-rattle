@@ -14,7 +14,7 @@ The table records file-level status, not the number of native assertions. “Par
 | editor-history-keybindings | Partial — `prompt_history_restores_draft` |
 | editor | Partial — editor cases in `tests/tui-editor.rt` |
 | exit-restore | Unmapped in unit suite |
-| fuzzy | Partial — `fuzzy_cases` |
+| fuzzy | 20/20 — `fuzzy_cases` |
 | input | Partial — `input_layout` |
 | keybindings | Unmapped |
 | keys | Unmapped |
@@ -44,7 +44,7 @@ The table records file-level status, not the number of native assertions. “Par
 | terminal-colors | Partial — `terminal_color_reports` |
 | terminal-image | Partial — `terminal_images`, `terminal_image_sizing`, `terminal_capabilities`, `terminal_image_dimensions`, `terminal_image_fallback` |
 | terminal | Unmapped in unit suite |
-| text | Partial — `text_cache_identity`, `text_and_box_layout` |
+| text | 1/1 — `text_cache_identity` |
 | truncate-to-width | Partial — `truncate_to_width_cases` |
 | truncated-text | 9/9 — `truncated_text_cases` |
 | tui-alt-screen | Unmapped in unit suite |
@@ -58,4 +58,4 @@ The table records file-level status, not the number of native assertions. “Par
 | word-navigation | Partial — `word_navigation_boundaries` |
 | wrap-ansi | Partial — `ansi_wrapping_cases` |
 
-Audited full-file mappings: **10/51 files, 43/1,252 cases**. Partial matches are not included in this count.
+Audited full-file mappings: **12/51 files, 64/1,252 cases**. Partial matches are not included in this count.
