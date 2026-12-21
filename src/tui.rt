@@ -506,6 +506,19 @@ fn composite_overlays(lines: &mut Vec<String>, overlays: &[Overlay<'_>], width: 
         content.truncate(rows);
         let row = overlay_position(options.row, options.vertical, options.offset_y, top, available_height - content.len());
         let column = overlay_position(options.column, options.horizontal, options.offset_x, left, available_width - columns);
+        if !content.is_empty() {
+            let first = viewport + row;
+            let end = first + content.len();
+            for (index, line) in lines.iter_mut().enumerate() {
+                if terminal_image::image_extent(line).is_some_and(|image|
+                    index.saturating_sub(image.rows_up) < end &&
+                    index.saturating_add(image.rows_down) >= first &&
+                    image.start_column < column + columns && image.end_column > column
+                ) {
+                    *line = terminal_image::strip_image_sequences(line);
+                }
+            }
+        }
         for (index, line) in content.iter().enumerate() {
             let base = &mut lines[viewport + row + index];
             *base = composite_line(base, line, column, columns, width);
@@ -558,7 +571,7 @@ impl Tui {
         if !self.fullscreen { return self.render_inline(width, height, lines, cursor, write); }
         if lines.len() > height { lines.drain(..lines.len() - height); }
         let resized = (width, height) != (self.width, self.height);
-        let mut out = String::new();
+        let mut out = removed_images(&self.previous, &lines);
         if resized { out.push_str("\x1b[2J"); }
         let count = if resized { lines.len() } else { lines.len().max(self.previous.len()) };
         for row in 0..count {
@@ -567,8 +580,7 @@ impl Tui {
             out.push_str(format!("\x1b[{};1H", row + 1).as_str());
             if !resized { out.push_str("\x1b[2K"); }
             if let Some(line) = next {
-                out.push_str(width::normalize_terminal_output(line).as_ref());
-                out.push_str(RESET);
+                write_row(&mut out, line);
             }
         }
         let cursor = cursor.and_then(|(from_end, column)| {
@@ -603,13 +615,12 @@ impl Tui {
         let mutable_end = (0..count).rev().find(|&row| lines.get(row) != self.previous.get(row)).unwrap_or(0);
         let mut row = self.hardware_row;
         let mut top = self.viewport_top;
-        let mut out = String::new();
+        let mut out = removed_images(&self.previous, &lines);
         if reset || self.previous.is_empty() {
             if reset { out.push_str("\x1b[2J\x1b[H\x1b[3J"); }
             for (index, line) in lines.iter().enumerate() {
                 if index > 0 { out.push_str("\r\n"); }
-                out.push_str(width::normalize_terminal_output(line).as_ref());
-                out.push_str(RESET);
+                write_row(&mut out, line);
             }
             row = last_row;
             top = lines.len().saturating_sub(height);
@@ -625,8 +636,7 @@ impl Tui {
                 }
                 out.push_str("\x1b[2K");
                 if let Some(line) = lines.get(index) {
-                    out.push_str(width::normalize_terminal_output(line).as_ref());
-                    out.push_str(RESET);
+                    write_row(&mut out, line);
                 }
             }
             row = mutable_end;
@@ -659,6 +669,27 @@ impl Tui {
         out.push_str("\r\n\x1b[?25h");
         out
     }
+}
+
+fn write_row(out: &mut String, line: &str) {
+    if terminal_image::is_image_line(line) {
+        out.push_str(line);
+    } else {
+        out.push_str(width::normalize_terminal_output(line).as_ref());
+        out.push_str(RESET);
+    }
+}
+
+fn removed_images(previous: &[String], next: &[String]) -> String {
+    let mut out = String::new();
+    for (row, line) in previous.iter().enumerate() {
+        if next.get(row) != Some(line) {
+            if let Some(id) = terminal_image::kitty_placement_id(line) {
+                out.push_str(&terminal_image::delete_kitty_image(id));
+            }
+        }
+    }
+    out
 }
 
 fn move_rows(out: &mut String, from: usize, to: usize) {

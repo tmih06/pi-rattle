@@ -41,6 +41,65 @@ pub fn is_image_line(line: &str) -> bool {
     line.contains(KITTY) || line.contains(ITERM2)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ImageExtent {
+    pub rows_up: usize,
+    pub rows_down: usize,
+    pub start_column: usize,
+    pub end_column: usize,
+}
+
+fn kitty_control<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let (_, command) = line.split_once(KITTY)?;
+    let (controls, _) = command.split_once(';')?;
+    controls.split(',').find_map(|control| control.strip_prefix(name))
+}
+
+fn cursor_up(prefix: &str) -> Option<(usize, usize)> {
+    let at = prefix.rfind("\x1b[")?;
+    let value = prefix[at + 2..].strip_suffix('A')?;
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+    Some((at, value.parse().ok()?))
+}
+
+pub fn image_extent(line: &str) -> Option<ImageExtent> {
+    if let Some((prefix, _)) = line.split_once(KITTY) {
+        let start_column = width::visible(prefix);
+        let columns = kitty_control(line, "c=").and_then(|value| value.parse().ok()).unwrap_or(usize::MAX);
+        return Some(ImageExtent { rows_up: 0, rows_down: kitty_placement_rows(line).unwrap_or(1) - 1,
+            start_column, end_column: start_column.saturating_add(columns) });
+    }
+    let (prefix, command) = line.split_once(ITERM2)?;
+    let (end, rows_up) = cursor_up(prefix).unwrap_or((prefix.len(), 0));
+    let start_column = width::visible(&prefix[..end]);
+    let columns = command.split_once(':').and_then(|(controls, _)| {
+        controls.split(';').find_map(|control| control.strip_prefix("width=")?.parse().ok())
+    }).unwrap_or(usize::MAX);
+    Some(ImageExtent { rows_up, rows_down: 0, start_column, end_column: start_column.saturating_add(columns) })
+}
+
+pub fn strip_image_sequences(mut line: &str) -> String {
+    let mut result = String::new();
+    loop {
+        let (prefix, terminator) = match (line.find(KITTY), line.find(ITERM2)) {
+            (Some(kitty), iterm) if iterm.is_none_or(|iterm| kitty < iterm) => (KITTY, ST),
+            (_, Some(_)) => (ITERM2, "\x07"),
+            _ => break,
+        };
+        let (before, command) = line.split_once(prefix).unwrap();
+        let Some((_, after)) = command.split_once(terminator) else { break; };
+        let end = if prefix == ITERM2 { cursor_up(before).map_or(before.len(), |(at, _)| at) } else { before.len() };
+        result.push_str(&before[..end]);
+        line = after;
+    }
+    result.push_str(line);
+    result
+}
+
+pub fn kitty_placement_id(line: &str) -> Option<u32> {
+    kitty_control(line, "i=")?.parse::<u32>().ok().filter(|&id| id > 0)
+}
+
 pub fn encode_kitty(data: &str, columns: usize, rows: usize, id: Option<u32>, move_cursor: bool) -> String {
     let mut sequence = format!("{}a=T,f=100,q=2", KITTY);
     if !move_cursor { sequence.push_str(",C=1"); }
@@ -70,10 +129,7 @@ pub fn encode_kitty(data: &str, columns: usize, rows: usize, id: Option<u32>, mo
 }
 
 pub fn kitty_placement_rows(line: &str) -> Option<usize> {
-    let (_, command) = line.split_once(KITTY)?;
-    let (controls, _) = command.split_once(';')?;
-    controls.split(',').find_map(|control| control.strip_prefix("r=")?.parse::<usize>().ok())
-        .filter(|&rows| rows > 0)
+    kitty_control(line, "r=")?.parse::<usize>().ok().filter(|&rows| rows > 0)
 }
 
 pub fn delete_kitty_image(id: u32) -> String {
