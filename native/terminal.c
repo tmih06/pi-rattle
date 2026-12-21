@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 static struct termios original;
-static int active, fullscreen;
+static int active, fullscreen, modify_other_keys;
 static volatile sig_atomic_t interrupted;
 static const int signals[] = {SIGHUP, SIGINT, SIGTERM};
 static struct sigaction previous[sizeof(signals) / sizeof(*signals)];
@@ -38,15 +38,23 @@ static int terminal_write(const char *text) {
     return terminal_write_bytes(text, strlen(text));
 }
 
+int32_t pi_terminal_modify_other_keys(int32_t enabled) {
+    if (terminal_write(enabled ? "\x1b[>4;2m" : "\x1b[>4;0m") < 0) return -1;
+    modify_other_keys = enabled;
+    return 0;
+}
+
 void pi_terminal_stop(int32_t connected, const char *inline_finish, size_t inline_len) {
     if (!active) return;
     active = 0;
     if (connected) {
         terminal_write("\x1b[<u\x1b[?2004l");
+        if (modify_other_keys) terminal_write("\x1b[>4;0m");
         if (fullscreen) terminal_write("\x1b[?1049l\x1b[?25h");
         else if (inline_len) terminal_write_bytes(inline_finish, inline_len);
         else terminal_write("\x1b[?25h");
     }
+    modify_other_keys = 0;
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
     for (size_t i = 0; i < sizeof(signals) / sizeof(*signals); i++)
         sigaction(signals[i], &previous[i], NULL);

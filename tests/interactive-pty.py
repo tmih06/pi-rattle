@@ -617,6 +617,17 @@ try:
                     assert actual == expected, (launch, override, reply, actual)
                     assert (query in output) == (override is None), (launch, override, output[:300])
             print("Interactive PTY differential: program status negotiation and lifecycle matched")
+            for launch in (["node", str(upstream)], [str(candidate)]):
+                for reply, uses_fallback in [(b"\x1b[?7u" + da, False), (b"\x1b[?0u" + da, True), (da, True)]:
+                    start = len(Provider.prompts)
+                    line_break = b"\x1b[27;2;13~" if uses_fallback else b"\x1b[13;2u"
+                    _, output, _ = run(launch, directory, env, "regular", status_reply=reply,
+                                       script=[b"two" + line_break + b"lines\r"],
+                                       quit_command=True, capture_shutdown=True)
+                    assert Provider.prompts[start:] == ["two\nlines"], (launch, reply, Provider.prompts[start:])
+                    assert output.count(b"\x1b[>4;2m") == uses_fallback, (launch, reply, output[-500:])
+                    assert output.count(b"\x1b[>4;0m") == uses_fallback, (launch, reply, output[-500:])
+            print("Interactive PTY differential: Kitty and modifyOtherKeys negotiation, Shift+Enter and cleanup matched")
             escape_env = {**env, "PI_TUI_ESC_TIMEOUT": "400"}
             for launch in (["node", str(upstream)], [str(candidate)]):
                 start = len(Provider.prompts)
