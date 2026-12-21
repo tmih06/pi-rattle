@@ -374,6 +374,8 @@ try:
                  ["hello"]),
                 ("prompt history", [b"hello\r", b"\x1b[A\r"], ["hello", "hello"]),
                 ("character jumps", [b"hllo\x01\x1dle\r", b"wold\x1b\x1dlr\r"], ["hello", "world"]),
+                ("backslash enter and jump cancellation",
+                 [b"two\\\rlines\r", b"hello\x01\x1d\x1dO\r"], ["two\nlines", "Ohello"]),
                 ("word-wrapped user message", [b"\x1b[200~" + wrapped_prompt.encode() + b"\x1b[201~\r"],
                  [wrapped_prompt]),
                 ("thinking command and selector", [(b"/thinking off\r", b"Thinking level: off"),
