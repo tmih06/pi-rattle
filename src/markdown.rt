@@ -321,6 +321,10 @@ fn inline(text: &str, style: &str, markdown: &Markdown<'_>, depth: u8) -> String
         } else {
             angle_link(rest).map(|(url, after)| (url, url, after, true))
         };
+        let bare = link.is_none().then(|| bare_link(rest)).flatten();
+        let www_href = bare.filter(|(url, _)| url.starts_with("www."))
+            .map(|(url, _)| format!("http://{}", url));
+        let link = link.or_else(|| bare.map(|(url, after)| (url, www_href.as_deref().unwrap_or(url), after, true)));
         if let Some((label, href, after, literal)) = link {
             let openable = link_scheme(href);
             let clickable = openable && markdown.hyperlinks;
@@ -332,7 +336,8 @@ fn inline(text: &str, style: &str, markdown: &Markdown<'_>, depth: u8) -> String
             } else {
                 rendered.push_str(&styled);
             }
-            if !clickable && label != href && href.strip_prefix("mailto:") != Some(label) {
+            if !clickable && label != href && href.strip_prefix("mailto:") != Some(label)
+                && www_href.is_none() {
                 rendered.push_str(&format!("\x1b[2m ({})\x1b[22m", href));
             }
             rendered.push_str(style);
@@ -387,6 +392,42 @@ fn link_scheme(url: &str) -> bool {
 fn angle_link(text: &str) -> Option<(&str, &str)> {
     let (url, after) = text.strip_prefix('<')?.split_once('>')?;
     (link_scheme(url) && !url.chars().any(|ch| ch.is_whitespace() || ch == '<')).then_some((url, after))
+}
+
+fn bare_link(text: &str) -> Option<(&str, &str)> {
+    let prefix_len = if text.starts_with("www.") { 4 } else {
+        ["https://", "http://", "ftp://"].iter().find(|prefix|
+            text.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix)))?.len()
+    };
+    let body = &text[prefix_len..];
+    if !body.as_bytes().first().is_some_and(|&byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+        return None;
+    }
+    let boundary = body.find(|ch: char| ch.is_whitespace() || ch == '<' ||
+        "·—‘’“”…、。〃〈〉《》「」『』【】〔〕〖〗〘〙〚〛〜〝〞〟〰〽゠・﹅﹆！（），．：；？［］｛｝｡｢｣､･𖿢".contains(ch))
+        .unwrap_or(body.len());
+    let body = &body[..boundary];
+    let mut end = 0;
+    let mut offset = 0;
+    while offset < body.len() {
+        let remaining = &body[offset..];
+        let ch = remaining.chars().next().unwrap();
+        match ch {
+            '(' => {
+                let Some(close) = remaining.find(')') else { break; };
+                offset += close + 1;
+                end = offset;
+            }
+            '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '\'' | '"' | '~' | ')' => offset += 1,
+            '&' if remaining.strip_prefix('&').and_then(|value| value.strip_suffix(';'))
+                .is_some_and(|entity| !entity.is_empty() && entity.bytes().all(|byte| byte.is_ascii_alphanumeric())) => break,
+            _ => {
+                offset += ch.len_utf8();
+                end = offset;
+            }
+        }
+    }
+    (end != 0).then(|| text.split_at(prefix_len + end))
 }
 
 fn explicit_link(text: &str) -> Option<(&str, &str, &str)> {

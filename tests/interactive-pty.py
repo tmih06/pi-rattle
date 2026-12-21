@@ -83,6 +83,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         reply = {"markdown fixture": "**bold** and *italic* fixture reply",
                  "link fixture": "[Pi](https://example.com) fixture reply",
                  "angle link fixture": "<https://example.com/中文，路径> fixture reply",
+                 "bare link fixture": "https://example.com/中文.，fixture reply",
                  "table fixture": "| Name | Age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |",
                  "single table fixture": "$$\nx^2\n\nValue\n| --- |\n1",
                  "strike fixture": "Use ~~strikethrough~~ here and ~single tildes~ literally",
@@ -725,6 +726,7 @@ try:
                 ("assistant Markdown link", [b"link fixture\r"], ["link fixture"]),
                 ("assistant Markdown hyperlink", [b"link fixture\r"], ["link fixture"]),
                 ("assistant Markdown angle autolink", [b"angle link fixture\r"], ["angle link fixture"]),
+                ("assistant Markdown bare URL", [b"bare link fixture\r"], ["bare link fixture"]),
                 ("changelog command", [(b"/changelog\r", b"Newer entry")], []),
                 ("terminal capability settings", [b"link fixture\r"], ["link fixture"]),
                 ("thinking command and selector", [(b"/thinking off\r", b"Thinking level: off"),
@@ -805,7 +807,8 @@ try:
                         catalog["providers"]["fixture"]["models"].append({"id": "alternate", "name": "Alternate fixture"})
                         catalog_path.write_text(json.dumps(catalog))
                     scenario_env = ({**env, "PI_HYPERLINKS": "1"}
-                                    if settings_override or scenario in {"assistant Markdown hyperlink", "assistant Markdown angle autolink"}
+                                    if settings_override or scenario in {"assistant Markdown hyperlink", "assistant Markdown angle autolink",
+                                                                          "assistant Markdown bare URL"}
                                     or search_tool == "ls" or scenario in {"read tool transcript", "write tool transcript"}
                                     else env)
                     if cell_report:
@@ -915,6 +918,9 @@ try:
                                    for frames in (expected, actual)), (expected[0], actual[0])
                     if scenario == "assistant Markdown angle autolink":
                         assert all("\x1b]8;;https://example.com/中文，路径\x1b\\".encode() in frames[0]
+                                   for frames in (expected, actual)), (expected[0], actual[0])
+                    if scenario == "assistant Markdown bare URL":
+                        assert all("\x1b]8;;https://example.com/中文\x1b\\".encode() in frames[0]
                                    for frames in (expected, actual)), (expected[0], actual[0])
                     if scenario in {"changelog command", "slash command autocomplete"}:
                         (agent / "settings.json").unlink()
