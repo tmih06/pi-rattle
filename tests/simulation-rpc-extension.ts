@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, type IncomingHttpHeaders } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { expect } from "vitest";
 
-type Record = { id?: string; type: string; success?: boolean; error?: string; entry?: Entry;
+type Record = { id?: string; type: string; message?: string; event?: string; success?: boolean; error?: string; entry?: Entry;
     data?: { entries?: Entry[]; sessionFile?: string; sessionId?: string; path?: string; value?: unknown; isError?: boolean; error?: string;
         messages?: unknown[]; output?: string; fullOutputPath?: string; content?: Array<{ type: string; text?: string }>;
         model?: { id?: string }; thinkingLevel?: string; all?: string[]; active?: string[]; systemPrompt?: string } };
@@ -16,7 +16,7 @@ type Command = { id?: string; type: string; message?: string; sessionPath?: stri
 
 export async function startRpc(options: { extension?: boolean | ((root: string) => Promise<string>); settings?: object;
     env?: (root: string) => Promise<NodeJS.ProcessEnv>;
-    response?: string; toolCall?: string; session?: "memory" | "custom"; defaultModel?: boolean; toolArgs?: string[] } = {}) {
+    response?: string; toolCall?: string; replies?: string[]; models?: object; session?: "memory" | "custom"; defaultModel?: boolean; toolArgs?: string[] } = {}) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     const binary = process.env.PI_RATTLE_RELEASE;
     if (!state || !binary) throw new Error("Native release RPC fixture unavailable");
@@ -25,16 +25,22 @@ export async function startRpc(options: { extension?: boolean | ((root: string) 
     const root = await mkdtemp(join(tmpdir(), "pi-rattle-rpc-extension-"));
     const agent = join(root, "agent");
     const extension = join(root, "lifecycle.ts");
+    const requests: Array<{ headers: IncomingHttpHeaders; body: { messages: Array<{ role: string }> } }> = [];
     const server = createServer(async (request, response) => {
         const body = [];
         for await (const chunk of request) body.push(chunk);
-        const call = options.toolCall && JSON.parse(Buffer.concat(body).toString()).messages.at(-1)?.role === "user"
-            ? options.toolCall : undefined;
+        const received = JSON.parse(Buffer.concat(body).toString());
+        // "call:<tool>" and "call:<tool>:<arguments>" call that tool.
+        const reply = options.replies?.[requests.length];
+        requests.push({ headers: request.headers, body: received });
+        const [, asked, given = "{}"] = /^call:([^:]+)(?::(.*))?$/.exec(reply ?? "") ?? [];
+        const call = asked ??
+            (options.toolCall && received.messages.at(-1)?.role === "user" ? options.toolCall : undefined);
         response.writeHead(200, { "Content-Type": "text/event-stream" });
         const chunks = [
             { id: "fixture", model: "demo", choices: [{ index: 0, delta: call
-                ? { role: "assistant", tool_calls: [{ index: 0, id: "fixture-call", type: "function", function: { name: call, arguments: "{}" } }] }
-                : { role: "assistant", content: options.response ?? "reply" } }] },
+                ? { role: "assistant", tool_calls: [{ index: 0, id: "fixture-call", type: "function", function: { name: call, arguments: given } }] }
+                : { role: "assistant", content: reply ?? options.response ?? "reply" } }] },
             { id: "fixture", model: "demo", choices: [{ index: 0, delta: {}, finish_reason: call ? "tool_calls" : "stop" }] },
         ];
         for (const chunk of chunks) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
@@ -54,7 +60,7 @@ export async function startRpc(options: { extension?: boolean | ((root: string) 
     await mkdir(agent);
     await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { fixture: {
         api: "openai-completions", baseUrl: `http://127.0.0.1:${address.port}/v1`,
-        apiKey: "offline-test", models: [{ id: "demo" }, { id: "other", reasoning: true }],
+        apiKey: "offline-test", models: [{ id: "demo" }, { id: "other", reasoning: true }], ...options.models,
     } } }));
     if (options.settings || options.defaultModel) await writeFile(join(agent, "settings.json"), JSON.stringify({
         ...(options.defaultModel ? { defaultProvider: "fixture", defaultModel: "demo" } : {}), ...options.settings,
@@ -75,7 +81,7 @@ export default function (pi: { on: Function; appendEntry: Function }) {
         ...(options.toolArgs ?? ["--no-tools"]),
         ...(options.session === "memory" ? ["--no-session"] :
             options.session === "custom" ? ["--session-dir", join(root, "custom-sessions")] : []),
-        ...(options.extension === false ? [] : ["--extension", entryPath]), "--mode", "rpc"], {
+        ...(options.extension === false || !entryPath ? [] : ["--extension", entryPath]), "--mode", "rpc"], {
         cwd: root,
         ...(env ? { env: { ...process.env, ...env } } : {}),
     });
@@ -121,7 +127,7 @@ export default function (pi: { on: Function; appendEntry: Function }) {
         .map((entry) => entry.data);
     await send({ type: "get_state" });
     return {
-        send, starts, streamedStartEntries, entries, records, root, agent,
+        send, starts, streamedStartEntries, entries, records, root, agent, requests, waitFor, stderr: () => stderr,
         async close() {
             child.stdin.end();
             await closed;

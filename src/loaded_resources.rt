@@ -1,0 +1,211 @@
+#![dialect(Rust)]
+
+//! What the start shows of the context files, skills, prompts and extensions that were loaded.
+
+use crate::json::{self, Value};
+use crate::models::field;
+use crate::unicode;
+use std::string::String;
+use std::vec::Vec;
+
+const HEADING: &str = "\x1b[33m";
+const WARNING: &str = "\x1b[33m";
+const ERROR: &str = "\x1b[31m";
+
+/// The parts of a listing, short and in full, with a blank line after each.
+#[derive(Default, PartialEq, Eq)]
+pub struct Listing {
+    /// Whether there is a blank line before the first part too.
+    pub apart: bool,
+    pub short: Vec<String>,
+    pub full: Vec<String>,
+}
+
+/// What was loaded. Skills, prompts and extensions have a `filePath` or `path` and a `sourceInfo`.
+pub struct Loaded<'a> {
+    pub cwd: &'a str,
+    pub home: &'a str,
+    pub context: &'a [String],
+    pub skills: &'a [Value],
+    pub prompts: &'a [Value],
+    pub extensions: &'a [Value],
+    pub skill_problems: &'a [Value],
+    pub prompt_problems: &'a [Value],
+    pub extension_problems: &'a [Value],
+}
+
+fn dim(text: &str) -> String { format!("\x1b[2m{}\x1b[22m", text) }
+
+fn path(item: &Value) -> &str { field(item, "filePath").or_else(|| field(item, "path")).unwrap_or("") }
+
+fn info<'a>(item: &'a Value, key: &str) -> Option<&'a str> { json::get(item, "sourceInfo").and_then(|info| field(info, key)) }
+
+fn package(item: &Value) -> Option<&str> { info(item, "source").filter(|source| source.starts_with("npm:") || source.starts_with("git:")) }
+
+fn below<'a>(path: &'a str, directory: &str) -> Option<&'a str> {
+    path.strip_prefix(directory.trim_end_matches('/')).and_then(|rest| rest.strip_prefix('/')).filter(|rest| !rest.is_empty())
+}
+
+fn joined(names: Vec<&str>) -> String { dim(&format!("  {}", names.into_iter().map(str::trim).filter(|name| !name.is_empty()).collect::<Vec<_>>().join(", "))) }
+
+fn sorted(mut names: Vec<String>) -> String {
+    names.sort_by(|left, right| unicode::compare(left.trim(), right.trim()));
+    joined(names.iter().map(String::as_str).collect())
+}
+
+fn segments(path: &str) -> Vec<&str> { path.split('/').filter(|part| !part.is_empty() && *part != "~").collect() }
+
+impl Loaded<'_> {
+    fn shown(&self, path: &str) -> String {
+        if !self.home.is_empty() && path == self.home { return String::from("~"); }
+        match below(path, self.home).filter(|_| !self.home.is_empty()) { Some(rest) => format!("~/{}", rest), None => String::from(path) }
+    }
+
+    /// The path inside its package, or as it is shown elsewhere.
+    fn short(&self, item: &Value, path: &str) -> String {
+        if let (Some(_), Some(base)) = (package(item), info(item, "baseDir")) {
+            if let Some(rest) = below(path, base) { return String::from(rest); }
+        }
+        self.shown(path)
+    }
+
+    fn extension(&self, path: &str) -> String {
+        let shown = self.shown(path);
+        String::from(shown.strip_suffix("/index.ts").or_else(|| shown.strip_suffix("/index.js")).unwrap_or(&shown))
+    }
+
+    /// The items by where they come from: the project, the user, and the command line.
+    fn groups(&self, items: &[Value], shown: &dyn Fn(&Value, bool) -> String) -> String {
+        let mut lines = Vec::new();
+        let group = |item: &Value| if info(item, "source") == Some("cli") { "path" } else {
+            match info(item, "scope") { Some("user") => "user", Some("project") | None => "project", _ => "path" }
+        };
+        for scope in ["project", "user", "path"] {
+            let mut own: Vec<&Value> = items.iter().filter(|item| group(item) == scope).collect();
+            if own.is_empty() { continue; }
+            lines.push(format!("  \x1b[35m{}\x1b[39m", scope));
+            own.sort_by(|left, right| unicode::compare(path(left), path(right)));
+            for item in own.iter().filter(|item| package(item).is_none()) { lines.push(dim(&format!("    {}", shown(item, false)))); }
+            let mut packages: Vec<&str> = own.iter().filter_map(|item| package(item)).collect();
+            packages.sort_by(|left, right| unicode::compare(left, right));
+            packages.dedup();
+            for source in packages {
+                lines.push(format!("    \x1b[34m{}\x1b[39m", source));
+                for item in own.iter().filter(|item| package(item) == Some(source)) { lines.push(dim(&format!("      {}", shown(item, true)))); }
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// The shortest ends of the paths that tell the extensions apart.
+    fn extension_names(&self) -> Vec<String> {
+        let shown: Vec<String> = self.extensions.iter().map(|item| self.shown(path(item))).collect();
+        let parts: Vec<Option<Vec<&str>>> = self.extensions.iter().zip(&shown).map(|(item, shown)| {
+            if package(item).is_some() { return None; }
+            let mut parts = segments(shown);
+            if parts.len() > 1 && matches!(parts.last(), Some(&("index.ts" | "index.js"))) { parts.pop(); }
+            Some(parts)
+        }).collect();
+        let end = |parts: &[&str], count: usize| parts[parts.len().saturating_sub(count)..].join("/");
+        self.extensions.iter().zip(&parts).enumerate().map(|(index, (item, own))| {
+            let Some(own) = own else { return self.package_extension(item); };
+            (1..=own.len()).map(|count| (count, end(own, count)))
+                .find(|(count, name)| parts.iter().enumerate().all(|(other, parts)| other == index || parts.as_ref().is_none_or(|parts| end(parts, *count) != *name)))
+                .map_or_else(|| own.join("/"), |(_, name)| name)
+        }).collect()
+    }
+
+    fn package_extension(&self, item: &Value) -> String {
+        let source = package(item).unwrap_or("");
+        let label = match source.strip_prefix("git:") {
+            Some(address) => {
+                let address = address.split_once("://").map_or(address, |(_, rest)| rest);
+                let address = address.split_once('/').map_or(address, |(_, path)| path);
+                address.split('@').next().unwrap_or("").trim_end_matches(".git")
+            }
+            None => source.strip_prefix("npm:").unwrap_or(source),
+        };
+        let short = self.short(item, path(item));
+        let inside = short.strip_prefix("extensions/").unwrap_or(&short);
+        let (directory, file) = inside.rsplit_once('/').unwrap_or(("", inside));
+        if file.rsplit_once('.').map_or(file, |(stem, _)| stem) != "index" { format!("{}:{}", label, inside) }
+        else if directory.is_empty() { String::from(label) }
+        else { format!("{}:{}", label, directory) }
+    }
+
+    /// Where a file comes from and its path.
+    fn located(&self, file: &str) -> String {
+        let all = || self.extensions.iter().chain(self.skills).chain(self.prompts);
+        let mut at = file;
+        let known = loop {
+            if let Some(item) = all().find(|item| path(item) == at) { break Some(item); }
+            match at.rsplit_once('/') { Some((parent, _)) => at = parent, None => break None }
+        };
+        let Some(item) = known else { return self.shown(file); };
+        let temporary = info(item, "scope") == Some("temporary");
+        let label = match (info(item, "source").unwrap_or("local"), info(item, "scope").unwrap_or("project")) {
+            ("local", scope @ ("user" | "project")) => String::from(scope),
+            ("local" | "cli", _) => String::from(if temporary { "path (temp)" } else { "path" }),
+            (source, scope) => format!("{} ({})", source, if temporary { "temp" } else { scope }),
+        };
+        format!("{} {}", label, self.short(item, file))
+    }
+
+    fn problems(&self, title: &str, problems: &[Value]) -> Option<String> {
+        if problems.is_empty() { return None; }
+        let mut lines = vec![format!("{}[{}]\x1b[39m", WARNING, title)];
+        let collision = |problem: &Value| json::get(problem, "collision").and_then(|collision| field(collision, "name")).map(String::from);
+        let mut told: Vec<String> = Vec::new();
+        for problem in problems {
+            let Some(name) = collision(problem).filter(|name| !told.contains(name)) else { continue; };
+            let part = |problem: &Value, key: &str| self.located(json::get(problem, "collision").and_then(|collision| field(collision, key)).unwrap_or(""));
+            lines.push(format!("{}  \"{}\" collision:\x1b[39m", WARNING, name));
+            lines.push(dim(&format!("    \x1b[32m✓\x1b[39m {}", part(problem, "winnerPath"))));
+            for lost in problems.iter().filter(|problem| collision(problem).as_ref() == Some(&name)) {
+                lines.push(dim(&format!("    {}✗\x1b[39m {} (skipped)", WARNING, part(lost, "loserPath"))));
+            }
+            told.push(name);
+        }
+        for problem in problems.iter().filter(|problem| collision(problem).is_none()) {
+            let color = if field(problem, "type") == Some("error") { ERROR } else { WARNING };
+            let message = field(problem, "message").unwrap_or("");
+            match field(problem, "path") {
+                Some(file) => lines.extend([format!("{}  {}\x1b[39m", color, self.located(file)), format!("{}    {}\x1b[39m", color, message)]),
+                None => lines.push(format!("{}  {}\x1b[39m", color, message)),
+            }
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// The problems, and before them what was loaded if that is `wanted`.
+    pub fn listing(&self, wanted: bool) -> Option<Listing> {
+        let mut listing = Listing { apart: wanted && !self.context.is_empty(), ..Listing::default() };
+        let mut add = |title: Option<&str>, short: String, full: String| {
+            for (parts, body) in [(&mut listing.short, short), (&mut listing.full, full)] {
+                parts.push(title.map_or_else(|| body.clone(), |title| format!("{}[{}]\x1b[39m\n{}", HEADING, title, body)));
+            }
+        };
+        if wanted {
+            if !self.context.is_empty() {
+                let short: Vec<String> = self.context.iter().map(|path| below(path, self.cwd).map_or_else(|| self.shown(path), String::from)).collect();
+                add(Some("Context"), joined(short.iter().map(String::as_str).collect()),
+                    self.context.iter().map(|path| dim(&format!("  {}", self.shown(path)))).collect::<Vec<_>>().join("\n"));
+            }
+            let names = |items: &[Value], prefix: &str| sorted(items.iter().map(|item| format!("{}{}", prefix, field(item, "name").unwrap_or(""))).collect());
+            if !self.skills.is_empty() {
+                add(Some("Skills"), names(self.skills, ""), self.groups(self.skills, &|item, own| if own { self.short(item, path(item)) } else { self.shown(path(item)) }));
+            }
+            if !self.prompts.is_empty() {
+                add(Some("Prompts"), names(self.prompts, "/"), self.groups(self.prompts, &|item, _| format!("/{}", field(item, "name").unwrap_or(""))));
+            }
+            if !self.extensions.is_empty() {
+                add(Some("Extensions"), sorted(self.extension_names()),
+                    self.groups(self.extensions, &|item, own| self.extension(&if own { self.short(item, path(item)) } else { String::from(path(item)) })));
+            }
+        }
+        for (title, problems) in [("Skill warnings", self.skill_problems), ("Prompt conflicts", self.prompt_problems), ("Extension issues", self.extension_problems)] {
+            if let Some(text) = self.problems(title, problems) { add(None, text.clone(), text); }
+        }
+        if listing.short.is_empty() { None } else { Some(listing) }
+    }
+}

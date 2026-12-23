@@ -153,6 +153,8 @@ pub struct Extensions {
     runtime: Option<Rc<Runtime>>,
     /// The extensions of Pi itself that are turned off.
     off: Vec<&'static str>,
+    /// Those that were loaded, each with its `path` and `sourceInfo`.
+    pub loaded: Vec<Value>,
 }
 
 /// The extensions that Pi itself has, which are part of this program.
@@ -329,7 +331,7 @@ impl Extensions {
             }
         }
         let off: Vec<&'static str> = BUILTIN.into_iter().filter(|name| !on.contains(name) || *name == "mcp" && args.has("--no-mcp")).collect();
-        if paths.is_empty() { return Ok((Self { runtime: None, off }, problems)); }
+        if paths.is_empty() { return Ok((Self { runtime: None, off, loaded: Vec::new() }, problems)); }
         let kept = previous.and_then(|previous| previous.runtime.as_ref()).filter(|runtime| runtime.cwd.as_path() == cwd.as_path());
         let runtime = match kept {
             Some(runtime) => {
@@ -339,12 +341,12 @@ impl Extensions {
             }
             None => Rc::new(Runtime::open(agent_dir, cwd)?),
         };
-        let extensions = Self { runtime: Some(Rc::clone(&runtime)), off };
+        let mut extensions = Self { runtime: Some(Rc::clone(&runtime)), off, loaded: Vec::new() };
         if kept.is_some() { let _ = extensions.call("renew", &Value::Null, &mut Nothing); }
         let mut loaded: Vec<PathBuf> = Vec::new();
         let mut stripper = None;
-        for (path, mut origin) in paths.into_iter().zip(origins) {
-            let Ok(path) = fs::canonicalize(&path) else { continue; };
+        for (given, mut origin) in paths.into_iter().zip(origins) {
+            let Ok(path) = fs::canonicalize(&given) else { continue; };
             if loaded.iter().any(|previous| previous == &path) { continue; }
             let Some(name) = path.as_path().to_str() else { continue; };
             // A directory is known by its own name, whatever file it starts with.
@@ -372,6 +374,9 @@ impl Extensions {
                     None => format!("Failed to load extension: {}", error),
                 };
                 problems.push(Problem { path: String::from(name), error });
+            } else {
+                let shown = entries.first().unwrap_or(&given).to_str().unwrap_or(name);
+                extensions.loaded.push(object([("path", text(shown)), ("sourceInfo", origin)]));
             }
             loaded.push(path);
         }

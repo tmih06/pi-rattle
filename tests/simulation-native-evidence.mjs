@@ -11,6 +11,36 @@ function cover(file, method, titles) {
     covered.push({ file, method, titles: new Set(titles) });
 }
 
+/** The cases that `simulation-native-cases.ts` has its own bodies for, by the file in Pi's suite. */
+export const nativeCases = new Map([
+    ["regressions/extension-factory-cache.test.ts", ["caches extension modules for cached same-cwd loads but reruns factories", "clears the cache on resource loader reload", "keeps the cache scoped to one cwd"]],
+    ["regressions/8423-extension-factory-failure.test.ts", ["discards runtime changes and disables the failed API", "does not discard a concurrently loaded factory's provider"]],
+    ["regressions/2860-replaced-session-context.test.ts", ["rebinds before withSession, targets the replacement session, and invalidates stale pi/ctx",
+        "supports withSession for fork", "supports withSession for switchSession"]],
+    ["regressions/11264-pi-events-handler-errors.test.ts", ["reports a throwing handler to the extension error listener instead of stderr",
+        "drops an error from a handler that fails after its session was disposed"]],
+    ["regressions/7193-event-bus-lifecycle.test.ts", ["removes extension-owned event-bus listeners on reload and dispose"]],
+    ["agent-session-runtime.test.ts", ["persists message_end assistant replacements to the session manager", "settles the active response before session replacement"]],
+    ["regressions/8724-in-memory-fork-active-tool.test.ts", ["does not append the aborted turn to the replacement session"]],
+    ["regressions/5661-uppercase-header-values.test.ts", ["keeps uppercase header strings as literals during startup migrations"]],
+    ["agent-session-mcp.test.ts", ["declares tools tool_search loaded again on resume once their server connects",
+        "%s restored tools when an extension sets the loadout before they register", "keeps restored tools when an extension deactivates only its own tool before they register",
+        "keeps tools tool_search loaded after /reload when an extension deactivates only its own tool",
+        "does not activate restored tools that register after the next prompt starts", "declares tools tool_search loaded again after /reload"]],
+    ["regressions/6949-unavailable-scoped-model.test.ts", ["shows and removes an enabled model without a catalog entry",
+        "passes unmatched settings patterns to the selector with one combined resolution", "opens when only a session-scoped model is unavailable", "does not clear a partial scope when an enabled model is unavailable"]],
+    ["regressions/9068-user-bash-fail-closed.test.ts", ["fails closed for %s when a handler returns an empty result"]],
+    ["regressions/7829-invalid-settings-warning.test.ts", ["renders startup diagnostics inside the transcript"]],
+    ["regressions/5943-session-start-notify.test.ts", ["renders loaded resources before restored messages without stale entries",
+        "subscribes before replacement session_start handlers send user messages", "refreshes hideThinkingBlock before rebuilding chat during reload",
+        "keeps the reload blocker focused until async reload completes"]],
+]);
+for (const [path, titles] of nativeCases) {
+    const file = path.split("/").at(-1);
+    const terminal = /^(9068|7829|5943|6949)/.test(file);
+    cover(file, terminal ? "interactive.run" : "rpc.get_state", titles.flatMap((title) => title.includes("%s") ? (terminal ? ["!pwd", "!!pwd"] : ["drops", "keeps"]).map((input) => title.replace("%s", input)) : [title]));
+}
+
 cover("agent-session-compaction.test.ts", "session.prompt", [
     "stops after one compact-and-retry when a second response is also truncated",
     "compacts successful overflow responses without retrying",

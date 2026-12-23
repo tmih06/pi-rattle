@@ -5,6 +5,7 @@ use crate::grapheme;
 use crate::keybindings::Keybindings;
 use crate::json::{self, Value};
 use crate::highlight;
+use crate::loaded_resources::Listing;
 use crate::markdown::{self, Markdown, TextStyle};
 use crate::model_selector::ModelSelector;
 use crate::models::field;
@@ -71,6 +72,10 @@ pub struct Terminal {
     keyboard_protocol: crate::terminal_input::KeyboardProtocol,
     paste: Option<crate::terminal_input::BracketedPaste>,
     expanded: bool,
+    /// Whether the header shows all that it has although the output of tools is folded.
+    pub unfolded: bool,
+    /// What stands in place of the prompt.
+    blocker: Option<String>,
     lost: bool,
     capabilities: TerminalCapabilities,
     show_images: bool,
@@ -204,6 +209,8 @@ impl ProgramStatus {
 
 enum TranscriptEntry {
     Header(bool),
+    /// What was loaded at the start.
+    Resources(Listing),
     Notice(String),
     Status(String, StatusKind),
     NewSession,
@@ -275,6 +282,7 @@ struct Transcript<'a> {
     pad: usize,
     true_color: bool,
     expanded: bool,
+    unfolded: bool,
     hyperlinks: bool,
     markdown: &'a markdown::Options,
     images: Option<ImageProtocol>,
@@ -590,7 +598,7 @@ impl Component for Transcript<'_> {
                     continue;
                 }
                 TranscriptEntry::Header(details) => {
-                    render_header(*details, self.expanded, self.true_color, width, lines);
+                    render_header(*details, self.expanded || self.unfolded, self.true_color, width, lines);
                     continue;
                 }
                 TranscriptEntry::Notice(text) => {
@@ -611,6 +619,14 @@ impl Component for Transcript<'_> {
                 TranscriptEntry::NewSession => {
                     lines.push(String::new());
                     Text::new("\x1b[35m✓ New session started\x1b[39m", 1, 1).render(width, lines);
+                    continue;
+                }
+                TranscriptEntry::Resources(listing) => {
+                    if listing.apart { lines.push(String::new()); }
+                    for part in if self.expanded || self.unfolded { &listing.full } else { &listing.short } {
+                        Text::new(part, 0, 0).render(width, lines);
+                        lines.push(String::new());
+                    }
                     continue;
                 }
                 TranscriptEntry::ScopeNotice(text) => {
@@ -641,7 +657,7 @@ impl Component for Transcript<'_> {
                     continue;
                 }
                 TranscriptEntry::Skill { name, body } => {
-                    if index > 0 && !matches!(self.entries[index - 1], TranscriptEntry::Header(_)) {
+                    if index > 0 && !matches!(self.entries[index - 1], TranscriptEntry::Header(_) | TranscriptEntry::Resources(_)) {
                         lines.push(String::new());
                     }
                     if self.expanded {
@@ -1397,7 +1413,7 @@ impl Terminal {
                 env::var("PI_TUI_ESC_TIMEOUT").ok().as_deref(),
                 env::var("SSH_CONNECTION").ok().as_deref(), env::var("SSH_TTY").ok().as_deref()),
             keyboard_protocol: crate::terminal_input::KeyboardProtocol::start(),
-            paste: None, expanded: false, lost: false,
+            paste: None, expanded: false, unfolded: false, blocker: None, lost: false,
             capabilities, show_images, markdown, image_width, cell_dimensions: (9, 18),
             autocomplete: Autocomplete::new(autocomplete_max_visible), editor_padding, inline: None,
             bindings: keybindings.clone(), printable_echo: crate::terminal_input::KittyPrintableEcho::default(), redraw_pending: false,
@@ -1503,7 +1519,7 @@ impl Terminal {
         let stable = if self.live { self.streaming.unwrap_or(self.transcript.len()).min(self.transcript.len()) } else { 0 };
         let mut settled = std::mem::take(&mut self.settled);
         let mut transcript = Transcript { view: &self.view, entries: &self.transcript[..stable], first: 0, hide_thinking: self.hide_thinking,
-            pad: self.output_pad, expanded: self.expanded,
+            pad: self.output_pad, expanded: self.expanded, unfolded: self.unfolded,
             hyperlinks: self.capabilities.hyperlinks, true_color: self.capabilities.true_color,
             markdown: &self.markdown,
             images: if self.show_images { self.capabilities.images } else { None }, image_width: self.image_width,
@@ -1542,6 +1558,8 @@ impl Terminal {
         let below = self.question.as_ref().map(|question| question.below(columns)).unwrap_or_default();
         let question = self.question.as_ref().zip(editor.as_ref())
             .map(|(question, (prompt, _))| QuestionRows { title: &question.title, prompt, below: &below });
+        let blocker = self.blocker.as_ref().filter(|_| selector.is_none() && question.is_none()).map(|message| Text::new(message, 1, 1));
+        let selector = selector.or_else(|| blocker.as_ref().map(|text| text as &dyn Component));
         let mut controls = Container::new(Vec::new());
         let widget_spacer = Spacer::new(1);
         let above = EditorRows(self.view.rows(Place::Above));
@@ -1600,6 +1618,21 @@ impl Terminal {
         self.render(None)
     }
 
+    /// Shows what was loaded below the header, instead of what stood there. All of it when `unfolded`, until the output of tools is folded.
+    pub fn resources(&mut self, listing: Option<Listing>) -> Result<(), &'static str> {
+        let known = self.transcript.iter().position(|entry| matches!(entry, TranscriptEntry::Resources(_)));
+        if let Some(index) = known {
+            if matches!(&self.transcript[index], TranscriptEntry::Resources(shown) if Some(shown) == listing.as_ref()) { return Ok(()); }
+            self.transcript.remove(index);
+        } else if listing.is_none() { return Ok(()); }
+        if let Some(listing) = listing {
+            let index = known.unwrap_or_else(|| self.transcript.iter().take_while(|entry| matches!(entry, TranscriptEntry::Header(_) | TranscriptEntry::ScopeNotice(_))).count());
+            self.transcript.insert(index, TranscriptEntry::Resources(listing));
+        }
+        self.settled = Settled::default();
+        self.render(None)
+    }
+
     pub fn scope_notice(&mut self, text: String) -> Result<(), &'static str> {
         self.transcript.push(TranscriptEntry::ScopeNotice(text));
         self.render(None)
@@ -1631,6 +1664,7 @@ impl Terminal {
     fn toggle_expansion(&mut self) {
         if self.question.is_some() { return; }
         self.expanded = !self.expanded;
+        self.unfolded = false;
         self.settled = Settled::default();
         self.push_status(format!("Tool output: {}", if self.expanded { "expanded" } else { "collapsed" }), StatusKind::Replace);
     }
@@ -1644,7 +1678,7 @@ impl Terminal {
 
     /// Drops what isn't part of the header, so that the conversation can be shown afresh.
     pub fn clear_conversation(&mut self) {
-        self.transcript.retain(|entry| matches!(entry, TranscriptEntry::Header(_) | TranscriptEntry::ScopeNotice(_)));
+        self.transcript.retain(|entry| matches!(entry, TranscriptEntry::Header(_) | TranscriptEntry::Resources(_) | TranscriptEntry::ScopeNotice(_)));
         self.settled = Settled::default();
     }
 
@@ -2052,6 +2086,8 @@ impl Terminal {
             let mut byte = 0;
             let count = self.read_byte(&mut byte);
             let ended = count == 0 && self.escape.as_slice() != b"\x1b";
+            // Nothing takes what is typed while something stands in place of the prompt.
+            if self.blocker.is_some() && self.question.is_none() && !ended { continue; }
             if let Some(action) = self.receive(count, byte)? { return Ok(Some(action)); }
             if ended { break; }
         }
@@ -2344,9 +2380,15 @@ impl Terminal {
     }
 
     pub fn reload_progress(&mut self, resources: &str) -> Result<(), &'static str> {
-        let message = format!("\x1b[2mReloading {}...\x1b[22m", resources);
-        let text = Text::new(&message, 1, 1);
-        self.render_controls(None, Some(&text))
+        self.blocker = Some(format!("\x1b[2mReloading {}...\x1b[22m", resources));
+        self.render(None)
+    }
+
+    /// Gives the prompt its place back.
+    pub fn unblock(&mut self) -> Result<(), &'static str> {
+        self.poll()?;
+        self.blocker = None;
+        Ok(())
     }
 
     /// Finds what the prompt should suggest, unless the next key is already there.

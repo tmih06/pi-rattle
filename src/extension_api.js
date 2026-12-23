@@ -136,7 +136,7 @@ function createApi(extension) {
             emit(channel, data) { active(); for (const handler of [...(channels.get(channel) ?? [])]) handler(data); },
             on(channel, handler) {
                 active();
-                const own = async (data) => { try { await handler(data); } catch (error) { report(extension.path, `events:${channel}`, error); } };
+                const own = async (data) => { try { await handler(data); } catch (error) { if (made === generation) report(extension.path, `events:${channel}`, error); } };
                 const handlers = channels.get(channel) ?? new Set();
                 channels.set(channel, handlers.add(own));
                 const unsubscribe = () => { handlers.delete(own); };

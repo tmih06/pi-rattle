@@ -93,9 +93,11 @@ class Screen:
         agent.mkdir(parents=True)
         project = directory / "project"
         project.mkdir()
-        for name in scenario.get("files", []):
-            (project / name).parent.mkdir(parents=True, exist_ok=True)
-            (project / name).write_text("text\n")
+        files = scenario.get("files", [])
+        for name in files:
+            path = project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(files[name] if isinstance(files, dict) else "")
         models = scenario.get("models", [{"id": "demo", "reasoning": True}, {"id": "other", "name": "Other model"}])
         (agent / "models.json").write_text(json.dumps({"providers": {} if models is None else {"fixture": {
             "baseUrl": f"http://127.0.0.1:{self.server.server_port}/v1", "api": "openai-completions", "apiKey": "key",
@@ -314,6 +316,16 @@ export default (pi) => {
 };
 """
 
+def skill(name, description="Does it"):
+    return f"---\nname: {name}\ndescription: {description}\n---\nDo it.\n"
+
+
+RESOURCES = {
+    "AGENTS.md": "Be brief.", "../agent/AGENTS.md": "Be kind.", ".pi/APPEND_SYSTEM.md": "Be right.",
+    ".pi/skills/zeta/SKILL.md": skill("zeta"), ".pi/skills/Alpha/SKILL.md": skill("Alpha"), ".pi/skills/same/SKILL.md": skill("same"),
+    "../agent/skills/same/SKILL.md": skill("same"), "../agent/skills/own/SKILL.md": skill("own"), "../agent/skills/bare/SKILL.md": "---\nname: bare\n---\nNo description.\n",
+    ".pi/prompts/review.md": "Review it.", "../agent/prompts/review.md": "Review it all.", "../agent/prompts/Fix.md": "Fix it.",
+}
 SCENARIOS = {
     "reply as it arrives": {"steps": [
         ("type", "hello\r"), ("request", ["hello"]), ("wait", "Working"), ("screen",),
@@ -447,6 +459,15 @@ SCENARIOS = {
     ]},
     "an extension's own screen": {"extensions": [CUSTOM], "steps": [
         *after_each("draft", "\x03", "/pick\r", "\x1b[B", "\x1b[B", "\r", "/pick\r", "\x1b", "/write\r", "some text", "\x1b[D\x1b[D", "X", "\x1b[200~pasted\nlines\x1b[201~", "\r"), ("type", "/count\r"), ("sleep", 0.8), ("screen",), *after_each("q"),
+    ]},
+    "what was loaded": {"files": RESOURCES, "extensions": ["todo.ts", "plan-mode", "session-name.ts"], "settings": {"quietStartup": False}, "ready": "Extensions", "arguments": ["--model", "fixture/demo", "--approve"], "steps": [
+        ("sleep", 0.6), ("screen",), *after_each("\x0f", "\x0f", "/new\r"),
+    ]},
+    "what was loaded, in full": {"files": RESOURCES, "settings": {"quietStartup": "header"}, "ready": "Prompts", "arguments": ["--model", "fixture/demo", "--verbose", "--approve"], "steps": [
+        ("sleep", 0.6), ("screen",), *after_each("\x0f", "\x0f"),
+    ]},
+    "what could not be loaded": {"files": RESOURCES, "extensions": ["export default (pi) =>\n    pi.registerCommand('model', { description: 'Own', handler() {} });"], "ready": "warnings", "arguments": ["--model", "fixture/demo", "--approve"], "steps": [
+        ("sleep", 0.6), ("screen",),
     ]},
     # Pi's own examples, as people use them.
     "example extensions around the prompt": {"extensions": ["widget-placement.ts", "status-line.ts", "custom-footer.ts", "custom-header.ts", "working-indicator.ts", "hidden-thinking-label.ts"], "steps": [

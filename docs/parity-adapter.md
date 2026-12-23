@@ -9,6 +9,12 @@ wire operation each must exercise. The runner preserves the raw report and
 writes the full names of all uncredited green cases to
 `build/simulation-uncredited.json`. Lack of evidence is not an upstream skip.
 
+Some cases call Pi's TypeScript classes directly, so nothing of them can run natively as written. For 33 of them
+`tests/simulation-native-cases.ts` has bodies that check the same behavior in the native program, through extensions,
+RPC, or its terminal screen; `tests/simulation-native-cases.mjs` puts them in the disposable checkout. A few MCP OAuth,
+shutdown, and fork cases have replacements in `tests/simulation-*.ts` files of their own. These count as credited, but
+they are not Pi's own assertions.
+
 Known sources of false credit in the legacy run:
 
 | Cases to withhold | Where the behavior actually runs |

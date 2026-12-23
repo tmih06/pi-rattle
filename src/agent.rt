@@ -82,6 +82,10 @@ pub trait LiveTransport {
     fn changed_sections(&mut self) -> Option<Value>;
     /// The model if an extension chose another one.
     fn changed_model(&mut self) -> Option<Value>;
+    /// Gets the tools ready for a prompt.
+    fn ready(&mut self) -> Result<(), &'static str>;
+    /// Notes that the messages of the prompt are complete.
+    fn started(&mut self);
     /// The names of the built-in tools that the model may call now.
     fn builtin_tools(&self) -> Vec<Value>;
     fn execute_tool(&mut self, name: &str, id: &str, args: &Value) -> Option<Result<Value, String>>;
@@ -96,6 +100,11 @@ pub trait LiveTransport {
     fn compacted(&mut self, journal: &Journal);
     fn nested_tool_catalog(&self) -> Vec<Value>;
     fn nested_mcp_namespaces(&self) -> Vec<Value>;
+    fn wait_for_namespace(&mut self, name: &str);
+    /// Waits for the server of a tool that is not there yet. Returns the tool's own name.
+    fn resolve_pending_tool(&mut self, name: &str) -> Result<Option<String>, String>;
+    /// Whether requests leave out the declaration of an active tool.
+    fn leaves_out(&self, name: &str) -> bool;
     fn execute_nested_mcp(&mut self, name: &str, args: &Value) -> Option<Result<Value, String>>;
     fn take_pending(&mut self) -> (VecDeque<Value>, VecDeque<Value>);
     fn restore_pending(&mut self, steer: VecDeque<Value>, follow_up: VecDeque<Value>);
@@ -684,6 +693,7 @@ impl Session {
                 ("message", text("MCP servers are still connecting; their tools become available once connected."))]))?;
         }
         if let Some(transport) = control.transport.as_mut() {
+            transport.ready()?;
             (control.steer, control.follow_up) = transport.take_pending();
         }
         let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, model, self.compact_reserve, self.compact_keep);
@@ -748,6 +758,7 @@ impl Session {
                 }
             }
         }
+        if let Some(transport) = control.transport.as_mut() { transport.started(); }
         if control.transport.is_some() {
             if let Some(sections) = control.changed_sections().or(sections) {
                 if let Some(patch) = section_patch(self.messages.iter(), &sections) {
@@ -1606,6 +1617,15 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
     };
     let mut messages: Vec<Value> = history.iter().chain(input.iter()).filter_map(llm_message).collect();
     if transformed.is_none() { prepare_request_system(&mut messages, control); }
+    if let Some(transport) = control.transport.as_ref() {
+        for message in messages.iter_mut().filter(|message| is_system(message)) {
+            let Value::Object(fields) = message else { continue; };
+            for (_, tools) in fields.iter_mut().filter(|(key, _)| matches!(key.as_str(), "toolsAdded" | "toolsRemoved")) {
+                if let Value::Array(tools) = tools { tools.retain(|tool| !value_field(tool, "name").is_some_and(|name| transport.leaves_out(name))); }
+            }
+            fields.retain(|(key, value)| !matches!(key.as_str(), "toolsAdded" | "toolsRemoved") || !matches!(value, Value::Array(tools) if tools.is_empty()));
+        }
+    }
     let live = control.transport.is_some();
     if let Some(callback) = control.loadout_hook("prepareRequest") {
         let reply = control.extension_hook(callback, Value::Null)?;
@@ -1958,11 +1978,7 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
             Some(object([("name", text(name)), ("description", Value::Text(description)), ("parameters", parameters)]))
         }).collect();
         if let Some(transport) = control.transport.as_ref() {
-            for tool in transport.nested_tool_catalog() {
-                if !catalog.iter().any(|existing| crate::models::field(existing, "name") == crate::models::field(&tool, "name")) {
-                    catalog.push(tool);
-                }
-            }
+            catalog = transport.nested_tool_catalog();
         }
         if let Some(mcp) = control.mcp_tools.as_ref() {
             catalog.extend(mcp.nested_catalog());
@@ -1998,6 +2014,11 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
                 return next_nested_call(&mut nested, native, control);
             }
             if nested_id.is_empty() && name.as_str() == "#discoverMcp" {
+                if let (Some(transport), Value::Array(names)) = (control.transport.as_mut(), args) {
+                    for namespace in names.iter().filter_map(json::text) { transport.wait_for_namespace(namespace); }
+                    return Ok(Answer::Value(object([("tools", Value::Array(transport.nested_tool_catalog())),
+                        ("namespaces", Value::Array(transport.nested_mcp_namespaces()))])));
+                }
                 let Some(mcp) = control.mcp_tools.as_mut() else { return Ok(Answer::Value(Value::Null)); };
                 if let Value::Array(names) = args {
                     for namespace in names.iter().filter_map(json::text) { mcp.wait_for_namespace(namespace); }
@@ -2006,6 +2027,9 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
                     ("namespaces", Value::Array(mcp.nested_namespaces()))])));
             }
             if !matches!(args, Value::Object(_)) { return Err(String::from("Expected tool arguments object")); }
+            if let Some(transport) = control.transport.as_mut() {
+                if let Some(canonical) = transport.resolve_pending_tool(name.as_str())? { *name = canonical; }
+            }
             if let Some(mcp) = control.mcp_tools.as_mut() {
                 if let Some(canonical) = mcp.resolve_pending_tool(name.as_str())? {
                     *name = canonical;

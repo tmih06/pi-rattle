@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use crate::codemode_discovery::{describe_output, listing, Catalog};
 use crate::json::{self, Value};
 use crate::models::field;
 use crate::session_file::Journal;
@@ -70,10 +71,10 @@ extern "C" fn script_call(host: &mut ScriptHost<'_>, name: *const u8, name_size:
         let args = json::parse(args).map_err(|_| String::from("Invalid tool arguments"))?;
         host.refresh_discovery(name, &args)?;
         match name {
-            "#api" => Ok(value_reply(Some(Value::Text(api(&host.catalog, &host.namespaces, &args))))),
-            "#searchTools" => search_tools(&host.catalog, &args).map(|value| value_reply(Some(value))),
-            "#describeTool" => describe_tool(&host.catalog, &args).map(value_reply),
-            "#describeNamespace" => describe_namespace(&host.namespaces, &args).map(value_reply),
+            "#api" => Ok(value_reply(Some(Value::Text(host.discovery().api(arguments(&args)))))),
+            "#searchTools" => host.discovery().search_tools(arguments(&args)).map(|value| value_reply(Some(value))),
+            "#describeTool" => host.discovery().describe_tool(arguments(&args)).map(value_reply),
+            "#describeNamespace" => host.discovery().describe_namespace(arguments(&args)).map(value_reply),
             _ if name.starts_with("models.") => host.call_model(name, &args),
             _ => host.call_tool(name, args),
         }
@@ -264,37 +265,17 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(key, value)| (String::from(key), value)).collect())
 }
 
-fn api_name(name: &str) -> String {
-    normalized_name(name.replace('.', "__").replace('/', "__").as_str()).trim_start_matches("mcp__").to_string()
+fn arguments(args: &Value) -> &[Value] {
+    match args { Value::Array(args) => args.as_slice(), _ => &[] }
 }
 
 impl ScriptHost<'_> {
+    fn discovery(&self) -> Catalog<'_> { Catalog::new(&self.catalog, &self.namespaces) }
+
     fn refresh_discovery(&mut self, method: &str, args: &Value) -> Result<(), String> {
-        let Value::Array(args) = args else { return Ok(()); };
-        let names: Vec<_> = match method {
-            "#api" => args.iter().flat_map(|arg| match arg {
-                Value::Array(values) => values.as_slice(),
-                _ => std::slice::from_ref(arg),
-            }).filter_map(|arg| json::text(arg).or_else(|| field(arg, "namespace"))).collect(),
-            "#describeNamespace" | "#describeTool" => args.first().and_then(json::text).into_iter().collect(),
-            "#searchTools" => args.get(1).and_then(|arg| field(arg, "namespace")).into_iter().collect(),
-            _ => return Ok(()),
-        };
-        let mut pending = Vec::new();
-        for name in names {
-            let wanted = api_name(name);
-            let matched = self.namespaces.iter().filter(|namespace| {
-                matches!(json::get(namespace, "connecting"), Some(Value::Bool(true)))
-            }).filter_map(|namespace| {
-                let name = field(namespace, "name")?;
-                let key = api_name(name);
-                (wanted == key || matches!(method, "#api" | "#describeTool") &&
-                    wanted.strip_prefix(key.as_str()).is_some_and(|rest| rest.starts_with("__"))).then_some(name)
-            }).max_by_key(|name| name.len());
-            if let Some(name) = matched.filter(|name| !pending.iter().any(|entry| json::text(entry) == Some(*name))) {
-                pending.push(text(name));
-            }
-        }
+        let named = self.discovery().named(method, arguments(args)).into_iter().map(String::from).collect::<Vec<_>>();
+        let pending: Vec<Value> = self.namespaces.iter().filter(|namespace| matches!(json::get(namespace, "connecting"), Some(Value::Bool(true))) &&
+            field(namespace, "name").is_some_and(|name| named.iter().any(|named| named == name))).filter_map(|namespace| json::get(namespace, "name").cloned()).collect();
         if pending.is_empty() { return Ok(()); }
         let Some(call) = self.call.as_deref_mut() else { return Ok(()); };
         let Answer::Value(result) = call(&mut String::from("#discoverMcp"), "", &Value::Array(pending))? else { return Ok(()); };
@@ -312,152 +293,6 @@ impl ScriptHost<'_> {
     }
 }
 
-fn api(catalog: &[Value], namespaces: &[Value], args: &Value) -> String {
-    let Value::Array(args) = args else { return String::new(); };
-    let mut blocks = Vec::new();
-    let mut shown: Vec<&str> = Vec::new();
-    for arg in args.iter().flat_map(|arg| match arg {
-        Value::Array(values) => values.as_slice(),
-        _ => std::slice::from_ref(arg),
-    }) {
-        let (name, query, limit) = match arg {
-            Value::Object(_) => {
-                let name = field(arg, "namespace");
-                let query = field(arg, "query").map(str::trim).filter(|query| !query.is_empty());
-                if name.is_none() && query.is_none() {
-                    blocks.push(String::from("// api() takes tool and namespace names, { query, namespace?, limit? } and { namespace }"));
-                    continue;
-                }
-                let limit = match json::get(arg, "limit") {
-                    Some(Value::Number(limit)) => limit.parse::<f64>().ok().filter(|limit| *limit > 0.0)
-                        .map(|limit| limit.ceil() as usize).unwrap_or(6),
-                    _ => 6,
-                };
-                (name, query, limit)
-            }
-            _ => (json::text(arg), None, 6),
-        };
-        let wanted = name.map(api_name);
-        let matching_namespaces: Vec<_> = namespaces.iter().filter(|namespace| {
-            wanted.as_ref().is_some_and(|wanted| ["name", "alias"].into_iter().any(|key|
-                field(namespace, key).is_some_and(|name| api_name(name) == *wanted)))
-        }).collect();
-        let mut tools = Vec::new();
-        if !matching_namespaces.is_empty() {
-            for namespace in matching_namespaces {
-                let name = field(namespace, "name").unwrap_or("");
-                if let Some(error) = field(namespace, "connectionError") {
-                    blocks.push(format!("// {} failed to connect: {}", name, error.lines().next().unwrap_or("")));
-                    continue;
-                }
-                if let Some(query) = query {
-                    tools.extend(rank_tools(catalog, query, limit, Some(name)));
-                } else {
-                    tools.extend(catalog.iter().filter(|tool| field(tool, "namespace") == Some(name)));
-                }
-            }
-        } else if matches!(arg, Value::Object(_)) {
-            if let Some(name) = name {
-                blocks.push(format!("// no namespace named \"{}\"", name));
-                continue;
-            }
-            if let Some(query) = query { tools = rank_tools(catalog, query, limit, None); }
-        } else if let Some((name, wanted)) = name.zip(wanted.as_deref()) {
-            tools.extend(catalog.iter().filter(|tool| field(tool, "name").is_some_and(|name| api_name(name) == wanted)));
-            if tools.is_empty() {
-                tools.extend(catalog.iter().filter(|tool| field(tool, "namespace").zip(field(tool, "name"))
-                    .is_some_and(|(namespace, name)| format!("{}__{}", api_name(namespace), api_name(name)) == wanted)));
-            }
-            if tools.is_empty() {
-                let suffix = format!("__{}", wanted);
-                tools.extend(catalog.iter().filter(|tool| field(tool, "name").is_some_and(|name| api_name(name).ends_with(suffix.as_str()))).take(5));
-            }
-            if tools.is_empty() {
-                blocks.push(format!("// no namespace or tool named \"{}\"; searching instead", name));
-                tools = rank_tools(catalog, name, limit, None);
-            }
-        }
-        if tools.is_empty() {
-            if let Some(query) = query.or(name) { blocks.push(format!("// nothing matches \"{}\"", query)); }
-        }
-        for tool in tools {
-            if let Some(name) = field(tool, "namespace").filter(|name| !shown.contains(name)) {
-                shown.push(name);
-                let mut header = format!("// {}", name);
-                if let Some(instructions) = namespaces.iter().find(|namespace| field(namespace, "name") == Some(name))
-                    .and_then(|namespace| field(namespace, "instructions")) {
-                    let instructions = instructions.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if instructions.encode_utf16().count() > 400 {
-                        header.push_str(format!(" (instructions: describeNamespace(\"{}\"))", name).as_str());
-                    } else if !instructions.is_empty() { header.push_str(format!("\n// {}", instructions).as_str()); }
-                }
-                blocks.push(header);
-            }
-            let name = field(tool, "name").unwrap_or("");
-            let input = json::get(tool, "parameters").map_or_else(|| String::from("unknown"), |schema| schema_type(schema, 0));
-            let desc = field(tool, "description").unwrap_or("");
-            let mut lines: Vec<String> = desc.trim().lines().filter(|line| !line.trim().is_empty())
-                .map(|line| format!("// {}", line)).collect();
-            lines.push(format!("tools.{}(args: {}): Promise<{}>;", name, input, tool_output(tool)));
-            blocks.push(lines.join("\n"));
-        }
-        if query.is_some() && name.is_none() {
-            let mut connecting: Vec<_> = namespaces.iter()
-                .filter(|namespace| matches!(json::get(namespace, "connecting"), Some(Value::Bool(true))))
-                .filter_map(|namespace| field(namespace, "name")).collect();
-            connecting.sort_unstable();
-            if !connecting.is_empty() {
-                blocks.push(format!("// not searched, still connecting: {}; look again in a later script, or call a tool by name",
-                    connecting.join(", ")));
-            }
-        }
-    }
-    blocks.join("\n\n")
-}
-
-fn describe_tool(catalog: &[Value], args: &Value) -> Result<Option<Value>, String> {
-    let Value::Array(args) = args else { return Err(String::from("Expected discovery arguments")); };
-    let name = args.first().and_then(json::text).ok_or_else(|| String::from("describeTool() expects a tool name"))?;
-    Ok(catalog.iter().find(|tool| field(tool, "name") == Some(name)).map(|tool| Value::Text(tool_sample(tool))))
-}
-
-fn describe_namespace(namespaces: &[Value], args: &Value) -> Result<Option<Value>, String> {
-    let Value::Array(args) = args else { return Err(String::from("Expected discovery arguments")); };
-    let name = args.first().and_then(json::text)
-        .ok_or_else(|| String::from("describeNamespace() expects a namespace name"))?;
-    let name = name.replace('-', "_");
-    Ok(namespaces.iter().find(|namespace| field(namespace, "name") == Some(name.as_str())
-        || field(namespace, "alias").is_some_and(|alias| alias.replace('-', "_") == name))
-        .and_then(|namespace| {
-            let Value::Object(fields) = namespace else { return None; };
-            Some(Value::Object(fields.iter().filter(|(key, _)| key != "alias" && key != "connectionError").cloned().collect()))
-        }))
-}
-
-fn search_terms(text: &str) -> Vec<String> {
-    let mut separated = String::new();
-    let mut previous = ' ';
-    for ch in text.chars() {
-        if ch.is_uppercase() && (previous.is_lowercase() || previous.is_ascii_digit()) { separated.push(' '); }
-        if ch.is_alphanumeric() { separated.extend(ch.to_lowercase()); } else { separated.push(' '); }
-        previous = ch;
-    }
-    separated.split_whitespace().filter(|word| !matches!(*word, "a" | "an" | "and" | "are" | "as" | "at" |
-        "be" | "by" | "for" | "from" | "in" | "is" | "it" | "of" | "on" | "or" | "that" | "the" | "this" | "to" | "with"))
-        .map(|word| {
-            if word.is_ascii() && word.len() > 4 {
-                if let Some(prefix) = word.strip_suffix("ies") { return format!("{}y", prefix); }
-                if ["ches", "shes", "sses", "xes", "zes"].iter().any(|suffix| word.ends_with(suffix)) {
-                    return String::from(&word[..word.len() - 2]);
-                }
-            }
-            if word.is_ascii() && word.len() > 3 && word.ends_with('s') && !word.ends_with("ss") {
-                return String::from(&word[..word.len() - 1]);
-            }
-            String::from(word)
-        }).collect()
-}
-
 /// The name scripts call a tool by.
 pub fn identifier(name: &str) -> String {
     let mut id = String::new();
@@ -469,222 +304,12 @@ pub fn identifier(name: &str) -> String {
     id
 }
 
-fn normalized_name(name: &str) -> String {
-    name.trim().to_ascii_lowercase().chars().map(|ch| {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$') { ch } else { '_' }
-    }).collect()
-}
-
-fn schema_search_text(schema: &Value, output: &mut String) {
-    if let Some(description) = field(schema, "description") { output.push(' '); output.push_str(description); }
-    if let Some(Value::Object(properties)) = json::get(schema, "properties") {
-        for (name, child) in properties {
-            output.push(' ');
-            output.push_str(name.as_str());
-            schema_search_text(child, output);
-        }
-    }
-    if let Some(items) = json::get(schema, "items") { schema_search_text(items, output); }
-    for field in ["allOf", "anyOf", "oneOf"] {
-        if let Some(Value::Array(items)) = json::get(schema, field) {
-            for item in items { schema_search_text(item, output); }
-        }
-    }
-}
-
-fn search_tools(catalog: &[Value], args: &Value) -> Result<Value, String> {
-    let Value::Array(args) = args else { return Err(String::from("Expected discovery arguments")); };
-    let query = args.first().and_then(json::text).ok_or_else(|| String::from("searchTools() expects a query string"))?;
-    let options = args.get(1).unwrap_or(&Value::Null);
-    let limit = match json::get(options, "limit") {
-        None | Some(Value::Null) => 8,
-        Some(Value::Number(value)) => value.parse::<usize>().ok().filter(|number| *number > 0)
-            .ok_or_else(|| String::from("searchTools() limit must be a positive integer"))?,
-        _ => return Err(String::from("searchTools() limit must be a positive integer")),
-    };
-    let namespace = match json::get(options, "namespace") {
-        None | Some(Value::Null) => None,
-        Some(Value::Text(value)) if value.is_empty() => None,
-        Some(Value::Text(value)) => Some(normalized_name(value.as_str())),
-        _ => return Err(String::from("searchTools() namespace must be a string")),
-    };
-    Ok(Value::Array(rank_tools(catalog, query, limit, namespace.as_deref()).into_iter().map(tool_listing).collect()))
-}
-
-pub fn rank_tools<'a>(catalog: &'a [Value], query: &str, limit: usize, namespace: Option<&str>) -> Vec<&'a Value> {
-    let mut terms = search_terms(query);
-    terms.sort();
-    terms.dedup();
-    let exact = normalized_name(query);
-    let suffix = format!("__{}", exact);
-    let pool: Vec<_> = catalog.iter().filter_map(|tool| {
-        let name = field(tool, "name")?;
-        let ns = field(tool, "namespace").unwrap_or("");
-        if let Some(wanted) = namespace {
-            if ns.is_empty() || ns.trim_start_matches("mcp__") != wanted.trim_start_matches("mcp__") { return None; }
-        }
-        let mut description = String::from(field(tool, "description").unwrap_or(""));
-        if let Some(parameters) = json::get(tool, "parameters") { schema_search_text(parameters, &mut description); }
-        let namespace_terms = if namespace.is_none() { search_terms(ns) } else { Vec::new() };
-        Some((tool, name, search_terms(name), search_terms(description.as_str()), namespace_terms))
-    }).collect();
-    if pool.is_empty() || terms.is_empty() { return Vec::new(); }
-    let average = (pool.iter().map(|(_, _, _, text, _)| text.len()).sum::<usize>() as f64 / pool.len() as f64).max(1.0);
-    let idf: Vec<f64> = terms.iter().map(|term| {
-        let frequency = pool.iter().filter(|(_, _, names, text, ns)| names.contains(term) || text.contains(term) || ns.contains(term)).count();
-        (1.0 + (pool.len() as f64 - frequency as f64 + 0.5) / (frequency as f64 + 0.5)).ln()
-    }).collect();
-    let bonus = idf.iter().copied().sum::<f64>();
-    let mut hits = Vec::new();
-    for (tool, name, names, text, ns) in pool {
-        let norm = 1.2 * (0.25 + 0.75 * text.len() as f64 / average);
-        let mut score = 0.0;
-        let mut covered = 0;
-        for (term, weight) in terms.iter().zip(idf.iter()) {
-            let count = text.iter().filter(|word| *word == term).count() as f64;
-            let contribution = if names.contains(term) { 3.0 } else { 0.0 } +
-                if ns.contains(term) { 0.5 } else { 0.0 } + count * 2.2 / (count + norm);
-            if contribution > 0.0 { covered += 1; }
-            score += weight * contribution;
-        }
-        if covered == 0 { continue; }
-        let local = search_terms(name.rsplit("__").next().unwrap_or(name));
-        if !local.is_empty() && local.iter().all(|term| terms.contains(term)) { score += bonus; }
-        let name = normalized_name(name);
-        hits.push((tool, name == exact || name.ends_with(suffix.as_str()), covered, score));
-    }
-    hits.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.2.cmp(&left.2)).then_with(|| right.3.total_cmp(&left.3)));
-    hits.into_iter().take(limit).map(|(tool, _, _, _)| tool).collect()
-}
-
-fn tool_listing(tool: &Value) -> Value {
-    object([("name", text(field(tool, "name").unwrap_or(""))), ("description", Value::Text(tool_sample(tool)))])
-}
-
-pub fn tool_sample(tool: &Value) -> String {
-    let name = field(tool, "name").unwrap_or("");
-    let description = field(tool, "description").unwrap_or("").trim();
-    let input = json::get(tool, "parameters").map_or_else(|| String::from("unknown"), |schema| schema_type(schema, 0));
-    format!("{}\n\ncodemode tool declaration:\n```ts\ndeclare const tools: {{ {}(args: {}): Promise<{}>; }};\n```",
-        description, name, input, tool_output(tool))
-}
-
-fn tool_output(tool: &Value) -> String {
-    json::get(tool, "outputSchema").map_or_else(|| String::from("unknown"), |schema| render_schema_type(schema, schema, 0))
-}
-
-pub fn describe_output(name: &str, schema: &Value) -> Option<String> {
-    let resolved = follow_schema_ref(schema, schema);
-    if field(resolved, "type") == Some("string") && json::get(resolved, "const").is_none() &&
-        json::get(resolved, "enum").is_none() { return None; }
-    let fields = describe_fields(resolved, schema, 1).or_else(|| {
-        let Value::Array(variants) = json::get(resolved, "anyOf").or_else(|| json::get(resolved, "oneOf"))? else { return None; };
-        if variants.is_empty() { return None; }
-        let parts: Option<Vec<String>> = variants.iter().map(|variant| describe_fields(variant, schema, 0)).collect();
-        parts.map(|parts| parts.join(" | "))
-    });
-    let output = fields.unwrap_or_else(|| render_schema_type(resolved, schema, 0));
-    if output.contains('\n') {
-        Some(format!("a value; `await api({})` shows its type", json::stringify(&text(name))))
-    } else {
-        Some(format!("`{}`", output))
-    }
-}
-
-fn follow_schema_ref<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
-    let mut current = schema;
-    let mut seen = Vec::new();
-    while let Some(reference) = field(current, "$ref") {
-        if seen.contains(&reference) { break; }
-        let target = if reference == "#" { Some(root) } else {
-            reference.strip_prefix("#/").and_then(|path| {
-                let mut target = root;
-                for segment in path.split('/') {
-                    let bytes = segment.as_bytes();
-                    let mut decoded = Vec::new();
-                    let mut at = 0;
-                    while at < bytes.len() {
-                        if bytes[at] == b'%' {
-                            let high = (*bytes.get(at + 1)? as char).to_digit(16)?;
-                            let low = (*bytes.get(at + 2)? as char).to_digit(16)?;
-                            decoded.push((high * 16 + low) as u8);
-                            at += 3;
-                        } else {
-                            decoded.push(bytes[at]);
-                            at += 1;
-                        }
-                    }
-                    let key = str::from_utf8(&decoded).ok()?.replace("~1", "/").replace("~0", "~");
-                    target = json::get(target, key.as_str())?;
-                }
-                Some(target)
-            })
-        };
-        let Some(target) = target else { break; };
-        seen.push(reference);
-        current = target;
-    }
-    current
-}
-
-pub fn describe_fields(schema: &Value, root: &Value, depth: usize) -> Option<String> {
-    let schema = follow_schema_ref(schema, root);
-    if field(schema, "type") != Some("object") { return None; }
-    let Value::Object(properties) = json::get(schema, "properties")? else { return None; };
-    if properties.is_empty() { return Some(String::from("{}")); }
-    let fields: Vec<String> = properties.iter().map(|(name, property)| {
-        let required = matches!(json::get(schema, "required"), Some(Value::Array(keys))
-            if keys.iter().any(|key| json::text(key) == Some(name.as_str())));
-        let mut field = format!("{}{}", name, if required { "" } else { "?" });
-        let inner = json::get(follow_schema_ref(property, root), "const").map(json::stringify).or_else(|| {
-            if depth == 0 { None } else { describe_fields(property, root, depth - 1) }
-        });
-        if let Some(inner) = inner { field.push_str(format!(": {}", inner).as_str()); }
-        field
-    }).collect();
-    Some(format!("{{ {} }}", fields.join(", ")))
-}
-
-fn schema_type(schema: &Value, depth: usize) -> String {
-    render_schema_type(schema, schema, depth)
-}
-
-fn render_schema_type(schema: &Value, root: &Value, depth: usize) -> String {
-    if depth >= 8 { return String::from("unknown"); }
-    let schema = follow_schema_ref(schema, root);
-    if let Some(value) = json::get(schema, "const") { return json::stringify(value); }
-    if let Some(Value::Array(values)) = json::get(schema, "enum") {
-        return values.iter().map(json::stringify).collect::<Vec<_>>().join(" | ");
-    }
-    if let Some(Value::Array(variants)) = json::get(schema, "anyOf").or_else(|| json::get(schema, "oneOf")) {
-        return variants.iter().map(|variant| render_schema_type(variant, root, depth + 1)).collect::<Vec<_>>().join(" | ");
-    }
-    match field(schema, "type") {
-        Some("object") => {
-            let Some(Value::Object(properties)) = json::get(schema, "properties") else { return String::from("Record<string, unknown>"); };
-            if properties.is_empty() { return String::from("{}"); }
-            let parts: Vec<String> = properties.iter().map(|(name, property)| {
-                let required = matches!(json::get(schema, "required"), Some(Value::Array(names)) if names.iter().any(|key| json::text(key) == Some(name.as_str())));
-                format!("{}{}: {}", json::stringify(&text(name.as_str())), if required { "" } else { "?" },
-                    render_schema_type(property, root, depth + 1))
-            }).collect();
-            if depth > 0 { return format!("{{\n  {};\n}}", parts.join(";\n  ")); }
-            format!("{{ {} }}", parts.join("; "))
-        }
-        Some("array") => format!("Array<{}>", json::get(schema, "items").map_or_else(|| String::from("unknown"),
-            |items| render_schema_type(items, root, depth + 1))),
-        Some("integer" | "number") => String::from("number"),
-        Some(kind @ ("string" | "boolean" | "null")) => kind.to_string(),
-        _ => String::from("unknown"),
-    }
-}
-
 pub fn model_tool_description(tool: &Value) -> Option<String> {
     let schema = json::get(tool, "outputSchema")?;
     let name = field(tool, "name")?;
     let output = describe_output(name, schema)?;
     Some(format!("{}\n\nCodemode: `tools.{}(args)` resolves to {}.",
-        field(tool, "description").unwrap_or("").trim(), name, output))
+        field(tool, "description").unwrap_or("").trim(), identifier(name), output))
 }
 
 pub fn store_state(branch: Value) -> Value {
@@ -945,7 +570,7 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
     };
     let mut names = json::stringify(&object([
         ("models", Value::Bool(models.is_some())),
-        ("tools", Value::Array(catalog.iter().map(tool_listing).collect())),
+        ("tools", Value::Array(catalog.iter().map(listing).collect())),
         ("failed", Value::Array(namespaces.iter().filter_map(|namespace| {
             field(namespace, "connectionError")?;
             json::get(namespace, "name").cloned()

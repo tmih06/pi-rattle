@@ -104,6 +104,10 @@ const server = createServer(async (request, response) => {
         response.writeHead(204).end();
         return;
     }
+    if (request.method === "GET" && path === "/mcp-fixture") {
+        response.writeHead(405).end();
+        return;
+    }
     const body = JSON.parse(bytes);
     if (path === "/mcp-fixture" || path === "/mcp-oauth-fixture") {
         const oauth = path === "/mcp-oauth-fixture";
@@ -1370,16 +1374,29 @@ try {
     const demotedConfig = JSON.parse(previousMcpConfig);
     demotedConfig.mcpServers.stdio.args = [demotedFixture];
     await writeFile(mcpConfig, JSON.stringify(demotedConfig));
-    const demoted = await execute(candidate, [...mcpArgs, "hello"], options);
-    assert.match(demoted.stderr, /stdio: echo only reachable from codemode \(parameter names providers reject\)/);
-    assert.deepEqual(requests.at(-1).body.tools.map(({ function: tool }) => tool.name), ["codemode", "mcp__http__echo"]);
+    const demotedRun = async (command, prefix) => {
+        const result = await execute(command, [...prefix, ...mcpArgs, "hello"], options);
+        const { messages, tools } = requests.at(-1).body;
+        return { ...result, messages, tools: tools.map(({ function: tool }) => tool.name) };
+    };
+    const demoted = await demotedRun(candidate, []);
+    assert.deepEqual(demoted, await demotedRun(process.execPath, [upstream]));
+    assert.deepEqual(demoted.tools, ["mcp__http__echo", "codemode"]);
     await writeFile(mcpConfig, previousMcpConfig);
-    console.log("Native MCP schema demotion: provider-incompatible tool omitted and reported");
+    console.log("Native MCP schema demotion: provider-incompatible tool left to codemode, as in Pi");
     const settingsPath = join(agent, "settings.json");
     const previousMcpSettings = await readFile(settingsPath, "utf8");
     try {
         await writeFile(settingsPath, JSON.stringify({ codemode: { mode: "only" } }));
-        await execute(candidate, ["--tools", "codemode,mcp__http__echo", ...mcpArgs, "hello"], options);
+        // Requests leave the tool out as soon as the prompt describes it, which is from the second prompt on.
+        const only = async (command, prefix) => {
+            const start = requests.length;
+            await execute(command, [...prefix, "--tools", "codemode,mcp__http__echo", ...mcpArgs, "hello", "hello"], options);
+            return requests.slice(start).map(({ body: { messages, tools } }) => ({
+                system: messages.find(({ role }) => role === "system").content, tools: tools.map(({ function: tool }) => tool.name),
+            }));
+        };
+        assert.deepEqual(await only(candidate, []), await only(process.execPath, [upstream]));
         const { body } = requests.at(-1);
         assert.deepEqual(body.tools.map(({ function: tool }) => tool.name), ["codemode"]);
         assert.match(body.messages.find(({ role }) => role === "system").content, /### `mcp__http__echo`/);
@@ -1401,13 +1418,15 @@ try {
     assert.ok(!requests.at(-1).body.tools?.length);
     console.log("Native direct MCP: authenticated HTTP handles JSON and open SSE replies; configured stdio reuses its process; --no-mcp disables connections");
     const changingFixture = join(work, "mcp-changing-fixture.mjs");
-    await writeFile(changingFixture, `import { createInterface } from "node:readline";
+    await writeFile(changingFixture, `import { appendFileSync } from "node:fs";
+        import { createInterface } from "node:readline";
         let lists = 0;
         const prompt = process.argv[2] === "prompt";
         const change = { jsonrpc: "2.0", method: "notifications/tools/list_changed" };
         for await (const line of createInterface({ input: process.stdin })) {
             const { id, method } = JSON.parse(line);
             if (id === undefined) continue;
+            if (method === "tools/list") appendFileSync(process.argv[1] + ".lists", "list ");
             const result = method === "initialize"
                 ? { protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: true } }, serverInfo: { name: "changing", version: "1" } }
                 : method === "tools/call" ? { content: [{ type: "text", text: "done" }] }
@@ -1421,25 +1440,41 @@ try {
     await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
         changing: { command: process.execPath, args: [changingFixture], exposure: "direct" },
     } }));
-    const changes = await execute(candidate, ["--mode", "rpc", "--tools", "mcp__*", ...mcpArgs.filter((arg) => arg !== "-p")], options,
-        [1, 2, 3].map((id) => JSON.stringify({ id, type: "get_tools" }) + "\n").join(""));
-    const catalogs = changes.stdout.trim().split("\n").map((line) => JSON.parse(line))
-        .filter((event) => event.command === "get_tools");
-    assert.deepEqual(catalogs.map(({ data }) => data.all), [[], ["mcp__changing__echo"], ["mcp__changing__echo"]]);
-    assert.deepEqual(catalogs.map(({ data }) => data.active), catalogs.map(({ data }) => data.all));
+    const changing = spawn(candidate, ["--mode", "rpc", "--tools", "mcp__*", ...mcpArgs.filter((arg) => arg !== "-p")], { ...options, stdio: ["pipe", "pipe", "inherit"] });
+    const answers = createInterface({ input: changing.stdout })[Symbol.asyncIterator]();
+    const catalog = async () => {
+        changing.stdin.write('{"type":"get_tools"}\n');
+        for (;;) {
+            const event = JSON.parse((await answers.next()).value);
+            if (event.command === "get_tools") return event.data;
+        }
+    };
+    const lists = async () => (await readFile(`${changingFixture}.lists`, "utf8").catch(() => "")).trim().split(" ").length;
+    let tools = await catalog();
+    for (let tries = 0; tries < 100 && (await lists() < 3 || !tools.all.length); tries++) {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        tools = await catalog();
+    }
+    changing.stdin.end();
+    // The first list, the withdrawn tool, and the tool again.
+    assert.equal(await lists(), 3);
+    assert.deepEqual([tools.all, tools.active], [["mcp__changing__echo"], ["mcp__changing__echo"]]);
     console.log("Native MCP stdio list changes: withdrawn and restored tools appear in RPC catalogs");
     await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
         changing: { command: process.execPath, args: [changingFixture, "prompt"], exposure: "codemode" },
     } }));
-    const beforeWithdrawal = requests.length;
-    await execute(candidate, ["--tools", "codemode", ...mcpArgs, "MCP namespace withdrawal fixture", "hello", "hello again"], options);
-    const prompts = requests.slice(beforeWithdrawal).map(({ body }) => body.messages[0].content);
+    const withdrawn = async (command, prefix) => {
+        const start = requests.length;
+        await execute(command, [...prefix, "--tools", "codemode", ...mcpArgs, "MCP namespace withdrawal fixture", "hello", "hello again"], options);
+        return requests.slice(start).map(({ body }) => body.messages[0].content);
+    };
+    const prompts = await withdrawn(candidate, []);
+    assert.deepEqual(prompts, await withdrawn(process.execPath, [upstream]));
     assert.equal(prompts.length, 4);
-    assert.match(prompts[0], /mcp__changing/);
-    assert.match(prompts[1], /mcp__changing/);
-    assert.doesNotMatch(prompts[2], /mcp__changing/);
-    assert.doesNotMatch(prompts[3], /mcp__changing/);
-    console.log("Native MCP prompt updates: a withdrawn namespace is removed on the next prompt");
+    assert.match(prompts[1], /mcp__changing \(connecting/);
+    assert.match(prompts[2], /mcp__changing \(codemode\)/);
+    assert.doesNotMatch(prompts[2], /<codemode>/);
+    console.log("Native MCP prompt updates: a withdrawn namespace leaves codemode's section on the next prompt, as in Pi");
     await writeFile(join(agent, "mcp.json"), JSON.stringify({ mcpServers: {
         http: { url: origin + "/mcp-fixture", exposure: "deferred", headers: { Authorization: "Bearer ${FIXTURE_KEY}" } },
     } }));
@@ -1454,7 +1489,8 @@ try {
         http: { url: origin + "/mcp-fixture", exposure: "codemode", description: "Fixture tools", headers: { Authorization: "Bearer ${FIXTURE_KEY}" } },
     } }));
     const codemodeMcpStart = mcpRequests.length;
-    const failure = await execute(candidate, ["--mode", "json", ...mcpArgs, "MCP codemode failure fixture"], options);
+    // The server connects in the background during the first prompts.
+    const failure = await execute(candidate, ["--mode", "json", ...mcpArgs, "hello", "hello again", "MCP codemode failure fixture"], options);
     const system = requests.findLast(({ body }) => body.messages?.at(-1)?.content?.[0]?.text === "MCP codemode failure fixture")
         .body.messages.find(({ role }) => role === "system");
     const systemText = typeof system.content === "string" ? system.content : system.content[0].text;

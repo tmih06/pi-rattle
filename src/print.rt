@@ -6,6 +6,7 @@ use crate::autocomplete::Argument;
 use crate::model_catalog::{self, Catalog};
 use crate::model_resolver;
 use crate::model_selector::same_model;
+use crate::codemode_section;
 use crate::scoped_models::Change;
 use crate::extension_host::{Extended, Sent};
 use crate::extensions::{Extensions, Problem};
@@ -41,7 +42,7 @@ struct Switch {
 }
 
 pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value, trusted: bool, interactive: bool,
-           resume_token: Option<String>) -> Result<u8, &'static str> {
+           resume_token: Option<String>, warnings: Vec<String>) -> Result<u8, &'static str> {
     let mut next = None;
     let code = if args.has("--resume") {
         if !interactive { return Err("Session selection is not supported in this mode"); }
@@ -57,8 +58,8 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value, trusted: bool,
             return Ok(0);
         };
         let selected = args.reopen(&path);
-        run_session(&selected, agent_dir, settings, trusted, interactive, resume_token.clone(), None, &mut next)?
-    } else { run_session(args, agent_dir, settings, trusted, interactive, resume_token.clone(), None, &mut next)? };
+        run_session(&selected, agent_dir, settings, trusted, interactive, resume_token.clone(), warnings, None, &mut next)?
+    } else { run_session(args, agent_dir, settings, trusted, interactive, resume_token.clone(), warnings, None, &mut next)? };
     let mut code = code;
     while let Some(switch) = next.take() {
         let path = switch.path.clone();
@@ -71,13 +72,13 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value, trusted: bool,
             .map(|flag| flag.0 == "--approve");
         let loaded = config::load(agent_dir, &cwd, override_trust);
         code = run_session(&reopened, agent_dir, Value::Object(loaded.values), loaded.trusted, interactive, resume_token.clone(),
-            Some(switch), &mut next)?;
+            Vec::new(), Some(switch), &mut next)?;
     }
     Ok(code)
 }
 
 fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut trusted: bool, interactive: bool,
-               resume_token: Option<String>, opened: Option<Switch>, next: &mut Option<Switch>) -> Result<u8, &'static str> {
+               resume_token: Option<String>, mut warnings: Vec<String>, opened: Option<Switch>, next: &mut Option<Switch>) -> Result<u8, &'static str> {
     let rpc = args.value("--mode") == Some("rpc");
     let mut stdin = Vec::new();
     if !rpc && !io::stdin().is_terminal() {
@@ -124,8 +125,9 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
                     .map(|flag| flag.0 == "--approve");
                 let loaded = config::load(agent_dir, &target, override_trust);
                 trusted = loaded.trusted;
-                for message in &loaded.warnings {
-                    crate::write(2, format!("Warning: {}\n", message).as_str());
+                for message in loaded.warnings {
+                    if !interactive { crate::write(2, format!("Warning: {}\n", message).as_str()); }
+                    else if !warnings.contains(&message) { warnings.push(message); }
                 }
                 settings = Value::Object(loaded.values);
             }
@@ -145,7 +147,6 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
         if !problems.is_empty() { crate::write(2, "Hint: Start without extensions using \"pi -ne\".\n"); }
         return Ok(1);
     }
-    let mut warnings = Vec::new();
     let choice = choose_model(args, agent_dir, &settings, saved.as_ref().map(|(_, journal)| journal),
         prompt, rpc_id.as_deref().map(str::trim), interactive, Some(&providers), &mut warnings);
     if !interactive || choice.is_err() {
@@ -410,6 +411,41 @@ fn show_commands(terminal: &mut Terminal, transport: &PrintTransport<'_>, settin
     terminal.set_commands(commands, &cwd.to_string_lossy());
 }
 
+/// Shows which context files, skills, prompts and extensions there are, or only what is wrong with them.
+fn show_resources(terminal: &mut Terminal, transport: &PrintTransport<'_>, settings: &Value, problems: &[Value]) -> Result<(), &'static str> {
+    let args = transport.args;
+    let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+    let mut context = Vec::new();
+    for (flag, name) in [("--system-prompt", "SYSTEM.md"), ("--append-system-prompt", "APPEND_SYSTEM.md")] {
+        let given: Vec<&str> = args.flags.iter().filter(|(name, _)| *name == flag).filter_map(|(_, value)| *value).collect();
+        context.extend(given.iter().map(|path| cwd.join(path)).filter(|path| path.exists()));
+        if given.is_empty() { context.extend(system_prompt::file_path(name, transport.agent_dir, &cwd, transport.trusted)); }
+    }
+    let own = |path: &PathBuf| String::from(path.to_str().unwrap_or(""));
+    let mut context: Vec<String> = context.iter().map(own).collect();
+    if !args.has("--no-context-files") {
+        if let Value::Array(files) = context_files::snapshot(transport.agent_dir, &cwd) {
+            context.extend(files.iter().filter_map(|file| field(file, "path")).map(String::from));
+        }
+    }
+    let Some(resources) = &transport.resources else { return Ok(()); };
+    let all = |value: &Value| match value { Value::Array(items) => items.clone(), _ => Vec::new() };
+    let mut problems = problems.to_vec();
+    let builtin = resources.interactive_commands(&Value::Null);
+    for command in transport.extensions.commands() {
+        let name = field(&command, "name").unwrap_or("");
+        if !builtin.iter().any(|item| item.value == name) || resources.commands_have(name) { continue; }
+        problems.push(object([("type", text("warning")), ("path", json::get(&command, "sourceInfo").and_then(|info| json::get(info, "path")).cloned().unwrap_or(Value::Null)),
+            ("message", Value::Text(format!("Extension command '/{}' conflicts with built-in interactive command. Skipping in autocomplete.", name)))]));
+    }
+    let home = env::home_dir().unwrap_or_default();
+    let listing = crate::loaded_resources::Loaded { cwd: cwd.to_str().unwrap_or(""), home: home.to_str().unwrap_or(""), context: &context,
+        skills: &all(&resources.skills), prompts: &all(&resources.prompts), extensions: &transport.extensions.loaded,
+        skill_problems: &resources.skill_problems, prompt_problems: &resources.prompt_problems, extension_problems: &problems,
+    }.listing(args.has("--verbose") || !matches!(json::get(settings, "quietStartup"), Some(Value::Bool(true) | Value::Text(_))));
+    terminal.resources(listing)
+}
+
 fn know_models(terminal: &mut Terminal, catalog: &Catalog, scoped: &[Value]) {
     terminal.show_provider(several_providers(catalog, scoped));
     let models = if scoped.is_empty() { catalog.available() } else { scoped_models(scoped) };
@@ -610,6 +646,9 @@ pub struct PrintTransport<'b> {
     tools: Vec<Value>,
     pub mcp_tools: crate::mcp::DirectTools,
     codemode_only: bool,
+    /// The declared tools that requests leave out if the prompt told about them, which is what `listed` notes.
+    hidden: Vec<String>,
+    listed: Option<Vec<String>>,
     pub extensions: Extensions,
     pub extended: Extended,
     extension_names: Vec<String>,
@@ -850,6 +889,10 @@ impl LiveTransport for PrintTransport<'_> {
 
     fn changed_model(&mut self) -> Option<Value> { std::mem::take(&mut self.switched) }
 
+    fn ready(&mut self) -> Result<(), &'static str> { self.ready_tools() }
+
+    fn started(&mut self) { self.extended.awaited.clear(); }
+
     fn builtin_tools(&self) -> Vec<Value> { self.builtin_tools.clone() }
 
     fn nested_mcp_namespaces(&self) -> Vec<Value> {
@@ -857,14 +900,20 @@ impl LiveTransport for PrintTransport<'_> {
     }
 
     fn nested_tool_catalog(&self) -> Vec<Value> {
-        let mut catalog = self.mcp_tools.nested_catalog();
-        catalog.extend(self.extensions.tools().into_iter().filter_map(|(name, tool)| {
-            if !self.extension_names.contains(&name) || matches!(field(&tool, "exposure"), Some("model-only" | "hidden")) { return None; }
-            Some(object([("name", Value::Text(name)), ("description", text(field(&tool, "description").unwrap_or(""))),
-                ("parameters", json::get(&tool, "parameters").cloned().unwrap_or(Value::Null)),
-                ("outputSchema", json::get(&tool, "outputSchema").cloned().unwrap_or(Value::Null))]))
-        }));
-        catalog
+        self.registry().iter().filter(|tool| codemode_section::callable(tool, &self.active_tools)).map(|tool| {
+            let mut declaration = codemode_section::script_declaration(tool);
+            let namespace = json::get(tool, "namespace").and_then(|namespace| json::get(namespace, "name")).cloned();
+            if let (Value::Object(fields), Some(namespace)) = (&mut declaration, namespace) { json::set_entry(fields, String::from("namespace"), namespace); }
+            declaration
+        }).collect()
+    }
+
+    fn wait_for_namespace(&mut self, name: &str) { self.mcp_tools.wait_for_namespace(name); }
+
+    fn resolve_pending_tool(&mut self, name: &str) -> Result<Option<String>, String> { self.mcp_tools.resolve_pending_tool(name) }
+
+    fn leaves_out(&self, name: &str) -> bool {
+        self.hidden.iter().any(|key| key == name) && self.listed.as_ref().is_none_or(|listed| listed.iter().any(|key| key == name))
     }
 
     fn execute_nested_mcp(&mut self, name: &str, args: &Value) -> Option<Result<Value, String>> {
@@ -883,6 +932,7 @@ impl LiveTransport for PrintTransport<'_> {
                     let name = tool.name.as_str();
                     if !tool.active || self.active_tools.iter().any(|item| json::text(item) == Some(name)) { continue; }
                     self.active_tools.push(text(name));
+                    if let Some(chosen) = self.extended.chosen.as_mut() { chosen.push(String::from(name)); }
                     self.tools.push(tool_definition(name, tool.model_description(codemode).as_str(), tool.schema.clone(), None));
                 }
             }
@@ -1376,24 +1426,24 @@ pub fn write_json(value: &Value) -> Result<(), &'static str> {
     if crate::write(1, json::stringify_record(value).as_str()) { Ok(()) } else { Err("Could not write JSON output") }
 }
 
+/// Starts connecting to the MCP servers.
+fn connect_mcp(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, trusted: bool, extensions: &Extensions) -> Result<crate::mcp::DirectTools, &'static str> {
+    if !extensions.builtin("mcp") { return Ok(crate::mcp::DirectTools::default()); }
+    let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+    let rules = ToolRules::new(args, settings);
+    Ok(crate::mcp::direct_tools(agent_dir, &cwd, trusted, rules.allowed.as_deref(), rules.excluded))
+}
+
 fn open_agent<'b>(args: &'b Args<'b>, agent_dir: &'b PathBuf, params: Value, settings: &Value, json_output: bool, trusted: bool, extensions: Extensions)
     -> Result<(Session, Value, PrintTransport<'b>), &'static str> {
-    let excluded = args.value("--exclude-tools").unwrap_or("");
-    let mcp_tools = if !extensions.builtin("mcp") { crate::mcp::DirectTools::default() } else {
-        let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
-        let allowed = if args.has("--no-tools") { Some("") } else { args.value("--tools") };
-        crate::mcp::direct_tools(agent_dir, &cwd, trusted, allowed, excluded)
-    };
-    if let Some(warning) = mcp_tools.schema_warning() {
-        crate::write(2, format!("Warning: {}\n", warning).as_str());
-    }
+    let mcp_tools = connect_mcp(args, agent_dir, settings, trusted, &extensions)?;
     let model = json::get(&params, "requested").cloned().unwrap_or(Value::Null);
     let mut session = Session::new();
     session.configure(&object([("settings", settings.clone())]));
     let codemode_only = json::get(settings, "codemode").and_then(|codemode| field(codemode, "mode")) == Some("only");
     let mut extended = Extended::new()?;
     if let Some(Value::Array(scoped)) = json::get(&params, "scopedModels") { extended.scoped = scoped.clone(); }
-    let transport = PrintTransport { args, agent_dir, trusted, extended, builtin_tools: Vec::new(), switched: None, spoken: false, params, settings: settings.clone(), tools: Vec::new(), mcp_tools, codemode_only, extensions,
+    let transport = PrintTransport { args, agent_dir, trusted, extended, builtin_tools: Vec::new(), switched: None, spoken: false, params, settings: settings.clone(), tools: Vec::new(), mcp_tools, codemode_only, hidden: Vec::new(), listed: None, extensions,
         extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false,
         screen: None, waiting: Default::default(), deferred: VecDeque::new(), resources: None, kept: Vec::new(), ledger: None,
         retrying: false, compacting: false, leaving: false, manual_compaction: false,
@@ -1402,9 +1452,81 @@ fn open_agent<'b>(args: &'b Args<'b>, agent_dir: &'b PathBuf, params: Value, set
 }
 
 /// What `--tools` and its kin say about a tool.
-fn allows_tool(args: &Args<'_>, name: &str) -> bool {
-    let matches = |patterns: &str| patterns.split(',').map(str::trim).any(|pattern| crate::mcp::tool_name_matches(name, pattern));
-    !args.has("--no-tools") && !matches(args.value("--exclude-tools").unwrap_or("")) && args.value("--tools").is_none_or(matches)
+/// Whether a name is in a list of names and patterns.
+fn matches(patterns: &str, name: &str) -> bool {
+    patterns.split(',').map(str::trim).any(|pattern| crate::mcp::tool_name_matches(name, pattern))
+}
+
+/// Applies `+name` and `-name` to the names before them.
+fn modified(mut names: Vec<String>, entries: &[&str]) -> Vec<String> {
+    for entry in entries {
+        if let Some(name) = entry.strip_prefix('+').filter(|name| !name.is_empty()) {
+            if !names.iter().any(|known| known == name) { names.push(String::from(name)); }
+        } else if let Some(name) = entry.strip_prefix('-') {
+            if let Some(index) = names.iter().position(|known| known == name) { names.remove(index); }
+        }
+    }
+    names
+}
+
+fn is_modifier(entry: &str) -> bool { entry.starts_with('+') || entry.starts_with('-') }
+
+/// Which tools the flags and the settings ask for.
+struct ToolRules<'a> {
+    /// The only tools there may be.
+    allowed: Option<String>,
+    excluded: &'a str,
+    /// The changes to the usual tools from the flags.
+    modifiers: Vec<&'a str>,
+    /// Whether a session can bring back its own tools.
+    defaults: bool,
+    chosen: Vec<String>,
+}
+
+impl<'a> ToolRules<'a> {
+    fn new(args: &Args<'a>, settings: &Value) -> Self {
+        let given: Option<Vec<&'a str>> = args.value("--tools").map(|names| names.split(',').map(str::trim).filter(|name| !name.is_empty()).collect());
+        let modifiers = given.clone().filter(|names| names.iter().any(|name| is_modifier(name)));
+        let (nothing, bare) = (args.has("--no-tools"), args.has("--no-builtin-tools"));
+        let usual: Vec<String> = ["read", "bash", "edit", "write"].map(String::from).to_vec();
+        let usual = if nothing || bare { Vec::new() } else {
+            match json::get(settings, "defaultTools") {
+                None | Some(Value::Null) => usual,
+                Some(names) => {
+                    let entries: Vec<&str> = if let Value::Array(names) = names { names.iter().filter_map(json::text).collect() } else { Vec::new() };
+                    let plain: Vec<String> = entries.iter().filter(|name| !is_modifier(name)).map(|name| String::from(*name)).collect();
+                    modified(if !plain.is_empty() || entries.is_empty() { plain } else { usual }, &entries)
+                }
+            }
+        };
+        let defaults = (given.is_none() || modifiers.is_some()) && !nothing && !bare;
+        let chosen = match (&modifiers, &given) {
+            (Some(modifiers), _) => modified(usual, modifiers),
+            (None, Some(names)) => names.iter().map(|name| String::from(*name)).collect(),
+            _ => usual,
+        };
+        let allowed = if modifiers.is_some() { nothing.then(|| chosen.join(",")) } else {
+            given.map(|names| names.join(",")).or(nothing.then(String::new))
+        };
+        Self { allowed, excluded: args.value("--exclude-tools").unwrap_or(""), modifiers: modifiers.unwrap_or_default(), defaults, chosen }
+    }
+
+    fn allows(&self, name: &str) -> bool {
+        !matches(self.excluded, name) && self.allowed.as_deref().is_none_or(|allowed| matches(allowed, name))
+    }
+
+    /// The tools that are active at the start.
+    fn usual(&self) -> Vec<String> { self.chosen.clone() }
+}
+
+/// A tool of the registry with its name and exposure.
+fn named_tool(name: &str, tool: &Value) -> Value {
+    let mut tool = tool.clone();
+    if let Value::Object(fields) = &mut tool {
+        json::set_entry(fields, String::from("name"), text(name));
+        if !fields.iter().any(|(key, _)| key == "exposure") { fields.push((String::from("exposure"), text("direct"))); }
+    }
+    tool
 }
 
 fn tool_definition(name: &str, description: &str, schema: Value, sampling: Option<&Value>) -> Value {
@@ -1446,94 +1568,150 @@ impl PrintTransport<'_> {
     /// Finds out which tools there are, which of them the model may call, and what the system prompt says about them.
     pub fn select_tools(&mut self) -> Result<(), &'static str> {
         let args = self.args;
-        let allowed = args.value("--tools");
+        let rules = ToolRules::new(args, &self.settings);
         let (codemode_on, search_on) = (self.extensions.builtin("codemode"), self.extensions.builtin("tool-search"));
         self.extended.tools_changed = false;
         let extensions = self.extensions.tools();
         let own = |name: &str| extensions.iter().any(|(key, _)| key == name);
-        let enabled = |name: &str| allows_tool(args, name) && (own(name) || match name { "codemode" => codemode_on, "tool_search" => search_on, _ => true });
-        if let Some(chosen) = self.extended.chosen.as_mut() {
-            for (name, tool) in &extensions {
-                let fresh = !self.extended.known.contains(name) && !matches!(json::get(tool, "defaultActive"), Some(Value::Bool(false)));
-                if fresh && !chosen.contains(name) { chosen.push(name.clone()); }
-            }
+        let enabled = |name: &str| rules.allows(name) && (own(name) || match name { "codemode" => codemode_on, "tool_search" => search_on, _ => true });
+        let declared = |tool: &Value| matches!(field(tool, "exposure"), None | Some("direct" | "model-only"));
+        let searches = enabled("tool_search");
+        // The tools that are active once they are there, unless they were left out later.
+        let mut registered: Vec<&str> = extensions.iter().filter(|(name, tool)| enabled(name) && declared(tool) &&
+            !matches!(json::get(tool, "defaultActive"), Some(Value::Bool(false)))).map(|(name, _)| name.as_str()).collect();
+        registered.extend(self.mcp_tools.definitions.iter().filter(|tool| tool.exposure == "direct" && !own(&tool.name)).map(|tool| tool.name.as_str()));
+        let usable = |name: &str| if own(name) || BUILTIN_TOOLS.contains(&name) {
+            enabled(name) && extensions.iter().all(|(key, tool)| key != name || (field(tool, "exposure") != Some("hidden") && json::get(tool, "parameters").is_some()))
+        } else {
+            self.mcp_tools.definitions.iter().any(|tool| tool.name == name && (rules.allows(name) || (tool.exposure != "direct" && searches)))
+        };
+        let fresh = self.extended.chosen.is_none();
+        let mut wanted = match self.extended.chosen.take() { Some(chosen) => chosen, None => rules.usual() };
+        if fresh { self.extended.usual = rules.usual(); }
+        if rules.allowed.is_some() {
+            wanted.extend(BUILTIN_TOOLS.into_iter().filter(|name| !own(name)).map(String::from));
+            wanted.extend(extensions.iter().filter(|(_, tool)| declared(tool)).map(|(name, _)| name.clone()));
         }
-        self.extended.known = extensions.iter().map(|(name, _)| name.clone()).collect();
-        let chosen = self.extended.chosen.clone();
-        let picked = |name: &str, usual: bool| chosen.as_ref().map_or(usual, |chosen| chosen.iter().any(|key| key == name));
+        wanted.extend(registered.iter().filter(|name| !self.extended.known.iter().any(|known| known == *name)).map(|name| String::from(*name)));
+        wanted.append(&mut self.extended.awaited.clone());
+        let mut order: Vec<String> = Vec::new();
+        let mut take = |name: &str| if usable(name) && !order.iter().any(|key| key == name) { order.push(String::from(name)); };
+        for name in self.active_tools.iter().filter_map(json::text).filter(|name| !fresh && wanted.iter().any(|key| key == name)) { take(name); }
+        for name in &wanted { take(name); }
+        if std::mem::take(&mut self.extended.discover) || fresh {
+            if self.mcp_tools.needs_codemode() && !self.mcp_tools.disable_auto_codemode && !own("codemode") { take("codemode"); }
+            if self.mcp_tools.needs_tool_search() && !own("tool_search") { take("tool_search"); }
+        }
+        self.extended.known = registered.into_iter().map(String::from).collect();
+        self.extended.awaited.retain(|name| !order.contains(name));
         let mut definitions = Vec::new();
-        let mut active = Vec::new();
         let mut builtin = Vec::new();
-        let mut extension_names = Vec::new();
-        let mut names = String::from(allowed.unwrap_or(if args.has("--no-builtin-tools") { "" } else { "read,bash,edit,write" }));
-        if !args.has("--no-tools") && allowed.is_none() {
-            if self.mcp_tools.needs_codemode() && !self.mcp_tools.disable_auto_codemode { names.push_str(",codemode"); }
-            if self.mcp_tools.needs_tool_search() { names.push_str(",tool_search"); }
-        }
-        if let Some(chosen) = &chosen { names = chosen.join(","); }
-        // An extension's tool takes the place of the built-in one with its name.
-        let mut order: Vec<&str> = Vec::new();
-        for pattern in names.split(',').map(str::trim) {
-            for name in BUILTIN_TOOLS {
-                if crate::mcp::tool_name_matches(name, pattern) && enabled(name) && !order.contains(&name) { order.push(name); }
+        let codemode = order.iter().any(|name| name == "codemode") && !own("codemode");
+        self.mcp_tools.activate(&|name| order.iter().any(|key| key == name));
+        // Scripts are told what these tools resolve to, or requests leave the direct ones out.
+        let described = codemode && !self.codemode_only;
+        let mut hidden = Vec::new();
+        for name in &order {
+            if let Some((_, tool)) = extensions.iter().find(|(key, _)| key == name) {
+                let description = if described { crate::codemode::model_tool_description(tool) } else { None };
+                if codemode && self.codemode_only && matches!(field(tool, "exposure"), None | Some("direct")) { hidden.push(name.clone()); }
+                definitions.push(tool_definition(name, description.as_deref().unwrap_or_else(|| field(tool, "description").unwrap_or("")),
+                    json::get(tool, "parameters").cloned().unwrap_or(Value::Null), json::get(tool, "constrainedSampling")));
+            } else if let Some((description, schema)) = tools::definition(name) {
+                builtin.push(text(name));
+                let declared = tools::declaration(name);
+                let output = declared.as_ref().filter(|_| described && !matches!(name.as_str(), "codemode" | "tool_search"))
+                    .and_then(|tool| codemode_section::declared_description(&named_tool(name, tool)));
+                let description = output.unwrap_or(description);
+                if codemode && self.codemode_only && !matches!(name.as_str(), "codemode" | "tool_search") { hidden.push(name.clone()); }
+                let sampling = declared.as_ref().and_then(|tool| json::get(tool, "constrainedSampling"));
+                definitions.push(tool_definition(name, description.as_str(), schema, sampling));
+            } else if let Some(tool) = self.mcp_tools.definitions.iter().find(|tool| &tool.name == name) {
+                if codemode && self.codemode_only && tool.exposure == "direct" { hidden.push(name.clone()); }
+                definitions.push(tool_definition(name, tool.model_description(described).as_str(), tool.schema.clone(), None));
             }
         }
-        let codemode = order.contains(&"codemode") && !own("codemode");
-        for (name, _) in &extensions {
-            if !order.contains(&name.as_str()) { order.push(name.as_str()); }
-        }
-        for name in order {
-            let Some((_, tool)) = extensions.iter().find(|(key, _)| key == name) else {
-                if let Some((description, schema)) = tools::definition(name) {
-                    active.push(text(name));
-                    builtin.push(text(name));
-                    let declared = tools::declaration(name);
-                    let sampling = declared.as_ref().and_then(|tool| json::get(tool, "constrainedSampling"));
-                    definitions.push(tool_definition(name, description.as_str(), schema, sampling));
-                }
-                continue;
-            };
-            if !enabled(name) { continue; }
-            let Some(schema) = json::get(tool, "parameters") else { continue; };
-            extension_names.push(String::from(name));
-            let declared = matches!(field(tool, "exposure"), None | Some("direct" | "model-only"));
-            let usual = allowed.is_some() || !matches!(json::get(tool, "defaultActive"), Some(Value::Bool(false)));
-            if !declared || !picked(name, usual) { continue; }
-            active.push(text(name));
-            let description = if codemode { crate::codemode::model_tool_description(tool) } else { None };
-            definitions.push(tool_definition(name, description.as_deref().unwrap_or_else(||
-                field(tool, "description").unwrap_or("")), schema.clone(), json::get(tool, "constrainedSampling")));
-        }
-        let inline = if codemode && self.codemode_only { self.mcp_tools.inline_direct_tools() } else { Vec::new() };
         let mut all_tools: Vec<Value> = BUILTIN_TOOLS.into_iter().filter(|name| enabled(name)).map(text).collect();
+        let extension_names: Vec<String> = extensions.iter().filter(|(name, tool)| enabled(name) && json::get(tool, "parameters").is_some())
+            .map(|(name, _)| name.clone()).collect();
         all_tools.extend(extension_names.iter().filter(|name| !BUILTIN_TOOLS.contains(&name.as_str())).map(|name| text(name.as_str())));
         for tool in &self.mcp_tools.definitions {
-            if all_tools.iter().any(|name| json::text(name) == Some(tool.name.as_str())) { continue; }
-            all_tools.push(text(tool.name.as_str()));
-            if picked(&tool.name, tool.active) {
-                active.push(text(tool.name.as_str()));
-                if !inline.contains(&tool.name) {
-                    definitions.push(tool_definition(tool.name.as_str(), tool.model_description(codemode).as_str(), tool.schema.clone(), None));
-                }
-            }
+            if !own(&tool.name) { all_tools.push(text(tool.name.as_str())); }
         }
-        if let Some(chosen) = &chosen {
-            let place = |name: &Value| chosen.iter().position(|key| Some(key.as_str()) == json::text(name)).unwrap_or(usize::MAX);
-            active.sort_by_key(|name| place(name));
-            definitions.sort_by_key(|tool| place(json::get(tool, "name").unwrap_or(&Value::Null)));
-        }
+        let active = order.iter().map(|name| text(name)).collect();
+        self.extended.chosen = Some(order);
         self.all_tools = all_tools;
         self.active_tools = active;
         self.extension_names = extension_names;
         self.builtin_tools = builtin;
         self.tools = definitions;
-        let options = self.prompt_options(&extensions, self.mcp_tools.prompt_section(codemode, &inline));
+        self.hidden = hidden;
+        let options = self.prompt_options(&extensions, self.extended.sections.clone());
         self.set_prompt(options);
         Ok(())
     }
 
+    /// The registered tools as scripts and the prompt's section about codemode know them.
+    fn registry(&self) -> Vec<Value> {
+        let own = |name: &str| self.extension_names.iter().any(|key| key == name);
+        let mut tools: Vec<Value> = self.all_tools.iter().filter_map(json::text)
+            .filter(|name| !own(name) && !matches!(*name, "codemode" | "tool_search"))
+            .filter_map(|name| Some(named_tool(name, &tools::declaration(name)?))).collect();
+        tools.extend(self.extensions.tools().iter().filter(|(name, _)| own(name)).map(|(name, tool)| named_tool(name, tool)));
+        tools.extend(self.mcp_tools.registry().into_iter().filter(|tool| !field(tool, "name").is_some_and(own)));
+        tools
+    }
+
+    /// Notes what the prompt says about codemode before its first request. Returns whether it says anything.
+    pub fn describe_codemode(&mut self) -> bool {
+        let registry = self.registry();
+        let direct: Vec<Value> = self.active_tools.iter().filter(|name| registry.iter().any(|tool|
+            json::get(tool, "name").and_then(json::text) == json::text(name) && field(tool, "exposure") == Some("direct"))).cloned().collect();
+        let codemode = self.builtin_tools.iter().any(|name| json::text(name) == Some("codemode"));
+        let budget = json::get(&self.settings, "codemode").and_then(|codemode| json::get(codemode, "inlineBudget")).and_then(|budget| match budget {
+            Value::Number(budget) => budget.parse::<f64>().ok().filter(|budget| budget.is_finite() && *budget >= 0.0),
+            _ => None,
+        }).unwrap_or(0.0) as usize;
+        let section = if codemode {
+            codemode_section::section(&registry, &self.mcp_tools.pending_namespaces(), if self.codemode_only { &direct } else { &[] }, budget)
+        } else { None };
+        self.listed = Some(direct.iter().filter_map(json::text).map(String::from).collect());
+        self.extended.sections = section.map(|section| vec![("codemode", Value::Text(section))]).unwrap_or_default();
+        !self.extended.sections.is_empty()
+    }
+
+    /// Brings back the tools that the session's messages declare, if they declare any.
+    fn restore_tools(&mut self, journal: &Journal) -> Result<(), &'static str> {
+        self.restore_tools_with(journal, true)
+    }
+
+    fn restore_tools_with(&mut self, journal: &Journal, opened: bool) -> Result<(), &'static str> {
+        let rules = ToolRules::new(self.args, &self.settings);
+        if opened && !rules.defaults { return Ok(()); }
+        self.extended.awaited.clear();
+        self.extended.restored.clear();
+        let messages: Vec<Value> = journal.branch_entries().into_iter().filter_map(|entry| json::get(entry, "message"))
+            .filter(|message| field(message, "role") == Some("system")).cloned().collect();
+        if messages.is_empty() { return Ok(()); }
+        let names = |tools: &[Value]| -> Vec<String> { tools.iter().filter_map(|tool| field(tool, "name")).map(String::from).collect() };
+        let mentioned: Vec<String> = messages.iter().flat_map(|message| ["toolsAdded", "toolsRemoved"].into_iter().flat_map(|key| match json::get(message, key) {
+            Some(Value::Array(tools)) => names(tools),
+            _ => Vec::new(),
+        })).collect();
+        let modify = |names: Vec<String>| if opened { modified(names, &rules.modifiers) } else { names };
+        let recorded = names(&crate::agent::transcript_tools(&messages));
+        let mut wanted = recorded.clone();
+        wanted.extend(self.extended.known.iter().filter(|name| !mentioned.contains(name)).cloned());
+        let wanted = modify(wanted);
+        self.extended.restored = modify(recorded);
+        self.extended.awaited = wanted.iter().filter(|name| !matches(self.args.value("--exclude-tools").unwrap_or(""), name)).cloned().collect();
+        self.extended.chosen = Some(wanted);
+        // Tools that are never there, such as those of a removed extension, are forgotten when the next prompt starts.
+        self.select_tools()
+    }
+
     /// The options of the system prompt.
-    fn prompt_options(&self, extensions: &[(String, Value)], section: Option<(&'static str, Value)>) -> Value {
+    fn prompt_options(&self, extensions: &[(String, Value)], sections: Vec<(&'static str, Value)>) -> Value {
         let cwd = env::current_dir().unwrap_or_default();
         let given = |flag: &str| -> Vec<String> {
             self.args.flags.iter().filter(|(name, _)| *name == flag).filter_map(|(_, value)| value.map(system_prompt::from_input)).collect()
@@ -1549,11 +1727,11 @@ impl PrintTransport<'_> {
         if let Some(resources) = resources.filter(|resources| matches!(resources.skills, Value::Array(_))) {
             rest.push((String::from("skills"), resources.skills.clone()));
         }
-        if let Some((name, section)) = section {
-            let content = json::text(&section).unwrap_or("");
-            let content = content.strip_prefix(format!("<{}>\n", name).as_str()).and_then(|content| content.strip_suffix(format!("\n</{}>", name).as_str()));
-            if let Some(content) = content { rest.push((String::from("sections"), object([(name, text(content))]))); }
-        }
+        let sections: Vec<(String, Value)> = sections.iter().filter_map(|(name, section)| {
+            let content = json::text(section)?.strip_prefix(format!("<{}>\n", name).as_str())?.strip_suffix(format!("\n</{}>", name).as_str())?;
+            Some((String::from(*name), text(content)))
+        }).collect();
+        if !sections.is_empty() { rest.push((String::from("sections"), Value::Object(sections))); }
         let part = |key: &str| field(&self.params, key).unwrap_or("");
         system_prompt::options(cwd.to_str().unwrap_or(""), part("provider"), part("model"), part("modelName"), &self.active_tools, extensions, rest)
     }
@@ -1676,6 +1854,7 @@ fn navigate(terminal: &mut Option<Terminal>, transport: &mut PrintTransport<'_>,
     }
     set_param(&mut event, "newLeafId", journal.leaf_id());
     session.restore(journal.messages());
+    transport.restore_tools_with(journal, false)?;
     transport.tell(terminal.as_mut(), journal, event)?;
     Ok(Navigation::Done(json::text(&part("editorText")).map(String::from)))
 }
@@ -1752,6 +1931,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     if json_output { write_json(journal.header())?; }
     transport.resources = Some(PromptResources::discover(args, agent_dir, &cwd, trusted, None)?);
     transport.select_tools()?;
+    transport.restore_tools(journal)?;
     if terminal.is_none() {
         transport.tell_session(None, journal, "session_start", if opened.is_some() { "resume" } else { "startup" },
             opened.as_ref().and_then(|switch| switch.previous.as_deref()))?;
@@ -1785,6 +1965,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 }
             }
             know_models(terminal, &current_catalog(args, agent_dir, &transport.params)?, &scoped);
+            terminal.unfolded = args.has("--verbose");
+            show_resources(terminal, &transport, &current_settings, &[])?;
             for message in shown_messages(journal) {
                 render_interactive_message(terminal, message, true)?;
             }
@@ -1797,6 +1979,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             for warning in warnings.iter().filter_map(json::text) { terminal.status(String::from(warning), StatusKind::Warning)?; }
             transport.tell_session(Some(terminal), journal, "session_start", if opened.is_some() { "resume" } else { "startup" },
                 opened.as_ref().and_then(|switch| switch.previous.as_deref()))?;
+            show_resources(terminal, &transport, &current_settings, &[])?;
         }
         let mut job = opened.and_then(|switch| switch.job);
         let mut outcome = job.is_some().then(|| cancelled(false));
@@ -1977,6 +2160,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         transport.codemode_only = json::get(&current_settings, "codemode")
                             .and_then(|codemode| field(codemode, "mode")) == Some("only");
                         transport.tell_session(Some(terminal), journal, "session_start", "reload", None)?;
+                        show_resources(terminal, &transport, &current_settings, &[])?;
                         sections = refresh_tools(&mut session, &mut transport)?;
                         for warning in loaded.warnings {
                             terminal.status(warning, StatusKind::Warning)?;
@@ -1984,6 +2168,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         Ok(())
                     })();
                     outcome = Some(Ok(Value::Null));
+                    terminal.unblock()?;
                     match reloaded {
                         Ok(()) => terminal.status(format!("Reloaded {}", RESOURCES), StatusKind::Replace)?,
                         Err(error) => terminal.status(format!("Reload failed: {}", error), StatusKind::Error)?,
@@ -2413,7 +2598,9 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         transport.set_session(journal);
                         transport.reload_extensions(&cwd, &cwd, false, Some(terminal))?;
                         transport.select_tools()?;
+                        transport.restore_tools(journal)?;
                         transport.tell_session(Some(terminal), journal, "session_start", "fork", previous.as_deref())?;
+                        show_resources(terminal, &transport, &current_settings, &[])?;
                         session.restore(journal.messages());
                         sections = refresh_tools(&mut session, &mut transport)?;
                         Ok(Some(draft))
@@ -2533,7 +2720,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     continue;
                 }
             }
-            if transport.mcp_tools.refresh_changed_tools() {
+            if transport.refresh_mcp() {
                 sections = refresh_tools(&mut session, &mut transport)?;
             }
             if let Some(options) = asked_for("newSession").or((terminal.is_some() && prompt.trim() == "/new").then_some(&Value::Null)) {
@@ -2563,6 +2750,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     terminal.new_session(job.is_none())?;
                 }
                 transport.tell_session(terminal.as_mut(), journal, "session_start", "new", previous.as_deref())?;
+                if let Some(terminal) = terminal.as_mut() { show_resources(terminal, &transport, &current_settings, &[])?; }
                 sections = refresh_tools(&mut session, &mut transport)?;
                 outcome = Some(cancelled(false));
                 continue;
@@ -2995,6 +3183,8 @@ pub fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Val
 pub struct PromptResources {
     prompts: Value,
     skills: Value,
+    prompt_problems: Vec<Value>,
+    skill_problems: Vec<Value>,
 }
 
 impl PromptResources {
@@ -3013,17 +3203,22 @@ fn discover(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, trusted: bool, 
         fields.push((String::from("temporaryPackages"), Value::Array(crate::extensions::named_packages(args, &base))));
     }
     let (global, project) = config::resource_settings(agent_dir, cwd, trusted);
-    let prompts = json::get(&skill_resources::discover_prompts(&params, trusted, &global, &project)?, "prompts")
-        .cloned().unwrap_or(Value::Null);
-    let skills = json::get(&skill_resources::discover(&params, trusted, &global, &project)?, "skills")
-        .cloned().unwrap_or(Value::Null);
-    Ok(Self { prompts, skills })
+    let prompts = skill_resources::discover_prompts(&params, trusted, &global, &project)?;
+    let skills = skill_resources::discover(&params, trusted, &global, &project)?;
+    let part = |found: &Value, key: &str| json::get(found, key).cloned().unwrap_or(Value::Null);
+    Ok(Self { prompts: part(&prompts, "prompts"), skills: part(&skills, "skills"),
+        prompt_problems: list(&prompts, "diagnostics").to_vec(), skill_problems: list(&skills, "diagnostics").to_vec() })
 }
 
 fn expand(&self, prompt: &str) -> Result<String, &'static str> {
     if !prompt.starts_with('/') { return Ok(String::from(prompt)); }
     let result = crate::prompt_resources::expand_input(prompt, &self.prompts, &self.skills)?;
     Ok(String::from(field(&result, "text").unwrap_or(prompt)))
+}
+
+/// Whether a prompt or skill is called by this command.
+fn commands_have(&self, name: &str) -> bool {
+    json::get(&self.commands(), "commands").is_some_and(|commands| matches!(commands, Value::Array(commands) if commands.iter().any(|command| field(command, "name") == Some(name))))
 }
 
 fn commands(&self) -> Value {
@@ -3092,6 +3287,7 @@ fn run_rpc<'b>(args: &'b Args<'b>, session: &mut Session, mut model: Value, tran
     let extension_base = cwd.clone();
     transport.rpc = Some(RpcInput::new(PromptResources::discover(args, agent_dir, &cwd, trusted, None)?));
     transport.select_tools()?;
+    transport.restore_tools(journal)?;
     transport.set_session(journal);
     if let Some(rpc) = transport.rpc.as_mut() { rpc.starting = true; }
     transport.tell_session(None, journal, "session_start", "startup", None)?;
@@ -3178,7 +3374,7 @@ fn run_rpc<'b>(args: &'b Args<'b>, session: &mut Session, mut model: Value, tran
             }
             match &result { Ok(result) => rpc_response(id, command, Ok(result.clone())), Err(error) => rpc_response(id, command, Err(error)) }
         };
-        if matches!(command, "get_tools" | "prompt") && transport.mcp_tools.refresh_changed_tools() {
+        if matches!(command, "get_tools" | "prompt") && transport.refresh_mcp() {
             sections = refresh_tools(session, transport)?;
         }
         let pending = {
@@ -3440,6 +3636,7 @@ fn run_rpc<'b>(args: &'b Args<'b>, session: &mut Session, mut model: Value, tran
                     path = Some(target_path);
                     transport.set_session(journal);
                     transport.select_tools()?;
+                    transport.restore_tools(journal)?;
                     transport.tell_session(None, journal, "session_start", "resume", previous.as_deref())?;
                     sections = refresh_tools(session, transport)?;
                     Ok(Some(object([("cancelled", Value::Bool(false))])))
@@ -3447,6 +3644,8 @@ fn run_rpc<'b>(args: &'b Args<'b>, session: &mut Session, mut model: Value, tran
                 if ended && replacement.is_err() {
                     // The session before goes on, and so must its extensions.
                     transport.reload_extensions(&cwd, &extension_base, false, None)?;
+                    transport.select_tools()?;
+                    transport.restore_tools(journal)?;
                     sections = refresh_tools(session, transport)?;
                 }
                 finish(replacement)?;
@@ -3506,6 +3705,7 @@ fn run_rpc<'b>(args: &'b Args<'b>, session: &mut Session, mut model: Value, tran
                     transport.set_session(journal);
                     transport.reload_extensions(&cwd, &extension_base, false, None)?;
                     transport.select_tools()?;
+                    transport.restore_tools(journal)?;
                     transport.tell_session(None, journal, "session_start", reason, previous.as_deref())?;
                     sections = refresh_tools(session, transport)?;
                     Ok(Some(match selected {
@@ -3702,7 +3902,22 @@ impl PrintTransport<'_> {
         let (extensions, providers, problems) = load_extensions(self.args, self.agent_dir, cwd, base, self.trusted, self.mode(), if fresh { None } else { Some(&self.extensions) })?;
         extensions.set_flags(&self.args.unknown);
         self.extensions = extensions;
+        let active = self.extended.chosen.take();
         self.extended.renew();
+        if fresh {
+            // The tools stay, and those that the settings add now join them.
+            let mut active = active.unwrap_or_default();
+            self.extended.awaited = active.clone();
+            self.extended.restored = active.clone();
+            let rules = ToolRules::new(self.args, &self.settings);
+            let usual = if rules.defaults { rules.usual() } else { Vec::new() };
+            active.extend(usual.iter().filter(|name| !self.extended.usual.contains(name)).cloned());
+            self.extended.usual = usual;
+            self.extended.chosen = Some(active);
+        }
+        self.extended.discover = true;
+        self.mcp_tools = crate::mcp::DirectTools::default();
+        self.mcp_tools = connect_mcp(self.args, self.agent_dir, &self.settings, self.trusted, &self.extensions)?;
         set_param(&mut self.params, "providers", providers);
         let problems: Vec<String> = problems.iter().map(|Problem { path, error }| format!("Failed to load extension \"{}\": {}", path, error)).collect();
         match terminal {

@@ -6,6 +6,7 @@ mod cli;
 mod cli_files;
 mod base64;
 mod codemode;
+mod codemode_discovery;
 mod codemode_models;
 mod codemode_section;
 mod color;
@@ -757,6 +758,26 @@ fn main() -> u8 {
                 Some(Value::Object(tool))
             }).ok_or(("PARAMS", "expected built-in tool name")),
             "json.describe" => Ok(json::text(&params).and_then(json_errors::describe).map_or(Value::Null, Value::Text)),
+            // What packages/codemode says about tools, for comparisons with it.
+            "codemode.discover" => {
+                let none = Value::Null;
+                let args = json::get(&params, "args").unwrap_or(&none);
+                let list = |key| match json::get(&params, key) { Some(Value::Array(items)) => items.clone(), _ => Vec::new() };
+                let (tools, namespaces) = (list("tools"), list("namespaces"));
+                let catalog = codemode_discovery::Catalog::new(&tools, &namespaces);
+                let args = match args { Value::Array(args) => args.as_slice(), _ => &[] };
+                let answered = match crate::models::field(&params, "global").unwrap_or("") {
+                    "api" => Ok(Value::Text(catalog.api(args))),
+                    "searchTools" => catalog.search_tools(args),
+                    "describeTool" => catalog.describe_tool(args).map(|value| value.unwrap_or(Value::Null)),
+                    "describeNamespace" => catalog.describe_namespace(args).map(|value| value.unwrap_or(Value::Null)),
+                    "output" => Ok(tools.first().and_then(|tool| codemode_discovery::describe_output(
+                        crate::models::field(tool, "name").unwrap_or(""), json::get(tool, "outputSchema")?)).map_or(Value::Null, Value::Text)),
+                    named => Ok(Value::Array(catalog.named(named, args).into_iter().map(|name| Value::Text(String::from(name))).collect())),
+                };
+                let (key, value) = match answered { Ok(value) => ("answer", value), Err(message) => ("error", Value::Text(message)) };
+                Ok(Value::Object(vec![(String::from(key), value)]))
+            }
             // Checks and conversions of packages/schema, for Pi's tests of it.
             "schema.accepts" | "schema.problems" | "schema.coerce" | "schema.convert" => {
                 let none = Value::Null;

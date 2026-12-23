@@ -563,7 +563,14 @@ impl Client {
                 if notification { return Ok(Value::Null); }
                 let mut reply = None;
                 for _ in 0..256 {
-                    let line = child.read_record()?;
+                    let line = match &self.cancellation {
+                        None => child.read_record()?,
+                        Some(cancel) => loop {
+                            if cancel.load(Ordering::Relaxed) != 0 { return Err("MCP connection cancelled"); }
+                            if let Some(line) = child.try_read_record()? { break line; }
+                            thread::sleep(Duration::from_millis(2));
+                        },
+                    };
                     let message = json::parse_record(line.as_str()).map_err(|_| "Invalid MCP subprocess response")?;
                     if matches_id(&message, id.as_str()) { reply = Some(message); break; }
                     self.tools_changed |= is_tools_changed(&message);
@@ -860,6 +867,9 @@ pub struct DirectTools {
     awaiting_oauth: Vec<AwaitingOAuth>,
     startup_wait_ms: Option<u64>,
     pub disable_auto_codemode: bool,
+    /// The servers that could not be reached, with their configuration and the reason.
+    failed: Vec<(String, Value, String)>,
+    reported: bool,
 }
 
 type Discovery = Result<(Client, Vec<Value>), String>;
@@ -875,6 +885,8 @@ struct AwaitingOAuth {
 struct PendingConnection {
     server: String,
     config: Value,
+    cwd: PathBuf,
+    agent: Option<PathBuf>,
     direct: bool,
     codemode: bool,
     deferred: bool,
@@ -925,6 +937,38 @@ fn exposure<'a>(config: &'a Value, remote: &str) -> Option<&'a str> {
     field(config, "exposure")
 }
 
+/// Whether scripts can call some of the server's tools, and whether tool_search can load some.
+fn indirect_exposures(config: &Value) -> (bool, bool) {
+    let has = |exposure| field(config, "exposure").unwrap_or("codemode") == exposure ||
+        matches!(json::get(config, "toolExposure"), Some(Value::Object(fields)) if fields.iter().any(|(_, value)| json::text(value) == Some(exposure)));
+    (has("codemode"), has("deferred"))
+}
+
+/// What a tool resolves to in scripts: the whole result, with the tool's own schema for its structured content.
+fn result_schema(structured: &Value) -> Value {
+    let content = r#"{"title":"McpContent","type":"object","properties":{"type":{"enum":["text","image","audio","resource_link","resource"]},"text":{"type":"string"},"data":{"type":"string"},"mimeType":{"type":"string"}},"required":["type"],"additionalProperties":true}"#;
+    let structured = if matches!(structured, Value::Null) { object([]) } else { relocated(structured) };
+    object([("type", text("object")), ("properties", object([
+        ("content", object([("type", text("array")), ("items", json::parse(content).unwrap_or(Value::Null))])),
+        ("structuredContent", structured), ("isError", object([("type", text("boolean"))]))])),
+        ("required", Value::Array(vec![text("content")])), ("additionalProperties", Value::Bool(true))])
+}
+
+/// The schema with its own references pointing below `structuredContent`.
+fn relocated(schema: &Value) -> Value {
+    match schema {
+        Value::Array(items) => Value::Array(items.iter().map(relocated).collect()),
+        Value::Object(fields) => Value::Object(fields.iter().map(|(key, value)| (key.clone(), match (key.as_str(), value) {
+            ("$ref", Value::Text(target)) if target == "#" || target.starts_with("#/") => Value::Text(format!("#/properties/structuredContent{}", &target[1..])),
+            ("const" | "enum" | "default" | "examples", _) => value.clone(),
+            ("properties" | "patternProperties" | "dependentSchemas" | "dependencies" | "$defs" | "definitions", Value::Object(schemas)) =>
+                Value::Object(schemas.iter().map(|(name, schema)| (name.clone(), relocated(schema))).collect()),
+            _ => relocated(value),
+        })).collect()),
+        _ => schema.clone(),
+    }
+}
+
 fn tool_name(server: &str, remote: &str, taken: bool) -> String {
     let name: String = format!("mcp__{}__{}", server, remote).encode_utf16().map(|unit| {
         if unit < 128 && (unit as u8).is_ascii_alphanumeric() { unit as u8 as char } else { '_' }
@@ -964,7 +1008,7 @@ fn declarable(value: &Value) -> bool {
 
 pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Option<&str>, excluded: &str) -> DirectTools {
     let (servers, disable_auto_codemode) = configured_servers(agent, cwd, trusted);
-    let mut tools = DirectTools::connect_servers(servers, cwd, Some(agent), allowed, excluded);
+    let mut tools = DirectTools::discover_servers(servers, cwd, Some(agent), allowed, excluded, true);
     tools.disable_auto_codemode = disable_auto_codemode;
     tools
 }
@@ -1189,11 +1233,10 @@ impl DirectTools {
         let default = field(&config, "exposure");
         if default == Some("hidden") && !matches!(overrides, Some(Value::Object(fields))
             if fields.iter().any(|(_, value)| matches!(json::text(value), Some("direct" | "codemode" | "deferred")))) { continue; }
-        if background && field(&config, "url").is_some() {
-            let has_exposure = |exposure| default.unwrap_or("codemode") == exposure ||
-                matches!(overrides, Some(Value::Object(fields)) if fields.iter().any(|(_, value)| json::text(value) == Some(exposure)));
-            let waits = has_exposure("direct");
-            let codemode = has_exposure("codemode");
+        if background {
+            let waits = default == Some("direct") ||
+                matches!(overrides, Some(Value::Object(fields)) if fields.iter().any(|(_, value)| json::text(value) == Some("direct")));
+            let (codemode, deferred) = indirect_exposures(&config);
             let cancellation = Arc::new(AtomicU32::new(0));
             let stop = cancellation.clone();
             let (signal, ready) = mpsc::sync_channel(1);
@@ -1212,8 +1255,7 @@ impl DirectTools {
                 let _ = signal.send(());
                 result
             });
-            let deferred = has_exposure("deferred");
-            direct.pending.push(PendingConnection { server, config, direct: waits, codemode, deferred, ready,
+            direct.pending.push(PendingConnection { server, config, cwd: cwd.clone(), agent: agent.cloned(), direct: waits, codemode, deferred, ready,
                 finished: false, cancellation, worker: Some(worker) });
             continue;
         }
@@ -1222,6 +1264,13 @@ impl DirectTools {
             let definitions = list_tools(&mut client).map_err(String::from)?;
             Ok::<_, String>((client, definitions))
         })();
+        direct.settle_connection(server, config, cwd, agent, connection);
+    }
+    direct.update_resource_definitions();
+    direct
+  }
+
+    fn settle_connection(&mut self, server: String, config: Value, cwd: &PathBuf, agent: Option<&PathBuf>, connection: Discovery) {
         if matches!(&connection, Err(error) if error == "MCP server requires sign-in") {
             let awaiting = agent.and_then(|agent| {
                 let url = field(&config, "url")?;
@@ -1230,13 +1279,26 @@ impl DirectTools {
                 let tokens = json::stringify(json::get(&state, "tokens").unwrap_or(&Value::Null));
                 Some(AwaitingOAuth { server: server.clone(), config: config.clone(), cwd: cwd.clone(), oauth, tokens })
             });
-            if let Some(awaiting) = awaiting { direct.awaiting_oauth.push(awaiting); }
+            if let Some(awaiting) = awaiting { self.awaiting_oauth.push(awaiting); }
         }
-        direct.register_connection(server, config, connection);
+        self.register_connection(server, config, connection);
     }
-    direct.update_resource_definitions();
-    direct
-  }
+
+    /// What is wrong with the servers, once all of them answered or failed.
+    pub fn take_report(&mut self) -> Option<String> {
+        if self.reported || !self.pending.is_empty() { return None; }
+        self.reported = true;
+        let mut lines: Vec<String> = self.failed.iter().map(|(server, _, error)| if error == "MCP server requires sign-in" {
+            format!("{}: needs sign-in", server)
+        } else { format!("{}: failed: {}", server, error.lines().next().unwrap_or("unknown error")) }).collect();
+        lines.extend(self.schema_problems.iter().cloned());
+        (!lines.is_empty()).then(|| format!("MCP servers need attention:\n  {}\nRun /mcp to fix.", lines.join("\n  ")))
+    }
+
+    /// Notes which tools the model may call now.
+    pub fn activate(&mut self, active: &dyn Fn(&str) -> bool) {
+        for tool in &mut self.definitions { tool.active = active(&tool.name); }
+    }
 
     pub fn set_startup_wait(&mut self, ms: u64) {
         if self.startup_wait_ms.is_some() { self.startup_wait_ms = Some(ms); }
@@ -1264,6 +1326,7 @@ impl DirectTools {
         let (client, definitions) = match result {
             Ok(connection) => connection,
             Err(error) => {
+                self.failed.push((server.clone(), config.clone(), error.clone()));
                 if default.is_none_or(|exposure| matches!(exposure, "codemode" | "deferred")) ||
                     matches!(overrides, Some(Value::Object(fields)) if fields.iter().any(|(_, value)|
                         matches!(json::text(value), Some("codemode" | "deferred")))) {
@@ -1394,6 +1457,7 @@ impl DirectTools {
             })();
             let namespace = format!("mcp__{}", entry.server.replace('-', "_"));
             self.failed_namespaces.retain(|(name, _)| name != &namespace);
+            self.failed.retain(|(name, _, _)| name != &entry.server);
             if matches!(&connection, Err(error) if error == "MCP server requires sign-in") {
                 entry.tokens = tokens;
                 self.register_connection(entry.server.clone(), entry.config.clone(), connection);
@@ -1416,7 +1480,8 @@ impl DirectTools {
             let mut pending = self.pending.remove(index);
             let result = pending.worker.take().unwrap().join()
                 .unwrap_or_else(|_| Err(String::from("MCP discovery worker failed")));
-            self.register_connection(std::mem::take(&mut pending.server), std::mem::replace(&mut pending.config, Value::Null), result);
+            let (cwd, agent) = (pending.cwd.clone(), pending.agent.take());
+            self.settle_connection(std::mem::take(&mut pending.server), std::mem::replace(&mut pending.config, Value::Null), &cwd, agent.as_ref(), result);
             self.update_resource_definitions();
             changed = true;
         }
@@ -1510,7 +1575,7 @@ impl DirectTools {
         }
         let catalog: Vec<Value> = self.definitions.iter().filter(|tool| !tool.active && tool.searchable_exposure()
             && declarable(&tool.schema)).map(DirectTool::catalog_entry).collect();
-        let hits = crate::codemode::rank_tools(&catalog, query, limit, None);
+        let hits = crate::codemode_discovery::Catalog::new(&catalog, &[]).search(query, limit, None);
         let mut loaded = Vec::new();
         let mut message = if hits.is_empty() { String::from("No matching tools found.") } else {
             format!("Loaded {} tool{}. They are available from your next call:", hits.len(), if hits.len() == 1 { "" } else { "s" })
@@ -1563,7 +1628,7 @@ impl DirectTools {
             Some(Value::Object(namespace))
         }).chain(self.failed_namespaces.iter().map(|(name, error)| object([
             ("name", text(name.as_str())), ("connectionError", text(error.as_str())),
-        ]))).chain(self.pending.iter().filter(|pending| pending.codemode).map(|pending| object([
+        ]))).chain(self.pending.iter().filter(|pending| pending.codemode || pending.deferred).map(|pending| object([
             ("name", Value::Text(format!("mcp__{}", pending.server.replace('-', "_")))),
             ("alias", text(pending.server.as_str())), ("connecting", Value::Bool(true)),
         ]))).collect()
@@ -1611,16 +1676,59 @@ impl DirectTools {
             }
             return (!lines.is_empty()).then(|| ("codemode", Value::Text(format!("<codemode>\n{}\n</codemode>", lines.join("\n")))));
         }
-        self.servers_section().map(|value| ("mcp_servers", value))
+        self.servers_section(&[]).map(|value| ("mcp_servers", value))
     }
 
-    fn servers_section(&self) -> Option<Value> {
-        let mut servers: Vec<(&str, &str, &str)> = self.namespaces.iter().filter_map(|(server, description)| {
-            let codemode = self.definitions.iter().any(|tool| &tool.server == server && tool.exposure == "codemode");
-            let reach = if codemode { "codemode" }
-                else if self.definitions.iter().any(|tool| &tool.server == server && tool.exposure == "deferred") { "tool_search" }
-                else { return None; };
-            Some((server.as_str(), description.as_str(), reach))
+    /// The servers whose tools the prompt can already have named: connected ones and those that still connect.
+    pub fn indirect_servers(&self) -> Vec<String> {
+        self.definitions.iter().filter(|tool| tool.exposure != "direct" && tool.connection.is_some()).map(|tool| tool.server.clone())
+            .chain(self.pending.iter().filter(|pending| pending.codemode || pending.deferred).map(|pending| pending.server.clone())).collect()
+    }
+
+    fn namespace(&self, server: &str, summary: &str, instructions: &str) -> Value {
+        let mut fields = vec![(String::from("name"), Value::Text(format!("mcp__{}", server.replace('-', "_")))),
+            (String::from("alias"), text(server))];
+        if !summary.is_empty() { fields.push((String::from("description"), text(summary))); }
+        if !instructions.is_empty() { fields.push((String::from("instructions"), text(instructions))); }
+        Value::Object(fields)
+    }
+
+    /// The namespaces of servers that still connect.
+    pub fn pending_namespaces(&self) -> Vec<Value> {
+        self.pending.iter().filter(|pending| pending.codemode || pending.deferred).map(|pending|
+            self.namespace(&pending.server, &truncate_summary(field(&pending.config, "description").unwrap_or("").trim(), 250), "")).collect()
+    }
+
+    /// The tools as scripts and the prompt know them.
+    pub fn registry(&self) -> Vec<Value> {
+        let resources = json::parse(include_str!("mcp_resources.json")).unwrap_or(Value::Null);
+        self.definitions.iter().map(|tool| {
+            let mut fields = vec![(String::from("name"), text(&tool.name)), (String::from("description"), text(&tool.description)),
+                (String::from("parameters"), tool.schema.clone()),
+                // What only scripts reach, tool_search can load too.
+                (String::from("exposure"), text(if tool.exposure == "codemode" { "deferred" } else { &tool.exposure }))];
+            let output = match tool.connection {
+                None => json::get(&resources, &tool.name).cloned().unwrap_or(Value::Null),
+                Some(connection) => {
+                    let summary = self.namespaces.iter().find(|(server, _)| server == &tool.server).map_or("", |(_, summary)| summary.as_str());
+                    fields.push((String::from("namespace"), self.namespace(&tool.server, summary, &self.connections[connection].instructions)));
+                    result_schema(&tool.output_schema)
+                }
+            };
+            fields.push((String::from("outputSchema"), output));
+            Value::Object(fields)
+        }).collect()
+    }
+
+    /// The servers whose tools are not declared, but those that are named already.
+    pub fn servers_section(&self, listed: &[String]) -> Option<Value> {
+        let described = |config: &'_ Value| String::from(field(config, "description").map(str::trim).unwrap_or(""));
+        let connected = self.namespaces.iter().zip(&self.connection_configs).map(|((server, description), config)| (server, description.clone(), config));
+        let pending = self.pending.iter().map(|pending| (&pending.server, described(&pending.config), &pending.config));
+        let failed = self.failed.iter().map(|(server, config, _)| (server, described(config), config));
+        let mut servers: Vec<(&str, String, &str)> = connected.chain(pending).chain(failed).filter(|(server, _, _)| !listed.contains(server)).filter_map(|(server, description, config)| {
+            let reach = match indirect_exposures(config) { (true, _) => "codemode", (_, true) => "tool_search", _ => return None };
+            Some((server.as_str(), description, reach))
         }).collect();
         if servers.is_empty() { return None; }
         servers.sort_by(|left, right| left.0.cmp(right.0));
@@ -1648,7 +1756,7 @@ impl DirectTools {
         for (index, header) in headers[..kept].iter().enumerate() {
             intro.push('\n');
             intro.push_str(header.as_str());
-            let description = truncate_summary(servers[index].1, per_server);
+            let description = truncate_summary(servers[index].1.as_str(), per_server);
             if !description.is_empty() {
                 intro.push_str(": ");
                 intro.push_str(description.as_str());
@@ -1662,7 +1770,7 @@ impl DirectTools {
         let pending = self.pending.iter_mut().filter_map(|pending| {
             let namespace = format!("mcp__{}", pending.server.replace('-', "_"));
             let (prefix, suffix) = name.get(..namespace.len()).zip(name.get(namespace.len()..))?;
-            (pending.codemode && prefix.eq_ignore_ascii_case(namespace.as_str()) &&
+            ((pending.codemode || pending.deferred) && prefix.eq_ignore_ascii_case(namespace.as_str()) &&
                 suffix.starts_with("__")).then_some((namespace, pending))
         }).max_by_key(|(namespace, _)| namespace.len());
         let Some((namespace, pending)) = pending else { return Ok(None); };
@@ -1686,7 +1794,7 @@ impl DirectTools {
     }
 
     pub fn wait_for_namespace(&mut self, namespace: &str) {
-        let Some(pending) = self.pending.iter_mut().find(|pending| pending.codemode &&
+        let Some(pending) = self.pending.iter_mut().find(|pending| (pending.codemode || pending.deferred) &&
             format!("mcp__{}", pending.server.replace('-', "_")) == namespace) else { return; };
         if !pending.finished {
             let _ = pending.ready.recv();
@@ -1877,7 +1985,7 @@ impl DirectTool {
 
     pub fn model_description(&self, codemode: bool) -> String {
         if !codemode || self.connection.is_none() { return self.description.clone(); }
-        let output = crate::codemode::describe_fields(&self.output_schema, &self.output_schema, 1);
+        let output = crate::codemode_discovery::describe_fields(&self.output_schema, &self.output_schema, 1);
         let structured = output.map_or_else(|| String::from("structuredContent?"), |fields|
             format!("structuredContent?: {}", fields));
         format!("{}\n\nCodemode: `tools.{}(args)` resolves to `{{ content, {}, isError? }}`.",
@@ -1905,7 +2013,7 @@ impl DirectTool {
 }
 
 fn inline_tool(tool: &DirectTool) -> String {
-    format!("\n### `{}`\n{}\n", tool.name, crate::codemode::tool_sample(&tool.catalog_entry()).trim())
+    format!("\n### `{}`\n{}\n", tool.name, crate::codemode_discovery::tool_sample(&tool.catalog_entry()).trim())
 }
 
 fn script_result(mut result: Value) -> Value {

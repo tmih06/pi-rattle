@@ -393,6 +393,10 @@ pub fn discover(params: &Value, trusted: bool, user_settings: &Value, project_se
     Ok(object([("skills", Value::Array(loader.skills)), ("diagnostics", Value::Array(loader.diagnostics))]))
 }
 
+fn warning(message: &str, file: &str) -> Value {
+    object([("type", text("warning")), ("message", text(message)), ("path", text(file))])
+}
+
 struct Loader {
     skills: Vec<Value>,
     diagnostics: Vec<Value>,
@@ -467,11 +471,35 @@ impl Loader {
         let Some(base) = path.as_path().parent() else { return; };
         let Some(base_dir) = base.to_str() else { return; };
         let Ok(content) = fs::read_to_string(path) else { return; };
-        let Ok(parsed) = parse_frontmatter(content.as_str()) else { return; };
+        // Any other Markdown file is only a skill if it says what it does.
+        let declared = file.ends_with("/SKILL.md");
+        let mut problems = Vec::new();
+        let parsed = match parse_frontmatter(content.as_str()) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                if declared { self.diagnostics.push(warning(message, file)); }
+                return;
+            }
+        };
         let Some(fields) = json::get(&parsed, "frontmatter") else { return; };
-        let Some(description) = field(&fields, "description").filter(|value| !value.trim().is_empty()) else { return; };
+        let description = field(&fields, "description").filter(|value| !value.trim().is_empty());
+        if !declared && description.is_none() { return; }
         let fallback = base_dir.rsplit('/').next().unwrap_or("");
         let name = field(&fields, "name").filter(|value| !value.is_empty()).unwrap_or(fallback);
+        match description.map(|description| description.encode_utf16().count()) {
+            None => problems.push(String::from("description is required")),
+            Some(length) if length > 1024 => problems.push(format!("description exceeds 1024 characters ({})", length)),
+            _ => (),
+        }
+        let length = name.encode_utf16().count();
+        if length > 64 { problems.push(format!("name exceeds 64 characters ({})", length)); }
+        if name.is_empty() || !name.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')) {
+            problems.push(String::from("name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)"));
+        }
+        if name.starts_with('-') || name.ends_with('-') { problems.push(String::from("name must not start or end with a hyphen")); }
+        if name.contains("--") { problems.push(String::from("name must not contain consecutive hyphens")); }
+        self.diagnostics.extend(problems.iter().map(|message| warning(message, file)));
+        let Some(description) = description else { return; };
         let Ok(real) = fs::canonicalize(path) else { return; };
         if self.loaded.iter().any(|other| other.as_path() == real.as_path()) { return; }
         if let Some(winner) = self.skills.iter().find(|skill| field(skill, "name") == Some(name)) {

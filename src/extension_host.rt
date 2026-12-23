@@ -54,7 +54,17 @@ pub struct Extended {
     pub renamed: bool,
     /// The tools that an extension chose, instead of those the program starts with.
     pub chosen: Option<Vec<String>>,
-    /// All tools that were known when they were chosen.
+    /// Tools of the restored loadout that are not there yet, such as those of MCP servers that still connect.
+    pub awaited: Vec<String>,
+    /// The loadout that a session or a reload brought back.
+    pub restored: Vec<String>,
+    /// The tools that the settings and flags start with.
+    pub usual: Vec<String>,
+    /// Whether the tools that reach MCP tools are wanted if they are needed.
+    pub discover: bool,
+    /// What the prompt says about MCP servers and the tools that scripts can call, as of the start of the last run.
+    pub sections: Vec<(&'static str, Value)>,
+    /// All tools that were known when they were chosen, if they are active without being chosen.
     pub known: Vec<String>,
     /// The options that the system prompt is made of, and whether the agent has yet to hear of a change.
     pub prompt: Value,
@@ -70,7 +80,7 @@ impl Extended {
     pub fn new() -> Result<Self, &'static str> {
         Ok(Self { view: Journal::in_memory("")?, added: Vec::new(), requests: Requests::default(), next_turn: Vec::new(), sent: VecDeque::new(),
             running: false, turn: 0, calls: Vec::new(), pending: Vec::new(), stopped: false, leaving: false, compactions: VecDeque::new(), events: VecDeque::new(), tools_changed: false,
-            commands_changed: false, model_changed: false, level_changed: false, renamed: false, chosen: None, known: Vec::new(),
+            commands_changed: false, model_changed: false, level_changed: false, renamed: false, chosen: None, awaited: Vec::new(), restored: Vec::new(), usual: Vec::new(), discover: false, sections: Vec::new(), known: Vec::new(),
             prompt: Value::Null, prompt_changed: false, statuses: Vec::new(), scoped: Vec::new(), depth: 0 })
     }
 
@@ -82,6 +92,10 @@ impl Extended {
         self.compactions.clear();
         self.statuses.clear();
         self.chosen = None;
+        self.awaited.clear();
+        self.restored.clear();
+        self.known.clear();
+        self.sections.clear();
     }
 
     /// The session as the handlers of `turn_end` and `agent_before_settle` see it.
@@ -281,6 +295,7 @@ impl<'b> PrintTransport<'b> {
             }
             _ => (),
         }
+        let changed = kind == "before_agent_start" && std::mem::take(&mut self.extended.prompt_changed);
         if kind == "before_agent_start" { self.set_running(true); }
         let mut reply = self.notify(&event, None, Some((steer, follow_up)));
         if kind == "before_agent_start" {
@@ -288,8 +303,7 @@ impl<'b> PrintTransport<'b> {
                 if let Some(forced) = json::get(&options, "forceSystemPrompt") { set(&mut reply, "systemPrompt", forced.clone()); }
                 let chosen: Vec<String> = list(&options, "selectedTools").iter().filter_map(json::text).map(String::from).collect();
                 if list(&self.extended.prompt, "selectedTools").iter().filter_map(json::text).ne(chosen.iter().map(String::as_str)) {
-                    self.extended.chosen = Some(chosen);
-                    self.select_tools()?;
+                    self.choose_tools(chosen)?;
                 }
                 match system_prompt::sections(&options) {
                     Ok(sections) => set(&mut reply, "sections", sections),
@@ -298,9 +312,49 @@ impl<'b> PrintTransport<'b> {
                         let _ = self.with_reach(None, None, |_, host| host.request("error", &error));
                     }
                 }
-            }
+            } else { self.extended.prompt_changed |= changed; }
         }
         Ok(reply)
+    }
+
+    /// Makes these the tools that the model may call.
+    pub fn choose_tools(&mut self, names: Vec<String>) -> Result<(), &'static str> {
+        let before = std::mem::replace(&mut self.extended.chosen, Some(names)).unwrap_or_default();
+        self.select_tools()?;
+        // A loadout that leaves out a restored tool replaces the restored one.
+        let active = self.extended.chosen.as_deref().unwrap_or(&[]);
+        if before.iter().any(|name| !active.contains(name) && self.extended.restored.contains(name)) { self.extended.awaited.clear(); }
+        Ok(())
+    }
+
+    /// Takes in what MCP servers did meanwhile. Returns whether tools changed.
+    pub fn refresh_mcp(&mut self) -> bool {
+        let changed = self.mcp_tools.refresh_changed_tools();
+        self.extended.tools_changed |= changed;
+        self.extended.discover |= changed;
+        if let Some(report) = self.mcp_tools.take_report() { self.tell_user(&report, "warning"); }
+        changed
+    }
+
+    pub fn tell_user(&mut self, message: &str, kind: &str) {
+        let notice = object([("message", text(message)), ("type", text(kind))]);
+        let _ = self.with_reach(None, None, |_, host| host.request("ui.notify", &notice));
+    }
+
+    /// Gives servers with declared tools time to connect before the first prompt.
+    pub fn ready_tools(&mut self) -> Result<(), &'static str> {
+        self.refresh_mcp();
+        if self.extended.tools_changed { self.select_tools()?; }
+        let told = self.describe_codemode();
+        let listed = if told { self.mcp_tools.indirect_servers() } else { Vec::new() };
+        let late = self.mcp_tools.wait_for_direct_servers();
+        self.refresh_mcp();
+        self.extended.discover = true;
+        if let Some(section) = self.mcp_tools.servers_section(&listed) { self.extended.sections.push(("mcp_servers", section)); }
+        self.select_tools()?;
+        self.extended.prompt_changed = true;
+        if late { self.tell_user("MCP servers are still connecting; their tools become available once connected.", "info"); }
+        Ok(())
     }
 
     pub fn take_requests_now(&mut self) -> Requests { std::mem::take(&mut self.extended.requests) }
@@ -322,6 +376,7 @@ impl<'b> PrintTransport<'b> {
 
     /// The sections of the system prompt if the tools or the model changed since the last call.
     pub fn new_sections(&mut self) -> Option<Value> {
+        self.refresh_mcp();
         if self.extended.tools_changed && self.select_tools().is_err() { return None; }
         if !std::mem::take(&mut self.extended.prompt_changed) { return None; }
         self.sections().ok()
@@ -776,16 +831,17 @@ impl Host for Reach<'_, '_> {
                 Value::Null
             }
             "tools.active" => {
+                self.transport.refresh_mcp();
                 if self.transport.extended.tools_changed { self.transport.select_tools()?; }
                 Value::Array(self.transport.active_tools.clone())
             }
             "tools.all" | "tools.callable" => {
+                self.transport.refresh_mcp();
                 if self.transport.extended.tools_changed { self.transport.select_tools()?; }
                 self.all_tools()
             }
             "tools.setActive" => {
-                self.transport.extended.chosen = Some(list(args, "names").iter().filter_map(json::text).map(String::from).collect());
-                self.transport.select_tools()?;
+                self.transport.choose_tools(list(args, "names").iter().filter_map(json::text).map(String::from).collect())?;
                 Value::Null
             }
             "tools.run" | "tools.execute" => {

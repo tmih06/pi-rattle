@@ -288,7 +288,7 @@ builtin_tools="$suite/regressions/3592-no-builtin-tools-keeps-extension-tools.te
 {
     printf '%s\n' 'import { describe, expect, it } from "vitest";' 'import { toolSession } from "../simulation-extension-tools.ts";'
     sed -n '/^describe(/p; /^\s*it("keeps extension tools active/,/^\s*it("propagates noTools through service-based session creation"/p' "$builtin_tools" |
-        sed -e 's/createSession({ noTools: "builtin" })/toolSession(["--no-builtin-tools"])/' \
+        sed -e 's/createSession({ noTools: "builtin" })/toolSession(["--no-builtin-tools", "--no-extensions"])/' \
             -e 's/createSession({ noTools: "all" })/toolSession(["--no-tools"])/' -e '/session.dispose();/d'
     printf '%s\n' '        const session = await toolSession(["--no-builtin-tools"], false);'
     sed -n '/noTools: "builtin",/,/^});/{ /noTools: "builtin",/d; /^\s*});$/d; /session.dispose();/d; /expect(/p; }' "$builtin_tools"
@@ -478,6 +478,8 @@ sed -i -E 's/expect\(runtime\.(getProviderAuthStatus|hasConfiguredAuth)\(/expect
 sed -i -e 's/const continueSpy = vi.spyOn(harness.session.agent, "continue");/const runsBeforePrompt = harness.eventsOfType("agent_start").length;/' \
     -e 's/expect(continueSpy).not.toHaveBeenCalled();/expect(harness.eventsOfType("agent_start")).toHaveLength(runsBeforePrompt + 1);/' \
     "$suite/regressions/pre-prompt-compaction-no-continue.test.ts"
+cp "$root/tests/"simulation-{native-cases.ts,terminal.py} "$suite"
+node "$root/tests/simulation-native-cases.mjs" "$suite"
 sed -i '/globals: true,/a\            setupFiles: [fileURLToPath(new URL("./test/suite/simulation-setup.ts", import.meta.url))],' \
     "$copy/packages/coding-agent/vitest.config.ts"
 cd "$copy"
