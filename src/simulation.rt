@@ -26,17 +26,24 @@ mod pattern;
 mod process;
 mod prompt_resources;
 mod provider;
+mod provider_anthropic;
+mod provider_chat;
+mod provider_google;
+mod provider_responses;
 mod provider_errors;
 mod session_file;
 mod settings;
 mod skill_resources;
+mod reply;
 mod sse;
 mod storage;
 mod system_prompt;
+mod tool_arguments;
 mod tools;
 mod transcript;
 mod trust;
 mod width;
+mod wire;
 mod wrap;
 
 use json::Value;
@@ -711,17 +718,13 @@ fn main() -> u8 {
                         mcp::tool_name_matches("tool_search", item.trim()));
                 session.configure_mcp_tools(tools, allow_search)
             })().map_err(|message| ("MCP", message)),
-            "provider.text" => provider::text_completion(&params, &mut |delta| {
-                let event = Value::Object(vec![
-                    (String::from("type"), Value::Text(String::from("provider_text_delta"))),
-                    (String::from("delta"), Value::Text(String::from(delta))),
-                ]);
-                let frame = Value::Object(vec![
-                    (String::from("kind"), Value::Text(String::from("event"))),
-                    (String::from("event"), event),
-                ]);
-                io::write_all(1, json::stringify_record(&frame).as_bytes()).is_ok()
-            }).map_err(|message| ("PROVIDER", message)),
+            "provider.complete" => {
+                let part = |key: &str| json::get(&params, key).cloned().unwrap_or(Value::Null);
+                match part("messages") {
+                    Value::Array(messages) => Ok(provider::complete(&part("model"), &messages, &part("options"), &mut provider::Silent)),
+                    _ => Err(("PARAMS", "expected messages")),
+                }
+            }
             "tools.declaration" => json::text(&params).and_then(|name| {
                 let Value::Object(mut tool) = tools::declaration(name)? else { return None; };
                 if name == "codemode" {
@@ -1267,7 +1270,9 @@ fn post_sse(params: &Value) -> Result<Value, (&'static str, &'static str)> {
     let Some(url) = json::get(params, "url").and_then(json::text) else { return Err(("PARAMS", "expected URL")); };
     let headers = json::get(params, "headers").and_then(json::text).unwrap_or("");
     let body = json::get(params, "body").and_then(json::text).unwrap_or("");
-    let (status, events) = http::post_sse(url, headers, body).map_err(|_| ("HTTP", "transfer failed"))?;
+    let mut events = Vec::new();
+    let status = http::stream(url, headers, body, 120000, &mut |event| { events.push(event); true }, &mut || true)
+        .map_err(|_| ("HTTP", "transfer failed"))?.status;
     let mut fields = Vec::new();
     fields.push((String::from("status"), Value::Number(status.to_string())));
     fields.push((String::from("events"), sse_events(events)));

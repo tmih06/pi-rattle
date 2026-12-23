@@ -233,7 +233,11 @@ const server = createServer(async (request, response) => {
             { ...anthropic[5], delta: { stop_reason: "tool_use", stop_sequence: null } },
             anthropic[6],
         ] : anthropic;
-        for (const event of events) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        for (const event of events) {
+            // Pi reads ahead of the events it reports, so a usage that arrives with the text would already show in them.
+            if (event.type === "message_delta") await new Promise((done) => setTimeout(done, 30));
+            response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        }
         response.end();
     } else if (path === "/v1beta/models/demo:streamGenerateContent") {
         const { contents } = requests.at(-1).body;
@@ -249,8 +253,15 @@ const server = createServer(async (request, response) => {
         for (const chunk of chunks) response.write(`data: ${JSON.stringify(chunk)}\n\n`);
         response.end();
     } else if (path === "/v1/responses") {
-        response.end('data: {"type":"response.output_text.delta","delta":"héllo"}\n\n'
-            + 'data: {"type":"response.completed"}\n\n');
+        const message = { type: "message", id: "msg_fixture", role: "assistant", content: [] };
+        const text = { type: "output_text", text: "héllo", annotations: [] };
+        for (const event of [
+            { type: "response.output_item.added", output_index: 0, item: message },
+            { type: "response.output_text.delta", output_index: 0, delta: "héllo" },
+            { type: "response.output_item.done", output_index: 0, item: { ...message, content: [text] } },
+            { type: "response.completed", response: { id: "resp_fixture", status: "completed", output: [] } },
+        ]) response.write(`data: ${JSON.stringify(event)}\n\n`);
+        response.end();
     } else response.end();
 });
 
@@ -1143,17 +1154,20 @@ try {
         "opencode-go": { baseUrl, api: "openai-responses", apiKey: "$FIXTURE_KEY",
             headers: { "X-Provider": "$FIXTURE_KEY" }, models: [{ id: "demo" }] },
     } }));
-    const result = await execute(candidate, ["--model", "opencode-go/demo", "--no-session", "--no-tools", "-p", "hello"], options);
-    assert.equal(result.stdout, "héllo\n");
-    assert.equal(result.stderr, "");
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0].path, "/v1/responses");
-    assert.equal(requests[0].headers.authorization, "Bearer fixture");
-    assert.equal(requests[0].headers["x-provider"], "fixture");
-    assert.match(requests[0].headers["x-opencode-session"], /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/);
-    assert.deepEqual(requests[0].body, {
-        model: "demo", stream: true, store: false, input: [{ role: "user", content: [{ type: "input_text", text: "hello" }] }],
+    const routedArgs = ["--model", "opencode-go/demo", "--no-session", "-p", "hello"];
+    const routed = [await execute(process.execPath, [upstream, ...routedArgs], options), await execute(candidate, routedArgs, options)];
+    assert.equal(routed[0].stdout, "héllo\n");
+    assert.deepEqual(routed[1], routed[0]);
+    assert.equal(requests.length, 2);
+    const [routedExpected, routedActual] = requests.splice(0).map(({ path, headers, body }) => {
+        const session = headers["x-opencode-session"];
+        assert.match(session, /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/);
+        const kept = ["authorization", "x-provider", "x-opencode-client", "session-id", "x-client-request-id", "content-type", "accept"];
+        return JSON.parse(JSON.stringify({ path, headers: Object.fromEntries(kept.map((name) => [name, headers[name]])), body })
+            .replaceAll(session, "<session>"));
     });
+    assert.equal(routedExpected.body.tools.length, 4);
+    assert.deepEqual(routedActual, routedExpected);
     console.log("Release parity: OpenAI-compatible and Anthropic text, JSONL events, sequential RPC and active request abort; native read tool round trips; Bash RPC and cancellation; manual RPC compaction; JSONL journal creation, resume, partial IDs, cross-project restore and fork; Responses SSE fixture passed");
     const projectExt = join(work, ".pi", "extensions");
     const globalExt = join(agent, "extensions");

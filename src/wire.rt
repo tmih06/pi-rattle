@@ -1,0 +1,629 @@
+#![dialect(Rust)]
+
+// What every model API needs before a request is written: the transcript in the form the target model accepts, the
+// tools it declares, strict tool schemas and the token limits. The rules are those of Pi's packages/ai/src
+// (api/transform-messages.ts, api/simple-options.ts, api/constrained-sampling.ts, utils/transcript.ts).
+
+use crate::json::{self, Value};
+use std::string::String;
+use std::string::ToString;
+use std::vec::Vec;
+
+const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+pub fn text(value: &str) -> Value { Value::Text(String::from(value)) }
+
+pub fn integer(value: u64) -> Value { Value::Number(value.to_string()) }
+
+pub fn entry(key: &str, value: Value) -> (String, Value) { (String::from(key), value) }
+
+pub fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(key, value)| entry(key, value)).collect())
+}
+
+pub fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> { json::get(value, key).and_then(json::text) }
+
+pub fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    match json::get(value, key) { Some(Value::Array(items)) => items.as_slice(), _ => &[] }
+}
+
+pub fn number(value: Option<&Value>) -> Option<f64> {
+    match value? { Value::Number(value) => value.as_str().parse().ok(), _ => None }
+}
+
+pub fn count(value: Option<&Value>) -> Option<u64> { number(value).filter(|value| *value >= 0.0).map(|value| value as u64) }
+
+pub fn is_true(value: Option<&Value>) -> bool { matches!(value, Some(Value::Bool(true))) }
+
+pub fn role(message: &Value) -> &str { field(message, "role").unwrap_or("") }
+
+pub fn kind(block: &Value) -> &str { field(block, "type").unwrap_or("") }
+
+/// A compatibility setting of the model, or None when the model leaves it open.
+pub fn compat<'a>(model: &'a Value, key: &str) -> Option<&'a Value> {
+    json::get(model, "compat").and_then(|compat| json::get(compat, key)).filter(|value| !matches!(value, Value::Null))
+}
+
+pub fn flag(model: &Value, key: &str, default: bool) -> bool {
+    match compat(model, key) { Some(Value::Bool(value)) => *value, _ => default }
+}
+
+pub fn accepts_images(model: &Value) -> bool {
+    list(model, "input").iter().any(|kind| json::text(kind) == Some("image"))
+}
+
+pub fn is_openrouter(model: &Value) -> bool {
+    field(model, "provider") == Some("openrouter") || field(model, "baseUrl").is_some_and(|url| url.contains("openrouter.ai"))
+}
+
+/// The model's own name for a thinking level: None without a mapping, Null when the level is unavailable.
+pub fn mapped_level<'a>(model: &'a Value, level: &str) -> Option<&'a Value> {
+    json::get(model, "thinkingLevelMap").and_then(|map| json::get(map, level))
+}
+
+pub fn clamp_level(model: &Value, level: &str) -> &'static str {
+    let reasoning = is_true(json::get(model, "reasoning"));
+    let supported = |name: &str| if !reasoning { name == "off" } else {
+        match mapped_level(model, name) {
+            Some(Value::Null) => false,
+            None => !matches!(name, "xhigh" | "max"),
+            Some(_) => true,
+        }
+    };
+    let lowest = || LEVELS.into_iter().find(|name| supported(name)).unwrap_or("off");
+    let Some(wanted) = LEVELS.iter().position(|name| *name == level) else { return lowest(); };
+    LEVELS[wanted..].iter().find(|name| supported(name))
+        .or_else(|| LEVELS[..wanted].iter().rev().find(|name| supported(name))).copied().unwrap_or("off")
+}
+
+// Text measured the way JavaScript measures it, in UTF-16 units.
+
+pub fn units(value: &str) -> usize { value.chars().map(char::len_utf16).sum() }
+
+pub fn clip(value: &str, limit: usize) -> &str {
+    let mut used = 0;
+    for (at, ch) in value.char_indices() {
+        used += ch.len_utf16();
+        if used > limit { return &value[..at]; }
+    }
+    value
+}
+
+pub fn identifier(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' { out.push(ch); }
+        else { for _ in 0..ch.len_utf16() { out.push('_'); } }
+    }
+    out
+}
+
+pub fn short_hash(value: &str) -> String {
+    let mut first: u32 = 0xdeadbeef;
+    let mut second: u32 = 0x41c6ce57;
+    for unit in value.encode_utf16() {
+        first = (first ^ unit as u32).wrapping_mul(2654435761);
+        second = (second ^ unit as u32).wrapping_mul(1597334677);
+    }
+    first = (first ^ (first >> 16)).wrapping_mul(2246822507) ^ (second ^ (second >> 13)).wrapping_mul(3266489909);
+    second = (second ^ (second >> 16)).wrapping_mul(2246822507) ^ (first ^ (first >> 13)).wrapping_mul(3266489909);
+    let mut out = base36(second);
+    out.push_str(&base36(first));
+    out
+}
+
+fn base36(mut value: u32) -> String {
+    let mut digits = Vec::new();
+    loop {
+        digits.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(value % 36) as usize]);
+        value /= 36;
+        if value == 0 { break; }
+    }
+    digits.iter().rev().map(|digit| *digit as char).collect()
+}
+
+/// A number as JavaScript prints it.
+pub fn decimal(value: f64) -> Value {
+    let plain = value.to_string();
+    if value == 0.0 || !(value.abs() < 0.000001) { return Value::Number(if value == 0.0 { String::from("0") } else { plain }); }
+    let (sign, digits) = match plain.strip_prefix('-') { Some(digits) => ("-", digits), None => ("", plain.as_str()) };
+    let fraction = digits.strip_prefix("0.").unwrap_or(digits);
+    let significant = fraction.trim_start_matches('0');
+    let exponent = fraction.len() - significant.len() + 1;
+    let (lead, rest) = significant.split_at(1);
+    Value::Number(if rest.is_empty() { format!("{}{}e-{}", sign, lead, exponent) }
+        else { format!("{}{}.{}e-{}", sign, lead, rest, exponent) })
+}
+
+// Message text.
+
+pub fn joined_text(content: Option<&Value>, separator: &str) -> String {
+    match content {
+        Some(Value::Text(value)) => value.clone(),
+        Some(Value::Array(blocks)) => blocks.iter().filter(|block| kind(block) == "text")
+            .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join(separator),
+        _ => String::new(),
+    }
+}
+
+pub fn prompt_text(message: &Value) -> String {
+    let mut parts = vec![joined_text(json::get(message, "content"), "\n")];
+    if let Some(Value::Object(sections)) = json::get(message, "sections") {
+        parts.extend(sections.iter().filter_map(|(_, value)| json::text(value)).map(String::from));
+    }
+    parts.retain(|part| !part.is_empty());
+    parts.join("\n\n")
+}
+
+/// A later system message, for APIs that accept one between other messages.
+pub fn prompt_update(message: &Value) -> String {
+    let mut parts = vec![joined_text(json::get(message, "content"), "\n")];
+    if let Some(Value::Object(sections)) = json::get(message, "sections") {
+        for (name, value) in sections {
+            parts.push(match json::text(value) {
+                Some(value) => format!("Updated system prompt section \"{}\":\n\n{}", name, value),
+                None => format!("Removed system prompt section \"{}\".", name),
+            });
+        }
+    }
+    if parts[0].is_empty() { parts.remove(0); }
+    parts.join("\n\n")
+}
+
+pub fn data_url(image: &Value) -> Value {
+    Value::Text(format!("data:{};base64,{}", field(image, "mimeType").unwrap_or(""), field(image, "data").unwrap_or("")))
+}
+
+pub fn has_images(message: &Value) -> bool { list(message, "content").iter().any(|block| kind(block) == "image") }
+
+// Tools in the transcript.
+
+pub fn tool_name(tool: &Value) -> &str { field(tool, "name").unwrap_or("") }
+
+/// Keeps later system messages in place when the model accepts them, and folds them into the first otherwise.
+pub fn resolve(messages: &[Value], in_place: bool) -> Vec<Value> {
+    if in_place { return messages.to_vec(); }
+    crate::agent::replay_system(messages).into_iter()
+        .chain(messages.iter().filter(|message| role(message) != "system").cloned()).collect()
+}
+
+/// Every tool a transcript ever declares, by name, in the order of first declaration.
+pub fn declared_tools(messages: &[Value]) -> Vec<Value> {
+    let mut tools: Vec<Value> = Vec::new();
+    for tool in messages.iter().filter(|message| role(message) == "system").flat_map(|message| list(message, "toolsAdded")) {
+        match tools.iter().position(|known| tool_name(known) == tool_name(tool)) {
+            Some(index) => tools[index] = tool.clone(),
+            None => tools.push(tool.clone()),
+        }
+    }
+    tools
+}
+
+/// How an API can express tool changes after the first request.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ToolSupport { Fixed, Additions, Changes }
+
+pub struct TranscriptTools {
+    pub request: Vec<Value>,
+    /// The number of leading system messages whose tools `request` already holds.
+    pub folded: usize,
+}
+
+pub fn transcript_tools(messages: &[Value], support: ToolSupport) -> TranscriptTools {
+    let systems: Vec<Value> = messages.iter().filter(|message| role(message) == "system").cloned().collect();
+    if support == ToolSupport::Changes { return TranscriptTools { request: Vec::new(), folded: 0 }; }
+    let mut folded = systems.len();
+    if support == ToolSupport::Additions {
+        folded = messages.first().is_some_and(|message| role(message) == "system") as usize;
+        let mut declared: Vec<&str> = Vec::new();
+        for (index, message) in systems.iter().enumerate() {
+            let mut replaces = !list(message, "toolsRemoved").is_empty();
+            for tool in list(message, "toolsAdded") {
+                if declared.contains(&tool_name(tool)) { replaces = true; }
+                declared.push(tool_name(tool));
+            }
+            if replaces { folded = folded.max(index + 1); }
+        }
+    }
+    TranscriptTools { request: crate::agent::transcript_tools(&systems[..folded]), folded }
+}
+
+// Messages in the form the target model accepts.
+
+fn with(message: &Value, key: &str, value: Value) -> Value {
+    let mut message = message.clone();
+    if let Value::Object(fields) = &mut message { json::set_entry(fields, String::from(key), value); }
+    message
+}
+
+fn without_images(content: &[Value], note: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut noted = false;
+    for block in content {
+        if kind(block) == "image" {
+            if !noted { out.push(object([("type", text("text")), ("text", text(note))])); }
+            noted = true;
+        } else {
+            noted = field(block, "text") == Some(note);
+            out.push(block.clone());
+        }
+    }
+    out
+}
+
+pub struct ErrorImages {
+    pub content: Vec<Value>,
+    pub caption: String,
+    pub images: Vec<Value>,
+}
+
+/// Splits the images out of a failed tool result, for APIs that accept only text in one.
+pub fn error_images(message: &Value) -> Option<ErrorImages> {
+    if !is_true(json::get(message, "isError")) || !has_images(message) { return None; }
+    let content = list(message, "content");
+    Some(ErrorImages {
+        content: without_images(content, "(image attached after the tool results)"),
+        caption: format!("Images from the error result of tool call {} ({}):",
+            field(message, "toolCallId").unwrap_or(""), field(message, "toolName").unwrap_or("")),
+        images: content.iter().filter(|block| kind(block) == "image").cloned().collect(),
+    })
+}
+
+pub fn same_model(message: &Value, model: &Value) -> bool {
+    field(message, "provider") == field(model, "provider") && field(message, "api") == field(model, "api") &&
+        field(message, "model") == field(model, "id")
+}
+
+fn convert(message: &Value, model: &Value, images: bool, renamed: &mut Vec<(String, String)>,
+           rename: &dyn Fn(&str, &Value) -> String) -> Value {
+    let message = match json::get(message, "content") {
+        None | Some(Value::Null) => with(message, "content", Value::Array(Vec::new())),
+        _ => message.clone(),
+    };
+    match role(&message) {
+        "user" | "toolResult" => {
+            let user = role(&message) == "user";
+            let mut message = message;
+            if !images && matches!(json::get(&message, "content"), Some(Value::Array(_))) {
+                let content = without_images(list(&message, "content"), if user { "(image omitted: model does not support images)" }
+                    else { "(tool image omitted: model does not support images)" });
+                message = with(&message, "content", Value::Array(content));
+            }
+            let id = if user { None } else { field(&message, "toolCallId") };
+            let id = id.and_then(|id| renamed.iter().rev().find(|(old, _)| old.as_str() == id)).map(|(_, new)| new.clone());
+            match id { Some(id) => with(&message, "toolCallId", Value::Text(id)), None => message }
+        }
+        "assistant" => {
+            let same = same_model(&message, model);
+            let mut content = Vec::new();
+            for block in list(&message, "content") {
+                match kind(block) {
+                    "thinking" => {
+                        // Another model's reasoning is dropped: its signatures do not carry over, and as plain text the new
+                        // model would take it for part of the visible reply.
+                        let kept = is_true(json::get(block, "redacted")) ||
+                            field(block, "thinkingSignature").is_some_and(|signature| !signature.is_empty()) ||
+                            field(block, "thinking").is_some_and(|thinking| !thinking.trim().is_empty());
+                        if same && kept { content.push(block.clone()); }
+                    }
+                    "text" if !same => content.push(object([("type", text("text")), ("text", text(field(block, "text").unwrap_or("")))])),
+                    "toolCall" if !same => {
+                        let mut block = block.clone();
+                        let old = String::from(field(&block, "id").unwrap_or(""));
+                        let new = rename(old.as_str(), &message);
+                        if let Value::Object(fields) = &mut block {
+                            fields.retain(|(key, _)| key != "thoughtSignature");
+                            if new != old {
+                                json::set_entry(fields, String::from("id"), Value::Text(new.clone()));
+                                renamed.push((old, new));
+                            }
+                        }
+                        content.push(block);
+                    }
+                    _ => content.push(block.clone()),
+                }
+            }
+            with(&message, "content", Value::Array(content))
+        }
+        _ => message,
+    }
+}
+
+/// Adapts a transcript to `model`: images it cannot read, reasoning and tool call ids of other models, replies that
+/// failed, and tool calls that were never answered.
+pub fn transform(messages: &[Value], model: &Value, rename: &dyn Fn(&str, &Value) -> String) -> Vec<Value> {
+    let images = accepts_images(model);
+    let mut renamed = Vec::new();
+    let mut open = OpenCalls { calls: Vec::new(), held: Vec::new() };
+    let mut out = Vec::new();
+    for message in messages {
+        let message = convert(message, model, images, &mut renamed, rename);
+        match role(&message) {
+            "assistant" => {
+                open.close(&mut out);
+                if matches!(field(&message, "stopReason"), Some("error" | "aborted")) { continue; }
+                open.calls = list(&message, "content").iter().filter(|block| kind(block) == "toolCall")
+                    .map(|call| (call.clone(), false)).collect();
+                out.push(message);
+            }
+            "toolResult" => {
+                for (call, answered) in open.calls.iter_mut() {
+                    if field(call, "id") == field(&message, "toolCallId") { *answered = true; }
+                }
+                out.push(message);
+            }
+            // A system message between a call and its result waits until the results are complete.
+            "system" if !open.calls.is_empty() => open.held.push(message),
+            "user" => {
+                open.close(&mut out);
+                out.push(message);
+            }
+            _ => out.push(message),
+        }
+    }
+    open.close(&mut out);
+    out
+}
+
+struct OpenCalls {
+    calls: Vec<(Value, bool)>,
+    held: Vec<Value>,
+}
+
+impl OpenCalls {
+    fn close(&mut self, out: &mut Vec<Value>) {
+        for (call, answered) in self.calls.drain(..) {
+            if answered { continue; }
+            out.push(object([("role", text("toolResult")), ("toolCallId", text(field(&call, "id").unwrap_or(""))),
+                ("toolName", text(tool_name(&call))),
+                ("content", Value::Array(vec![object([("type", text("text")), ("text", text("No result provided"))])])),
+                ("isError", Value::Bool(true))]));
+        }
+        out.append(&mut self.held);
+    }
+}
+
+// Constrained tool calls.
+
+const NOT_STRICT: [&str; 16] = ["$ref", "$defs", "definitions", "allOf", "oneOf", "patternProperties", "dependentSchemas",
+    "dependencies", "unevaluatedProperties", "propertyNames", "contains", "prefixItems", "not", "if", "then", "else"];
+
+pub type Unsupported = fn(&str, &Value) -> bool;
+
+fn has_type(schema: &Value, name: &str) -> bool {
+    field(schema, "type") == Some(name) || list(schema, "type").iter().any(|kind| json::text(kind) == Some(name))
+}
+
+fn structured(schema: &Value) -> bool {
+    has_type(schema, "object") || has_type(schema, "array") ||
+        json::get(schema, "properties").is_some() || json::get(schema, "items").is_some()
+}
+
+fn allows_null(schema: &Value) -> bool {
+    has_type(schema, "null") || matches!(json::get(schema, "const"), Some(Value::Null)) ||
+        list(schema, "enum").iter().any(|value| matches!(value, Value::Null)) || list(schema, "anyOf").iter().any(allows_null)
+}
+
+fn make_strict(schema: &mut Value, unsupported: Unsupported) -> Result<(), String> {
+    let fail = |message: &str| Err(String::from(message));
+    if !matches!(schema, Value::Object(_)) { return fail("boolean schemas are unsupported"); }
+    for key in NOT_STRICT {
+        if json::get(schema, key).is_some() { return Err(format!("{} schemas are unsupported", key)); }
+    }
+    if let Value::Object(fields) = &*schema {
+        for (key, value) in fields {
+            if unsupported(key, value) { return Err(format!("{}: {} is unsupported", key, json::stringify(value))); }
+        }
+    }
+    if ["type", "anyOf", "enum"].into_iter().all(|key| json::get(schema, key).is_none()) {
+        return fail("schemas without a type are unsupported");
+    }
+    let object_schema = field(schema, "type") == Some("object");
+    let Value::Object(fields) = schema else { return Ok(()); };
+    for (key, value) in fields.iter_mut() {
+        match key.as_str() {
+            "anyOf" => {
+                let Value::Array(variants) = value else { return fail("anyOf must contain at least one schema"); };
+                if variants.is_empty() { return fail("anyOf must contain at least one schema"); }
+                for variant in variants {
+                    if structured(variant) { return fail("object and array unions are unsupported"); }
+                    make_strict(variant, unsupported)?;
+                }
+            }
+            "items" => {
+                if matches!(value, Value::Array(_)) { return fail("tuple schemas are unsupported"); }
+                make_strict(value, unsupported)?;
+            }
+            "properties" if !object_schema => return fail("properties require type object"),
+            "properties" if !matches!(value, Value::Object(_)) => return fail("object properties must be a schema map"),
+            "additionalProperties" if object_schema && !matches!(value, Value::Bool(false)) =>
+                return fail("schema-valued or true additionalProperties is unsupported"),
+            _ => (),
+        }
+    }
+    if !object_schema { return Ok(()); }
+    let required: Vec<String> = match fields.iter().find(|(key, _)| key == "required") {
+        None => Vec::new(),
+        Some((_, Value::Array(names))) if names.iter().all(|name| json::text(name).is_some()) =>
+            names.iter().filter_map(json::text).map(String::from).collect(),
+        _ => return fail("object required must be a string array"),
+    };
+    let mut names = Vec::new();
+    if let Some((_, Value::Object(properties))) = fields.iter_mut().find(|(key, _)| key == "properties") {
+        for (name, property) in properties.iter_mut() {
+            make_strict(property, unsupported)?;
+            if !required.contains(name) && !allows_null(property) {
+                let inner = std::mem::replace(property, Value::Null);
+                *property = object([("anyOf", Value::Array(vec![inner, object([("type", text("null"))])]))]);
+            }
+            names.push(name.clone());
+        }
+    }
+    if required.iter().any(|name| !names.contains(name)) { return fail("required contains an unknown property"); }
+    json::set_entry(fields, String::from("required"), Value::Array(names.into_iter().map(Value::Text).collect()));
+    json::set_entry(fields, String::from("additionalProperties"), Value::Bool(false));
+    Ok(())
+}
+
+pub fn any_keyword(_: &str, _: &Value) -> bool { false }
+
+fn sampling_type(tool: &Value) -> Option<&str> { json::get(tool, "constrainedSampling").and_then(|config| field(config, "type")) }
+
+pub fn prefers_strict(tool: &Value) -> bool {
+    sampling_type(tool) == Some("json_schema") &&
+        json::get(tool, "constrainedSampling").and_then(|config| field(config, "strict")) == Some("prefer")
+}
+
+/// The tool's schema in the strict form providers can sample against, when the tool asks for it and it is possible.
+pub fn strict_schema(tool: &Value, supported: bool, unsupported: Unsupported) -> Result<Option<Value>, String> {
+    if sampling_type(tool) != Some("json_schema") { return Ok(None); }
+    let required = json::get(tool, "constrainedSampling").and_then(|config| field(config, "strict")) == Some("require");
+    let problem = if supported {
+        let mut schema = json::get(tool, "parameters").cloned().unwrap_or(Value::Null);
+        let object_schema = field(&schema, "type") == Some("object");
+        match make_strict(&mut schema, unsupported) {
+            Ok(()) if object_schema => return Ok(Some(schema)),
+            Ok(()) => String::from("root schema must have type object"),
+            Err(problem) => problem,
+        }
+    } else { String::from("strict tools are unsupported") };
+    if required {
+        return Err(format!("Tool \"{}\" requires JSON-schema constrained sampling, but {}.", tool_name(tool), problem));
+    }
+    Ok(None)
+}
+
+pub fn parameters(tool: &Value) -> Value { json::get(tool, "parameters").cloned().unwrap_or(Value::Null) }
+
+pub struct Grammar {
+    pub syntax: &'static str,
+    pub definition: String,
+    pub property: String,
+}
+
+/// The grammar of a tool whose single string argument the model writes as raw text.
+pub fn grammar(tool: &Value, supported: bool) -> Result<Option<Grammar>, String> {
+    if !supported || sampling_type(tool) != Some("grammar") { return Ok(None); }
+    let variants = json::get(tool, "constrainedSampling").and_then(|config| json::get(config, "variants"));
+    let variant = |name: &str| variants.and_then(|variants| field(variants, name)).filter(|value| !value.trim().is_empty());
+    let fail = |reason: &str| Err(format!("Tool \"{}\" cannot use grammar constrained sampling: {}.", tool_name(tool), reason));
+    let (syntax, definition) = match (variant("openai_lark"), variant("openai_regex")) {
+        (Some(definition), _) => ("lark", definition),
+        (None, Some(definition)) => ("regex", definition),
+        _ => return fail("no supported grammar variant was provided"),
+    };
+    let schema = parameters(tool);
+    if field(&schema, "type") != Some("object") {
+        return fail("grammar constrained sampling requires an object parameter schema");
+    }
+    let property = match list(&schema, "required") {
+        [Value::Text(property)] => property.clone(),
+        _ => return fail("grammar constrained sampling requires exactly one required string property"),
+    };
+    match json::get(&schema, "properties").and_then(|properties| json::get(properties, property.as_str())) {
+        None => return fail(&format!("grammar constrained sampling requires a properties entry for {}", property)),
+        Some(schema) if field(schema, "type") != Some("string") =>
+            return fail(&format!("grammar constrained sampling property {} must have type string", property)),
+        _ => (),
+    }
+    Ok(Some(Grammar { syntax, definition: String::from(definition), property }))
+}
+
+/// Tool name and raw-text argument of every grammar tool a transcript declares.
+pub fn grammar_inputs(messages: &[Value], supported: bool) -> Result<Vec<(String, String)>, String> {
+    let mut inputs = Vec::new();
+    for tool in declared_tools(messages) {
+        if let Some(grammar) = grammar(&tool, supported)? { inputs.push((String::from(tool_name(&tool)), grammar.property)); }
+    }
+    Ok(inputs)
+}
+
+pub fn grammar_input<'a>(inputs: &'a [(String, String)], tool: &str) -> Option<&'a str> {
+    inputs.iter().find(|(name, _)| name.as_str() == tool).map(|(_, property)| property.as_str())
+}
+
+pub fn grammar_argument(call: &Value, property: &str) -> Result<Value, String> {
+    json::get(call, "arguments").and_then(|arguments| json::get(arguments, property)).filter(|value| json::text(value).is_some())
+        .cloned().ok_or_else(|| format!("Grammar tool call \"{}\" requires argument \"{}\" to be a string.", tool_name(call), property))
+}
+
+// Token limits.
+
+fn text_tokens(units: usize) -> u64 { ((units * 2 + 6) / 7) as u64 }
+
+fn content_units(message: &Value) -> usize {
+    match json::get(message, "content") {
+        Some(Value::Text(value)) => units(value),
+        Some(Value::Array(blocks)) => blocks.iter()
+            .map(|block| if kind(block) == "text" { units(field(block, "text").unwrap_or("")) } else { 4800 }).sum(),
+        _ => 0,
+    }
+}
+
+fn message_tokens(message: &Value) -> u64 {
+    match role(message) {
+        "system" => {
+            let tools = |key: &str| match json::get(message, key) {
+                Some(tools @ Value::Array(items)) if !items.is_empty() => text_tokens(units(&json::stringify(tools))),
+                _ => 0,
+            };
+            text_tokens(units(&prompt_text(message))) + tools("toolsAdded") + tools("toolsRemoved")
+        }
+        "assistant" => text_tokens(list(message, "content").iter().map(|block| match kind(block) {
+            "text" => units(field(block, "text").unwrap_or("")),
+            "thinking" => units(field(block, "thinking").unwrap_or("")),
+            _ => units(tool_name(block)) + json::get(block, "arguments").map_or(9, |arguments| units(&json::stringify(arguments))),
+        }).sum()),
+        _ => text_tokens(content_units(message)),
+    }
+}
+
+/// The size of a request in tokens: the last usable reply's own count, plus an estimate of what follows it.
+pub fn estimate_tokens(messages: &[Value]) -> u64 {
+    let mut latest = f64::NEG_INFINITY;
+    let mut known = (0, 0);
+    for (index, message) in messages.iter().enumerate() {
+        let time = number(json::get(message, "timestamp")).unwrap_or(0.0);
+        if role(message) == "assistant" && time >= latest && !matches!(field(message, "stopReason"), Some("aborted" | "error")) {
+            let tokens = crate::agent::usage_tokens(message);
+            if tokens > 0 { known = (tokens, index + 1); }
+        }
+        latest = latest.max(time);
+    }
+    known.0 + messages[known.1..].iter().map(message_tokens).sum::<u64>()
+}
+
+pub fn model_max_tokens(model: &Value) -> u64 { count(json::get(model, "maxTokens")).unwrap_or(16384) }
+
+/// Fits an output limit into the context window, with room for the input being larger than estimated.
+pub fn fit_output(model: &Value, messages: &[Value], wanted: u64) -> u64 {
+    const ROOMY: i64 = 32768;
+    let window = count(json::get(model, "contextWindow")).unwrap_or(0) as i64;
+    if window == 0 { return wanted.max(1); }
+    let input = estimate_tokens(messages) as i64;
+    let margin = 4096.max((input * 15 + 99) / 100);
+    let mut room = window - input - margin;
+    if room < ROOMY { room = ROOMY.min(window - input - 4096); }
+    wanted.min(room.max(1) as u64)
+}
+
+pub fn thinking_budget(level: &str, budgets: Option<&Value>) -> u64 {
+    let level = if matches!(level, "xhigh" | "max") { "high" } else { level };
+    count(budgets.and_then(|budgets| json::get(budgets, level))).unwrap_or(match level {
+        "minimal" => 1024, "low" => 2048, "medium" => 8192, _ => 16384,
+    })
+}
+
+/// Sampling parameters of the model, of its thinking level and of the request; later ones win.
+pub fn sampling(model: &Value, level: &str, request: Option<&Value>) -> Vec<(String, Value)> {
+    let by_level = json::get(model, "samplingParamsByThinkingLevel").and_then(|levels| json::get(levels, clamp_level(model, level)));
+    let mut out = Vec::new();
+    for source in [json::get(model, "samplingParams"), by_level, request] {
+        if let Some(Value::Object(fields)) = source {
+            for (key, value) in fields { json::set_entry(&mut out, key.clone(), value.clone()); }
+        }
+    }
+    out
+}
+
+pub fn cache_key(session: &str) -> Value { Value::Text(session.chars().take(64).collect()) }

@@ -5,9 +5,6 @@ use std::slice;
 use std::string::String;
 use std::vec::Vec;
 
-type Receive = extern "C" fn(&mut Stream<'_>, *const u8, usize, i32) -> u8;
-type Progress = extern "C" fn(&mut Stream<'_>) -> u8;
-
 unsafe extern "C" {
     fn pi_http_exchange(url: *const u8, url_len: usize, body: *const u8, body_len: usize,
         headers: *const u8, headers_len: usize, receive: RawReceive, stream: &mut Exchange<'_>,
@@ -15,12 +12,9 @@ unsafe extern "C" {
     fn pi_http_get(url: *const u8, url_len: usize, headers: *const u8, headers_len: usize,
         receive: RawReceive, stream: &mut Exchange<'_>, progress: RawProgress,
         header: RawReceive, status: &mut i32) -> i32;
-    fn pi_http_post(
-        url: *const u8, url_len: usize,
-        body: *const u8, body_len: usize,
-        headers: *const u8, headers_len: usize,
-        receive: Receive, stream: &mut Stream<'_>, progress: Progress, status: &mut i32,
-    ) -> i32;
+    fn pi_http_stream(url: *const u8, url_len: usize, body: *const u8, body_len: usize,
+        headers: *const u8, headers_len: usize, receive: RawReceive, stream: &mut Exchange<'_>,
+        progress: RawProgress, header: RawReceive, status: &mut i32, idle_ms: i64) -> i32;
 }
 
 type RawReceive = extern "C" fn(&mut Exchange<'_>, *const u8, usize, i32) -> u8;
@@ -41,7 +35,9 @@ struct Exchange<'a> {
     decoder: Decoder,
     header_bytes: usize,
     body_bytes: usize,
+    /// The body is an event stream; a model's reply is one whatever its content type says.
     streaming: bool,
+    reply: bool,
     stopped: bool,
 }
 
@@ -50,10 +46,13 @@ extern "C" fn raw_progress(exchange: &mut Exchange<'_>) -> u8 {
 }
 
 extern "C" fn raw_body(exchange: &mut Exchange<'_>, bytes: *const u8, size: usize, status: i32) -> u8 {
-    if size > 16 * 1024 * 1024 - exchange.body_bytes { return 0; }
-    exchange.body_bytes += size;
+    let events = exchange.streaming && (200..300).contains(&status);
+    if !(events && exchange.reply) {
+        if size > 16 * 1024 * 1024 - exchange.body_bytes { return 0; }
+        exchange.body_bytes += size;
+    }
     let bytes = unsafe { slice::from_raw_parts(bytes, size) };
-    if exchange.streaming && (200..300).contains(&status) {
+    if events {
         for event in exchange.decoder.push(bytes) {
             if !(exchange.on_event)(event) {
                 exchange.stopped = true;
@@ -73,12 +72,12 @@ extern "C" fn raw_header(exchange: &mut Exchange<'_>, bytes: *const u8, size: us
     let Ok(line) = std::str::from_utf8(unsafe { slice::from_raw_parts(bytes, size) }) else { return 1; };
     if line.starts_with("HTTP/") {
         exchange.response.headers.clear();
-        exchange.streaming = false;
+        exchange.streaming = exchange.reply;
     }
     if let Some((name, value)) = line.split_once(':') {
         let name = name.to_ascii_lowercase();
         let value = value.trim();
-        if name == "content-type" {
+        if name == "content-type" && !exchange.reply {
             exchange.streaming = value.split(';').next()
                 .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream"));
         }
@@ -88,33 +87,40 @@ extern "C" fn raw_header(exchange: &mut Exchange<'_>, bytes: *const u8, size: us
 }
 
 pub fn exchange(url: &str, headers: &str, body: &str, on_event: &mut dyn FnMut(Event) -> bool) -> Result<Response, i32> {
-    request(url, headers, Some(body), on_event, None)
+    request(url, headers, Some(body), on_event, None, None)
 }
 
 pub fn cancellable_exchange<'a>(url: &str, headers: &str, body: &str, on_event: &'a mut dyn FnMut(Event) -> bool,
                                 should_continue: &'a mut dyn FnMut() -> bool) -> Result<Response, i32> {
-    request(url, headers, Some(body), on_event, Some(should_continue))
+    request(url, headers, Some(body), on_event, Some(should_continue), None)
 }
 
 pub fn delete(url: &str, headers: &str) {
-    let _ = request(url, headers, None, &mut |_| false, None);
+    let _ = request(url, headers, None, &mut |_| false, None, None);
 }
 
 pub fn get(url: &str, headers: &str, should_continue: &mut dyn FnMut() -> bool) -> Result<Response, i32> {
-    request(url, headers, None, &mut |_| false, Some(should_continue))
+    request(url, headers, None, &mut |_| false, Some(should_continue), None)
 }
 
 pub fn events(url: &str, headers: &str, on_event: &mut dyn FnMut(Event) -> bool,
               should_continue: &mut dyn FnMut() -> bool) -> Result<Response, i32> {
-    request(url, headers, None, on_event, Some(should_continue))
+    request(url, headers, None, on_event, Some(should_continue), None)
+}
+
+/// Sends a request to a model and passes on the events of its reply. The transfer ends when nothing arrives for `idle_ms`.
+pub fn stream(url: &str, headers: &str, body: &str, idle_ms: u64, on_event: &mut dyn FnMut(Event) -> bool,
+              should_continue: &mut dyn FnMut() -> bool) -> Result<Response, i32> {
+    request(url, headers, Some(body), on_event, Some(should_continue), Some(idle_ms.clamp(1, 2147483647) as i64))
 }
 
 fn request<'a>(url: &str, headers: &str, body: Option<&str>, on_event: &'a mut dyn FnMut(Event) -> bool,
-               should_continue: Option<&'a mut dyn FnMut() -> bool>) -> Result<Response, i32> {
+               should_continue: Option<&'a mut dyn FnMut() -> bool>, reply_idle: Option<i64>) -> Result<Response, i32> {
     let get = body.is_none() && should_continue.is_some();
     let mut exchange = Exchange {
         response: Response { status: 0, body: Vec::new(), headers: Vec::new(), last_event_id: None, retry_ms: None },
-        on_event, should_continue, decoder: Decoder::new(), header_bytes: 0, body_bytes: 0, streaming: false, stopped: false,
+        on_event, should_continue, decoder: Decoder::new(), header_bytes: 0, body_bytes: 0, streaming: false,
+        reply: reply_idle.is_some(), stopped: false,
     };
     let mut status = 0;
     let (body, len) = body.map_or((std::ptr::null(), 0), |body| (body.as_bytes().as_ptr(), body.len()));
@@ -122,14 +128,17 @@ fn request<'a>(url: &str, headers: &str, body: Option<&str>, on_event: &'a mut d
         if get {
             pi_http_get(url.as_bytes().as_ptr(), url.len(), headers.as_bytes().as_ptr(), headers.len(),
                 raw_body, &mut exchange, raw_progress, raw_header, &mut status)
+        } else if let Some(idle) = reply_idle {
+            pi_http_stream(url.as_bytes().as_ptr(), url.len(), body, len, headers.as_bytes().as_ptr(),
+                headers.len(), raw_body, &mut exchange, raw_progress, raw_header, &mut status, idle)
         } else {
             pi_http_exchange(url.as_bytes().as_ptr(), url.len(), body, len, headers.as_bytes().as_ptr(),
                 headers.len(), raw_body, &mut exchange, raw_progress, raw_header, &mut status)
         }
     };
+    exchange.response.status = status;
     if exchange.stopped { return Ok(exchange.response); }
     if code != 0 && (!get || status == 0) { return Err(code); }
-    exchange.response.status = status;
     if exchange.streaming && (200..300).contains(&status) {
         if code == 0 {
             for event in exchange.decoder.end() {
@@ -140,59 +149,4 @@ fn request<'a>(url: &str, headers: &str, body: Option<&str>, on_event: &'a mut d
         exchange.response.retry_ms = exchange.decoder.retry_ms;
     }
     Ok(exchange.response)
-}
-
-struct Stream<'a> {
-    decoder: Decoder,
-    on_event: &'a mut dyn FnMut(i32, Event) -> bool,
-    keep_going: &'a mut dyn FnMut() -> bool,
-    bytes: usize,
-}
-
-extern "C" fn progress(stream: &mut Stream<'_>) -> u8 {
-    if (stream.keep_going)() { 1 } else { 0 }
-}
-
-extern "C" fn receive(stream: &mut Stream<'_>, bytes: *const u8, count: usize, status: i32) -> u8 {
-    if count > 16 * 1024 * 1024 - stream.bytes {
-        return 0;
-    }
-    stream.bytes += count;
-    if count > 0 {
-        let bytes = unsafe { slice::from_raw_parts(bytes, count) };
-        for event in stream.decoder.push(bytes) {
-            if !(stream.on_event)(status, event) { return 0; }
-        }
-    }
-    1
-}
-
-pub fn post_sse(url: &str, headers: &str, body: &str) -> Result<(i32, Vec<Event>), i32> {
-    let mut events = Vec::new();
-    let status = post_sse_with(url, headers, body, &mut |_status, event| { events.push(event); true })?;
-    Ok((status, events))
-}
-
-pub fn post_sse_with(url: &str, headers: &str, body: &str, on_event: &mut dyn FnMut(i32, Event) -> bool) -> Result<i32, i32> {
-    post_sse_while(url, headers, body, on_event, &mut || true)
-}
-
-pub fn post_sse_while(url: &str, headers: &str, body: &str, on_event: &mut dyn FnMut(i32, Event) -> bool,
-                      keep_going: &mut dyn FnMut() -> bool) -> Result<i32, i32> {
-    let mut stream = Stream { decoder: Decoder::new(), on_event, keep_going, bytes: 0 };
-    let mut status = 0;
-    let url = url.as_bytes();
-    let body = body.as_bytes();
-    let headers = headers.as_bytes();
-    let code = unsafe {
-        pi_http_post(url.as_ptr(), url.len(), body.as_ptr(), body.len(),
-            headers.as_ptr(), headers.len(), receive, &mut stream, progress, &mut status)
-    };
-    if code != 0 {
-        return Err(code);
-    }
-    for event in stream.decoder.end() {
-        if !(stream.on_event)(status, event) { break; }
-    }
-    Ok(status)
 }

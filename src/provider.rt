@@ -1,725 +1,409 @@
 #![dialect(Rust)]
 
+// One request to a model API: written for the API the model speaks, sent, and read back as Pi's assistant message.
+
 use crate::http;
 use crate::json::{self, Value};
+use crate::reply::{Reply, Step};
 use crate::sse::Event;
+use crate::wire::{self, count, field, text};
+use crate::{provider_anthropic as anthropic, provider_chat as chat, provider_google as google, provider_responses as responses};
+use std::cell::RefCell;
+use std::env;
 use std::string::String;
 use std::string::ToString;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-pub fn text_completion(params: &Value, emit: &mut dyn FnMut(&str) -> bool) -> Result<Value, &'static str> {
-    let api = field(params, "api")?;
-    let base = field(params, "baseUrl")?.trim_end_matches('/');
-    let model = field(params, "model")?;
-    let prompt = field(params, "prompt")?;
-    let key = field(params, "apiKey")?;
-    if key.contains('\r') || key.contains('\n') || key.contains('\0') {
-        return Err("invalid API key");
+pub const APIS: [&str; 4] = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
+
+/// How a request is made. The JSON object uses the names of Pi's SimpleStreamOptions.
+pub struct Options<'a>(pub &'a Value);
+
+impl<'a> Options<'a> {
+    pub fn get(&self, key: &str) -> Option<&'a Value> {
+        json::get(self.0, key).filter(|value| !matches!(value, Value::Null))
     }
-    let mut url = String::from(base);
-    let mut headers = String::from("Content-Type: application/json\nAccept: text/event-stream\n");
-    if let Some(id) = json::get(params, "opencodeSession").and_then(json::text) {
-        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_') {
-            return Err("invalid OpenCode session ID");
-        }
-        headers.push_str("x-opencode-session: ");
-        headers.push_str(id);
-        headers.push('\n');
+
+    pub fn text(&self, key: &str) -> Option<&'a str> { field(self.0, key) }
+
+    pub fn number(&self, key: &str) -> Option<u64> { count(self.get(key)) }
+
+    pub fn key(&self) -> &'a str { self.text("apiKey").unwrap_or("") }
+
+    pub fn cache(&self) -> &'a str {
+        self.text("cacheRetention").unwrap_or_else(|| {
+            if env::var("PI_CACHE_RETENTION").is_ok_and(|value| value == "long") { "long" } else { "short" }
+        })
     }
-    let mut body = Vec::new();
-    match api {
-        "openai-completions" | "anthropic-messages" => {
-            body.push(entry("model", text(model)));
-            body.push(entry("stream", Value::Bool(true)));
-            body.push(entry("messages", Value::Array([object([
-                ("role", text("user")), ("content", text(prompt)),
-            ])].into_iter().collect())));
-            if api == "openai-completions" {
-                url.push_str("/chat/completions");
-                headers.push_str("Authorization: Bearer ");
-            } else {
-                if !base.ends_with("/v1") { url.push_str("/v1"); }
-                url.push_str("/messages");
-                headers.push_str("anthropic-version: 2023-06-01\nx-api-key: ");
-                body.push(entry("max_tokens", Value::Number(String::from("1024"))));
-            }
-        }
-        "google-generative-ai" => {
-            url = google_url(base, model)?;
-            headers.push_str("x-goog-api-key: ");
-            body.push(entry("contents", Value::Array([object([
-                ("role", text("user")),
-                ("parts", Value::Array([object([("text", text(prompt))])].into_iter().collect())),
-            ])].into_iter().collect())));
-        }
-        "openai-responses" => {
-            url.push_str("/responses");
-            headers.push_str("Authorization: Bearer ");
-            body.push(entry("model", text(model)));
-            body.push(entry("stream", Value::Bool(true)));
-            body.push(entry("store", Value::Bool(false)));
-            body.push(entry("input", Value::Array(vec![object([
-                ("role", text("user")),
-                ("content", Value::Array(vec![object([("type", text("input_text")), ("text", text(prompt))])])),
-            ])])));
-        }
-        _ => return Err("unsupported provider API"),
+
+    /// The session that caching and routing may use.
+    pub fn cached_session(&self) -> Option<&'a str> { if self.cache() == "none" { None } else { self.text("sessionId") } }
+
+    /// The requested thinking level the model has, or None without thinking.
+    pub fn effort(&self, model: &Value) -> Option<&'static str> {
+        Some(wire::clamp_level(model, self.text("reasoning")?)).filter(|level| *level != "off")
     }
-    headers.push_str(key);
-    let headers = request_headers(headers, params)?;
-    let mut output = String::new();
-    let mut stream_error = None;
-    let mut done = false;
-    let status = http::post_sse_with(url.as_str(), headers.as_str(), json::stringify(&Value::Object(body)).as_str(),
-        &mut |status, event| {
-            if done || !(200..300).contains(&status) { return true; }
-            if api == "openai-completions" && event.data.as_str() == "[DONE]" {
-                done = true;
-                return true;
-            }
-            match decode_text(api, &event, &mut output, emit) {
-                Ok(()) => true,
-                Err(error) => { stream_error = Some(error); false }
-            }
-        });
-    if let Some(error) = stream_error { return Err(error); }
-    let status = status.map_err(|_| "transfer failed")?;
-    check_status(status)?;
-    Ok(Value::Text(output))
+
+    /// The output limit the caller asked for, or the model's own, fitted into the context window.
+    pub fn output_limit(&self, model: &Value, messages: &[Value]) -> u64 {
+        wire::fit_output(model, messages, self.number("maxTokens").unwrap_or_else(|| wire::model_max_tokens(model)))
+    }
 }
 
-fn check_status(status: i32) -> Result<(), &'static str> {
-    match status {
-        200..=299 => (),
-        400 => return Err("provider rejected request (HTTP 400)"),
-        401 => return Err("provider rejected request (HTTP 401)"),
-        403 => return Err("provider rejected request (HTTP 403)"),
-        404 => return Err("provider rejected request (HTTP 404)"),
-        429 => return Err("provider rejected request (HTTP 429)"),
-        _ => return Err("provider rejected request"),
-    }
-    Ok(())
+pub struct Request {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<(String, Value)>,
 }
 
-fn request_headers(defaults: String, params: &Value) -> Result<String, &'static str> {
-    let Some(Value::Object(configured)) = json::get(params, "headers") else { return Ok(defaults); };
-    let mut headers = String::new();
-    for line in defaults.lines() {
-        let Some((name, _)) = line.split_once(':') else { return Err("invalid HTTP header"); };
-        if !configured.iter().any(|(other, _)| name.eq_ignore_ascii_case(other)) {
-            headers.push_str(line);
-            headers.push('\n');
+impl Request {
+    pub fn new(model: &Value, path: &str) -> Self {
+        // Some addresses hold placeholders in braces, which a URL may not.
+        let url = format!("{}{}", base_url(model), path).replace('{', "%7B").replace('}', "%7D").replace(' ', "%20");
+        let mut request = Self { url, headers: Vec::new(), body: Vec::new() };
+        request.header("Content-Type", "application/json");
+        request.header("Accept", "application/json");
+        request.header("User-Agent", &user_agent());
+        for (name, value) in attribution(model) { request.header(name, value); }
+        request
+    }
+
+    pub fn header(&mut self, name: &str, value: &str) {
+        self.headers.retain(|(known, _)| !known.eq_ignore_ascii_case(name));
+        self.headers.push((String::from(name), String::from(value)));
+    }
+
+    pub fn set(&mut self, key: &str, value: Value) { json::set_entry(&mut self.body, String::from(key), value); }
+
+    /// Adds configured headers last, so they replace the defaults; null removes one.
+    fn configure(&mut self, configured: Option<&Value>) {
+        let Some(Value::Object(configured)) = configured else { return; };
+        for (name, value) in configured {
+            match json::text(value) {
+                Some(value) => self.header(name, value),
+                None => self.headers.retain(|(known, _)| !known.eq_ignore_ascii_case(name)),
+            }
         }
     }
-    for (name, value) in configured {
-        let value = json::text(value).ok_or("invalid HTTP header value")?;
-        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&byte)) ||
-            value.bytes().any(|byte| (byte < 32 && byte != b'\t') || byte == 127) {
-            return Err("invalid HTTP header");
+
+    fn header_lines(&self) -> Result<String, String> {
+        let mut lines = String::new();
+        for (name, value) in &self.headers {
+            let token = |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&byte);
+            if name.is_empty() || !name.bytes().all(token) || value.bytes().any(|byte| (byte < 32 && byte != b'\t') || byte == 127) {
+                return Err(format!("Invalid value for the {} header", name));
+            }
+            if value.is_empty() { continue; }
+            lines.push_str(name);
+            lines.push_str(": ");
+            lines.push_str(value);
+            lines.push('\n');
         }
-        headers.push_str(name);
-        headers.push_str(": ");
-        headers.push_str(value);
-        headers.push('\n');
+        Ok(lines)
     }
-    Ok(headers)
 }
 
-pub fn chat_turn(params: &Value, transcript: &[Value], tools: &[Value],
-                 keep_going: &mut dyn FnMut() -> bool) -> Result<Value, &'static str> {
+fn user_agent() -> String {
+    format!("pi/{} (linux; rattle; {}) pi-coding-agent", crate::cli::VERSION, if env::consts::ARCH == "aarch64" { "arm64" } else { "x64" })
+}
+
+pub fn base_url(model: &Value) -> &str { field(model, "baseUrl").unwrap_or("").trim_end_matches('/') }
+
+fn host(model: &Value) -> &str {
+    let url = base_url(model);
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(|ch| matches!(ch, '/' | ':' | '?')).next().unwrap_or("")
+}
+
+fn is_opencode(model: &Value) -> bool {
+    matches!(field(model, "provider"), Some("opencode" | "opencode-go")) || host(model) == "opencode.ai"
+}
+
+fn attribution(model: &Value) -> Vec<(&'static str, &'static str)> {
+    if wire::is_openrouter(model) {
+        vec![("HTTP-Referer", "https://pi.dev"), ("X-OpenRouter-Title", "pi"), ("X-OpenRouter-Categories", "cli-agent")]
+    } else if field(model, "provider") == Some("nvidia") || host(model) == "integrate.api.nvidia.com" {
+        vec![("X-BILLING-INVOKE-ORIGIN", "Pi")]
+    } else if is_opencode(model) { vec![("x-opencode-client", "pi")] } else { Vec::new() }
+}
+
+enum Reader {
+    Chat(chat::Reader),
+    Responses(responses::Reader),
+    Anthropic(anthropic::Reader),
+    Google(google::Reader),
+}
+
+impl Reader {
+    /// Reads one stream event; false when the reply is complete.
+    fn event(&mut self, event: &Event, model: &Value, reply: &mut Reply) -> Result<bool, String> {
+        match self {
+            Self::Chat(reader) => reader.event(event, model, reply),
+            Self::Responses(reader) => reader.event(event, model, reply),
+            Self::Anthropic(reader) => reader.event(event, model, reply),
+            Self::Google(reader) => reader.event(event, model, reply),
+        }
+    }
+
+    fn end(self, reply: &mut Reply) -> Result<(), String> {
+        match self {
+            Self::Chat(reader) => reader.end(reply),
+            Self::Responses(reader) => reader.end(reply),
+            Self::Anthropic(reader) => reader.end(reply),
+            Self::Google(reader) => reader.end(reply),
+        }
+    }
+}
+
+fn build(model: &Value, messages: &[Value], options: &Options<'_>, reply: &mut Reply) -> Result<(Request, Reader), String> {
+    let (mut request, reader) = match field(model, "api").unwrap_or("") {
+        "openai-completions" => chat::request(model, messages, options).map(|(request, reader)| (request, Reader::Chat(reader)))?,
+        "openai-responses" => responses::request(model, messages, options, reply)
+            .map(|(request, reader)| (request, Reader::Responses(reader)))?,
+        "anthropic-messages" => anthropic::request(model, messages, options, reply)
+            .map(|(request, reader)| (request, Reader::Anthropic(reader)))?,
+        "google-generative-ai" => google::request(model, messages, options)
+            .map(|(request, reader)| (request, Reader::Google(reader)))?,
+        api => return Err(format!("No API provider registered for api: {}", api)),
+    };
+    if let (true, Some(session)) = (is_opencode(model), options.text("sessionId")) { request.header("x-opencode-session", session); }
+    request.configure(json::get(model, "headers"));
+    request.configure(options.get("headers"));
+    Ok((request, reader))
+}
+
+/// The request alone, for tests and diagnostics.
+pub fn request_body(model: &Value, messages: &[Value], options: &Value) -> Result<Value, String> {
+    build(model, messages, &Options(options), &mut Reply::new()).map(|(request, _)| Value::Object(request.body))
+}
+
+/// Follows a reply while it arrives.
+pub trait Listener {
+    /// The model has begun to answer.
+    fn started(&mut self, reply: &Reply);
+    fn step(&mut self, step: Step, reply: &Reply);
+    fn keep_going(&mut self) -> bool;
+}
+
+/// Waits for the finished message and nothing else.
+pub struct Silent;
+
+impl Listener for Silent {
+    fn started(&mut self, _: &Reply) {}
+    fn step(&mut self, _: Step, _: &Reply) {}
+    fn keep_going(&mut self) -> bool { true }
+}
+
+enum Failure {
+    Stopped,
+    Message(String),
+    Status(http::Response),
+}
+
+fn announce(reply: &mut Reply, listener: &mut dyn Listener) {
+    for step in std::mem::take(&mut reply.steps) { listener.step(step, reply); }
+}
+
+fn send(request: &Request, reader: &mut Reader, model: &Value, reply: &mut Reply, idle: u64, listener: &mut dyn Listener)
+    -> Result<(), Failure> {
+    let lines = request.header_lines().map_err(Failure::Message)?;
+    let body = json::stringify(&Value::Object(request.body.clone()));
+    let mut error = None;
+    let mut stopped = false;
+    let mut started = false;
+    let listener = RefCell::new(listener);
+    // Anthropic's first event names the reply, so it counts only from then on.
+    let named = matches!(reader, Reader::Anthropic(_));
+    let result = http::stream(&request.url, &lines, &body, idle, &mut |event| {
+        let mut listener = listener.borrow_mut();
+        if !started && !named { listener.started(reply); }
+        let result = reader.event(&event, model, reply);
+        if !started && named { listener.started(reply); }
+        started = true;
+        announce(reply, &mut **listener);
+        match result {
+            Ok(more) => more,
+            Err(message) => { error = Some(message); false }
+        }
+    }, &mut || {
+        stopped = stopped || !listener.borrow_mut().keep_going();
+        !stopped
+    });
+    if stopped { return Err(Failure::Stopped); }
+    if let Some(error) = error { return Err(Failure::Message(error)); }
+    match result {
+        Ok(response) if (200..300).contains(&response.status) => Ok(()),
+        Ok(response) => Err(Failure::Status(response)),
+        Err(code) => Err(Failure::Message(connection_error(code, host(model)))),
+    }
+}
+
+fn connection_error(code: i32, host: &str) -> String {
+    let cause = match code {
+        6 => format!("getaddrinfo ENOTFOUND {}", host),
+        7 => format!("connect ECONNREFUSED {}", host),
+        28 => return String::from("Request timed out."),
+        18 | 52 | 55 | 56 => return String::from("terminated: other side closed"),
+        35 | 51 | 58 | 59 | 60 | 77 | 83 | 90 | 91 => format!("the TLS connection to {} could not be verified (curl {})", host, code),
+        code => format!("fetch failed (curl {})", code),
+    };
+    format!("Connection error.: {}", cause)
+}
+
+/// How long to wait before another attempt, or None when the failure should be reported.
+fn retry_delay(response: &http::Response, attempt: u32, limit: u64, error: &str) -> Result<Option<u64>, String> {
+    let header = |name: &str| response.headers.iter().find(|(key, _)| key.as_str() == name).map(|(_, value)| value.as_str());
+    let retry = match header("x-should-retry") {
+        Some("true") => true,
+        Some("false") => false,
+        _ => matches!(response.status, 408 | 409 | 429) || response.status >= 500,
+    };
+    if !retry { return Ok(None); }
+    let asked = header("retry-after-ms").and_then(|value| value.parse::<f64>().ok())
+        .or_else(|| header("retry-after").and_then(|value| value.parse::<f64>().ok()).map(|seconds| seconds * 1000.0));
+    let Some(delay) = asked.map(|delay| delay.max(0.0) as u64) else { return Ok(Some((500 << attempt.min(4)).min(8000))); };
+    if limit > 0 && delay > limit {
+        return Err(format!("Server requested {}s retry delay (max: {}s). {}", delay.div_ceil(1000), limit.div_ceil(1000), error));
+    }
+    Ok(Some(delay))
+}
+
+fn wait(duration: u64, listener: &mut dyn Listener) -> bool {
     let started = Instant::now();
-    let model = field(params, "model")?;
-    let base_url = field(params, "baseUrl")?.trim_end_matches('/');
-    let key = field(params, "apiKey")?;
-    if key.contains('\r') || key.contains('\n') || key.contains('\0') { return Err("invalid API key"); }
-    let api = field(params, "api")?;
-    let anthropic = api == "anthropic-messages";
-    let google = api == "google-generative-ai";
-    let thinking = field(params, "thinkingLevel").unwrap_or("off");
-    let mut headers = String::from("Content-Type: application/json\nAccept: text/event-stream\n");
-    headers.push_str(if anthropic { "anthropic-version: 2023-06-01\nx-api-key: " }
-        else if google { "x-goog-api-key: " } else { "Authorization: Bearer " });
-    headers.push_str(key);
-    let headers = request_headers(headers, params)?;
-    let mut messages = Vec::new();
-    let mut system = Vec::new();
-    for message in transcript {
-        if google {
-            if field(message, "role").ok() == Some("system") { system.push(system_text(message)); }
-            else if let Some(message) = google_message(message, model) { messages.push(message); }
-        } else if anthropic {
-            if field(message, "role").ok() == Some("system") {
-                system.push(system_text(message));
-            } else if let Some(message) = anthropic_message(message) {
-                if let Some(Value::Object(prev)) = messages.last_mut() {
-                    if let Some((_, Value::Array(blocks))) = prev.iter_mut().find(|(key, _)| key == "content") {
-                        let previous_role = transcript_role(blocks.first());
-                        if previous_role == Some("tool_result") && transcript_role(
-                            json::get(&message, "content").and_then(|content| match content { Value::Array(blocks) => blocks.first(), _ => None })
-                        ) == Some("tool_result") {
-                            if let Some(Value::Array(next)) = json::get(&message, "content") {
-                                blocks.extend(next.iter().cloned());
-                                continue;
-                            }
-                        }
-                    }
-                }
-                messages.push(message);
-            }
-        } else if let Some(message) = openai_message(message) { messages.push(message); }
+    let duration = Duration::from_millis(duration);
+    while started.elapsed() < duration {
+        if !listener.keep_going() { return false; }
+        std::thread::sleep(Duration::from_millis(10).min(duration.saturating_sub(started.elapsed())));
     }
-    let mut body = if google { vec![entry("contents", Value::Array(messages))] } else {
-        vec![entry("model", text(model)), entry("stream", Value::Bool(true)), entry("messages", Value::Array(messages))]
-    };
-    if !anthropic && !google && !matches!(
-        json::get(params, "compat").and_then(|compat| json::get(compat, "supportsUsageInStreaming")),
-        Some(Value::Bool(false))
-    ) {
-        body.push(entry("stream_options", object([("include_usage", Value::Bool(true))])));
-    }
-    if !tools.is_empty() {
-        let definitions = Value::Array(tools.to_vec());
-        body.push(entry("tools", if google { Value::Array(vec![object([("functionDeclarations", definitions)])]) } else { definitions }));
-    }
-    if !anthropic && !google && matches!(json::get(params, "reasoning"), Some(Value::Bool(true))) {
-        let compat = json::get(params, "compat").unwrap_or(&Value::Null);
-        if !matches!(json::get(compat, "supportsReasoningEffort"), Some(Value::Bool(false)))
-            && matches!(field(compat, "thinkingFormat").ok(), None | Some("openai")) {
-            let mapped = json::get(params, "thinkingLevelMap").and_then(|map| json::get(map, thinking)).and_then(json::text);
-            if let Some(effort) = mapped.or_else(|| if thinking == "off" { None } else { Some(thinking) }) {
-                body.push(entry("reasoning_effort", text(effort)));
-            }
-        }
-    }
-    if anthropic {
-        body.push(entry("max_tokens", json::get(params, "maxTokens").cloned().unwrap_or_else(|| integer(16384))));
-        if !system.is_empty() { body.push(entry("system", Value::Text(system.join("\n\n")))); }
-    }
-    if google {
-        if !system.is_empty() {
-            body.push(entry("systemInstruction", object([("parts", Value::Array(vec![object([
-                ("text", Value::Text(system.join("\n\n"))),
-            ])]))])));
-        }
-        if let Some(tokens) = json::get(params, "maxTokens") {
-            body.push(entry("generationConfig", object([("maxOutputTokens", tokens.clone())])));
-        }
-    }
-    let mut response = ChatResponse { content: String::new(), text_deltas: Vec::new(), tools: Vec::new(),
-        reason: None, raw_reason: None, id: None, response_model: None, anthropic_usage: None, anth_text_index: None,
-        google_usage: None, openai_usage: None };
-    let mut stream_error = None;
-    let url = if anthropic {
-        format!("{}{}/messages", base_url, if base_url.ends_with("/v1") { "" } else { "/v1" })
-    } else if google { google_url(base_url, model)? } else { format!("{}/chat/completions", base_url) };
-    let mut aborted = false;
-    let status = http::post_sse_while(url.as_str(), headers.as_str(), json::stringify(&Value::Object(body)).as_str(),
-        &mut |status, event| {
-            if !(200..300).contains(&status) || event.data.is_empty() || event.data.as_str() == "[DONE]" { return true; }
-            let update = if anthropic { response.update_anthropic(event.data.as_str()) }
-                else if google { response.update_google(event.data.as_str()) } else { response.update(event.data.as_str()) };
-            match update {
-                Ok(()) => true,
-                Err(error) => { stream_error = Some(error); false }
-            }
-        }, &mut || {
-            aborted = !keep_going();
-            !aborted
-        });
-    if aborted {
-        response.reason = Some("aborted");
-        response.tools.clear();
-        response.text_deltas.clear();
-        return response.finish(model, thinking, started.elapsed().as_millis());
-    }
-    if let Some(error) = stream_error { return Err(error); }
-    check_status(status.map_err(|_| "transfer failed")?)?;
-    response.finish(model, thinking, started.elapsed().as_millis())
+    true
 }
 
-fn google_url(base: &str, model: &str) -> Result<String, &'static str> {
-    if model.is_empty() || !model.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')) {
-        return Err("invalid Google model id");
-    }
-    Ok(format!("{}/models/{}:streamGenerateContent?alt=sse", base, model))
-}
-
-fn google_message(message: &Value, model: &str) -> Option<Value> {
-    let with_id = model.starts_with("claude-") || model.starts_with("gpt-oss-") ||
-        model.strip_prefix("gemini-").and_then(|version| version.split(|ch| matches!(ch, '.' | '-')).next())
-            .and_then(|major| major.parse::<u32>().ok()).is_some_and(|major| major >= 3);
-    let mut parts = Vec::new();
-    let role = match field(message, "role").ok()? {
-        "user" => {
-            parts = user_content(message, "google");
-            "user"
-        }
-        "assistant" => {
-            if matches!(field(message, "stopReason").ok(), Some("error" | "aborted")) { return None; }
-            let Some(Value::Array(blocks)) = json::get(message, "content") else { return None; };
-            for block in blocks {
-                if field(block, "type").ok() == Some("toolCall") {
-                    let mut call = vec![entry("name", json::get(block, "name")?.clone()),
-                        entry("args", json::get(block, "arguments")?.clone())];
-                    if with_id { call.push(entry("id", json::get(block, "id")?.clone())); }
-                    parts.push(object([("functionCall", Value::Object(call))]));
-                } else if let Ok(content) = field(block, "text") {
-                    if !content.trim().is_empty() { parts.push(object([("text", text(content))])); }
-                }
-            }
-            "model"
-        }
-        "toolResult" => {
-            let key = if matches!(json::get(message, "isError"), Some(Value::Bool(true))) { "error" } else { "output" };
-            let mut result = vec![entry("name", json::get(message, "toolName")?.clone()),
-                entry("response", object([(key, Value::Text(message_text(message)))]))];
-            if with_id { result.push(entry("id", json::get(message, "toolCallId")?.clone())); }
-            parts.push(object([("functionResponse", Value::Object(result))]));
-            "user"
-        }
-        _ => return None,
-    };
-    if parts.is_empty() { return None; }
-    Some(object([("role", text(role)), ("parts", Value::Array(parts))]))
-}
-
-fn message_text(message: &Value) -> String {
-    match json::get(message, "content") {
-        Some(Value::Text(content)) => content.clone(),
-        Some(Value::Array(blocks)) => {
-            let fragments: Vec<&str> = blocks.iter().filter(|block| field(block, "type").ok() == Some("text"))
-                .filter_map(|block| field(block, "text").ok()).collect();
-            fragments.join("\n")
-        }
-        _ => String::new(),
-    }
-}
-
-fn openai_message(message: &Value) -> Option<Value> {
-    let role = field(message, "role").ok()?;
-    let content = if role == "system" {
-        Value::Text(system_text(message))
-    } else { Value::Text(message_text(message)) };
-    match role {
-        "user" => {
-            let content = match json::get(message, "content")? {
-                Value::Text(_) => content,
-                Value::Array(blocks) => {
-                    let parts: Vec<Value> = blocks.iter().filter_map(|block| match field(block, "type").ok()? {
-                        "text" => {
-                            let value = field(block, "text").ok()?;
-                            if value.is_empty() { return None; }
-                            Some(object([("type", text("text")), ("text", text(value))]))
-                        }
-                        "image" => {
-                            let mime = field(block, "mimeType").ok()?;
-                            let data = field(block, "data").ok()?;
-                            let url = Value::Text(format!("data:{};base64,{}", mime, data));
-                            Some(object([("type", text("image_url")), ("image_url", object([("url", url)]))]))
-                        }
-                        _ => None,
-                    }).collect();
-                    if parts.is_empty() { return None; }
-                    Value::Array(parts)
-                }
-                _ => return None,
-            };
-            Some(object([("role", text(role)), ("content", content)]))
-        }
-        "system" if json::text(&content).is_some_and(|content| !content.is_empty()) =>
-            Some(object([("role", text(role)), ("content", content)])),
-        "toolResult" => Some(object([("role", text("tool")), ("content", content),
-            ("tool_call_id", json::get(message, "toolCallId")?.clone())])),
-        "assistant" => {
-            if matches!(field(message, "stopReason").ok(), Some("error" | "aborted")) { return None; }
-            let mut fields = vec![entry("role", text(role)), entry("content", content)];
-            if let Some(Value::Array(blocks)) = json::get(message, "content") {
-                let calls: Vec<Value> = blocks.iter().filter(|block| field(block, "type").ok() == Some("toolCall")).filter_map(|block| {
-                    Some(object([("id", json::get(block, "id")?.clone()), ("type", text("function")),
-                        ("function", object([("name", json::get(block, "name")?.clone()),
-                            ("arguments", Value::Text(json::stringify(json::get(block, "arguments")?)))]))]))
-                }).collect();
-                if !calls.is_empty() { fields.push(entry("tool_calls", Value::Array(calls))); }
-            }
-            Some(Value::Object(fields))
-        }
-        _ => None,
-    }
-}
-
-pub fn system_text(message: &Value) -> String {
-    if let Some(Value::Object(sections)) = json::get(message, "sections") {
-        let content = message_text(message);
-        let pieces: Vec<&str> = std::iter::once(content.as_str()).chain(sections.iter().filter_map(|(_, value)| json::text(value)))
-            .filter(|piece| !piece.is_empty()).collect();
-        pieces.join("\n\n")
-    } else { message_text(message) }
-}
-
-fn transcript_role(block: Option<&Value>) -> Option<&str> {
-    field(block?, "type").ok()
-}
-
-fn user_content(message: &Value, api: &str) -> Vec<Value> {
-    let text_part = |value: &str| if api == "google" { object([("text", text(value))]) }
-        else { object([("type", text("text")), ("text", text(value))]) };
-    match json::get(message, "content") {
-        Some(Value::Text(value)) if !value.is_empty() => vec![text_part(value.as_str())],
-        Some(Value::Array(blocks)) => blocks.iter().filter_map(|block| match field(block, "type").ok()? {
-            "text" => field(block, "text").ok().filter(|value| !value.is_empty()).map(text_part),
-            "image" => {
-                let mime = text(field(block, "mimeType").ok()?);
-                let data = text(field(block, "data").ok()?);
-                Some(if api == "google" { object([("inlineData", object([("mimeType", mime), ("data", data)]))]) }
-                    else { object([("type", text("image")), ("source", object([
-                        ("type", text("base64")), ("media_type", mime), ("data", data)]))]) })
-            }
-            _ => None,
-        }).collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn anthropic_message(message: &Value) -> Option<Value> {
-    let role = field(message, "role").ok()?;
-    let content = match role {
-        "user" => user_content(message, "anthropic"),
-        "toolResult" => vec![object([("type", text("tool_result")), ("tool_use_id", json::get(message, "toolCallId")?.clone()),
-            ("content", Value::Text(message_text(message))),
-            ("is_error", json::get(message, "isError").cloned().unwrap_or(Value::Bool(false)))])],
-        "assistant" if !matches!(field(message, "stopReason").ok(), Some("error" | "aborted")) => {
-            let Value::Array(blocks) = json::get(message, "content")? else { return None; };
-            blocks.iter().filter_map(|block| match field(block, "type").ok()? {
-                "text" => Some(block.clone()),
-                "toolCall" => Some(object([("type", text("tool_use")), ("id", json::get(block, "id")?.clone()),
-                    ("name", json::get(block, "name")?.clone()), ("input", json::get(block, "arguments")?.clone())])),
-                _ => None,
-            }).collect()
-        }
-        _ => return None,
-    };
-    if content.is_empty() { return None; }
-    Some(object([("role", text(if role == "toolResult" { "user" } else { role })), ("content", Value::Array(content))]))
-}
-
-struct ChatResponse {
-    content: String,
-    text_deltas: Vec<Value>,
-    tools: Vec<ChatCall>,
-    reason: Option<&'static str>,
-    raw_reason: Option<String>,
-    id: Option<String>,
-    response_model: Option<String>,
-    anthropic_usage: Option<([u64; 5], [u64; 5])>,
-    anth_text_index: Option<usize>,
-    google_usage: Option<Value>,
-    openai_usage: Option<Value>,
-}
-
-struct ChatCall {
-    index: usize,
-    id: String,
-    name: String,
-    arguments: String,
-    initial_arguments: Option<Value>,
-}
-
-impl ChatResponse {
-    fn update_google(&mut self, data: &str) -> Result<(), &'static str> {
-        let payload = json::parse(data).map_err(|_| "invalid provider SSE payload")?;
-        if json::get(&payload, "error").is_some()
-            || json::get(&payload, "promptFeedback").and_then(|feedback| json::get(feedback, "blockReason")).is_some() {
-            return Err("provider stream returned an error");
-        }
-        if self.id.is_none() { self.id = field(&payload, "responseId").ok().map(String::from); }
-        if let Some(candidate) = first(&payload, "candidates") {
-            if let Some(Value::Array(parts)) = json::get(candidate, "content").and_then(|content| json::get(content, "parts")) {
-                for part in parts {
-                    if !matches!(json::get(part, "thought"), Some(Value::Bool(true))) {
-                        if let Ok(content) = field(part, "text") {
-                            if !content.is_empty() { self.content.push_str(content); self.text_deltas.push(text(content)); }
-                        }
-                    }
-                    if let Some(call) = json::get(part, "functionCall") {
-                        let name = field(call, "name")?;
-                        let index = self.tools.len();
-                        let id = field(call, "id").ok()
-                            .filter(|id| !id.is_empty() && !self.tools.iter().any(|call| call.id.as_str() == *id))
-                            .map(String::from).unwrap_or_else(|| {
-                                let stamp = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_nanos()).unwrap_or(0);
-                                format!("{}_{}_{}", name, stamp, index + 1)
-                            });
-                        self.tools.push(ChatCall { index, id, name: String::from(name), arguments: String::new(),
-                            initial_arguments: json::get(call, "args").cloned() });
-                    }
-                }
-            }
-            if let Ok(reason) = field(candidate, "finishReason") {
-                self.reason = Some(match reason {
-                    "STOP" if !self.tools.is_empty() => "toolUse",
-                    "STOP" => "stop",
-                    "MAX_TOKENS" | "CONTINUATION" => "length",
-                    _ => "error",
-                });
-                self.raw_reason = Some(String::from(reason));
-            }
-        }
-        if let Some(usage) = json::get(&payload, "usageMetadata") {
-            let tokens = |key| numeric(json::get(usage, key)).unwrap_or(0);
-            let cached = tokens("cachedContentTokenCount");
-            let reasoning = tokens("thoughtsTokenCount");
-            let mut fields = usage_value([tokens("promptTokenCount").saturating_sub(cached),
-                tokens("candidatesTokenCount").saturating_add(reasoning), cached, 0, 0], false);
-            if let Value::Object(entries) = &mut fields {
-                json::set_entry(entries, String::from("totalTokens"), integer(tokens("totalTokenCount")));
-                json::set_entry(entries, String::from("reasoning"), integer(reasoning));
-            }
-            self.google_usage = Some(fields);
-        }
-        Ok(())
-    }
-
-    fn update_anthropic(&mut self, data: &str) -> Result<(), &'static str> {
-        let payload = json::parse(data).map_err(|_| "invalid provider SSE payload")?;
-        let kind = field(&payload, "type")?;
-        match kind {
-            "message_start" => {
-                let message = json::get(&payload, "message").ok_or("missing Anthropic message")?;
-                self.id = field(message, "id").ok().map(String::from);
-                self.response_model = field(message, "model").ok().map(String::from);
-                let usage = anthropic_usage(json::get(message, "usage"), [0; 5]);
-                self.anthropic_usage = Some((usage, usage));
-            }
-            "content_block_start" | "content_block_delta" => {
-                let index = numeric(json::get(&payload, "index")).ok_or("missing Anthropic content index")? as usize;
-                let block = json::get(&payload, if kind == "content_block_start" { "content_block" } else { "delta" })
-                    .ok_or("missing Anthropic content")?;
-                match field(block, "type")? {
-                    "text" => {
-                        if self.anth_text_index.is_some() || !self.tools.is_empty() { return Err("unsupported Anthropic block order"); }
-                        self.anth_text_index = Some(index);
-                        let data = field(block, "text").unwrap_or("");
-                        if !data.is_empty() { self.content.push_str(data); self.text_deltas.push(text(data)); }
-                    }
-                    "text_delta" if self.anth_text_index == Some(index) => {
-                        let data = field(block, "text")?;
-                        self.content.push_str(data);
-                        self.text_deltas.push(text(data));
-                    }
-                    "tool_use" => self.tools.push(ChatCall { index, id: String::from(field(block, "id")?),
-                        name: String::from(field(block, "name")?), arguments: String::new(),
-                        initial_arguments: json::get(block, "input").cloned() }),
-                    "input_json_delta" => {
-                        let call = self.tools.iter_mut().find(|call| call.index == index).ok_or("unknown Anthropic tool index")?;
-                        call.arguments.push_str(field(block, "partial_json")?);
-                    }
-                    _ => return Err("unsupported Anthropic content block"),
-                }
-            }
-            "message_delta" => {
-                if let Some(reason) = json::get(&payload, "delta").and_then(|delta| field(delta, "stop_reason").ok()) {
-                    self.raw_reason = Some(String::from(reason));
-                    self.reason = Some(match reason {
-                        "end_turn" | "stop_sequence" => "stop", "max_tokens" => "length", "tool_use" => "toolUse",
-                        _ => return Err("unsupported Anthropic stop reason"),
-                    });
-                }
-                if let Some((_, usage)) = &mut self.anthropic_usage { *usage = anthropic_usage(json::get(&payload, "usage"), *usage); }
-            }
-            "error" => return Err("provider stream returned an error"),
-            _ => (),
-        }
-        Ok(())
-    }
-
-    fn update(&mut self, data: &str) -> Result<(), &'static str> {
-        let payload = json::parse(data).map_err(|_| "invalid provider SSE payload")?;
-        if json::get(&payload, "error").is_some() { return Err("provider stream returned an error"); }
-        if self.id.is_none() { self.id = field(&payload, "id").ok().map(String::from); }
-        if self.response_model.is_none() { self.response_model = field(&payload, "model").ok().map(String::from); }
-        if let Some(usage @ Value::Object(_)) = json::get(&payload, "usage")
-            .filter(|usage| matches!(usage, Value::Object(_)))
-            .or_else(|| first(&payload, "choices").and_then(|choice| json::get(choice, "usage"))) {
-            let details = json::get(usage, "prompt_tokens_details");
-            let read = numeric(details.and_then(|details| json::get(details, "cached_tokens")))
-                .or_else(|| numeric(json::get(usage, "prompt_cache_hit_tokens")))
-                .or_else(|| numeric(json::get(usage, "cached_tokens"))).unwrap_or(0);
-            let write = numeric(details.and_then(|details| json::get(details, "cache_write_tokens"))).unwrap_or(0);
-            let input = numeric(json::get(usage, "prompt_tokens")).unwrap_or(0).saturating_sub(read).saturating_sub(write);
-            let output = numeric(json::get(usage, "completion_tokens")).unwrap_or(0);
-            let reasoning = numeric(json::get(usage, "completion_tokens_details").and_then(|details| json::get(details, "reasoning_tokens")))
-                .filter(|count| *count != 0).or_else(|| numeric(json::get(usage, "reasoning_tokens"))).unwrap_or(0);
-            let mut parsed = usage_value([input, output, read, write, 0], false);
-            if let Value::Object(fields) = &mut parsed { fields.push(entry("reasoning", integer(reasoning))); }
-            self.openai_usage = Some(parsed);
-        }
-        let Some(choice) = first(&payload, "choices") else { return Ok(()); };
-        if let Ok(reason) = field(choice, "finish_reason") {
-            self.raw_reason = Some(String::from(reason));
-            self.reason = Some(match reason { "length" => "length", "tool_calls" => "toolUse", "stop" => "stop",
-                _ => return Err("unsupported provider stop reason") });
-        }
-        let Some(delta) = json::get(choice, "delta") else { return Ok(()); };
-        if let Ok(content) = field(delta, "content") {
-            if !content.is_empty() {
-                self.content.push_str(content);
-                self.text_deltas.push(text(content));
-            }
-        }
-        if let Some(Value::Array(calls)) = json::get(delta, "tool_calls") {
-            for call in calls {
-                let Some(Value::Number(index)) = json::get(call, "index") else { return Err("tool call index missing"); };
-                let index = index.as_str().parse::<usize>().map_err(|_| "invalid tool call index")?;
-                let position = self.tools.iter().position(|call| call.index == index).unwrap_or(self.tools.len());
-                if position == self.tools.len() {
-                    self.tools.push(ChatCall { index, id: String::new(), name: String::new(), arguments: String::new(), initial_arguments: None });
-                }
-                let state = &mut self.tools[position];
-                if let Ok(id) = field(call, "id") { state.id.push_str(id); }
-                if let Some(function) = json::get(call, "function") {
-                    if let Ok(name) = field(function, "name") { state.name.push_str(name); }
-                    if let Ok(arguments) = field(function, "arguments") { state.arguments.push_str(arguments); }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(mut self, model: &str, thinking: &str, duration: u128) -> Result<Value, &'static str> {
-        let reason = self.reason.ok_or("provider stream ended without a stop reason")?;
-        let mut blocks = Vec::new();
-        if !self.content.is_empty() { blocks.push(object([("type", text("text")), ("text", Value::Text(self.content))])); }
-        self.tools.sort_by_key(|call| call.index);
-        for call in self.tools {
-            if call.id.is_empty() || call.name.is_empty() { return Err("incomplete provider tool call"); }
-            let arguments = if call.arguments.is_empty() { call.initial_arguments.unwrap_or(Value::Object(Vec::new())) }
-                else { json::parse(call.arguments.as_str()).map_err(|_| "invalid provider tool arguments")? };
-            blocks.push(object([("type", text("toolCall")), ("id", Value::Text(call.id)), ("name", Value::Text(call.name)),
-                ("arguments", arguments)]));
-        }
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis()).unwrap_or(0);
-        let (initial, usage) = match self.anthropic_usage {
-            Some((initial, usage)) => (usage_value(initial, true), usage_value(usage, true)),
-            None => (usage_value([0; 5], false), self.google_usage.or(self.openai_usage).unwrap_or_else(|| usage_value([0; 5], false))),
+/// Asks the model for one reply. Failures come back as a message whose stop reason is "error" or "aborted".
+pub fn complete(model: &Value, messages: &[Value], options: &Value, listener: &mut dyn Listener) -> Value {
+    let options = Options(options);
+    let mut reply = Reply::new();
+    let failed = |error: String| Some(("error", error));
+    let stopped = || Some(("aborted", String::from("Request was aborted")));
+    let retries = options.number("maxRetries").unwrap_or(0) as u32;
+    let limit = options.number("maxRetryDelayMs").unwrap_or(60000);
+    let mut attempt = 0;
+    let mut relaxed = Value::Null;
+    loop {
+        let current = if matches!(relaxed, Value::Null) { Options(options.0) } else { Options(&relaxed) };
+        let (request, mut reader) = match build(model, messages, &current, &mut reply) {
+            Ok(built) => built,
+            Err(error) => return reply.message(model, failed(error)),
         };
-        let mut fields = vec![entry("role", text("assistant")), entry("content", Value::Array(blocks)),
-            entry("usage", usage), entry("stopReason", text(reason)), entry("timestamp", Value::Number(timestamp.to_string()))];
-        if let Some(id) = self.id { fields.push(entry("responseId", Value::Text(id))); }
-        if let Some(name) = self.response_model.filter(|name| !name.is_empty() && name != model) {
-            fields.push(entry("responseModel", Value::Text(name)));
-        }
-        if let Some(reason) = self.raw_reason { fields.push(entry("rawStopReason", Value::Text(reason))); }
-        fields.push(entry("durationMs", Value::Number(duration.to_string())));
-        fields.push(entry("thinkingLevel", text(thinking)));
-        fields.push(entry("_textDeltas", Value::Array(self.text_deltas)));
-        fields.push(entry("_streamUsage", initial));
-        Ok(Value::Object(fields))
-    }
-}
-
-fn integer(value: u64) -> Value { Value::Number(value.to_string()) }
-
-fn numeric(value: Option<&Value>) -> Option<u64> {
-    match value? { Value::Number(value) => value.as_str().parse().ok(), _ => None }
-}
-
-fn anthropic_usage(usage: Option<&Value>, mut values: [u64; 5]) -> [u64; 5] {
-    let Some(usage) = usage else { return values; };
-    for (index, key) in ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().enumerate() {
-        if let Some(value) = numeric(json::get(usage, key)) { values[index] = value; }
-    }
-    if let Some(value) = numeric(json::get(usage, "cache_creation").and_then(|data| json::get(data, "ephemeral_1h_input_tokens"))) {
-        values[4] = value;
-    }
-    values
-}
-
-fn usage_value([input, output, read, write, write_1h]: [u64; 5], anthropic: bool) -> Value {
-    let zero = integer(0);
-    let mut cost = vec![entry("input", zero.clone()), entry("output", zero.clone()), entry("cacheRead", zero.clone()),
-        entry("cacheWrite", zero.clone()), entry("total", zero.clone())];
-    if anthropic { cost.push(entry("totalFromProvider", Value::Bool(false))); }
-    let mut fields = vec![entry("input", integer(input)), entry("output", integer(output)), entry("cacheRead", integer(read)),
-        entry("cacheWrite", integer(write)), entry("totalTokens", integer(input.saturating_add(output).saturating_add(read).saturating_add(write))),
-        entry("cost", Value::Object(cost))];
-    if anthropic { fields.push(entry("cacheWrite1h", integer(write_1h))); }
-    Value::Object(fields)
-}
-
-fn decode_text(api: &str, event: &Event, output: &mut String, emit: &mut dyn FnMut(&str) -> bool) -> Result<(), &'static str> {
-        if event.data.is_empty() { return Ok(()); }
-        let payload = json::parse(event.data.as_str()).map_err(|_| "invalid provider SSE payload")?;
-        if json::get(&payload, "error").is_some() || event.event.as_ref().map(|name| name.as_str()) == Some("error") {
-            return Err("provider stream returned an error");
-        }
-        match api {
-            "openai-completions" => {
-                if let Some(delta) = first(&payload, "choices").and_then(|choice| json::get(choice, "delta")) {
-                    append(output, delta, "content", emit)?;
-                }
+        let response = match send(&request, &mut reader, model, &mut reply, options.number("timeoutMs").unwrap_or(300000), listener) {
+            Ok(()) => {
+                let result = reader.end(&mut reply);
+                announce(&mut reply, listener);
+                let result = result.and_then(|()| match (reply.stop, reply.error.take()) {
+                    (Some("error"), error) => Err(error.unwrap_or_else(|| String::from("An unknown error occurred"))),
+                    _ => Ok(()),
+                });
+                return reply.message(model, result.err().and_then(failed));
             }
-            "anthropic-messages" => {
-                match json::get(&payload, "type").and_then(json::text) {
-                    Some("content_block_start") => {
-                        if let Some(block) = json::get(&payload, "content_block") {
-                            append(output, block, "text", emit)?;
-                        }
-                    }
-                    Some("content_block_delta") => {
-                        if let Some(delta) = json::get(&payload, "delta") {
-                            append(output, delta, "text", emit)?;
-                        }
-                    }
-                    _ => (),
-                }
+            Err(Failure::Stopped) => return reply.message(model, stopped()),
+            Err(Failure::Message(error)) => return reply.message(model, failed(error)),
+            Err(Failure::Status(response)) => response,
+        };
+        let error = status_error(model, &response);
+        if matches!(relaxed, Value::Null) && anthropic::rejects_strict_tools(model, &request, response.status, &error) {
+            // Strict tools were only a preference, so the same request goes out again without them.
+            relaxed = options.0.clone();
+            if let Value::Object(fields) = &mut relaxed {
+                json::set_entry(fields, String::from("relaxedTools"), Value::Bool(true));
             }
-            "openai-responses" => match json::get(&payload, "type").and_then(json::text) {
-                Some("response.output_text.delta") => append(output, &payload, "delta", emit)?,
-                Some("response.failed" | "response.incomplete") => return Err("provider stream did not complete"),
-                _ => (),
-            },
-            _ => {
-                if let Some(Value::Array(parts)) = first(&payload, "candidates")
-                    .and_then(|candidate| json::get(candidate, "content")).and_then(|content| json::get(content, "parts")) {
-                    for part in parts {
-                        if !matches!(json::get(part, "thought"), Some(Value::Bool(true))) {
-                            append(output, part, "text", emit)?;
-                        }
-                    }
-                }
+            reply.note("anthropic_strict_tools_fallback", Some(&error),
+                wire::object([("reason", text("strict_tool_limits_exceeded"))]));
+            continue;
+        }
+        let delay = if attempt == retries { None } else {
+            match retry_delay(&response, attempt, limit, &error) {
+                Ok(delay) => delay,
+                Err(error) => return reply.message(model, failed(error)),
+            }
+        };
+        let Some(delay) = delay else { return reply.message(model, failed(error)); };
+        attempt += 1;
+        if !wait(delay, listener) { return reply.message(model, stopped()); }
+    }
+}
+
+/// An HTTP error the way Pi words it for each API.
+fn status_error(model: &Value, response: &http::Response) -> String {
+    let status = response.status;
+    let body = String::from_utf8_lossy(&response.body).to_string();
+    let parsed = json::parse(&body).ok();
+    let nothing = || format!("{} status code (no body)", status);
+    let api = field(model, "api").unwrap_or("");
+    match api {
+        "anthropic-messages" => return if let Some(parsed) = parsed { format!("{} {}", status, json::stringify(&parsed)) }
+            else if body.is_empty() { nothing() } else { format!("{} {}", status, body) },
+        "google-generative-ai" => {
+            let json_body = response.headers.iter().any(|(name, value)| name == "content-type" && value.contains("application/json"));
+            if json_body && body.is_empty() { return String::from("Unexpected end of JSON input"); }
+            let value = match parsed { Some(parsed) if json_body => parsed, _ => wire::object([("error", wire::object([
+                ("message", Value::Text(body)), ("code", Value::Number(status.to_string())), ("status", text(reason(status)))]))]) };
+            return json::stringify(&value);
+        }
+        _ => (),
+    }
+    let detail = parsed.as_ref().and_then(|parsed| json::get(parsed, "error"));
+    let explained = matches!(detail, Some(Value::Object(fields)) if !fields.is_empty());
+    let worded = detail.is_some_and(|detail| json::get(detail, "message").is_some());
+    let message = match (&parsed, detail) {
+        (_, Some(detail)) if explained => {
+            let whole = json::stringify(detail);
+            let short = wire::clip(&whole, 4000);
+            if !worded { format!("{} {}", status, whole) } else if short.len() == whole.len() { whole.clone() } else {
+                format!("{}... [truncated {} chars]", short, wire::units(&whole) - 4000)
             }
         }
-    Ok(())
+        (_, Some(Value::Text(detail))) => format!("{} {}", status, json::stringify(&Value::Text(detail.clone()))),
+        (Some(parsed), _) => format!("{} {}", status, json::stringify(parsed)),
+        (None, _) => if body.is_empty() { nothing() } else { format!("{} {}", status, body) },
+    };
+    if api == "openai-responses" {
+        let provider = field(model, "provider").unwrap_or("");
+        let error = format!("{} API error ({}): {}", if provider == "openai" { "OpenAI" } else { provider }, status, message);
+        return responses::explain_limit(error);
+    }
+    let raw = detail.and_then(|detail| json::get(detail, "metadata")).and_then(|metadata| field(metadata, "raw"));
+    let mut error = if worded { format!("{}: {}", status, message) } else { message };
+    if let Some(raw) = raw.filter(|raw| !raw.is_empty() && !error.contains(raw)) {
+        error.push('\n');
+        error.push_str(raw);
+    }
+    error
 }
 
-fn field<'a>(params: &'a Value, name: &str) -> Result<&'a str, &'static str> {
-    json::get(params, name).and_then(json::text).ok_or("invalid provider parameters")
-}
-
-fn first<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-    match json::get(value, key) {
-        Some(Value::Array(values)) => values.first(),
-        _ => None,
+fn reason(status: i32) -> &'static str {
+    match status {
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 408 => "Request Timeout",
+        429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable",
+        504 => "Gateway Timeout", _ => "",
     }
 }
 
-fn append(output: &mut String, value: &Value, key: &str, emit: &mut dyn FnMut(&str) -> bool) -> Result<(), &'static str> {
-    if let Some(delta) = json::get(value, key).and_then(json::text) {
-        if !delta.is_empty() && !emit(delta) { return Err("provider event write failed"); }
-        output.push_str(delta);
-    }
-    Ok(())
+/// The JSON of a stream event.
+pub fn payload(event: &Event) -> Result<Value, String> {
+    json::parse(&event.data).map_err(|_| String::from("Error reading response: malformed server-sent event JSON."))
 }
 
-fn text(value: &str) -> Value {
-    Value::Text(String::from(value))
-}
-
-fn entry(key: &str, value: Value) -> (String, Value) {
-    (String::from(key), value)
-}
-
-fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::Object(fields.into_iter().map(|(key, value)| entry(key, value)).collect())
+/// An error an OpenAI-compatible API reports inside its stream.
+pub fn stream_error(event: &Event, payload: &Value) -> Option<String> {
+    let error = match json::get(payload, "error").filter(|error| !matches!(error, Value::Null)) {
+        Some(error) => error,
+        None if event.event.as_deref() == Some("error") => payload,
+        None => return None,
+    };
+    let message = match json::get(error, "message") {
+        Some(Value::Text(message)) if !message.is_empty() => message.clone(),
+        _ => json::text(error).map(String::from).unwrap_or_else(|| json::stringify(error)),
+    };
+    let raw = json::get(error, "metadata").and_then(|metadata| field(metadata, "raw"));
+    Some(match raw { Some(raw) if !message.contains(raw) => format!("{}\n{}", message, raw), _ => message })
 }

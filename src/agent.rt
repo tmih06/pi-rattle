@@ -62,7 +62,12 @@ pub trait LiveTransport {
     fn execute_nested_mcp(&mut self, name: &str, args: &Value) -> Option<Result<Value, String>>;
     fn take_pending(&mut self) -> (VecDeque<Value>, VecDeque<Value>);
     fn restore_pending(&mut self, steer: VecDeque<Value>, follow_up: VecDeque<Value>);
-    fn complete(&mut self, messages: &[Value], steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<Value, &'static str>;
+    /// The definitions of the tools the model may call now.
+    fn declared_tools(&self) -> Vec<Value>;
+    /// Asks the model for a reply, and says whether its message was already announced while it arrived. A summary is
+    /// requested on the side and never announced.
+    fn complete(&mut self, messages: &[Value], steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>, summary: bool)
+        -> Result<(Value, bool), &'static str>;
     fn event(&mut self, event: Value) -> Result<(), &'static str>;
     fn wait_retry(&mut self, delay: u64, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>)
         -> Result<(bool, bool), &'static str>;
@@ -742,7 +747,10 @@ impl Session {
                         ("timestamp", Value::Number(millis.to_string()))]))?;
                 }
             }
-            if let Some(loadout) = control.tool_loadout.as_ref() {
+            if let Some(transport) = control.transport.as_ref() {
+                let loadout = object([("tools", Value::Array(transport.declared_tools()))]);
+                update_tool_declarations(&self.messages, &mut current, &loadout, &timestamp, &[]);
+            } else if let Some(loadout) = control.tool_loadout.as_ref() {
                 if persists_declarations(loadout) {
                     update_tool_declarations(&self.messages, &mut current, loadout, &timestamp, &inline_mcp);
                 }
@@ -1428,7 +1436,8 @@ fn compaction_response(model: &Value, prompt: Value, reason: &str, retry: &Retry
             }
             _ if live => {
                 let system = object([("role", text("system")), ("timestamp", number(0)), ("content", text(SUMMARY_SYSTEM))]);
-                let result = control.transport.as_mut().unwrap().complete(&[system, prompt.clone()], &mut control.steer, &mut control.follow_up);
+                let result = control.transport.as_mut().unwrap().complete(&[system, prompt.clone()], &mut control.steer, &mut control.follow_up, true)
+                    .map(|(message, _)| message);
                 if result.as_ref().ok().is_some_and(|assistant| json::get(assistant, "stopReason").and_then(json::text) == Some("aborted")) {
                     control.aborted = true;
                 }
@@ -1520,20 +1529,11 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
         }
         if control.aborted { return Ok(aborted(Value::Null)); }
     }
-    if live && messages.iter().filter(|message| is_system(message)).skip(1).any(|message|
-        ["codemode", "mcp_servers"].into_iter().any(|name| json::get(message, "sections")
-            .is_some_and(|sections| json::get(sections, name).is_some()))) {
-        if let Some(system) = replay_system(&messages) {
-            messages.retain(|message| !is_system(message));
-            messages.insert(0, system);
-        }
-    } else if live && !prior.iter().any(is_system) && !messages.first().is_some_and(is_system) {
-        if let Some(index) = messages.iter().position(is_system) {
-            messages[..=index].rotate_right(1);
-        }
-    }
     let result = match control.transport.as_mut() {
-        Some(transport) => transport.complete(&messages, &mut control.steer, &mut control.follow_up),
+        Some(transport) => transport.complete(&messages, &mut control.steer, &mut control.follow_up, false).map(|(message, announced)| {
+            control.announced = announced;
+            message
+        }),
         None => control.faux.next(),
     };
     let mut assistant = match result {
@@ -1543,9 +1543,6 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
     };
     if live && json::get(&assistant, "stopReason").and_then(json::text) == Some("aborted") {
         control.aborted = true;
-        if let Value::Object(fields) = &mut assistant {
-            fields.retain(|(key, _)| !key.starts_with('_'));
-        }
         assistant = aborted(assistant);
     }
     let input_tokens = crate::faux::estimate_input(&messages);
@@ -1563,14 +1560,8 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
     let Value::Object(fields) = &mut assistant else { return Err("expected an assistant response"); };
     if thrown { fields.retain(|(key, _)| key != "_thrown"); }
     if let Some(usage) = usage { json::set_entry(fields, String::from("usage"), usage); }
-    for (index, (target, source)) in [("api", "api"), ("provider", "provider"), ("model", "id")].into_iter().enumerate() {
-        if let Some(value) = json::get(model, source) {
-            if live && fields.len() >= index + 2 {
-                fields.insert(index + 2, (String::from(target), value.clone()));
-            } else {
-                json::set_entry(fields, String::from(target), value.clone());
-            }
-        }
+    for (target, source) in [("api", "api"), ("provider", "provider"), ("model", "id")] {
+        if let Some(value) = json::get(model, source) { json::set_entry(fields, String::from(target), value.clone()); }
     }
     Ok(assistant)
 }
@@ -1717,7 +1708,7 @@ fn apply_tool_deltas(tools: &mut Vec<Value>, message: &Value) {
     }
 }
 
-fn transcript_tools(messages: &[Value]) -> Vec<Value> {
+pub fn transcript_tools(messages: &[Value]) -> Vec<Value> {
     let mut tools = Vec::new();
     for message in messages.iter().filter(|message| is_system(message)) {
         apply_tool_deltas(&mut tools, message);
@@ -2275,37 +2266,17 @@ fn apply_tool_result_hooks(name: &str, id: &str, args: &Value, result: &mut Valu
         Ok(())
 }
 
-fn stream_assistant(mut assistant: Value, control: &mut Control<'_>) -> Result<Value, &'static str> {
-    if control.aborted {
-        control.open_message(&assistant)?;
+fn stream_assistant(assistant: Value, control: &mut Control<'_>) -> Result<Value, &'static str> {
+    let announced = std::mem::take(&mut control.announced);
+    if control.aborted || control.transport.is_some() {
+        if !announced { control.open_message(&assistant)?; }
         return Ok(assistant);
     }
-    let (deltas, stream_usage) = if control.transport.is_some() {
-        if let Value::Object(fields) = &mut assistant {
-            let deltas = fields.iter().position(|(key, _)| key == "_textDeltas").map(|index| fields.remove(index).1);
-            let usage = fields.iter().position(|(key, _)| key == "_streamUsage").map(|index| fields.remove(index).1);
-            (deltas, usage)
-        } else { (None, None) }
-    } else { (None, None) };
     let Some(Value::Array(blocks)) = json::get(&assistant, "content") else { return Err("expected assistant content"); };
     let Value::Object(mut fields) = assistant.clone() else { return Err("expected an assistant response"); };
-    if control.transport.is_some() {
-        let anthropic = json::get(&assistant, "api").and_then(json::text) == Some("anthropic-messages");
-        fields.retain(|(key, _)| match key.as_str() {
-            "rawStopReason" | "thinkingLevel" | "durationMs" => false,
-            "responseId" | "responseModel" => anthropic,
-            _ => true,
-        });
-        if let Some(usage) = stream_usage.as_ref() {
-            json::set_entry(&mut fields, String::from("usage"), usage.clone());
-        }
-    }
     json::set_entry(&mut fields, String::from("stopReason"), text("pending"));
     json::set_entry(&mut fields, String::from("content"), Value::Array(Vec::new()));
     control.open_message(&Value::Object(fields.clone()))?;
-    if stream_usage.is_some() {
-        if let Some(usage) = json::get(&assistant, "usage") { json::set_entry(&mut fields, String::from("usage"), usage.clone()); }
-    }
     let mut content = Vec::new();
     for (index, block) in blocks.iter().enumerate() {
         let (start, delta, end, key) = match json::get(block, "type").and_then(json::text) {
@@ -2326,14 +2297,6 @@ fn stream_assistant(mut assistant: Value, control: &mut Control<'_>) -> Result<V
         if tool {
             content[index] = block.clone();
             update(control, &mut fields, &content, index, delta, Some(("delta", Value::Text(json::stringify(&value)))))?;
-        } else if let (0, "text", Some(Value::Array(deltas))) = (index, key, &deltas) {
-            let mut partial_text = String::new();
-            for delta_value in deltas {
-                partial_text.push_str(json::text(delta_value).ok_or("expected text delta")?);
-                json::set_entry(&mut initial, String::from(key), text(partial_text.as_str()));
-                content[index] = Value::Object(initial.clone());
-                update(control, &mut fields, &content, index, delta, Some(("delta", delta_value.clone())))?;
-            }
         } else {
             let source = json::text(&value).ok_or("expected block text")?;
             let mut offset = 0;
@@ -2421,6 +2384,8 @@ struct Control<'a> {
     steer: VecDeque<Value>,
     follow_up: VecDeque<Value>,
     aborted: bool,
+    /// The current reply's message_start went out while the reply arrived.
+    announced: bool,
     retry_cancelled: bool,
     compaction_hooks: &'a Value,
     message_start_hook: &'a Value,
@@ -2451,7 +2416,7 @@ struct Control<'a> {
 impl<'a> Control<'a> {
  fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
         compaction_hooks: &'a Value, message_start_hook: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
-    Self { deferred, faux, transport: None, mcp_tools: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
+    Self { deferred, faux, transport: None, mcp_tools: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, announced: false, retry_cancelled: false,
         compaction_hooks, message_start_hook, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, summary_auth: None, summary_auth_callback: None, stream_fixture: None, compacting: false, compaction_only: false, compaction_aborted: false,
         keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(),
         passive_custom: Vec::new(), tool_replies: Vec::new(), awaited: Vec::new(), watch_loadout: false, routing_models: &[], prompt_preflights: None }

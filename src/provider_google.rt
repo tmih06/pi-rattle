@@ -1,0 +1,353 @@
+#![dialect(Rust)]
+
+// The Gemini API, as in Pi's packages/ai/src/api/google-generative-ai.ts and google-shared.ts.
+
+use crate::json::{self, Value};
+use crate::provider::{self, Options, Request};
+use crate::reply::{now, tokens, Block, Kind, Reply, Usage};
+use crate::sse::Event;
+use crate::wire::{self, compat, entry, field, flag, integer, is_true, kind, list, mapped_level, object, role, text, tool_name};
+use std::string::String;
+use std::vec::Vec;
+
+/// The major version in a Gemini model id, such as 3 for gemini-3.1-pro.
+fn gemini_major(id: &str) -> Option<u32> {
+    let id = id.to_lowercase();
+    let mut rest = id.as_str();
+    while let Some(at) = rest.find("gemini-") {
+        rest = &rest[at + 7..];
+        let version = rest.strip_prefix("live-").unwrap_or(rest);
+        let digits = version.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 { return version[..digits].parse().ok(); }
+    }
+    None
+}
+
+fn modern(id: &str) -> bool { gemini_major(id).unwrap_or(0) >= 3 }
+
+/// Whether the model takes a named thinking level instead of a token budget.
+fn uses_levels(model: &Value) -> bool {
+    if let Some(format) = compat(model, "thinkingConfig").and_then(json::text) { return format == "level"; }
+    let id = field(model, "id").unwrap_or("").to_lowercase();
+    let third = id.match_indices("gemini-3").any(|(at, name)| {
+        let mut rest = &id[at + name.len()..];
+        if let Some(minor) = rest.strip_prefix('.') {
+            let digits = minor.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 { rest = &minor[digits..]; }
+        }
+        rest.starts_with("-pro") || rest.starts_with("-flash")
+    });
+    third || gemini_major(&id).unwrap_or(0) >= 4 || id == "gemini-flash-latest" || id == "gemini-flash-lite-latest" ||
+        id.contains("gemma-4") || id.contains("gemma4")
+}
+
+fn needs_call_ids(model: &Value) -> bool {
+    let id = field(model, "id").unwrap_or("");
+    flag(model, "requiresToolCallId", id.starts_with("claude-") || id.starts_with("gpt-oss-") || modern(id))
+}
+
+fn level(model: &Value, wanted: &str) -> Result<String, String> {
+    let mapped = mapped_level(model, wanted).and_then(json::text);
+    let level = mapped.map_or_else(|| String::from(wanted), str::to_lowercase);
+    if matches!(level.as_str(), "minimal" | "low" | "medium" | "high" | "xhigh") { return Ok(level); }
+    Err(format!("Unsupported Google thinking level mapping for {}/{}: {} -> {}", field(model, "provider").unwrap_or(""),
+        field(model, "id").unwrap_or(""), wanted, mapped.unwrap_or("undefined")))
+}
+
+fn budget(model: &Value, level: &str, custom: Option<&Value>) -> i64 {
+    let level = if level == "xhigh" { "high" } else { level };
+    if let Some(budget) = custom.and_then(|custom| wire::number(json::get(custom, level))) { return budget as i64; }
+    let id = field(model, "id").unwrap_or("");
+    let pro = id.contains("2.5-pro");
+    if !pro && !id.contains("2.5-flash") { return -1; }
+    match level {
+        "minimal" => if id.contains("2.5-flash-lite") { 512 } else { 128 },
+        "low" => 2048,
+        "medium" => 8192,
+        _ => if pro { 32768 } else { 24576 },
+    }
+}
+
+fn thinking(model: &Value, options: &Options<'_>) -> Result<Value, String> {
+    let named = |level: &str| ("thinkingLevel", Value::Text(level.to_uppercase()));
+    if let Some(wanted) = options.effort(model) {
+        let level = level(model, wanted)?;
+        let setting = if uses_levels(model) { named(&level) } else {
+            ("thinkingBudget", Value::Number(format!("{}", budget(model, &level, options.get("thinkingBudgets")))))
+        };
+        return Ok(object([("includeThoughts", Value::Bool(true)), setting]));
+    }
+    let lowest = wire::clamp_level(model, "off");
+    // A model that cannot stop thinking gets its lowest level.
+    if !uses_levels(model) || lowest == "off" { return Ok(object([("thinkingBudget", integer(0))])); }
+    Ok(object([named(&level(model, lowest)?)]))
+}
+
+pub fn request(model: &Value, messages: &[Value], options: &Options<'_>) -> Result<(Request, Reader), String> {
+    let id = field(model, "id").unwrap_or("");
+    if options.key().is_empty() { return Err(format!("No API key for provider: {}", field(model, "provider").unwrap_or(""))); }
+    let valid = |byte: u8| byte.is_ascii_alphanumeric() || b"-_./:@".contains(&byte);
+    if id.is_empty() || !id.bytes().all(valid) || id.contains("..") { return Err(String::from("invalid model parameter")); }
+    let prefix = if id.starts_with("models/") || id.starts_with("tunedModels/") { "/" } else { "/models/" };
+    let mut request = Request::new(model, &format!("{}{}:streamGenerateContent?alt=sse", prefix, id));
+    request.header("Accept", "*/*");
+    request.header("x-goog-api-key", options.key());
+    let limit = options.output_limit(model, messages);
+    let messages = wire::resolve(messages, false);
+    let head = messages.first().filter(|message| role(message) == "system");
+    let tools = head.map_or(&[][..], |head| list(head, "toolsAdded"));
+    let prompt = head.map(wire::prompt_text).unwrap_or_default();
+    request.set("contents", Value::Array(convert(model, &messages[head.is_some() as usize..])));
+    if !prompt.is_empty() {
+        request.set("systemInstruction", object([("parts", Value::Array(vec![object([("text", Value::Text(prompt))])])), ("role", text("user"))]));
+    }
+    if !tools.is_empty() {
+        let supported = flag(model, "supportsStrictMode", modern(id));
+        let mut strict = false;
+        let mut declarations = Vec::new();
+        for tool in tools {
+            let schema = wire::strict_schema(tool, supported, wire::any_keyword)?;
+            strict = strict || schema.is_some();
+            declarations.push(object([("name", text(tool_name(tool))),
+                ("description", json::get(tool, "description").cloned().unwrap_or_else(|| text(""))),
+                ("parametersJsonSchema", const_as_enum(&schema.unwrap_or_else(|| wire::parameters(tool)), false))]));
+        }
+        request.set("tools", Value::Array(vec![object([("functionDeclarations", Value::Array(declarations))])]));
+        let mode = match options.text("toolChoice") {
+            Some("none") => Some("NONE"),
+            Some("any") => Some("ANY"),
+            _ if strict => Some("VALIDATED"),
+            Some(_) => Some("AUTO"),
+            None => None,
+        };
+        if let Some(mode) = mode {
+            request.set("toolConfig", object([("functionCallingConfig", object([("mode", text(mode))]))]));
+        }
+    }
+    let mut config = Vec::new();
+    if let Some(temperature) = options.get("temperature") { config.push(entry("temperature", temperature.clone())); }
+    config.push(entry("maxOutputTokens", integer(limit)));
+    if is_true(json::get(model, "reasoning")) { config.push(entry("thinkingConfig", thinking(model, options)?)); }
+    request.set("generationConfig", Value::Object(config));
+    Ok((request, Reader { open: None, chunks: 0, blocked: None }))
+}
+
+/// Gemini ignores `const` in a schema but honours a single-value `enum`.
+fn const_as_enum(schema: &Value, names: bool) -> Value {
+    let fields = match schema {
+        Value::Array(items) => return Value::Array(items.iter().map(|item| const_as_enum(item, false)).collect()),
+        Value::Object(fields) => fields,
+        _ => return schema.clone(),
+    };
+    let mut out: Vec<(String, Value)> = fields.iter().map(|(key, value)| (key.clone(), match key.as_str() {
+        _ if names => const_as_enum(value, false),
+        "additionalProperties" | "unevaluatedProperties" | "propertyNames" | "items" | "prefixItems" | "additionalItems" |
+        "unevaluatedItems" | "contains" | "allOf" | "anyOf" | "oneOf" | "not" | "if" | "then" | "else" | "contentSchema" =>
+            const_as_enum(value, false),
+        "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" | "dependencies" => const_as_enum(value, true),
+        _ => value.clone(),
+    })).collect();
+    if !names && json::get(schema, "enum").is_none() {
+        if let Some(value @ (Value::Text(_) | Value::Number(_))) = json::get(schema, "const") {
+            out.retain(|(key, _)| key != "const");
+            out.push(entry("enum", Value::Array(vec![value.clone()])));
+        }
+    }
+    Value::Object(out)
+}
+
+fn signature<'a>(block: &'a Value, key: &str, same: bool) -> Option<&'a str> {
+    let signature = field(block, key).filter(|_| same)?;
+    let body = signature.trim_end_matches('=');
+    let valid = signature.len() % 4 == 0 && signature.len() - body.len() <= 2 && !body.is_empty() &&
+        body.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+/_-".contains(&byte));
+    if valid { Some(signature) } else { None }
+}
+
+fn image_part(image: &Value) -> Value {
+    object([("inlineData", object([("mimeType", text(field(image, "mimeType").unwrap_or(""))), ("data", text(field(image, "data").unwrap_or("")))]))])
+}
+
+fn text_part(value: &str) -> Value { object([("text", text(value))]) }
+
+fn convert(model: &Value, messages: &[Value]) -> Vec<Value> {
+    let id = field(model, "id").unwrap_or("");
+    let with_ids = needs_call_ids(model);
+    let nested_images = gemini_major(id).is_none_or(|major| major >= 3);
+    let messages = wire::transform(messages, model, &|id, _| {
+        if with_ids { String::from(wire::clip(&wire::identifier(id), 64)) } else { String::from(id) }
+    });
+    let content = |role: &str, parts: Vec<Value>| object([("role", text(role)), ("parts", Value::Array(parts))]);
+    let mut out: Vec<Value> = Vec::new();
+    // All answers to one turn's calls go into one message.
+    let mut answers = false;
+    for message in &messages {
+        let after_answers = std::mem::take(&mut answers);
+        match role(message) {
+            "user" => match json::get(message, "content") {
+                Some(Value::Text(value)) => out.push(content("user", vec![text_part(value)])),
+                _ => {
+                    let parts: Vec<Value> = list(message, "content").iter().map(|block| if kind(block) == "text" {
+                        text_part(field(block, "text").unwrap_or(""))
+                    } else { image_part(block) }).collect();
+                    if !parts.is_empty() { out.push(content("user", parts)); }
+                }
+            },
+            "assistant" => {
+                let same = field(message, "provider") == field(model, "provider") && field(message, "model") == Some(id);
+                let mut parts = Vec::new();
+                for block in list(message, "content") {
+                    let (mut part, signature) = match kind(block) {
+                        "text" => (vec![entry("text", text(field(block, "text").unwrap_or("")))], signature(block, "textSignature", same)),
+                        "thinking" => {
+                            let mut part = vec![entry("text", text(field(block, "thinking").unwrap_or("")))];
+                            if same { part.insert(0, entry("thought", Value::Bool(true))); }
+                            (part, signature(block, "thinkingSignature", same))
+                        }
+                        "toolCall" => {
+                            let mut call = vec![entry("name", text(tool_name(block))),
+                                entry("args", json::get(block, "arguments").cloned().unwrap_or_else(|| Value::Object(Vec::new())))];
+                            if with_ids { call.push(entry("id", text(field(block, "id").unwrap_or("")))); }
+                            (vec![entry("functionCall", Value::Object(call))], signature(block, "thoughtSignature", same))
+                        }
+                        _ => continue,
+                    };
+                    // A signature can sit on a part without text, and the model needs it back.
+                    let blank = part.iter().any(|(key, value)| key == "text" && json::text(value).is_some_and(|value| value.trim().is_empty()));
+                    if blank && signature.is_none() { continue; }
+                    if let Some(signature) = signature { part.push(entry("thoughtSignature", text(signature))); }
+                    parts.push(Value::Object(part));
+                }
+                if !parts.is_empty() { out.push(content("model", parts)); }
+            }
+            "toolResult" => {
+                let result = wire::joined_text(json::get(message, "content"), "\n");
+                let images: Vec<Value> = if wire::accepts_images(model) {
+                    list(message, "content").iter().filter(|block| kind(block) == "image").map(image_part).collect()
+                } else { Vec::new() };
+                let result = if !result.trim().is_empty() { result }
+                    else { String::from(if images.is_empty() { "" } else { "(see attached image)" }) };
+                let key = if is_true(json::get(message, "isError")) { "error" } else { "output" };
+                let mut answer = vec![entry("name", text(field(message, "toolName").unwrap_or(""))),
+                    entry("response", object([(key, Value::Text(result))]))];
+                if !images.is_empty() && nested_images { answer.push(entry("parts", Value::Array(images.clone()))); }
+                if with_ids { answer.push(entry("id", text(field(message, "toolCallId").unwrap_or("")))); }
+                let part = object([("functionResponse", Value::Object(answer))]);
+                answers = true;
+                let last = if after_answers { out.last_mut() } else { None };
+                match last {
+                    Some(Value::Object(fields)) => if let Some((_, Value::Array(parts))) = fields.iter_mut().find(|(key, _)| key == "parts") {
+                        parts.push(part);
+                    },
+                    _ => out.push(content("user", vec![part])),
+                }
+                if !images.is_empty() && !nested_images {
+                    let parts = std::iter::once(text_part("Tool result image:")).chain(images).collect();
+                    out.push(content("user", parts));
+                    answers = false;
+                }
+            }
+            _ => (),
+        }
+    }
+    out
+}
+
+pub struct Reader {
+    open: Option<usize>,
+    chunks: usize,
+    blocked: Option<String>,
+}
+
+fn blocked(feedback: &Value) -> Option<String> {
+    let mut out = format!("Google prompt blocked: {}", field(feedback, "blockReason").filter(|reason| !reason.is_empty())?);
+    if let Some(message) = field(feedback, "blockReasonMessage").filter(|message| !message.is_empty()) {
+        out.push_str(". ");
+        out.push_str(message);
+    }
+    let ratings: Vec<String> = list(feedback, "safetyRatings").iter().filter_map(|rating| {
+        let category = field(rating, "category")?;
+        Some(match field(rating, "probability") { Some(chance) => format!("{} ({})", category, chance), None => String::from(category) })
+    }).collect();
+    if !ratings.is_empty() {
+        out.push_str(if ratings.len() == 1 { ". Safety rating: " } else { ". Safety ratings: " });
+        out.push_str(&ratings.join(", "));
+    }
+    Some(out)
+}
+
+impl Reader {
+    fn close(&mut self, reply: &mut Reply) {
+        if let Some(index) = self.open.take() { reply.end(index); }
+    }
+
+    pub fn event(&mut self, event: &Event, model: &Value, reply: &mut Reply) -> Result<bool, String> {
+        if event.data.is_empty() { return Ok(true); }
+        let chunk = provider::payload(event)?;
+        if let Some(error) = json::get(&chunk, "error") {
+            return Err(format!("got status: {}. {}", field(error, "status").unwrap_or("undefined"), json::stringify(&chunk)));
+        }
+        self.chunks += 1;
+        if self.blocked.is_none() { self.blocked = json::get(&chunk, "promptFeedback").and_then(blocked); }
+        if reply.id.is_none() { reply.id = field(&chunk, "responseId").filter(|id| !id.is_empty()).map(String::from); }
+        if let Some(candidate) = list(&chunk, "candidates").first() {
+            for part in json::get(candidate, "content").map_or(&[][..], |content| list(content, "parts")) { self.part(part, reply); }
+            if let Some(reason) = field(candidate, "finishReason").filter(|reason| !reason.is_empty()) {
+                reply.raw_stop = Some(String::from(reason));
+                reply.stop = Some(match reason {
+                    "STOP" => if reply.has_calls() { "toolUse" } else { "stop" },
+                    "MAX_TOKENS" | "CONTINUATION" => "length",
+                    _ => {
+                        reply.error = Some(format!("Provider stopped with: {}", reason));
+                        "error"
+                    }
+                });
+            }
+        }
+        if let Some(report) = json::get(&chunk, "usageMetadata") {
+            let count = |key: &str| tokens(report, key).unwrap_or(0);
+            let cached = count("cachedContentTokenCount");
+            let thoughts = count("thoughtsTokenCount");
+            reply.usage = Usage { input: count("promptTokenCount").saturating_sub(cached), output: count("candidatesTokenCount") + thoughts,
+                cache_read: cached, reasoning: Some(thoughts), total: count("totalTokenCount"), ..Usage::default() };
+            reply.usage.price(model);
+        }
+        Ok(true)
+    }
+
+    fn part(&mut self, part: &Value, reply: &mut Reply) {
+        let incoming = field(part, "thoughtSignature").filter(|signature| !signature.is_empty());
+        if let Some(delta) = field(part, "text") {
+            let kind = if is_true(json::get(part, "thought")) { Kind::Thinking } else { Kind::Text };
+            let index = match self.open.filter(|index| reply.blocks[*index].kind == kind) {
+                Some(index) => index,
+                None => {
+                    self.close(reply);
+                    reply.begin(Block::new(kind))
+                }
+            };
+            self.open = Some(index);
+            if let Some(signature) = incoming { reply.blocks[index].signature = Some(String::from(signature)); }
+            reply.append(index, delta);
+        }
+        if let Some(call) = json::get(part, "functionCall") {
+            self.close(reply);
+            let name = tool_name(call);
+            let given = field(call, "id").filter(|id| !id.is_empty() && !reply.blocks.iter().any(|block| block.id == *id));
+            let id = given.map(String::from).unwrap_or_else(|| format!("{}_{}_{}", name, now(), reply.blocks.len() + 1));
+            let mut block = Block::call(&id, name);
+            block.signature = incoming.map(String::from);
+            let index = reply.begin(block);
+            let arguments = json::get(call, "args").cloned().unwrap_or_else(|| Value::Object(Vec::new()));
+            reply.append(index, &json::stringify(&arguments));
+            reply.end(index);
+        }
+    }
+
+    pub fn end(mut self, reply: &mut Reply) -> Result<(), String> {
+        self.close(reply);
+        if reply.stop.is_some() { return Ok(()); }
+        Err(self.blocked.unwrap_or_else(|| format!("Google stream ended without a finish reason after receiving {} {}",
+            self.chunks, if self.chunks == 1 { "chunk" } else { "chunks" })))
+    }
+}

@@ -43,7 +43,7 @@ static void initialize_curl(void) {
 
 static int32_t request(const char *url, size_t url_length, const char *body, size_t body_length,
                      const char *headers, size_t headers_length, pi_http_chunk chunk, void *context,
-                     pi_http_continue keep_going, pi_http_chunk header, int32_t *status, int get) {
+                     pi_http_continue keep_going, pi_http_chunk header, int32_t *status, int get, int64_t idle_ms) {
     if (url_length == 0 || url_length == SIZE_MAX || memchr(url, 0, url_length) ||
         memchr(headers, 0, headers_length) || memchr(headers, '\r', headers_length)) {
         return CURLE_BAD_FUNCTION_ARGUMENT;
@@ -107,7 +107,12 @@ static int32_t request(const char *url, size_t url_length, const char *body, siz
         SET(CURLOPT_HTTPGET, 1L);
     } else if (body) {
         SET(CURLOPT_CONNECTTIMEOUT_MS, 10000L);
-        SET(CURLOPT_TIMEOUT_MS, 120000L);
+        // A model may write for a long time, so a stream ends only when it goes quiet.
+        if (idle_ms == 0) SET(CURLOPT_TIMEOUT_MS, 120000L);
+        else if (idle_ms > 0) {
+            SET(CURLOPT_LOW_SPEED_LIMIT, 1L);
+            SET(CURLOPT_LOW_SPEED_TIME, (long)((idle_ms + 999) / 1000));
+        }
         SET(CURLOPT_POSTFIELDS, body);
         SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_length);
     } else {
@@ -127,7 +132,7 @@ static int32_t request(const char *url, size_t url_length, const char *body, siz
 #undef SET
     result = curl_easy_perform(curl);
     if (result == CURLE_OK) result = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
-    else if (get) curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
+    else curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
 done:
     *status = (int32_t)response;
     curl_easy_cleanup(curl);
@@ -138,23 +143,23 @@ done:
     return result;
 }
 
-int32_t pi_http_post(const char *url, size_t url_length, const char *body, size_t body_length,
-                     const char *headers, size_t headers_length, pi_http_chunk chunk, void *context,
-                     pi_http_continue keep_going, int32_t *status) {
+int32_t pi_http_stream(const char *url, size_t url_length, const char *body, size_t body_length,
+                       const char *headers, size_t headers_length, pi_http_chunk chunk, void *context,
+                       pi_http_continue keep_going, pi_http_chunk header, int32_t *status, int64_t idle_ms) {
     return request(url, url_length, body, body_length, headers, headers_length, chunk, context,
-                keep_going, NULL, status, 0);
+                   keep_going, header, status, 0, idle_ms);
 }
 
 int32_t pi_http_exchange(const char *url, size_t url_length, const char *body, size_t body_length,
                          const char *headers, size_t headers_length, pi_http_chunk chunk, void *context,
                          pi_http_continue keep_going, pi_http_chunk header, int32_t *status) {
     return request(url, url_length, body, body_length, headers, headers_length, chunk, context,
-                keep_going, header, status, 0);
+                keep_going, header, status, 0, 0);
 }
 
 int32_t pi_http_get(const char *url, size_t url_length, const char *headers, size_t headers_length,
                     pi_http_chunk chunk, void *context, pi_http_continue keep_going,
                     pi_http_chunk header, int32_t *status) {
     return request(url, url_length, NULL, 0, headers, headers_length, chunk, context,
-                   keep_going, header, status, 1);
+                   keep_going, header, status, 1, 0);
 }

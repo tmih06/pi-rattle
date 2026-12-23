@@ -5,6 +5,8 @@ use crate::cli::Args;
 use crate::credentials::{resolve_key, resolve_key_with_env, resolve_stored_key};
 use crate::extensions::Extensions;
 use crate::json::{self, Value};
+use crate::provider::Listener;
+use crate::reply::{Kind, Reply, Step};
 use crate::session_file::{self, Journal, SessionMatch};
 use crate::terminal::{group_tokens, safe_text, ProgramStatus, StatusKind, Terminal};
 use crate::{context_files, models, provider, settings as config, skill_resources, storage, tools};
@@ -129,9 +131,7 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
     set_param(&mut params, "thinkingLevel", text(thinking));
     let api = field(&params, "api").ok_or("No API configured")?;
     let json_output = args.value("--mode") == Some("json");
-    let agent_api = supports_agent(api);
-    if args.value("--session").is_some() && saved.is_some() && !agent_api { return Err("Saved sessions are not supported for this provider API"); }
-    if json_output && !agent_api { return Err("JSON print is not supported for this provider API"); }
+    if !provider::APIS.contains(&api) { return Err("This provider API is not supported"); }
     if let Some((_, journal)) = saved.as_mut() {
         if journal.is_pending() {
             journal.append_model(field(&params, "provider").ok_or("No provider selected")?,
@@ -140,7 +140,6 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
         }
     }
     if rpc {
-        if !agent_api { return Err("RPC is not supported for this provider API"); }
         let (mut session, _, mut transport) = open_agent(args, agent_dir, params, &settings, true, trusted)?;
         let id = rpc_id.ok_or("Could not create RPC session ID")?;
         let (path, mut journal) = match saved {
@@ -161,7 +160,6 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
             path, &mut journal, settings, trusted);
     }
     if interactive {
-        if !agent_api { return Err("Interactive mode is not supported for this provider API"); }
         let fullscreen = args.value("--tui-mode").or_else(|| field(&settings, "tuiMode")) != Some("regular");
         let output_pad = usize::from(!matches!(json::get(&settings, "outputPad"), Some(Value::Number(value)) if value == "0"));
         let terminal = Terminal::start(fullscreen, output_pad, &settings, &read_keybindings(agent_dir))?;
@@ -173,19 +171,8 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
             else if matches!(&result, Err("Terminal lost")) { Ok(129) }
             else { result.map(|_| 0) };
     }
-    let answer = if agent_api {
-        run_agent(args, agent_dir, params, &settings, &prompts, images, json_output, saved.as_mut().map(|(_, journal)| journal), trusted, None,
-            None, next)?
-    } else {
-        if prompts.len() != 1 { return Err("Only one prompt is supported for this provider API"); }
-        if !images.is_empty() { return Err("Image attachments are not supported for this provider API"); }
-        if prompt.starts_with('/') {
-            let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
-            let expanded = PromptResources::discover(args, agent_dir, &cwd, trusted)?.expand(prompt)?;
-            set_param(&mut params, "prompt", Value::Text(expanded));
-        }
-        provider::text_completion(&params, &mut |_| true)?
-    };
+    let answer = run_agent(args, agent_dir, params, &settings, &prompts, images, json_output,
+        saved.as_mut().map(|(_, journal)| journal), trusted, None, None, next)?;
     let answer = json::text(&answer).ok_or("Provider did not return text")?;
     if !json_output && !answer.is_empty() && (!crate::write(1, answer) || !crate::write(1, "\n")) { return Ok(1); }
     Ok(0)
@@ -205,10 +192,6 @@ fn initial_thinking(args: &Args<'_>, settings: &Value, model: &Value, journal: O
 
 fn set_param(params: &mut Value, name: &str, value: Value) {
     if let Value::Object(fields) = params { json::set_entry(fields, String::from(name), value); }
-}
-
-fn supports_agent(api: &str) -> bool {
-    matches!(api, "openai-completions" | "anthropic-messages" | "google-generative-ai")
 }
 
 fn model_parameters(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal: Option<&Journal>,
@@ -254,17 +237,9 @@ fn provider_model_parameters(models: &Value, credentials: &Value, name: &str, id
     })
         .filter(|value| !value.is_empty()).ok_or("No API key found for the selected provider")?;
     let mut fields = [
-        ("api", api), ("baseUrl", url), ("model", id), ("prompt", prompt), ("apiKey", key.as_str()),
-    ].into_iter().map(|(name, value)| (String::from(name), Value::Text(String::from(value)))).collect::<Vec<_>>();
-    if matches!(name, "opencode" | "opencode-go") {
-        let generated;
-        let id = if let Some(id) = session_id_hint { id } else {
-            generated = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
-            generated.trim()
-        };
-        fields.push((String::from("opencodeSession"), text(id)));
-    }
-    fields.push((String::from("provider"), text(name)));
+        ("api", api), ("model", id), ("prompt", prompt), ("apiKey", key.as_str()), ("provider", name),
+        ("sessionId", session_id_hint.unwrap_or("")),
+    ].into_iter().map(|(name, value)| (String::from(name), text(value))).collect::<Vec<_>>();
     let header_env = if api_key.is_none() {
         credential.and_then(|credential| json::get(credential, "env"))
     } else { None };
@@ -283,10 +258,8 @@ fn provider_model_parameters(models: &Value, credentials: &Value, name: &str, id
             headers.push((String::from("Authorization"), Value::Text(format!("Bearer {}", key))));
         }
     }
-    if !headers.is_empty() { fields.push((String::from("headers"), Value::Object(headers))); }
     fields.push((String::from("modelName"), text(model.and_then(|model| field(model, "name")).unwrap_or(id))));
     let reasoning = model.and_then(|model| json::get(model, "reasoning")).cloned().unwrap_or(Value::Bool(false));
-    fields.push((String::from("reasoning"), reasoning.clone()));
     let mut rpc_model = object([
         ("id", text(id)), ("name", text(model.and_then(|model| field(model, "name")).unwrap_or(id))),
         ("provider", text(name)), ("baseUrl", text(url)),
@@ -302,17 +275,13 @@ fn provider_model_parameters(models: &Value, credentials: &Value, name: &str, id
         ("maxTokens", model.and_then(|model| json::get(model, "maxTokens")).cloned()
             .unwrap_or_else(|| Value::Number(String::from("16384")))),
     ]);
-    if let Some(map) = model.and_then(|model| json::get(model, "thinkingLevelMap")) {
-        set_param(&mut rpc_model, "thinkingLevelMap", map.clone());
-        fields.push((String::from("thinkingLevelMap"), map.clone()));
+    for key in ["thinkingLevelMap", "samplingParams", "compat"] {
+        if let Some(value) = model.and_then(|model| json::get(model, key)) { set_param(&mut rpc_model, key, value.clone()); }
     }
-    if let Some(compat) = model.and_then(|model| json::get(model, "compat")) {
-        set_param(&mut rpc_model, "compat", compat.clone());
-        fields.push((String::from("compat"), compat.clone()));
-    }
-    if let Some(tokens @ Value::Number(_)) = model.and_then(|model| json::get(model, "maxTokens")) {
-        fields.push((String::from("maxTokens"), tokens.clone()));
-    }
+    // The headers can hold secrets, so only the provider sees them.
+    let mut requested = rpc_model.clone();
+    if !headers.is_empty() { set_param(&mut requested, "headers", Value::Object(headers)); }
+    fields.push((String::from("requested"), requested));
     Ok((Value::Object(fields), rpc_model))
 }
 
@@ -444,6 +413,7 @@ fn open_saved_session(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value)
 
 struct PrintTransport {
     params: Value,
+    settings: Value,
     tools: Vec<Value>,
     mcp_tools: crate::mcp::DirectTools,
     codemode_only: bool,
@@ -651,13 +621,12 @@ impl LiveTransport for PrintTransport {
         if name == "tool_search" && self.active_tools.iter().any(|tool| json::text(tool) == Some(name)) {
             let result = self.mcp_tools.search_and_load(args);
             if result.is_ok() {
-                let api = field(&self.params, "api").unwrap_or("");
                 let codemode = self.active_tools.iter().any(|tool| json::text(tool) == Some("codemode"));
                 for tool in &self.mcp_tools.definitions {
                     let name = tool.name.as_str();
                     if !tool.active || self.active_tools.iter().any(|item| json::text(item) == Some(name)) { continue; }
                     self.active_tools.push(text(name));
-                    self.tools.push(provider_tool_definition(api, name, tool.model_description(codemode).as_str(), tool.schema.clone()));
+                    self.tools.push(tool_definition(name, tool.model_description(codemode).as_str(), tool.schema.clone(), None));
                 }
             }
             return Some(result);
@@ -679,26 +648,18 @@ impl LiveTransport for PrintTransport {
         }
     }
 
-    fn complete(&mut self, messages: &[Value], steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<Value, &'static str> {
-        let mut failure = None;
-        let compacting = self.manual_compaction || self.rpc.as_ref().and_then(|rpc| rpc.state.as_ref())
-            .is_some_and(|state| matches!(json::get(state, "isCompacting"), Some(Value::Bool(true))));
-        let tools = if compacting { &[] } else { self.tools.as_slice() };
-        let result = provider::chat_turn(&self.params, messages, tools, &mut || {
-            if self.interactive && Terminal::signal() != 0 { return false; }
-            if let Some(status) = &self.program_status {
-                if let Err(error) = status.borrow_mut().refresh_progress() {
-                    failure = Some(error);
-                    return false;
-                }
-            }
-            match self.rpc.as_mut().map(|rpc| rpc.poll(steer, follow_up, false)).transpose() {
-                Ok(result) => !result.is_some_and(|(aborted, _)| aborted),
-                Err(error) => { failure = Some(error); false }
-            }
-        });
+    fn declared_tools(&self) -> Vec<Value> { self.tools.clone() }
+
+    fn complete(&mut self, messages: &[Value], steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>, summary: bool)
+        -> Result<(Value, bool), &'static str> {
+        let model = json::get(&self.params, "requested").cloned().unwrap_or(Value::Null);
+        let options = request_options(&self.params, &self.settings, summary);
+        let mut follower = Follower { transport: self, model: &model, steer, follow_up, summary, started: false, failure: None };
+        let mut message = provider::complete(&model, messages, &options, &mut follower);
+        let (started, failure) = (follower.started, follower.failure);
         if let Some(error) = failure { return Err(error); }
-        result
+        set_param(&mut message, "thinkingLevel", text(field(&self.params, "thinkingLevel").unwrap_or("off")));
+        Ok((message, started))
     }
 
     fn wait_retry(&mut self, delay: u64, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>)
@@ -814,6 +775,77 @@ impl LiveTransport for PrintTransport {
     }
 }
 
+/// Reports a reply while it arrives and lets the user interrupt it.
+struct Follower<'a> {
+    transport: &'a mut PrintTransport,
+    model: &'a Value,
+    steer: &'a mut VecDeque<Value>,
+    follow_up: &'a mut VecDeque<Value>,
+    summary: bool,
+    started: bool,
+    failure: Option<&'static str>,
+}
+
+impl Listener for Follower<'_> {
+    fn started(&mut self, reply: &Reply) {
+        if self.summary { return; }
+        self.started = true;
+        let event = object([("type", text("message_start")), ("message", reply.head(self.model))]);
+        if let Err(error) = self.transport.event(event) { self.failure = Some(error); }
+    }
+
+    fn step(&mut self, step: Step, reply: &Reply) {
+        if self.summary || !self.transport.json_output { return; }
+        let update = |name: &str, index: usize| {
+            let kind = match reply.blocks[index].kind { Kind::Text => "text", Kind::Thinking => "thinking", Kind::Tool => "toolcall" };
+            vec![(String::from("type"), Value::Text(format!("{}_{}", kind, name))),
+                (String::from("contentIndex"), Value::Number(index.to_string()))]
+        };
+        let update = match step {
+            Step::Begin(index, block) => {
+                let mut update = update("start", index);
+                if reply.blocks[index].kind == Kind::Tool {
+                    for (key, source) in [("id", "id"), ("toolName", "name")] {
+                        update.push((String::from(key), text(field(&block, source).unwrap_or(""))));
+                    }
+                }
+                update
+            }
+            Step::Delta(index, delta) => {
+                let mut update = update("delta", index);
+                update.push((String::from("delta"), Value::Text(delta)));
+                update
+            }
+            Step::End(index, block) => {
+                let mut update = update("end", index);
+                let key = match reply.blocks[index].kind { Kind::Text => "text", Kind::Thinking => "thinking", Kind::Tool => "" };
+                update.push(if key.is_empty() { (String::from("toolCall"), block) }
+                    else { (String::from("content"), text(field(&block, key).unwrap_or(""))) });
+                update
+            }
+        };
+        let event = object([("type", text("message_update")), ("usage", reply.usage.value()), ("assistantMessageEvent", Value::Object(update))]);
+        if let Err(error) = write_json(&event) { self.failure = Some(error); }
+    }
+
+    fn keep_going(&mut self) -> bool {
+        if self.failure.is_some() || (self.transport.interactive && Terminal::signal() != 0) { return false; }
+        if let Some(status) = &self.transport.program_status {
+            if let Err(error) = status.borrow_mut().refresh_progress() {
+                self.failure = Some(error);
+                return false;
+            }
+        }
+        match self.transport.rpc.as_mut().map(|rpc| rpc.poll(self.steer, self.follow_up, false)).transpose() {
+            Ok(result) => !result.is_some_and(|(aborted, _)| aborted),
+            Err(error) => {
+                self.failure = Some(error);
+                false
+            }
+        }
+    }
+}
+
 fn program_status_error(message: Option<&str>) -> String {
     let line = message.unwrap_or("").split('\n').next().unwrap_or("").trim();
     String::from(if line.is_empty() { "Error" } else { line })
@@ -834,31 +866,48 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     if let Some(warning) = mcp_tools.schema_warning() {
         crate::write(2, format!("Warning: {}\n", warning).as_str());
     }
-    let api = field(&params, "api").ok_or("No API configured")?;
-    let mut model = object([("id", text(field(&params, "model").ok_or("No model configured")?)), ("api", text(api)),
-        ("provider", text(field(&params, "provider").ok_or("No provider configured")?))]);
-    for key in ["reasoning", "thinkingLevelMap"] {
-        if let Some(value) = json::get(&params, key) { set_param(&mut model, key, value.clone()); }
-    }
+    let model = json::get(&params, "requested").cloned().ok_or("No model configured")?;
     let mut session = Session::new();
     session.configure(&object([("settings", settings.clone())]));
     let codemode_only = json::get(settings, "codemode").and_then(|codemode| field(codemode, "mode")) == Some("only");
-    let transport = PrintTransport { params, tools: Vec::new(), mcp_tools, codemode_only, extensions: Extensions::default(),
+    let transport = PrintTransport { params, settings: settings.clone(), tools: Vec::new(), mcp_tools, codemode_only, extensions: Extensions::default(),
         extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false,
         interactive_messages: Vec::new(), interactive_shell_times: Vec::new(), manual_compaction: false,
         program_status: None, status_session_name: String::new(), status_error: None, status_running: false };
     Ok((session, model, transport))
 }
 
-fn provider_tool_definition(api: &str, name: &str, description: &str, schema: Value) -> Value {
-    if api == "anthropic-messages" {
-        return object([("name", text(name)), ("description", text(description)), ("input_schema", schema)]);
+fn tool_definition(name: &str, description: &str, schema: Value, sampling: Option<&Value>) -> Value {
+    let mut fields = vec![(String::from("name"), text(name)), (String::from("description"), text(description)),
+        (String::from("parameters"), schema)];
+    if let Some(sampling) = sampling { fields.push((String::from("constrainedSampling"), sampling.clone())); }
+    Value::Object(fields)
+}
+
+/// What a request needs besides the model and the messages.
+fn request_options(params: &Value, settings: &Value, summary: bool) -> Value {
+    let mut options = Vec::new();
+    let mut set = |key: &str, value: Option<&Value>| {
+        if let Some(value) = value.filter(|value| !matches!(value, Value::Null)) { options.push((String::from(key), value.clone())); }
+    };
+    set("apiKey", json::get(params, "apiKey"));
+    set("reasoning", json::get(params, "thinkingLevel").filter(|level| json::text(level) != Some("off")));
+    let idle = match json::get(settings, "httpIdleTimeoutMs") {
+        Some(Value::Number(value)) if value == "0" => Value::Number(String::from("2147483647")),
+        Some(value) => value.clone(),
+        None => Value::Number(String::from("300000")),
+    };
+    let retry = json::get(settings, "retry").and_then(|retry| json::get(retry, "provider")).unwrap_or(&Value::Null);
+    set("timeoutMs", json::get(retry, "timeoutMs").or(Some(&idle)));
+    set("maxRetries", json::get(retry, "maxRetries"));
+    set("maxRetryDelayMs", json::get(retry, "maxRetryDelayMs"));
+    if summary {
+        set("cacheRetention", Some(&text("none")));
+    } else {
+        set("sessionId", json::get(params, "sessionId").filter(|id| json::text(id) != Some("")));
+        set("thinkingBudgets", json::get(settings, "thinkingBudgets"));
     }
-    if api == "google-generative-ai" {
-        return object([("name", text(name)), ("description", text(description)), ("parametersJsonSchema", schema)]);
-    }
-    let function = object([("name", text(name)), ("description", text(description)), ("parameters", schema)]);
-    object([("type", text("function")), ("function", function)])
+    Value::Object(options)
 }
 
 fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, transport: &mut PrintTransport)
@@ -873,8 +922,6 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
     let mut active = Vec::new();
     let mut builtin = Vec::new();
     let mut extension_names = Vec::new();
-    let api = field(&transport.params, "api").ok_or("No API configured")?;
-    let definition = |name: &str, description: &str, schema: Value| provider_tool_definition(api, name, description, schema);
     let names = allowed.unwrap_or(if args.has("--no-builtin-tools") { "" } else { "read,bash,edit,write" });
     let mut names = String::from(names);
     if !args.has("--no-tools") && allowed.is_none() {
@@ -891,7 +938,9 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
         if let Some((description, schema)) = tools::definition(name) {
             active.push(text(name));
             builtin.push(text(name));
-            definitions.push(definition(name, description.as_str(), schema));
+            let declared = tools::declaration(name);
+            let sampling = declared.as_ref().and_then(|tool| json::get(tool, "constrainedSampling"));
+            definitions.push(tool_definition(name, description.as_str(), schema, sampling));
         }
     }
     let codemode = builtin.iter().any(|name| json::text(name) == Some("codemode"));
@@ -902,8 +951,8 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
         active.push(text(name.as_str()));
         extension_names.push(name.clone());
         let description = if codemode { crate::codemode::model_tool_description(tool) } else { None };
-        definitions.push(definition(name.as_str(), description.as_deref().unwrap_or_else(||
-            field(tool, "description").unwrap_or("")), schema.clone()));
+        definitions.push(tool_definition(name.as_str(), description.as_deref().unwrap_or_else(||
+            field(tool, "description").unwrap_or("")), schema.clone(), json::get(tool, "constrainedSampling")));
     }
     let mut all_tools: Vec<Value> = builtins.into_iter()
         .filter(|name| enabled(name) && !extensions.iter().any(|(key, _)| key.as_str() == *name)).map(text).collect();
@@ -914,7 +963,7 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
         if tool.active {
             active.push(text(tool.name.as_str()));
             if !inline.contains(&tool.name) {
-                definitions.push(definition(tool.name.as_str(), tool.model_description(codemode).as_str(), tool.schema.clone()));
+                definitions.push(tool_definition(tool.name.as_str(), tool.model_description(codemode).as_str(), tool.schema.clone(), None));
             }
         }
     }
@@ -961,6 +1010,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             &mut memory
         }
     };
+    set_param(&mut transport.params, "sessionId", text(journal.id()));
     if json_output { write_json(journal.header())?; }
     extension_session_event(&transport.extensions, journal, "session_start", if opened.is_some() { "resume" } else { "startup" },
         opened.as_ref().and_then(|switch| switch.previous.as_deref()), json_output)?;
@@ -1034,6 +1084,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         let loaded = config::load(agent_dir, &cwd, override_trust);
                         trusted = loaded.trusted;
                         current_settings = Value::Object(loaded.values);
+                        transport.settings = current_settings.clone();
                         transport.extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
                         let discovered = PromptResources::discover(args, agent_dir, &cwd, trusted)?;
                         terminal.set_slash_commands(discovered.interactive_commands());
@@ -1111,7 +1162,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     };
                     if let Some((index, persist)) = selection {
                         let (mut params, selected) = available.into_iter().nth(index).unwrap();
-                        if !field(&params, "api").is_some_and(supports_agent) {
+                        if !field(&params, "api").is_some_and(|api| provider::APIS.contains(&api)) {
                             terminal.status(String::from("Interactive mode is not supported for this provider API"), StatusKind::Error)?;
                             continue;
                         }
@@ -1380,9 +1431,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         let target = next.path().as_path().to_str().filter(|path| !path.is_empty());
                         extension_session_event(&transport.extensions, journal, "session_shutdown", "fork", target, false)?;
                         *journal = next;
-                        if field(&transport.params, "opencodeSession").is_some() {
-                            set_param(&mut transport.params, "opencodeSession", text(journal.id()));
-                        }
+                        set_param(&mut transport.params, "sessionId", text(journal.id()));
                         extension_session_event(&transport.extensions, journal, "session_start", "fork", previous.as_deref(), false)?;
                         session.restore(journal.messages());
                         sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
@@ -1473,9 +1522,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 transport.extensions.command(prompt, &mut new_session)?
             };
             if replaced {
-                if field(&transport.params, "opencodeSession").is_some() {
-                    set_param(&mut transport.params, "opencodeSession", text(journal.id()));
-                }
+                set_param(&mut transport.params, "sessionId", text(journal.id()));
                 if let Some(terminal) = terminal.as_mut() {
                     interactive_title(terminal, journal, &cwd)?;
                     terminal.new_session(builtin_new)?;
@@ -2115,7 +2162,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                             && field(candidate, "id") == field(&model, "id")).map_or(0, |index| (index + 1) % available.len())
                     };
                     let (mut params, next_model) = available.into_iter().nth(index).ok_or("Model not found")?;
-                    if !field(&params, "api").is_some_and(supports_agent) {
+                    if !field(&params, "api").is_some_and(|api| provider::APIS.contains(&api)) {
                         return Err(String::from("RPC is not supported for this provider API"));
                     }
                     let previous = String::from(journal.thinking_level().unwrap_or("off"));
@@ -2167,7 +2214,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                     } else { None };
                     let next_settings = Value::Object(loaded.values);
                     let (mut params, next_model) = model_parameters(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()))?;
-                    if !field(&params, "api").is_some_and(supports_agent) { return Err(String::from("RPC is not supported for this provider API")); }
+                    if !field(&params, "api").is_some_and(|api| provider::APIS.contains(&api)) { return Err(String::from("RPC is not supported for this provider API")); }
                     let thinking = initial_thinking(args, &next_settings, &next_model, Some(&next));
                     let import_directory = if imported.is_some() {
                         Some(session_directories(args, agent_dir, &settings, &cwd)?.0)

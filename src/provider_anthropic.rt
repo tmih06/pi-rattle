@@ -1,0 +1,482 @@
+#![dialect(Rust)]
+
+// The Anthropic Messages API, as in Pi's packages/ai/src/api/anthropic-messages.ts.
+
+use crate::json::{self, Value};
+use crate::provider::{self, Options, Request};
+use crate::reply::{tokens, Block, Kind, Reply};
+use crate::sse::Event;
+use crate::wire::{self, compat, entry, field, flag, integer, is_true, kind, list, mapped_level, object, role, text, tool_name};
+use crate::tool_arguments;
+use std::string::String;
+use std::vec::Vec;
+
+const PLACEHOLDER: &str = "__pi_deferred_placeholder__";
+
+fn is_effort(level: &str) -> bool { matches!(level, "low" | "medium" | "high" | "xhigh" | "max") }
+
+fn effort(model: &Value, level: &str) -> String {
+    String::from(match mapped_level(model, level) {
+        Some(Value::Text(mapped)) => mapped.as_str(),
+        _ => match level { "minimal" | "low" => "low", "medium" => "medium", _ => "high" },
+    })
+}
+
+struct Tools<'a> {
+    model: &'a Value,
+    strict: bool,
+    relaxed: bool,
+    eager: bool,
+}
+
+impl Tools<'_> {
+    fn convert(&self, tools: &[Value], cached: Option<&Value>) -> Result<Vec<Value>, String> {
+        let mut out = Vec::new();
+        for tool in tools {
+            let strict = if self.relaxed && wire::prefers_strict(tool) { None }
+                else { wire::strict_schema(tool, self.strict, unsupported)? };
+            let is_strict = strict.is_some();
+            let schema = strict.unwrap_or_else(|| wire::parameters(tool));
+            let mut input = match &schema { Value::Object(fields) if is_strict => fields.clone(), _ => Vec::new() };
+            json::set_entry(&mut input, String::from("type"), text("object"));
+            for (key, default) in [("properties", Value::Object(Vec::new())), ("required", Value::Array(Vec::new()))] {
+                json::set_entry(&mut input, String::from(key), json::get(&schema, key).cloned().unwrap_or(default));
+            }
+            // The API rejects anyOf, oneOf and allOf at the root, so of the other root keywords only these are kept.
+            for key in ["additionalProperties", "$schema", "$defs", "definitions"] {
+                if let Some(value) = json::get(&schema, key) { json::set_entry(&mut input, String::from(key), value.clone()); }
+            }
+            let mut fields = vec![entry("name", text(tool_name(tool))),
+                entry("description", json::get(tool, "description").cloned().unwrap_or_else(|| text("")))];
+            if self.eager { fields.push(entry("eager_input_streaming", Value::Bool(true))); }
+            if is_strict { fields.push(entry("strict", Value::Bool(true))); }
+            fields.push(entry("input_schema", Value::Object(input)));
+            out.push(Value::Object(fields));
+        }
+        if let (Some(control), Some(Value::Object(last))) = (cached, out.last_mut()) { last.push(entry("cache_control", control.clone())); }
+        Ok(out)
+    }
+}
+
+fn unsupported(key: &str, value: &Value) -> bool {
+    match key {
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" | "maxItems" | "uniqueItems" | "minContains" |
+        "maxContains" | "minProperties" | "maxProperties" => true,
+        "minItems" => !matches!(wire::count(Some(value)), Some(0 | 1)),
+        "format" => !matches!(json::text(value), Some("date-time" | "time" | "date" | "duration" | "email" | "hostname" | "uri" |
+            "ipv4" | "ipv6" | "uuid")),
+        _ => false,
+    }
+}
+
+/// Whether the API turned a request down only because it has too many strict tools.
+pub fn rejects_strict_tools(model: &Value, request: &Request, status: i32, error: &str) -> bool {
+    let strict = request.body.iter().any(|(key, tools)| key == "tools" &&
+        matches!(tools, Value::Array(tools) if tools.iter().any(|tool| is_true(json::get(tool, "strict")))));
+    field(model, "api") == Some("anthropic-messages") && status == 400 && strict && error.contains("invalid_request_error") &&
+        ["The compiled grammar is too large", "Too many strict tools (", "Schemas contains too many parameters with union types ("]
+            .into_iter().any(|limit| error.contains(limit))
+}
+
+pub fn request(model: &Value, messages: &[Value], options: &Options<'_>, reply: &mut Reply) -> Result<(Request, Reader), String> {
+    let base = provider::base_url(model);
+    let mut request = Request::new(model, if base.ends_with("/v1") { "/messages?beta=true" } else { "/v1/messages?beta=true" });
+    request.header("anthropic-version", "2023-06-01");
+    request.header("anthropic-dangerous-direct-browser-access", "true");
+    if !options.key().is_empty() { request.header("x-api-key", options.key()); }
+    let openrouter = wire::is_openrouter(model);
+    if let (true, Some(session)) = (flag(model, "sendSessionAffinityHeaders", openrouter), options.cached_session()) {
+        let format = compat(model, "sessionAffinityFormat").and_then(json::text).unwrap_or(if openrouter { "openrouter" } else { "" });
+        request.header(if format == "openrouter" { "x-session-id" } else { "x-session-affinity" }, session);
+    }
+    let reasoning = is_true(json::get(model, "reasoning"));
+    let level = options.text("reasoning").filter(|level| *level != "off");
+    let adaptive = flag(model, "forceAdaptiveThinking", false);
+    let mut limit = options.output_limit(model, messages);
+    let mut budget = 0;
+    if let (Some(level), false) = (level, adaptive) {
+        // The budget shares the output limit, so the limit grows by it and the answer keeps at least 1024 tokens.
+        let most = wire::model_max_tokens(model);
+        budget = wire::thinking_budget(level, options.get("thinkingBudgets"));
+        let grown = (limit + budget).min(most);
+        if grown <= budget { budget = budget.min(grown.saturating_sub(1024)); }
+        limit = wire::fit_output(model, messages, grown);
+        budget = budget.min(limit.saturating_sub(1024));
+    }
+    let control = match options.cache() {
+        "none" => None,
+        cache => {
+            let mut control = vec![entry("type", text("ephemeral"))];
+            if cache == "long" && flag(model, "supportsLongCacheRetention", true) { control.push(entry("ttl", text("1h"))); }
+            Some(Value::Object(control))
+        }
+    };
+    let in_place = flag(model, "supportsMidConvoSystemMessages", false);
+    let messages = wire::resolve(messages, in_place);
+    let head = messages.first().filter(|message| role(message) == "system");
+    let prompt = head.map(wire::prompt_text).unwrap_or_default();
+    let initial = head.map_or(&[][..], |head| list(head, "toolsAdded"));
+    let current = crate::agent::transcript_tools(&messages);
+    let native_changes = in_place && flag(model, "supportsMidConvoToolChanges", false) && !initial.is_empty();
+    let stopped = reasoning && level.is_none() && !matches!(mapped_level(model, "off"), Some(Value::Null));
+    let marks_effort = flag(model, "supportsMidConvoEffort", false) && !stopped;
+    let tools = Tools { model, strict: flag(model, "supportsStrictTools", false), relaxed: is_true(options.get("relaxedTools")),
+        eager: flag(model, "supportsEagerToolInputStreaming", true) };
+    let active = level.map(|level| effort(model, level)).unwrap_or_else(|| String::from("high"));
+    let transformed = wire::transform(&messages, model, &|id, _| String::from(wire::clip(&wire::identifier(id), 64)));
+    let conversation = &transformed[head.is_some() as usize..];
+    let mut converted = convert(conversation, &tools, native_changes, marks_effort)?;
+    if let Some(control) = &control { mark_last(&mut converted, control); }
+    if marks_effort {
+        converted.push(effort_mark(&active));
+        reply.effort = Some(active.clone());
+    }
+    let betas = betas(model, options, &tools, !current.is_empty(), reasoning && level.is_some() && !adaptive, native_changes);
+    if !betas.is_empty() { request.header("anthropic-beta", &betas); }
+    request.set("model", text(field(model, "id").unwrap_or("")));
+    request.set("messages", Value::Array(converted));
+    request.set("max_tokens", integer(limit));
+    request.set("stream", Value::Bool(true));
+    if !prompt.is_empty() {
+        let mut block = vec![entry("type", text("text")), entry("text", Value::Text(prompt))];
+        if let Some(control) = &control { block.push(entry("cache_control", control.clone())); }
+        request.set("system", Value::Array(vec![Value::Object(block)]));
+    }
+    if let Some(temperature) = options.get("temperature").filter(|_| level.is_none() && flag(model, "supportsTemperature", true) &&
+        !flag(model, "supportsMidConvoEffort", false)) {
+        request.set("temperature", temperature.clone());
+    }
+    let tool_control = control.as_ref().filter(|_| flag(model, "supportsCacheControlOnTools", true));
+    if native_changes {
+        // The list never changes afterwards, so the cached start of the request survives every tool change. The placeholder
+        // makes the API prepare for such changes from the first request on.
+        let mut list = tools.convert(initial, tool_control)?;
+        list.push(object([("name", text(PLACEHOLDER)), ("description", text("Reserved placeholder. Never available. Never call this.")),
+            ("input_schema", object([("type", text("object")), ("properties", Value::Object(Vec::new())), ("required", Value::Array(Vec::new()))])),
+            ("defer_loading", Value::Bool(true))]));
+        request.set("tools", Value::Array(list));
+    } else if !current.is_empty() { request.set("tools", Value::Array(tools.convert(&current, tool_control)?)); }
+    let display = ("display", text("summarized"));
+    if stopped { request.set("thinking", object([("type", text("disabled"))])); }
+    else if marks_effort {
+        request.set("thinking", object([("type", text("adaptive")), display,
+            ("block_binding", object([("prefix_mismatch_behavior", text("drop_block"))]))]));
+        // Part of the cached prompt, so it stays the same; the marks between the messages set the real effort.
+        request.set("output_config", object([("effort", text("low"))]));
+    } else if reasoning && level.is_some() {
+        if adaptive {
+            request.set("thinking", object([("type", text("adaptive")), display]));
+            request.set("output_config", object([("effort", Value::Text(active))]));
+        } else {
+            request.set("thinking", object([("type", text("enabled")), ("budget_tokens", integer(if budget == 0 { 1024 } else { budget })), display]));
+        }
+    }
+    if let Some(user) = options.get("metadata").and_then(|metadata| field(metadata, "user_id")) {
+        request.set("metadata", object([("user_id", text(user))]));
+    }
+    match options.get("toolChoice") {
+        Some(Value::Text(choice)) => request.set("tool_choice", object([("type", text(choice))])),
+        Some(choice) => request.set("tool_choice", choice.clone()),
+        None => (),
+    }
+    let fallbacks: Vec<Value> = fallbacks(model).iter()
+        .map(|fallback| object([("model", json::get(fallback, "model").cloned().unwrap_or(Value::Null))])).collect();
+    if !fallbacks.is_empty() { request.set("fallbacks", Value::Array(fallbacks)); }
+    Ok((request, Reader { open: Vec::new(), priced: None, changes: Vec::new(), started: false, stopped: false }))
+}
+
+fn fallbacks(model: &Value) -> &[Value] {
+    match compat(model, "allowedFallbackModels") { Some(Value::Array(models)) => models.as_slice(), _ => &[] }
+}
+
+/// The preview features a request uses; a configured `anthropic-beta` header replaces them.
+fn betas(model: &Value, options: &Options<'_>, tools: &Tools<'_>, has_tools: bool, budgeted: bool, native_changes: bool) -> String {
+    for headers in [options.get("headers"), json::get(model, "headers")] {
+        let Some(Value::Object(headers)) = headers else { continue; };
+        if let Some((_, value)) = headers.iter().rev().find(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta")) {
+            return String::from(json::text(value).unwrap_or(""));
+        }
+    }
+    let mut features = Vec::new();
+    if has_tools && !tools.eager { features.push("fine-grained-tool-streaming-2025-05-14"); }
+    if budgeted { features.push("interleaved-thinking-2025-05-14"); }
+    if !fallbacks(model).is_empty() { features.push("server-side-fallback-2026-07-01"); }
+    if flag(model, "supportsMidConvoEffort", false) {
+        features.push("mid-conversation-output-config-2026-07-01");
+        features.push("thinking-binding-controls-2026-08-01");
+    }
+    if native_changes { features.push("inline-tools-2026-09-15"); }
+    features.join(",")
+}
+
+fn effort_mark(effort: &str) -> Value {
+    object([("role", text("system")), ("content", Value::Array(Vec::new())), ("output_config", object([("effort", text(effort))]))])
+}
+
+fn text_block(value: &str) -> Value { object([("type", text("text")), ("text", text(value))]) }
+
+fn image_block(image: &Value) -> Value {
+    object([("type", text("image")), ("source", object([("type", text("base64")),
+        ("media_type", text(field(image, "mimeType").unwrap_or(""))), ("data", text(field(image, "data").unwrap_or("")))]))])
+}
+
+fn result_content(content: &[Value]) -> Value {
+    if !content.iter().any(|block| kind(block) == "image") {
+        return Value::Text(content.iter().map(|block| field(block, "text").unwrap_or("")).collect::<Vec<_>>().join("\n"));
+    }
+    let mut blocks: Vec<Value> = content.iter()
+        .map(|block| if kind(block) == "text" { text_block(field(block, "text").unwrap_or("")) } else { image_block(block) }).collect();
+    if !content.iter().any(|block| kind(block) == "text") { blocks.insert(0, text_block("(see attached image)")); }
+    Value::Array(blocks)
+}
+
+fn convert(messages: &[Value], tools: &Tools<'_>, native_changes: bool, marks_effort: bool) -> Result<Vec<Value>, String> {
+    let mut out: Vec<Value> = Vec::new();
+    // Updates of the prompt wait for the next reply: the API wants tool results directly after their calls.
+    let mut updates = Vec::new();
+    let mut images: Vec<Value> = Vec::new();
+    let mut results: Vec<Value> = Vec::new();
+    let message = |role: &str, content: Vec<Value>| object([("role", text(role)), ("content", Value::Array(content))]);
+    for (index, item) in messages.iter().enumerate() {
+        match role(item) {
+            "system" => {
+                let mut blocks = Vec::new();
+                let update = wire::prompt_update(item);
+                if !update.is_empty() { blocks.push(text_block(&update)); }
+                if native_changes {
+                    let added = list(item, "toolsAdded");
+                    for tool in list(item, "toolsRemoved") {
+                        if added.iter().any(|new| tool_name(new) == tool_name(tool)) { continue; }
+                        blocks.push(object([("type", text("tool_removal")),
+                            ("tool", object([("type", text("tool_reference")), ("name", text(tool_name(tool)))]))]));
+                    }
+                    for definition in tools.convert(added, None)? {
+                        blocks.push(object([("type", text("tool_addition")),
+                            ("tool", object([("type", text("tool_definition")), ("definition", definition)]))]));
+                    }
+                }
+                if !blocks.is_empty() { updates.push(message("system", blocks)); }
+            }
+            "user" => match json::get(item, "content") {
+                Some(Value::Text(content)) => if !content.trim().is_empty() {
+                    out.push(object([("role", text("user")), ("content", text(content))]));
+                },
+                _ => {
+                    let blocks: Vec<Value> = list(item, "content").iter().filter_map(|block| match kind(block) {
+                        "text" => field(block, "text").filter(|value| !value.trim().is_empty()).map(text_block),
+                        _ => Some(image_block(block)),
+                    }).collect();
+                    if !blocks.is_empty() { out.push(message("user", blocks)); }
+                }
+            },
+            "assistant" => {
+                let blocks: Vec<Value> = list(item, "content").iter().filter_map(|block| reply_block(block, tools.model)).collect();
+                if blocks.is_empty() { continue; }
+                out.append(&mut updates);
+                if marks_effort && field(item, "api") == Some("anthropic-messages") && field(item, "provider") == field(tools.model, "provider") {
+                    if let Some(effort) = field(item, "providerThinkingLevel").filter(|effort| is_effort(effort)) {
+                        out.push(effort_mark(effort));
+                    }
+                }
+                out.push(message("assistant", blocks));
+            }
+            "toolResult" => {
+                let split = wire::error_images(item);
+                let content = split.as_ref().map_or(list(item, "content"), |split| split.content.as_slice());
+                results.push(object([("type", text("tool_result")), ("tool_use_id", text(field(item, "toolCallId").unwrap_or(""))),
+                    ("content", result_content(content)), ("is_error", Value::Bool(is_true(json::get(item, "isError"))))]));
+                if let Some(split) = split {
+                    // A failed result may hold text only, so its images come after all results of the turn.
+                    images.push(text_block(&split.caption));
+                    images.extend(split.images.iter().map(image_block));
+                }
+                if !messages.get(index + 1).is_some_and(|next| role(next) == "toolResult") {
+                    results.append(&mut images);
+                    out.push(message("user", std::mem::take(&mut results)));
+                }
+            }
+            _ => (),
+        }
+    }
+    out.append(&mut updates);
+    Ok(out)
+}
+
+fn reply_block(block: &Value, model: &Value) -> Option<Value> {
+    match kind(block) {
+        "text" => field(block, "text").filter(|value| !value.trim().is_empty()).map(text_block),
+        "thinking" => {
+            let signature = field(block, "thinkingSignature").unwrap_or("");
+            if is_true(json::get(block, "redacted")) {
+                return Some(object([("type", text("redacted_thinking")), ("data", text(signature))]));
+            }
+            let thinking = field(block, "thinking").unwrap_or("");
+            let signed = !signature.trim().is_empty();
+            if !signed && thinking.trim().is_empty() { return None; }
+            // An interrupted reply has reasoning without its signature, which the API takes only as plain text.
+            if !signed && !flag(model, "allowEmptySignature", false) { return Some(text_block(thinking)); }
+            Some(object([("type", text("thinking")), ("thinking", text(thinking)), ("signature", text(if signed { signature } else { "" }))]))
+        }
+        "toolCall" => Some(object([("type", text("tool_use")), ("id", text(field(block, "id").unwrap_or(""))),
+            ("name", text(tool_name(block))),
+            ("input", json::get(block, "arguments").cloned().unwrap_or_else(|| Value::Object(Vec::new())))])),
+        _ => None,
+    }
+}
+
+fn mark_last(messages: &mut [Value], control: &Value) {
+    let Some(Value::Object(fields)) = messages.last_mut() else { return; };
+    if fields.iter().any(|(key, value)| key == "role" && json::text(value) == Some("assistant")) { return; }
+    let Some((_, content)) = fields.iter_mut().find(|(key, _)| key == "content") else { return; };
+    if let Value::Text(value) = content { *content = Value::Array(vec![text_block(value)]); }
+    if let Value::Array(blocks) = content {
+        if let Some(Value::Object(block)) = blocks.last_mut() { block.push(entry("cache_control", control.clone())); }
+    }
+}
+
+pub struct Reader {
+    /// The reply's block for each block of the stream that is still open.
+    open: Vec<(u64, usize)>,
+    /// The model whose prices apply, when another one answered.
+    priced: Option<Value>,
+    changes: Vec<Value>,
+    started: bool,
+    stopped: bool,
+}
+
+impl Reader {
+    fn block(&self, event: &Value) -> Option<usize> {
+        let index = wire::count(json::get(event, "index"))?;
+        self.open.iter().find(|(known, _)| *known == index).map(|(_, block)| *block)
+    }
+
+    pub fn event(&mut self, event: &Event, model: &Value, reply: &mut Reply) -> Result<bool, String> {
+        let name = event.event.as_deref().unwrap_or("");
+        if name == "error" { return Err(event.data.clone()); }
+        if !matches!(name, "message_start" | "message_delta" | "message_stop" | "content_block_start" | "content_block_delta" | "content_block_stop") {
+            return Ok(true);
+        }
+        let data = tool_arguments::parse_repaired(&event.data).map_err(|error|
+            format!("Could not parse Anthropic SSE event {}: {} at position {}; data={}; raw={}", name, error.message, error.offset,
+                event.data, event.raw.join("\\n")))?;
+        if let Value::Array(changes) = json::get(&data, "message").and_then(|message| json::get(message, "input_transformations"))
+            .or_else(|| json::get(&data, "input_transformations")).unwrap_or(&Value::Null) {
+            self.changes = changes.clone();
+        }
+        match kind(&data) {
+            "message_start" => {
+                self.started = true;
+                let message = json::get(&data, "message").unwrap_or(&Value::Null);
+                reply.id = field(message, "id").map(String::from);
+                if let Some(answered) = field(message, "model").filter(|name| Some(*name) != field(model, "id")) {
+                    reply.answered_by = Some(String::from(answered));
+                    let cost = fallbacks(model).iter().find(|fallback| field(fallback, "model") == Some(answered) &&
+                        field(fallback, "provider") == field(model, "provider")).and_then(|fallback| json::get(fallback, "cost"));
+                    self.priced = cost.map(|cost| object([("cost", cost.clone())]));
+                }
+                let usage = json::get(message, "usage").unwrap_or(&Value::Null);
+                reply.usage.cache_write_long = Some(0);
+                self.usage(usage, model, reply);
+            }
+            "content_block_start" => {
+                let content = json::get(&data, "content_block").unwrap_or(&Value::Null);
+                let value = |key: &str| String::from(field(content, key).unwrap_or(""));
+                let mut block = match kind(content) {
+                    "fallback" if !reply.blocks.is_empty() =>
+                        return Err(String::from("Anthropic performed an unsupported mid-output model fallback")),
+                    "text" => Block::new(Kind::Text),
+                    "thinking" | "redacted_thinking" => Block::new(Kind::Thinking),
+                    "tool_use" => Block::call(&value("id"), &value("name")),
+                    _ => return Ok(true),
+                };
+                match kind(content) {
+                    "text" => block.text = value("text"),
+                    "thinking" => {
+                        block.text = value("thinking");
+                        block.signature = Some(value("signature"));
+                    }
+                    "redacted_thinking" => {
+                        block.text = String::from("[Reasoning redacted]");
+                        block.signature = Some(value("data"));
+                        block.redacted = true;
+                    }
+                    _ => block.arguments = json::get(content, "input").cloned(),
+                }
+                let index = reply.begin(block);
+                self.open.push((wire::count(json::get(&data, "index")).unwrap_or(0), index));
+            }
+            "content_block_delta" => {
+                let Some(index) = self.block(&data) else { return Ok(true); };
+                let delta = json::get(&data, "delta").unwrap_or(&Value::Null);
+                match (kind(delta), reply.blocks[index].kind) {
+                    ("text_delta", Kind::Text) => reply.append(index, field(delta, "text").unwrap_or("")),
+                    ("thinking_delta", Kind::Thinking) => reply.append(index, field(delta, "thinking").unwrap_or("")),
+                    ("input_json_delta", Kind::Tool) => reply.append(index, field(delta, "partial_json").unwrap_or("")),
+                    ("signature_delta", Kind::Thinking) =>
+                        reply.blocks[index].signature.get_or_insert_default().push_str(field(delta, "signature").unwrap_or("")),
+                    _ => (),
+                }
+            }
+            "content_block_stop" => if let Some(index) = self.block(&data) {
+                self.open.retain(|(_, block)| *block != index);
+                reply.end(index);
+            },
+            "message_delta" => {
+                let delta = json::get(&data, "delta").unwrap_or(&Value::Null);
+                if let Some(reason) = field(delta, "stop_reason").filter(|reason| !reason.is_empty()) {
+                    reply.raw_stop = Some(String::from(reason));
+                    reply.stop = Some(match reason {
+                        "end_turn" | "pause_turn" | "stop_sequence" => "stop",
+                        "max_tokens" => "length",
+                        "tool_use" => "toolUse",
+                        "refusal" => {
+                            let why = json::get(delta, "stop_details").and_then(|details| field(details, "explanation")).filter(|why| !why.is_empty());
+                            reply.error = Some(String::from(why.unwrap_or("The model refused to complete the request")));
+                            "error"
+                        }
+                        "sensitive" => {
+                            reply.error = Some(String::from("Provider stopped with: sensitive"));
+                            "error"
+                        }
+                        other => return Err(format!("Unhandled stop reason: {}", other)),
+                    });
+                }
+                self.usage(json::get(&data, "usage").unwrap_or(&Value::Null), model, reply);
+            }
+            "message_stop" => {
+                self.stopped = true;
+                return Ok(false);
+            }
+            _ => (),
+        }
+        Ok(true)
+    }
+
+    /// Takes over the counts an event reports; what it leaves out keeps its earlier value.
+    fn usage(&self, report: &Value, model: &Value, reply: &mut Reply) {
+        let usage = &mut reply.usage;
+        if let Some(count) = tokens(report, "input_tokens") { usage.input = count; }
+        if let Some(count) = tokens(report, "output_tokens") { usage.output = count; }
+        if let Some(count) = tokens(report, "cache_read_input_tokens") { usage.cache_read = count; }
+        if let Some(count) = tokens(report, "cache_creation_input_tokens") { usage.cache_write = count; }
+        let long = json::get(report, "cache_creation").and_then(|parts| tokens(parts, "ephemeral_1h_input_tokens"));
+        if long.is_some() { usage.cache_write_long = long; }
+        let thinking = json::get(report, "output_tokens_details").and_then(|parts| tokens(parts, "thinking_tokens"));
+        if thinking.is_some() { usage.reasoning = thinking; }
+        usage.sum();
+        usage.price(self.priced.as_ref().unwrap_or(model));
+        if wire::is_openrouter(model) { usage.billed(report); }
+    }
+
+    pub fn end(self, reply: &mut Reply) -> Result<(), String> {
+        if self.started && !self.stopped { return Err(String::from("Anthropic stream ended before message_stop")); }
+        if reply.stop.is_none() { return Err(String::from("Anthropic stream ended without a stop reason")); }
+        if reply.stop != Some("error") && !self.changes.is_empty() {
+            let changes = self.changes.iter().map(|change| Value::Object(["type", "path", "reason"].into_iter()
+                .filter_map(|key| json::get(change, key).filter(|value| !matches!(value, Value::Null)).map(|value| entry(key, value.clone())))
+                .collect())).collect();
+            reply.note("anthropic_input_transformations", None, object([("transformations", Value::Array(changes))]));
+        }
+        Ok(())
+    }
+}
