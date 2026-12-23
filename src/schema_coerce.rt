@@ -1,0 +1,355 @@
+#![dialect(Rust)]
+
+// Turns a loosely typed value, such as a model's tool call arguments, into the value that a schema most likely meant,
+// following packages/schema/src/coerce.ts. Its three passes drop nulls of optional properties, convert as TypeBox's
+// Value.Convert does, and convert what is left by type as Ajv does. A value that can't be converted stays as it is.
+//
+// Every function returns the changed value, or None when nothing changes.
+
+use crate::json::{self, Value};
+use crate::regex;
+use crate::schema::{entries, has, has_type, list, map, number, same, types, Schema};
+use crate::schema_references::References;
+use crate::wire::{self, field, text};
+use std::string::String;
+use std::vec::Vec;
+
+struct Remembered<'a> { node: &'a Value, value: Value, result: Option<Value> }
+
+struct Coercer<'s, 'a> {
+    schema: &'s Schema<'a>,
+    /// The schemas and values being converted through a `$ref` or into an array. Meeting one again ends a loop.
+    entered: Vec<(&'a Value, Value)>,
+    /// How often that happened. Results that depend on it are not remembered.
+    cuts: usize,
+    remembered: Vec<Remembered<'a>>,
+}
+
+pub fn coerce(schema: &Schema<'_>, value: &Value) -> Value {
+    let mut coercer = Coercer { schema, entered: Vec::new(), cuts: 0, remembered: Vec::new() };
+    let mut value = value.clone();
+    if let Some(next) = coercer.without_nulls(&value, schema.root, References::ROOT) { value = next; }
+    if let Some(next) = coercer.convert(schema.root, References::ROOT, &value) { value = next; }
+    if let Some(next) = coercer.by_type(&value, schema.root, References::ROOT) { value = next; }
+    value
+}
+
+/// The second pass alone.
+pub fn convert(schema: &Schema<'_>, value: &Value) -> Value {
+    let mut coercer = Coercer { schema, entered: Vec::new(), cuts: 0, remembered: Vec::new() };
+    coercer.convert(schema.root, References::ROOT, value).unwrap_or_else(|| value.clone())
+}
+
+fn put(out: &mut Option<Value>, value: &Value, key: &str, next: Option<Value>) {
+    let Some(next) = next else { return; };
+    if let Value::Object(fields) = out.get_or_insert_with(|| value.clone()) {
+        if let Some((_, slot)) = fields.iter_mut().find(|(name, _)| name == key) { *slot = next; }
+    }
+}
+
+fn map_items(items: &[Value], mut change: impl FnMut(&Value, usize) -> Option<Value>) -> Option<Value> {
+    let mut out: Option<Vec<Value>> = None;
+    for (index, item) in items.iter().enumerate() {
+        if let Some(next) = change(item, index) { out.get_or_insert_with(|| items.to_vec())[index] = next; }
+    }
+    out.map(Value::Array)
+}
+
+/// The schema of the item at `index`.
+fn item_schema(node: &Value, index: usize) -> Option<&Value> {
+    if let Some(items) = list(node, "items") { return items.get(index); }
+    list(node, "prefixItems").and_then(|items| items.get(index)).or_else(|| json::get(node, "items"))
+}
+
+/// The schemas of matching patterns, and that of additional properties for a key that no other names.
+fn other_schemas<'a>(node: &'a Value, key: &str) -> Vec<&'a Value> {
+    let mut found: Vec<&Value> = map(node, "patternProperties").map(entries).unwrap_or_default().into_iter()
+        .filter(|(pattern, _)| regex::matches(pattern, key)).map(|(_, node)| node).collect();
+    if found.is_empty() && !map(node, "properties").is_some_and(|properties| has(properties, key)) {
+        found.extend(map(node, "additionalProperties"));
+    }
+    found
+}
+
+fn is_schema(node: &Value) -> bool { matches!(node, Value::Object(_)) }
+
+impl<'a> Coercer<'_, 'a> {
+    fn passes(&self, node: &'a Value, base: &str, value: &Value) -> bool { self.schema.check(node, base, value) }
+
+    // First pass: a null in an optional property that doesn't take one counts as left out.
+
+    fn without_nulls(&self, value: &Value, node: &'a Value, base: &str) -> Option<Value> {
+        if !is_schema(node) { return None; }
+        let base = &self.schema.references.base(node, base);
+        if let Value::Array(items) = value {
+            return map_items(items, |item, index| self.without_nulls(item, item_schema(node, index)?, base));
+        }
+        if !matches!(value, Value::Object(_)) { return None; }
+        let required = list(node, "required");
+        let mut out: Option<Value> = None;
+        for (key, property) in map(node, "properties").map(entries).unwrap_or_default() {
+            let Some(current) = json::get(value, key) else { continue; };
+            let optional = !required.is_some_and(|names| names.iter().any(|name| json::text(name) == Some(key)));
+            if matches!(current, Value::Null) && optional && field(property, "$ref").is_none() && !self.passes(property, base, current) {
+                if let Value::Object(fields) = out.get_or_insert_with(|| value.clone()) { fields.retain(|(name, _)| name != key); }
+                continue;
+            }
+            put(&mut out, value, key, self.without_nulls(current, property, base));
+        }
+        for (key, _) in entries(value) {
+            for node in other_schemas(node, key) {
+                let next = json::get(out.as_ref().unwrap_or(value), key).and_then(|current| self.without_nulls(current, node, base));
+                put(&mut out, value, key, next);
+            }
+        }
+        out
+    }
+
+    // Second pass: TypeBox's conversions.
+
+    /// Converts at a place that can be met again with the same value.
+    fn reenter(&mut self, node: &'a Value, base: &str, value: &Value, remember: bool) -> Option<Value> {
+        if self.entered.iter().any(|(known, entered)| std::ptr::eq(*known, node) && same(entered, value)) {
+            self.cuts += 1;
+            return None;
+        }
+        if remember {
+            if let Some(known) = self.remembered.iter().find(|known| std::ptr::eq(known.node, node) && same(&known.value, value)) {
+                return known.result.clone();
+            }
+        }
+        let cuts = self.cuts;
+        self.entered.push((node, value.clone()));
+        let result = self.convert(node, base, value);
+        self.entered.pop();
+        if remember && self.cuts == cuts { self.remembered.push(Remembered { node, value: value.clone(), result: result.clone() }); }
+        result
+    }
+
+    fn convert(&mut self, node: &'a Value, base: &str, value: &Value) -> Option<Value> {
+        if !is_schema(node) { return None; }
+        let base = &self.schema.references.base(node, base);
+        if let Some(reference) = field(node, "$ref") {
+            let (node, base) = self.schema.references.find(reference, base).ok()?;
+            return if is_schema(node) { self.reenter(node, &base, value, true) } else { None };
+        }
+        if let Some(wanted) = json::get(node, "const") { return convert_constant(wanted, value); }
+        if let Some(values) = list(node, "enum") {
+            if values.iter().any(|allowed| !matches!(allowed, Value::Array(_) | Value::Object(_)) && same(allowed, value)) { return None; }
+            return values.iter().filter_map(|allowed| convert_constant(allowed, value)).find(|next| self.passes(node, base, next));
+        }
+        if let Some(branches) = list(node, "anyOf").or_else(|| list(node, "oneOf")) { return self.convert_union(node, branches, base, value); }
+        if let Some(members) = list(node, "allOf") {
+            let mut out: Option<Value> = None;
+            for member in members {
+                if let Some(next) = self.convert(member, base, out.as_ref().unwrap_or(value)) { out = Some(next); }
+            }
+            return self.convert_members(node, base, out.as_ref().unwrap_or(value)).or(out);
+        }
+        match json::get(node, "type") {
+            Some(Value::Text(kind)) => match kind.as_str() {
+                "string" | "number" | "integer" | "boolean" | "null" => convert_to(kind, value).filter(|next| !same(next, value)),
+                "array" => self.convert_array(node, base, value),
+                "object" => self.convert_object(node, base, value),
+                _ => None,
+            },
+            None if has(node, "properties") || has(node, "patternProperties") => self.convert_object(node, base, value),
+            None if has(node, "items") || has(node, "prefixItems") => self.convert_array(node, base, value),
+            _ => None,
+        }
+    }
+
+    /// Keeps a value that a branch takes, else takes the first conversion that the union does.
+    fn convert_union(&mut self, node: &'a Value, branches: &'a [Value], base: &str, value: &Value) -> Option<Value> {
+        if !branches.iter().any(|branch| self.passes(branch, base, value)) {
+            for branch in branches {
+                let converted = self.convert(branch, base, value);
+                let next = self.convert_members(node, base, converted.as_ref().unwrap_or(value)).or(converted);
+                if self.passes(node, base, next.as_ref().unwrap_or(value)) { return next; }
+            }
+        }
+        self.convert_members(node, base, value)
+    }
+
+    /// The properties that a union or an intersection declares itself.
+    fn convert_members(&mut self, node: &'a Value, base: &str, value: &Value) -> Option<Value> {
+        let declares = ["properties", "patternProperties", "additionalProperties"].iter().any(|key| has(node, key));
+        if declares { self.convert_object(node, base, value) } else { None }
+    }
+
+    fn convert_array(&mut self, node: &'a Value, base: &str, value: &Value) -> Option<Value> {
+        let first = list(node, "items").or_else(|| list(node, "prefixItems"));
+        if let Value::Array(items) = value { return map_items(items, |item, index| self.convert(item_schema(node, index)?, base, item)); }
+        // A tuple never takes a single value.
+        if first.is_some() { return None; }
+        let item = json::get(node, "items").filter(|node| is_schema(node)).and_then(|node| self.reenter(node, base, value, false));
+        Some(Value::Array(vec![item.unwrap_or_else(|| value.clone())]))
+    }
+
+    fn convert_object(&mut self, node: &'a Value, base: &str, value: &Value) -> Option<Value> {
+        let mut out: Option<Value> = None;
+        for (key, current) in entries(value) {
+            let mut next: Option<Value> = None;
+            let own = map(node, "properties").and_then(|properties| json::get(properties, key));
+            for node in own.into_iter().chain(other_schemas(node, key)) {
+                if let Some(changed) = self.convert(node, base, next.as_ref().unwrap_or(current)) { next = Some(changed); }
+            }
+            put(&mut out, value, key, next);
+        }
+        out
+    }
+
+    // Third pass: what the second left, by type.
+
+    fn by_type(&self, value: &Value, node: &'a Value, base: &str) -> Option<Value> {
+        if !is_schema(node) { return None; }
+        let base = &self.schema.references.base(node, base);
+        let mut out: Option<Value> = None;
+        for member in list(node, "allOf").into_iter().flatten() {
+            if let Some(next) = self.by_type(out.as_ref().unwrap_or(value), member, base) { out = Some(next); }
+        }
+        for key in ["anyOf", "oneOf"] {
+            let Some(branches) = list(node, key) else { continue; };
+            if let Some(next) = self.union_by_type(out.as_ref().unwrap_or(value), branches, base) { out = Some(next); }
+        }
+        let kinds = json::get(node, "type").map(types).unwrap_or_default();
+        let current = out.as_ref().unwrap_or(value);
+        if !(kinds.len() > 1 && kinds.iter().any(|kind| has_type(current, kind))) {
+            if let Some(next) = kinds.iter().find_map(|kind| primitive(current, kind)) { out = Some(next); }
+        }
+        let current = out.as_ref().unwrap_or(value);
+        let next = match current {
+            Value::Object(_) if kinds.contains(&"object") => self.properties_by_type(current, node, base),
+            Value::Array(items) if kinds.contains(&"array") => map_items(items, |item, index| self.by_type(item, item_schema(node, index)?, base)),
+            _ => None,
+        };
+        next.or(out)
+    }
+
+    fn union_by_type(&self, value: &Value, branches: &'a [Value], base: &str) -> Option<Value> {
+        if branches.iter().any(|branch| self.passes(branch, base, value)) { return None; }
+        for branch in branches {
+            let next = self.by_type(value, branch, base);
+            if self.passes(branch, base, next.as_ref().unwrap_or(value)) { return next; }
+        }
+        None
+    }
+
+    fn properties_by_type(&self, value: &Value, node: &'a Value, base: &str) -> Option<Value> {
+        let mut out: Option<Value> = None;
+        for (key, property) in map(node, "properties").map(entries).unwrap_or_default() {
+            put(&mut out, value, key, json::get(value, key).and_then(|current| self.by_type(current, property, base)));
+        }
+        for (key, _) in entries(value) {
+            for node in other_schemas(node, key) {
+                let next = json::get(out.as_ref().unwrap_or(value), key).and_then(|current| self.by_type(current, node, base));
+                put(&mut out, value, key, next);
+            }
+        }
+        out
+    }
+}
+
+/// A constant that a value of another type stands for.
+fn convert_constant(wanted: &Value, value: &Value) -> Option<Value> {
+    let kind = match wanted { Value::Text(_) => "string", Value::Number(_) => "number", Value::Bool(_) => "boolean", _ => return None };
+    convert_to(kind, value).filter(|next| same(next, wanted) && !same(next, value))
+}
+
+/// `text` as JavaScript's `Number` reads it.
+fn read_number(text: &str) -> Option<f64> {
+    let text = text.trim_matches(crate::unicode::is_space);
+    if text.is_empty() { return Some(0.0); }
+    for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+        let Some(digits) = text.get(..2).filter(|start| start.eq_ignore_ascii_case(prefix)).map(|_| &text[2..]) else { continue; };
+        if digits.is_empty() { return None; }
+        let mut value = 0.0;
+        for digit in digits.chars() { value = value * radix as f64 + digit.to_digit(radix)? as f64; }
+        return Some(value);
+    }
+    if !text.bytes().all(|byte| byte.is_ascii_digit() || b"+-.eE".contains(&byte)) { return None; }
+    text.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
+/// `value` as the primitive type `kind`, when it can be read as one.
+fn convert_to(kind: &str, value: &Value) -> Option<Value> {
+    let amount = number(Some(value)).filter(|amount| amount.is_finite());
+    let lower = json::text(value).map(str::to_lowercase);
+    let word = lower.as_deref();
+    match kind {
+        "string" => match value {
+            Value::Text(_) => Some(value.clone()),
+            Value::Null => Some(text("null")),
+            Value::Bool(value) => Some(text(if *value { "true" } else { "false" })),
+            Value::Number(_) => match wire::decimal(amount?) { Value::Number(digits) => Some(Value::Text(digits)), _ => None },
+            _ => None,
+        },
+        "number" | "integer" => {
+            let read = match value {
+                Value::Number(_) => amount?,
+                Value::Bool(value) => f64::from(u8::from(*value)),
+                Value::Null => 0.0,
+                Value::Text(digits) => match read_number(digits) {
+                    Some(read) => read,
+                    None if word == Some("false") => 0.0,
+                    None if word == Some("true") => 1.0,
+                    // A bigint, such as 12n.
+                    None => digits.strip_suffix('n').filter(|digits| {
+                        let digits = digits.strip_prefix('-').unwrap_or(digits);
+                        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0'))
+                    })?.parse::<f64>().ok().filter(|read| read.abs() <= 9007199254740991.0)?,
+                },
+                _ => return None,
+            };
+            let read = if kind == "integer" { read.trunc() } else { read };
+            Some(if amount == Some(read) { value.clone() } else { wire::decimal(read) })
+        }
+        "boolean" => match value {
+            Value::Bool(_) => Some(value.clone()),
+            Value::Null => Some(Value::Bool(false)),
+            _ if word == Some("false") || word == Some("0") || amount == Some(0.0) => Some(Value::Bool(false)),
+            _ if word == Some("true") || word == Some("1") || amount == Some(1.0) => Some(Value::Bool(true)),
+            _ => None,
+        },
+        _ => match value {
+            Value::Null | Value::Bool(false) => Some(Value::Null),
+            _ if matches!(word, Some("undefined" | "null" | "" | "0")) || amount == Some(0.0) => Some(Value::Null),
+            _ => None,
+        },
+    }
+}
+
+/// `value` read as `kind`, when that changes it.
+fn primitive(value: &Value, kind: &str) -> Option<Value> {
+    let amount = number(Some(value));
+    match (kind, value) {
+        ("number" | "integer", Value::Null) => Some(wire::integer(0)),
+        ("number" | "integer", Value::Bool(value)) => Some(wire::integer(u64::from(*value))),
+        ("number" | "integer", Value::Text(digits)) if !digits.trim_matches(crate::unicode::is_space).is_empty() =>
+            read_number(digits).filter(|read| kind == "number" || read.trunc() == *read).map(wire::decimal),
+        ("boolean", Value::Null) => Some(Value::Bool(false)),
+        ("boolean", Value::Text(word)) if word == "true" || word == "false" => Some(Value::Bool(word == "true")),
+        ("boolean", Value::Number(_)) if amount == Some(1.0) || amount == Some(0.0) => Some(Value::Bool(amount == Some(1.0))),
+        ("string", Value::Null) => Some(text("")),
+        ("string", Value::Number(_) | Value::Bool(_)) => convert_to(kind, value),
+        ("null", Value::Bool(false)) => Some(Value::Null),
+        ("null", Value::Text(word)) if word.is_empty() => Some(Value::Null),
+        ("null", Value::Number(_)) if amount == Some(0.0) => Some(Value::Null),
+        _ => None,
+    }
+}
+
+/// `arguments` checked against a tool's parameters and converted to them, or what is wrong with them in Pi's words
+/// (packages/ai/src/utils/validation.ts).
+pub fn tool_arguments(name: &str, parameters: &Value, arguments: &Value) -> Result<Value, String> {
+    let options = crate::schema::Options { formats: true, reject_unresolved: true, ..Default::default() };
+    let schema = Schema::new(parameters, options)?;
+    let value = coerce(&schema, arguments);
+    let problems = schema.problems(&value);
+    if problems.is_empty() { return Ok(value); }
+    let lines: Vec<String> = problems.iter().map(|problem| {
+        let path: Vec<String> = problem.path.split('/').skip(1).map(|part| part.replace("~1", "/").replace("~0", "~")).collect();
+        format!("  - {}: {}", if problem.path.is_empty() { String::from("root") } else { path.join(".") }, problem.message)
+    }).collect();
+    Err(format!("Validation failed for tool \"{}\":\n{}\n\nReceived arguments:\n{}", name, lines.join("\n"), json::stringify_pretty(arguments)))
+}

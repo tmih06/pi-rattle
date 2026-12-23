@@ -1,0 +1,724 @@
+#![dialect(Rust)]
+
+use crate::codemode_discovery::{describe_output, listing, Catalog};
+use crate::json::{self, Value};
+use crate::models::field;
+use crate::session_file::Journal;
+use std::{env, fs, slice, str};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+type Receive = extern "C" fn(&mut Vec<u8>, *const u8, usize);
+type CallReply = extern "C" fn(usize, *const u8, usize);
+type ScriptCall = extern "C" fn(&mut ScriptHost<'_>, *const u8, usize, *const u8, usize, CallReply, usize);
+type ScriptNext = extern "C" fn(&mut ScriptHost<'_>, CallReply, usize);
+
+/// What the session answers a script's request with.
+pub enum Answer {
+    Value(Value),
+    /// The call runs; `#next` returns its result.
+    Started,
+    /// A started call ended, answering `#next`.
+    Ended(String, Result<Value, String>),
+}
+
+/// Runs one request of a script: a tool by name and call id, or a `#` request of the script host.
+pub type Host<'a> = dyn FnMut(&mut String, &str, &Value) -> Result<Answer, String> + 'a;
+
+/// A `models.classify()` or `models.generateImages()` call that has not started.
+struct ModelCall { call: usize, request: Value }
+
+/// `models.*` calls of one script that may be in flight.
+const MODEL_CALLS: usize = 4;
+const ARGS_PREVIEW: usize = 200;
+const ERROR_PREVIEW: usize = 500;
+
+struct ScriptHost<'a> {
+    call: Option<&'a mut Host<'a>>,
+    catalog: Vec<Value>,
+    namespaces: Vec<Value>,
+    parent: &'a str,
+    calls: Vec<Value>,
+    /// The id each call runs under, which `calls` shows once a tool ended, and when it began.
+    ids: Vec<String>,
+    started: Vec<std::time::Instant>,
+    tool_calls: usize,
+    models: Option<Value>,
+    model_calls: usize,
+    model_queue: std::collections::VecDeque<ModelCall>,
+    models_running: usize,
+    /// Queued model calls that the session answered at once, for the next `#next`.
+    answered: Vec<(usize, Value)>,
+    generated_images: usize,
+    usage: Option<Value>,
+}
+
+unsafe extern "C" {
+    fn pi_script_run(source: *const u8, size: usize, state: *const u8, state_size: usize,
+        timeout: u32, receive: Receive, output: &mut Vec<u8>, names: *const u8, names_size: usize,
+        call: ScriptCall, next: ScriptNext, host: &mut ScriptHost<'_>) -> i32;
+}
+
+extern "C" fn receive(output: &mut Vec<u8>, bytes: *const u8, count: usize) {
+    output.extend_from_slice(unsafe { slice::from_raw_parts(bytes, count) });
+}
+
+extern "C" fn script_call(host: &mut ScriptHost<'_>, name: *const u8, name_size: usize, args: *const u8,
+    args_size: usize, reply: CallReply, output: usize) {
+    let result = (|| {
+        let name = str::from_utf8(unsafe { slice::from_raw_parts(name, name_size) }).map_err(|_| String::from("Invalid tool name"))?;
+        let args = str::from_utf8(unsafe { slice::from_raw_parts(args, args_size) }).map_err(|_| String::from("Invalid tool arguments"))?;
+        let args = json::parse(args).map_err(|_| String::from("Invalid tool arguments"))?;
+        host.refresh_discovery(name, &args)?;
+        match name {
+            "#api" => Ok(value_reply(Some(Value::Text(host.discovery().api(arguments(&args)))))),
+            "#searchTools" => host.discovery().search_tools(arguments(&args)).map(|value| value_reply(Some(value))),
+            "#describeTool" => host.discovery().describe_tool(arguments(&args)).map(value_reply),
+            "#describeNamespace" => host.discovery().describe_namespace(arguments(&args)).map(value_reply),
+            _ if name.starts_with("models.") => host.call_model(name, &args),
+            _ => host.call_tool(name, args),
+        }
+    })();
+    send_reply(result.unwrap_or_else(|error| object([("error", Value::Text(error))])), reply, output);
+}
+
+extern "C" fn script_next(host: &mut ScriptHost<'_>, reply: CallReply, output: usize) {
+    let ended = host.next_call();
+    send_reply(ended.unwrap_or_else(|| object([])), reply, output);
+}
+
+fn send_reply(envelope: Value, reply: CallReply, output: usize) {
+    let mut record = json::stringify(&envelope);
+    let size = record.len();
+    record.push('\0');
+    reply(output, record.as_bytes().as_ptr(), size);
+}
+
+fn value_reply(value: Option<Value>) -> Value {
+    match value {
+        Some(value) => object([("value", value)]),
+        None => object([]),
+    }
+}
+
+pub fn preview(value: String, limit: usize) -> String {
+    if value.encode_utf16().count() <= limit { return value; }
+    let mut units = 0;
+    let mut shown: String = value.chars().take_while(|ch| {
+        units += ch.len_utf16();
+        units <= limit - 3
+    }).collect();
+    shown.push_str("...");
+    shown
+}
+
+impl ScriptHost<'_> {
+    /// Notes a call. That of a tool has no id of its own to show until it ends.
+    fn begin(&mut self, id: String, name: &str, args: String) -> usize {
+        let model = name.starts_with("models.");
+        let shown = if model { id.clone() } else { format!("{}/?", self.parent) };
+        let starting = if model { String::new() } else { id.clone() };
+        self.calls.push(object([("id", Value::Text(shown)), ("name", text(name)),
+            ("args", Value::Text(preview(args, ARGS_PREVIEW))), ("status", text("running"))]));
+        self.ids.push(id);
+        self.started.push(std::time::Instant::now());
+        self.publish(starting.as_str());
+        self.calls.len() - 1
+    }
+
+    /// Shows the calls so far while the script runs, or once the tool call `starting` started.
+    fn publish(&mut self, starting: &str) {
+        let calls = Value::Array(self.calls.clone());
+        if let Some(call) = self.call.as_deref_mut() { let _ = call(&mut String::from("#progress"), starting, &calls); }
+    }
+
+    /// Notes that a call was cut off by the end of the script.
+    fn stop(&mut self, call: usize) {
+        if let Value::Object(fields) = &mut self.calls[call] { json::set_entry(fields, String::from("status"), text("cancelled")); }
+    }
+
+    fn end(&mut self, call: usize, status: &str, error: Option<&str>) {
+        let elapsed = self.started[call].elapsed().as_millis();
+        if let Value::Object(fields) = &mut self.calls[call] {
+            json::set_entry(fields, String::from("status"), text(status));
+            json::set_entry(fields, String::from("durationMs"), Value::Number(elapsed.to_string()));
+            if let Some(error) = error {
+                json::set_entry(fields, String::from("error"), Value::Text(preview(String::from(error), ERROR_PREVIEW)));
+            }
+        }
+        self.publish("");
+    }
+
+    fn call_tool(&mut self, requested: &str, args: Value) -> Result<Value, String> {
+        let failed = requested == "#failed";
+        let (mut name, args) = if failed || requested == "#pending" {
+            let Value::Array(args) = args else { return Err(String::from("Invalid failed tool arguments")); };
+            let name = args.first().and_then(json::text).ok_or_else(|| String::from("Invalid failed tool name"))?;
+            (String::from(name), args.get(1).cloned().unwrap_or(Value::Null))
+        } else { (String::from(requested), args) };
+        // A tool that cannot be called does not count.
+        if !failed { self.tool_calls += 1; }
+        let id = if failed { String::new() } else { format!("{}/{}", self.parent, self.tool_calls) };
+        let index = self.begin(id.clone(), name.as_str(), json::stringify(&args));
+        let failed_namespace = self.namespaces.iter().filter_map(|namespace| {
+            let namespace_name = field(namespace, "name")?;
+            let error = field(namespace, "connectionError")?;
+            name.strip_prefix(namespace_name)?.starts_with("__").then_some((namespace_name, error))
+        }).max_by_key(|(name, _)| name.len());
+        let result = if let Some((namespace, error)) = failed_namespace.filter(|_| failed) {
+            Err(format!("Tool \"{}\" is not available: {} failed to connect: {}", name, namespace, error))
+        } else if failed { Err(format!("Tool {} is not available", name)) }
+        else {
+            match self.call.as_deref_mut() {
+                Some(call) => call(&mut name, id.as_str(), &args),
+                None => Err(String::from("Tools are unavailable")),
+            }
+        };
+        if let Value::Object(fields) = &mut self.calls[index] {
+            json::set_entry(fields, String::from("name"), Value::Text(name));
+        }
+        match result {
+            Ok(Answer::Value(value)) => Ok(self.end_tool(index, Ok(value))),
+            Ok(_) => Ok(object([("pending", Value::Number(index.to_string()))])),
+            Err(error) => Ok(self.end_tool(index, Err(error))),
+        }
+    }
+
+    fn end_tool(&mut self, call: usize, result: Result<Value, String>) -> Value {
+        let id = self.ids[call].clone();
+        if let Value::Object(fields) = &mut self.calls[call] {
+            if !id.is_empty() { json::set_entry(fields, String::from("id"), Value::Text(id)); }
+        }
+        // A call can fail and still have a value for the script.
+        let failed = match self.call.as_deref_mut().map(|host| host(&mut String::from("#failure"), "", &Value::Null)) {
+            Some(Ok(Answer::Value(Value::Text(error)))) => Some(error),
+            Some(Ok(Answer::Started)) => {
+                self.stop(call);
+                return object([("error", text("Operation aborted"))]);
+            }
+            _ => None,
+        };
+        match result {
+            Ok(value) => {
+                self.end(call, if failed.is_some() { "error" } else { "ok" }, failed.as_deref());
+                object([("value", value)])
+            }
+            Err(error) => {
+                self.end(call, "error", Some(error.as_str()));
+                object([("error", Value::Text(error))])
+            }
+        }
+    }
+
+    fn call_model(&mut self, method: &str, args: &Value) -> Result<Value, String> {
+        let (Some(catalog), Value::Array(args)) = (self.models.as_ref(), args) else { return Err(String::from("Models are unavailable")); };
+        if let Some(found) = crate::codemode_models::lookup(catalog, method, args) { return found.map(value_reply); }
+        let request = crate::codemode_models::check(catalog, method, args)?;
+        self.model_calls += 1;
+        let id = format!("{}/{}/{}", self.parent, method, self.model_calls);
+        let model = format!("{}/{}", field(&request.model, "provider").unwrap_or(""), field(&request.model, "id").unwrap_or(""));
+        let call = self.begin(id, method, model);
+        self.model_queue.push_back(ModelCall { call, request: object([("method", text(method)), ("model", request.model),
+            ("context", request.context), ("options", Value::Object(request.options))]) });
+        if self.models_running < MODEL_CALLS {
+            if let Some((_, result)) = self.start_model() { return Ok(object([("value", result)])); }
+        }
+        Ok(object([("pending", Value::Number(call.to_string()))]))
+    }
+
+    /// Starts the first queued model call and returns its result when the session answers at once.
+    fn start_model(&mut self) -> Option<(usize, Value)> {
+        let ModelCall { call, request } = self.model_queue.pop_front()?;
+        let id = self.ids[call].clone();
+        let started = self.call.as_deref_mut().map(|host| host(&mut String::from("#model"), id.as_str(), &request));
+        match started {
+            Some(Ok(Answer::Value(result))) => {
+                self.end_model(call, &result);
+                Some((call, result))
+            }
+            _ => {
+                self.models_running += 1;
+                None
+            }
+        }
+    }
+
+    fn end_model(&mut self, call: usize, result: &Value) {
+        let status = match field(result, "stopReason") {
+            Some("stop") => "ok", Some("aborted") => "cancelled", _ => "error",
+        };
+        self.end(call, status, field(result, "errorMessage"));
+        if let Some(usage) = json::get(result, "usage") {
+            if let (Some(cost), Value::Object(fields)) = (json::get(usage, "cost").and_then(|cost| json::get(cost, "total")), &mut self.calls[call]) {
+                json::set_entry(fields, String::from("cost"), cost.clone());
+            }
+            self.usage = Some(match self.usage.take() {
+                Some(previous) => crate::agent::combine_usage(previous, usage),
+                None => usage.clone(),
+            });
+        }
+        if let Some(Value::Array(output)) = json::get(result, "output") {
+            self.generated_images += output.iter().filter(|block| field(block, "type") == Some("image")).count();
+        }
+    }
+
+    fn next_call(&mut self) -> Option<Value> {
+        if let Some((call, result)) = self.answered.pop() { return Some(ended(call, object([("value", result)]))); }
+        let Ok(Answer::Ended(id, result)) = (self.call.as_deref_mut()?)(&mut String::from("#next"), "", &Value::Null) else { return None; };
+        let call = self.ids.iter().position(|call| *call == id)?;
+        if !field(&self.calls[call], "name")?.starts_with("models.") { return Some(ended(call, self.end_tool(call, result))); }
+        self.models_running -= 1;
+        let result = match result {
+            Ok(result) => {
+                self.end_model(call, &result);
+                object([("value", result)])
+            }
+            Err(error) => {
+                self.end(call, "error", Some(error.as_str()));
+                object([("error", Value::Text(error))])
+            }
+        };
+        while self.models_running < MODEL_CALLS && !self.model_queue.is_empty() {
+            if let Some((queued, value)) = self.start_model() { self.answered.push((queued, value)); }
+        }
+        Some(ended(call, result))
+    }
+}
+
+fn ended(call: usize, mut reply: Value) -> Value {
+    if let Value::Object(fields) = &mut reply { fields.push((String::from("call"), Value::Number(call.to_string()))); }
+    reply
+}
+
+fn text(value: &str) -> Value { Value::Text(String::from(value)) }
+
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(key, value)| (String::from(key), value)).collect())
+}
+
+fn arguments(args: &Value) -> &[Value] {
+    match args { Value::Array(args) => args.as_slice(), _ => &[] }
+}
+
+impl ScriptHost<'_> {
+    fn discovery(&self) -> Catalog<'_> { Catalog::new(&self.catalog, &self.namespaces) }
+
+    fn refresh_discovery(&mut self, method: &str, args: &Value) -> Result<(), String> {
+        let named = self.discovery().named(method, arguments(args)).into_iter().map(String::from).collect::<Vec<_>>();
+        let pending: Vec<Value> = self.namespaces.iter().filter(|namespace| matches!(json::get(namespace, "connecting"), Some(Value::Bool(true))) &&
+            field(namespace, "name").is_some_and(|name| named.iter().any(|named| named == name))).filter_map(|namespace| json::get(namespace, "name").cloned()).collect();
+        if pending.is_empty() { return Ok(()); }
+        let Some(call) = self.call.as_deref_mut() else { return Ok(()); };
+        let Answer::Value(result) = call(&mut String::from("#discoverMcp"), "", &Value::Array(pending))? else { return Ok(()); };
+        if let Some(Value::Array(namespaces)) = json::get(&result, "namespaces") {
+            self.namespaces = namespaces.clone();
+        }
+        if let Some(Value::Array(tools)) = json::get(&result, "tools") {
+            for tool in tools {
+                if !self.catalog.iter().any(|existing| field(existing, "name") == field(tool, "name")) {
+                    self.catalog.push(tool.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The name scripts call a tool by.
+pub fn identifier(name: &str) -> String {
+    let mut id = String::new();
+    for ch in name.chars() {
+        let valid = ch.is_ascii_alphabetic() || matches!(ch, '_' | '$') || (!id.is_empty() && ch.is_ascii_digit());
+        id.push(if valid { ch } else { '_' });
+    }
+    if id.is_empty() { id.push('_'); }
+    id
+}
+
+pub fn model_tool_description(tool: &Value) -> Option<String> {
+    let schema = json::get(tool, "outputSchema")?;
+    let name = field(tool, "name")?;
+    let output = describe_output(name, schema)?;
+    Some(format!("{}\n\nCodemode: `tools.{}(args)` resolves to {}.",
+        field(tool, "description").unwrap_or("").trim(), identifier(name), output))
+}
+
+pub fn store_state(branch: Value) -> Value {
+    let mut state = Vec::new();
+    if let Value::Array(entries) = branch {
+        for entry in entries {
+            if field(&entry, "type") != Some("custom") || field(&entry, "customType") != Some("codemode-store") { continue; }
+            let Some(data) = json::get(&entry, "data") else { continue; };
+            let (Some(Value::Object(set)), Some(Value::Array(deleted))) =
+                (json::get(data, "set"), json::get(data, "delete")) else { continue; };
+            if deleted.iter().any(|key| json::text(key).is_none()) { continue; }
+            state.retain(|(key, _): &(String, Value)| !deleted.iter().any(|item| json::text(item) == Some(key.as_str())));
+            for (key, value) in set { json::set_entry(&mut state, key.clone(), value.clone()); }
+        }
+    }
+    Value::Object(state)
+}
+
+/// A page of the documentation, in the package next to the executable.
+pub fn docs_path(page: &str) -> String {
+    let package = env::var("PI_PACKAGE_DIR").ok().filter(|path| !path.is_empty()).map(std::path::PathBuf::from)
+        .or_else(|| env::current_exe().ok().and_then(|exe| exe.as_path().parent().map(std::path::PathBuf::from)))
+        .unwrap_or_default();
+    package.join("docs").join(page).to_string_lossy().into_owned()
+}
+
+/// The tool's description.
+pub fn description() -> String {
+    format!("{}\n`models`: classifiers and image generation, described in the same file. When a script does not work as described: {}.",
+        include_str!("codemode.txt").trim_end(), docs_path("codemode.md"))
+}
+
+const DEFAULT_TOKENS: u64 = 10_000;
+
+fn source_options(input: &str) -> Result<(&str, u32, u64), String> {
+    const PREFIX: &str = "// @options:";
+    const FIELDS: &str = "`max_output_tokens` and `timeout_ms`";
+    if input.trim().is_empty() {
+        return Err(String::from("Expected JavaScript source text (non-empty). Provide JS only, optionally with a first line `// @options: {\"max_output_tokens\": 1000}`."));
+    }
+    let mut lines = input.split('\n');
+    let first = lines.next().unwrap_or("").trim_start();
+    for (index, line) in lines.enumerate() {
+        if line.trim_start().starts_with(PREFIX) {
+            return Err(format!("The {} line must be the first line of the input; found one on line {}", PREFIX, index + 2));
+        }
+    }
+    let Some(directive) = first.strip_prefix(PREFIX) else { return Ok((input, 0, DEFAULT_TOKENS)); };
+    let code = input.find('\n').map(|offset| &input[offset..]).unwrap_or("");
+    if code.trim().is_empty() {
+        return Err(String::from("The @options line must be followed by JavaScript source on subsequent lines"));
+    }
+    let fields = match json::parse(directive.trim()) {
+        Ok(Value::Object(fields)) => fields,
+        _ => return Err(format!("@options must be a JSON object with supported fields {}", FIELDS)),
+    };
+    for (key, _) in &fields {
+        if key.as_str() != "timeout_ms" && key.as_str() != "max_output_tokens" {
+            return Err(format!("@options only supports {}; got `{}`", FIELDS, key));
+        }
+    }
+    let mut timeout = 0;
+    let mut tokens = DEFAULT_TOKENS;
+    for (key, value) in &fields {
+        let number = match value {
+            Value::Number(value) => value.as_str().parse::<f64>().ok(),
+            _ => None,
+        };
+        if key.as_str() == "max_output_tokens" {
+            let Some(number) = number.filter(|n| *n >= 0.0 && *n <= 9007199254740991.0 && ((*n as u64) as f64) == *n) else {
+                return Err(String::from("@options field `max_output_tokens` must be a non-negative safe integer"));
+            };
+            tokens = number as u64;
+            continue;
+        }
+        let Some(number) = number.filter(|n| *n >= 1.0 && *n <= 2147483647.0 && ((*n as u32) as f64) == *n) else {
+            return Err(String::from("@options field `timeout_ms` must be a positive integer up to 2147483647"));
+        };
+        timeout = number as u32;
+    }
+    Ok((code, timeout, tokens))
+}
+
+fn format_output<'a>(result: &'a Value) -> Vec<(String, Option<&'a Value>)> {
+    let mut output = String::new();
+    let mut blocks = Vec::new();
+    let images = match json::get(result, "images") {
+        Some(Value::Array(items)) => &items[..],
+        _ => &[],
+    };
+    let mut images = images.iter().peekable();
+    let value = json::get(result, "value").map(|value| json::text(value)
+        .map(String::from).unwrap_or_else(|| json::stringify(value)));
+    let items = match json::get(result, "text") {
+        Some(Value::Array(items)) => &items[..],
+        _ => &[],
+    };
+    let total = items.len() + usize::from(value.is_some());
+    for (index, item) in items.iter().filter_map(json::text).chain(value.as_deref()).enumerate() {
+        while images.peek().is_some_and(|image|
+            matches!(json::get(image, "afterText"), Some(Value::Number(n)) if n.as_str().parse::<usize>().ok() == Some(index))) {
+            blocks.push((std::mem::take(&mut output), images.next()));
+        }
+        if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
+        if total > 1 { output.push_str(format!("==> text {}/{} <==\n", index + 1, total).as_str()); }
+        output.push_str(item);
+    }
+    for image in images {
+        blocks.push((std::mem::take(&mut output), Some(image)));
+    }
+    if let Some(Value::Array(lines)) = json::get(result, "console").filter(|value| matches!(value, Value::Array(lines) if !lines.is_empty())) {
+        if !output.is_empty() && !output.ends_with('\n') { output.push('\n'); }
+        output.push_str("<console_output>\n");
+        for line in lines {
+            if let Value::Array(parts) = line {
+                for (index, part) in parts.iter().filter_map(json::text).enumerate() {
+                    if index > 0 { output.push(' '); }
+                    output.push_str(part);
+                }
+            }
+            output.push('\n');
+        }
+        output.push_str("</console_output>");
+    }
+    blocks.push((output, None));
+    blocks
+}
+
+fn spill(output: &[u8], extension: &str) -> Result<String, &'static str> {
+    let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create output filename")?;
+    let path = env::temp_dir().join(format!("pi-codemode-{}.{}", uuid.trim(), extension));
+    let name = path.as_path().to_str().ok_or("Invalid output filename")?;
+    let mut options = fs::OpenOptions::new();
+    let mut file = options.create_new(true).write(true).mode(0o600).open(&path)
+        .map_err(|_| "Could not create output file")?;
+    if file.write_all(output).is_err() {
+        let _ = fs::remove_file(&path);
+        return Err("Could not write output file");
+    }
+    Ok(String::from(name))
+}
+
+fn output_budget(output: String, tokens: u64) -> (String, Option<String>) {
+    let length = output.encode_utf16().count();
+    let budget = (tokens * 4) as usize;
+    if length <= budget { return (output, None); }
+    let mut head = 0;
+    let mut tail = output.len();
+    let mut units = 0;
+    for (index, ch) in output.char_indices() {
+        units += ch.len_utf16();
+        if units <= budget / 2 { head = index + ch.len_utf8(); }
+        if units - ch.len_utf16() >= length - (budget - budget / 2) {
+            tail = index;
+            break;
+        }
+    }
+    let mut shown = format!("Warning: truncated output (original token count: {})\nTotal output lines: {}\n\n{}…{} tokens truncated…{}",
+        (length + 3) / 4, output.split('\n').count(), &output[..head], (length - budget + 3) / 4, &output[tail..]);
+    match spill(output.as_bytes(), "txt") {
+        Ok(path) => {
+            shown.push_str(format!("\n\n[Full output: {} (read with offset/limit)]", path).as_str());
+            (shown, Some(path))
+        }
+        Err(error) => {
+            shown.push_str(format!("\n\n[Could not save the full output: {}]", error).as_str());
+            (shown, None)
+        }
+    }
+}
+
+fn image_label(data: &str, mime: &str) -> String {
+    let extension = match mime {
+        "image/png" => "png", "image/jpeg" => "jpg", "image/gif" => "gif", _ => "webp",
+    };
+    let mut bytes = Vec::new();
+    let mut bits = 0;
+    let mut pending = 0u32;
+    for byte in data.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => break,
+        };
+        pending = (pending << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((pending >> bits) as u8);
+        }
+    }
+    let size = crate::tools::format_size(bytes.len());
+    match spill(&bytes, extension) {
+        Ok(path) => format!("[Image saved to {} ({}, {})]", path, mime, size),
+        Err(error) => format!("[Image ({}, {}) could not be saved: {}]", mime, size, error),
+    }
+}
+
+fn add_content(content: &mut Vec<Value>, output: &str) {
+    if output.is_empty() { return; }
+    if let Some(Value::Object(fields)) = content.last_mut() {
+        if let Some((_, Value::Text(previous))) = fields.iter_mut().find(|(name, _)| name.as_str() == "text") {
+            if !previous.ends_with('\n') { previous.push('\n'); }
+            previous.push_str(output);
+            return;
+        }
+    }
+    content.push(object([("type", text("text")), ("text", text(output))]));
+}
+
+pub fn run(code: &str, journal: Option<&mut Journal>) -> Result<(Value, Vec<Value>), &'static str> {
+    run_script(code, journal, false, &[], &[], "", None)
+}
+
+pub fn run_tool<'a>(args: &Value, journal: Option<&mut Journal>, catalog: &'a [Value], namespaces: &'a [Value], parent: &'a str,
+    call: &'a mut Host<'a>) -> Result<(Value, Vec<Value>), &'static str> {
+    let code = field(args, "code").ok_or("Expected codemode source")?;
+    let (mut result, entries) = run_script(code, journal, true, catalog, namespaces, parent, Some(call))?;
+    if let Some(error) = field(&result, "error") {
+        let content = Value::Array(vec![object([("type", text("text")), ("text", text(error))])]);
+        if let Value::Object(fields) = &mut result {
+            json::set_entry(fields, String::from("content"), content);
+        }
+    }
+    if let Value::Object(fields) = &mut result {
+        if !fields.iter().any(|(key, _)| key == "details") {
+            json::set_entry(fields, String::from("details"), object([("calls", Value::Array(Vec::new()))]));
+        }
+    }
+    Ok((result, entries))
+}
+
+fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog: &'a [Value], namespaces: &'a [Value], parent: &'a str,
+    mut call: Option<&'a mut Host<'a>>) -> Result<(Value, Vec<Value>), &'static str> {
+    let started = std::time::Instant::now();
+    let sessionless = journal.is_none();
+    if code.len() > 1024 * 1024 { return Err("Codemode script exceeds 1 MiB"); }
+    let (code, timeout, tokens) = match source_options(code) {
+        Ok(options) => options,
+        Err(error) => return Ok((object([("isError", Value::Bool(true)), ("error", Value::Text(error))]), Vec::new())),
+    };
+    if let Some(call) = call.as_deref_mut() { let _ = call(&mut String::from("#progress"), "", &Value::Array(Vec::new())); }
+    let mut source = format!("(async () => {{{}\n}})", code);
+    let mut state = match journal.as_ref().map(|journal| store_state(journal.branch_values())) {
+        Some(Value::Object(state)) => json::stringify(&Value::Object(state.into_iter()
+            .map(|(key, value)| (key, text(&json::stringify(&value)))).collect())),
+        _ => String::from("{}"),
+    };
+    let (size, state_size) = (source.len(), state.len());
+    source.push('\0');
+    state.push('\0');
+    let mut output = Vec::new();
+    let models = match call.as_deref_mut().map(|call| call(&mut String::from("#models"), "", &Value::Null)) {
+        Some(Ok(Answer::Value(catalog @ Value::Object(_)))) => Some(catalog),
+        _ => None,
+    };
+    let mut names = json::stringify(&object([
+        ("models", Value::Bool(models.is_some())),
+        ("tools", Value::Array(catalog.iter().map(listing).collect())),
+        ("failed", Value::Array(namespaces.iter().filter_map(|namespace| {
+            field(namespace, "connectionError")?;
+            json::get(namespace, "name").cloned()
+        }).collect())),
+        ("pending", Value::Array(namespaces.iter().filter_map(|namespace| {
+            matches!(json::get(namespace, "connecting"), Some(Value::Bool(true)))
+                .then(|| json::get(namespace, "name").cloned()).flatten()
+        }).collect())),
+    ]));
+    let names_size = names.len();
+    names.push('\0');
+    let mut host = ScriptHost { call, catalog: catalog.to_vec(), namespaces: namespaces.to_vec(), parent, calls: Vec::new(),
+        ids: Vec::new(), started: Vec::new(), tool_calls: 0, models, model_calls: 0, model_queue: std::collections::VecDeque::new(),
+        models_running: 0, answered: Vec::new(), generated_images: 0, usage: None };
+    let status = unsafe { pi_script_run(source.as_bytes().as_ptr(), size, state.as_bytes().as_ptr(), state_size,
+        timeout, receive, &mut output, names.as_bytes().as_ptr(), names_size, script_call, script_next, &mut host) };
+    for call in 0..host.calls.len() {
+        if field(&host.calls[call], "status") == Some("running") { host.stop(call); }
+    }
+    let failure = if status == 0 { None } else {
+        Some(match status {
+            -2 => "Script timed out",
+            -3 => "Script output exceeded its limits",
+            _ => "Script failed",
+        })
+    };
+    if let Some(error) = failure.filter(|_| !tool) {
+        return Ok((object([("isError", Value::Bool(true)), ("error", text(error))]), Vec::new()));
+    }
+    let serialized = str::from_utf8(&output).map_err(|_| "Invalid codemode output encoding")?;
+    let result = if failure.is_some() && output.is_empty() { object([]) }
+        else { json::parse(serialized).map_err(|_| "Invalid codemode output")? };
+    let mut entries = Vec::new();
+    if let Some(Value::Array(changes)) = json::get(&result, "changes").filter(|_| failure.is_none()) {
+        let mut set = Vec::new();
+        let mut deleted = Vec::new();
+        for change in changes {
+            let Value::Array(parts) = change else { return Err("Invalid codemode change"); };
+            let Some(key) = parts.first().and_then(json::text) else { return Err("Expected codemode key"); };
+            if let Some(value) = parts.get(1) {
+                let decoded = json::parse(json::text(value).ok_or("Expected encoded codemode value")?)
+                    .map_err(|_| "Invalid encoded codemode value")?;
+                deleted.retain(|item| json::text(item) != Some(key));
+                json::set_entry(&mut set, String::from(key), decoded);
+            } else {
+                set.retain(|(name, _)| name.as_str() != key);
+                if !deleted.iter().any(|item| json::text(item) == Some(key)) { deleted.push(text(key)); }
+            }
+        }
+        if let Some(journal) = journal.filter(|_| !set.is_empty() || !deleted.is_empty()) {
+            entries = journal.append_boundary(&[object([("type", text("custom")), ("customType", text("codemode-store")),
+                ("data", object([("set", Value::Object(set)), ("delete", Value::Array(deleted))]))])])?;
+        }
+    }
+    let mut reply = if tool { Vec::new() } else { vec![(String::from("isError"), Value::Bool(failure.is_some()))] };
+    let failing = failure.is_some();
+    if let Some(value) = json::get(&result, "value") { reply.push((String::from("value"), value.clone())); }
+    let mut blocks = format_output(&result);
+    if let Some(failure) = failure {
+        let error = field(&result, "error").unwrap_or(failure);
+        let mut message = format!("Script error:\n{}", error);
+        // The frames of the host's own members say nothing about the script.
+        for frame in field(&result, "stack").unwrap_or("").lines().filter(|frame| !frame.trim().is_empty() && !frame.contains("<codemode tools>")) {
+            message.push('\n');
+            message.push_str(frame.trim_end());
+        }
+        message.push_str("\n\n");
+        if host.calls.is_empty() {
+            message.push_str("No tool calls were made.");
+        } else {
+            message.push_str("Tool calls made before the failure (they are not undone): ");
+            let calls: Vec<String> = host.calls.iter().map(|call|
+                format!("{} ({})", field(call, "name").unwrap_or(""), field(call, "status").unwrap_or(""))).collect();
+            message.push_str(calls.join(", ").as_str());
+        }
+        blocks.push((message, None));
+    }
+    if host.generated_images > 0 && !blocks.iter().any(|(_, image)| image.is_some()) {
+        blocks.push((format!("Note: models.generateImages() returned {} image{} that the script did not show. Show each image block of result.output with image(block).",
+            host.generated_images, if host.generated_images == 1 { "" } else { "s" }), None));
+    }
+    let combined = blocks.iter().map(|(part, _)| part.as_str()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+    let truncated = combined.encode_utf16().count() as u64 > tokens * 4;
+    let (output, path) = output_budget(combined, tokens);
+    let mut content = Vec::new();
+    let mut labels: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    if truncated { add_content(&mut content, output.as_str()); }
+    for (part, image) in blocks {
+        if !truncated { add_content(&mut content, part.as_str()); }
+        if let Some(image) = image {
+            let data = field(image, "data").ok_or("Invalid codemode image")?;
+            let mime = field(image, "mimeType").ok_or("Invalid codemode image type")?;
+            let label = labels.entry(data).or_insert_with(|| image_label(data, mime));
+            add_content(&mut content, label.as_str());
+            content.push(object([("type", text("image")), ("data", text(data)), ("mimeType", text(mime))]));
+        }
+    }
+    if !tool && !output.is_empty() { reply.push((String::from("output"), Value::Text(output))); }
+    if sessionless || tool { content.insert(0, header(failure.is_none(), started)); }
+    if sessionless || tool || !labels.is_empty() { reply.push((String::from("content"), Value::Array(content))); }
+    if tool {
+        let mut details = vec![(String::from("calls"), Value::Array(host.calls))];
+        if let Some(path) = path.as_ref() { details.push((String::from("fullOutputPath"), text(path.as_str()))); }
+        reply.push((String::from("details"), Value::Object(details)));
+        if let Some(usage) = host.usage { reply.push((String::from("usage"), usage)); }
+        if failing { reply.push((String::from("isError"), Value::Bool(true))); }
+    }
+    if let Some(path) = path { reply.push((String::from("fullOutputPath"), Value::Text(path))); }
+    Ok((Value::Object(reply), entries))
+}
+
+fn header(success: bool, started: std::time::Instant) -> Value {
+    let deciseconds = (started.elapsed().as_millis() + 50) / 100;
+    let status = if success { "completed" } else { "failed" };
+    object([("type", text("text")), ("text",
+        text(&format!("Script {}\nWall time {}.{} seconds\nOutput:\n", status, deciseconds / 10, deciseconds % 10)))])
+}

@@ -1,0 +1,532 @@
+#![dialect(Rust)]
+
+//! What the prompt suggests while someone types: commands, their arguments, and paths.
+
+use crate::editor::Editor;
+use crate::fuzzy::FuzzyQuery;
+use crate::regex;
+use crate::search;
+use crate::select_list::{Item, SelectList, Style};
+use crate::slash_completion;
+use crate::unicode::{compare, is_space};
+use std::fs;
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+const MOST_PATHS: usize = 20;
+
+/// Something that a command can be given.
+pub struct Argument {
+    /// What the typed text is compared with.
+    pub search: String,
+    pub penalty: f64,
+    pub value: String,
+    pub label: String,
+    pub description: String,
+}
+
+/// The list below the prompt.
+struct Menu {
+    list: SelectList<'static>,
+    /// Whether Tab asked for paths.
+    forced: bool,
+    prefix: String,
+    line: usize,
+    /// The line up to the text that a choice replaces, and that text.
+    before: String,
+    text: String,
+}
+
+/// The `@` that opened a file search. A chosen path replaces it, but completion goes on inside the path as if it
+/// were still there.
+struct RemovedTrigger { line: usize, before: String, inserted: String }
+
+/// The line with the cursor as completion sees it.
+struct View { line: usize, text: String, cursor: usize, trigger: Option<usize> }
+
+#[derive(Clone, Copy)]
+struct Request { forced: bool, tab: bool }
+
+/// What Enter did with the list.
+pub enum Confirmed { Nothing, Applied, Submit }
+
+#[derive(Default)]
+pub struct Autocomplete {
+    commands: Vec<Item>,
+    arguments: Vec<(&'static str, Vec<Argument>)>,
+    directory: String,
+    most_visible: usize,
+    menu: Option<Menu>,
+    trigger: Option<RemovedTrigger>,
+    request: Option<Request>,
+}
+
+impl Autocomplete {
+    pub fn new(most_visible: usize) -> Self { Self { most_visible, ..Self::default() } }
+
+    pub fn set_most_visible(&mut self, most_visible: usize) { self.most_visible = most_visible; }
+
+    pub fn set_commands(&mut self, commands: Vec<Item>, directory: &str) {
+        self.commands = commands;
+        self.directory = String::from(directory);
+        self.forget();
+    }
+
+    pub fn set_arguments(&mut self, command: &'static str, arguments: Vec<Argument>) {
+        self.arguments.retain(|(name, _)| *name != command);
+        self.arguments.push((command, arguments));
+    }
+
+    pub fn knows(&self, command: &str) -> bool { self.commands.iter().any(|item| item.value == command) }
+
+    pub fn list(&self) -> Option<&SelectList<'static>> { self.menu.as_ref().map(|menu| &menu.list) }
+
+    pub fn is_open(&self) -> bool { self.menu.is_some() }
+
+    /// Whether `settle` has work to do.
+    pub fn is_pending(&self) -> bool { self.request.is_some() }
+
+    pub fn navigate(&mut self, key: &str) {
+        if let Some(menu) = self.menu.as_mut() { menu.list.navigate(key); }
+    }
+
+    /// Closes the list. Returns whether one was open.
+    pub fn cancel(&mut self) -> bool {
+        self.request = None;
+        self.menu.take().is_some()
+    }
+
+    /// Closes the list because the prompt's text was replaced.
+    pub fn forget(&mut self) {
+        self.cancel();
+        self.trigger = None;
+    }
+
+    /// The prompt after a character was typed.
+    pub fn typed(&mut self, editor: &Editor) {
+        if self.menu.is_some() { return self.update(); }
+        // A character that isn't complete yet.
+        if std::str::from_utf8(&editor.bytes).is_err() { return; }
+        let (line, before) = cursor_line(editor);
+        let Some(ch) = before.chars().next_back() else { return self.request = None; };
+        let trimmed = trim(&before);
+        let suggests = if ch == '/' && line == 0 && trimmed == "/" { true }
+            else if matches!(ch, '@' | '#') { self.in_trigger(editor) }
+            else if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') || is_cjk(ch) { self.in_context(editor) }
+            else { false };
+        if suggests { self.request = Some(Request { forced: false, tab: false }); }
+    }
+
+    /// The prompt after a character was deleted.
+    pub fn erased(&mut self, editor: &Editor) {
+        if self.menu.is_some() { self.update(); }
+        else if self.in_context(editor) { self.request = Some(Request { forced: false, tab: false }); }
+    }
+
+    /// The prompt after the cursor moved.
+    pub fn moved(&mut self) { if self.menu.is_some() { self.update(); } }
+
+    /// Tab: takes the selected suggestion or asks for some.
+    pub fn tab(&mut self, editor: &mut Editor) {
+        if self.menu.is_some() {
+            self.take(editor);
+            return;
+        }
+        let view = self.view(editor);
+        let before = &view.text[..view.cursor];
+        let forced = !in_command_name(view.line, before);
+        if forced && trim(before).starts_with('/') && !trim(before).contains(' ') { return; }
+        self.request = Some(Request { forced, tab: true });
+    }
+
+    /// Enter, which submits only a chosen command.
+    pub fn confirm(&mut self, editor: &mut Editor) -> Confirmed {
+        let Some(menu) = self.menu.as_ref() else { return Confirmed::Nothing; };
+        let command = menu.prefix.starts_with('/');
+        let view = self.view(editor);
+        let submits = command && in_command_name(view.line, &view.text[..view.cursor]);
+        match self.take(editor) {
+            None => Confirmed::Nothing,
+            Some(true) if submits => Confirmed::Submit,
+            Some(_) => Confirmed::Applied,
+        }
+    }
+
+    /// Finds what was asked for. `interrupted` tells that a key is waiting.
+    pub fn settle(&mut self, editor: &mut Editor, interrupted: &mut dyn FnMut() -> bool) {
+        let Some(request) = self.request.take() else { return; };
+        let view = self.view(editor);
+        let Some((prefix, mut items)) = self.suggest(&view, request.forced, interrupted) else {
+            self.cancel();
+            return;
+        };
+        if request.forced && request.tab && items.len() == 1 {
+            self.insert(editor, &items.remove(0), &prefix);
+            return;
+        }
+        let selected = if prefix.is_empty() { 0 } else {
+            items.iter().position(|item| item.value == prefix)
+                .or_else(|| items.iter().position(|item| item.value.starts_with(prefix.as_str()))).unwrap_or(0)
+        };
+        let mut list = SelectList::new(items, self.most_visible);
+        if prefix.starts_with('/') { list.bounds = (12, 32); }
+        list.paint = Some(&paint);
+        list.select(selected);
+        let start = view.cursor - prefix.len();
+        self.menu = Some(Menu { list, forced: request.forced, line: view.line, before: String::from(&view.text[..start]),
+            text: prefix.clone(), prefix });
+    }
+
+    fn update(&mut self) {
+        let forced = self.menu.as_ref().is_some_and(|menu| menu.forced);
+        self.request = Some(Request { forced, tab: false });
+    }
+
+    fn in_trigger(&mut self, editor: &Editor) -> bool {
+        let view = self.view(editor);
+        ends_in_trigger(&view.text[..view.cursor])
+    }
+
+    fn in_context(&mut self, editor: &Editor) -> bool {
+        let (line, before) = cursor_line(editor);
+        (line == 0 && before.trim_start_matches(is_space).starts_with('/')) || self.in_trigger(editor)
+    }
+
+    /// Takes the selected suggestion and closes the list: None without one, false when the list no longer fits the text.
+    fn take(&mut self, editor: &mut Editor) -> Option<bool> {
+        self.request = None;
+        let menu = self.menu.take()?;
+        let item = menu.list.selected()?;
+        let view = self.view(editor);
+        if view.line != menu.line || !view.text[..view.cursor].starts_with(menu.before.as_str()) { return Some(false); }
+        // The text may have changed since the list was made.
+        let text = &view.text[menu.before.len()..view.cursor];
+        let prefix = if text == menu.text { menu.prefix.as_str() } else { text };
+        self.insert(editor, item, prefix);
+        Some(true)
+    }
+
+    fn view(&mut self, editor: &Editor) -> View {
+        let (line, before) = cursor_line(editor);
+        let rest = String::from_utf8_lossy(&editor.bytes[editor.cursor..]).into_owned();
+        let after = rest.split('\n').next().unwrap_or("");
+        let plain = |before: String| View { line, cursor: before.len(), text: format!("{}{}", before, after), trigger: None };
+        let Some(trigger) = &self.trigger else { return plain(before); };
+        let token = if trigger.line == line { before.strip_prefix(trigger.before.as_str()) } else { None };
+        match token.filter(|token| token.starts_with(trigger.inserted.as_str()) && is_token(token)) {
+            Some(token) => View { line, text: format!("{}@{}{}", trigger.before, token, after), cursor: before.len() + 1,
+                trigger: Some(trigger.before.len()) },
+            None => {
+                self.trigger = None;
+                plain(before)
+            }
+        }
+    }
+
+    fn insert(&mut self, editor: &mut Editor, item: &Item, prefix: &str) {
+        let view = self.view(editor);
+        self.trigger = None;
+        let Some((mut line, mut cursor)) = apply(&view.text, view.cursor, prefix, item) else { return; };
+        let mut start = view.cursor - prefix.len();
+        if let Some(at) = view.trigger.filter(|at| *at < start) {
+            line.remove(at);
+            start -= 1;
+            cursor -= 1;
+        }
+        // A file search is the only one that starts with `@`.
+        if prefix.starts_with('@') && line[start..].starts_with('@') && cursor > start {
+            line.remove(start);
+            cursor -= 1;
+            // Without the space after a file, so that going back into it continues the completion.
+            let end = cursor.min(start + item.value.len() - 1);
+            self.trigger = Some(RemovedTrigger { line: view.line, before: String::from(&line[..start]),
+                inserted: String::from(&line[start..end]) });
+        }
+        let home = editor.bytes[..editor.cursor].iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
+        let end = editor.bytes[editor.cursor..].iter().position(|byte| *byte == b'\n').map_or(editor.bytes.len(), |at| editor.cursor + at);
+        let text = format!("{}{}{}", String::from_utf8_lossy(&editor.bytes[..home]), line, String::from_utf8_lossy(&editor.bytes[end..]));
+        editor.replace_completion(text, home + cursor);
+    }
+
+    /// The suggestions for the text before the cursor and the part of it that they replace.
+    fn suggest(&self, view: &View, forced: bool, interrupted: &mut dyn FnMut() -> bool) -> Option<(String, Vec<Item>)> {
+        let before = &view.text[..view.cursor];
+        let some = |prefix: &str, items: Vec<Item>| (!items.is_empty()).then(|| (String::from(prefix), items));
+        if let Some(prefix) = at_prefix(before) {
+            return some(prefix, self.search_files(prefix, interrupted));
+        }
+        let command = before.trim_start_matches(is_space);
+        if !forced && command.starts_with('/') {
+            if let Some((name, typed)) = command[1..].split_once(' ') {
+                if !self.knows(name) { return None; }
+                return some(typed, if name == "mcp" { mcp_actions(typed) } else { self.matching(name, typed) });
+            }
+            let names: Vec<_> = self.commands.iter().map(|item| item.value.as_str()).collect();
+            let found = slash_completion::suggest(before, &names, |_, _| Vec::new())?;
+            let items = found.items.iter().filter_map(|name| self.commands.iter().find(|item| item.value == *name)).map(|item|
+                Item { value: item.value.clone(), label: item.label.clone(), description: item.description.clone() }).collect();
+            return some(command, items);
+        }
+        let prefix = path_prefix(before, forced)?;
+        some(prefix, self.list_files(prefix))
+    }
+
+    fn matching(&self, command: &str, typed: &str) -> Vec<Item> {
+        let Some((_, arguments)) = self.arguments.iter().find(|(name, _)| *name == command) else { return Vec::new(); };
+        let texts: Vec<_> = arguments.iter().map(|argument| argument.search.as_str()).collect();
+        FuzzyQuery::new(typed).filter(&texts, Some(&|index| arguments[index].penalty)).into_iter().map(|index| {
+            let argument = &arguments[index];
+            Item { value: argument.value.clone(), label: argument.label.clone(), description: argument.description.clone() }
+        }).collect()
+    }
+
+    /// The entries of one directory that begin with what was typed.
+    fn list_files(&self, prefix: &str) -> Vec<Item> {
+        let (typed, at, quoted) = parse_prefix(prefix);
+        let home = typed == "~" || typed.starts_with("~/");
+        let expanded = if home { expand_home(typed) } else { String::from(typed) };
+        let whole = matches!(typed, "" | "~") || typed.ends_with('/');
+        let (directory, start) = if whole { (expanded.as_str(), "") } else { (parent(&expanded), base(&expanded)) };
+        let directory = if typed.starts_with('~') || expanded.starts_with('/') { String::from(directory) }
+            else { format!("{}/{}", self.directory, directory) };
+        let start = start.to_lowercase();
+        let Ok(entries) = fs::read_dir(directory.as_str()) else { return Vec::new(); };
+        let mut items = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.as_path().file_name().and_then(|name| name.to_str()) else { continue; };
+            if !name.to_lowercase().starts_with(start.as_str()) { continue; }
+            let slash = if fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) { "/" } else { "" };
+            let shown = if typed.ends_with('/') { format!("{}{}", typed, name) }
+                else if let Some(rest) = typed.strip_prefix("~/") {
+                    if rest.contains('/') { format!("~/{}", join(parent(rest), name)) } else { format!("~/{}", name) }
+                }
+                else if typed.starts_with('~') { format!("~/{}", name) }
+                else if typed.starts_with('/') { format!("{}/{}", parent(typed).trim_end_matches('/'), name) }
+                else if typed.contains('/') {
+                    let joined = join(parent(typed), name);
+                    if typed.starts_with("./") && !joined.starts_with("./") { format!("./{}", joined) } else { joined }
+                }
+                else { String::from(name) };
+            items.push(Item { value: completion(&format!("{}{}", shown, slash), at, quoted), label: format!("{}{}", name, slash),
+                description: String::new() });
+        }
+        items.sort_by(|a, b| b.label.ends_with('/').cmp(&a.label.ends_with('/')).then_with(|| compare(&a.label, &b.label)));
+        items
+    }
+
+    /// The files and directories below one directory whose path has what was typed.
+    fn search_files(&self, prefix: &str, interrupted: &mut dyn FnMut() -> bool) -> Vec<Item> {
+        let (typed, _, quoted) = parse_prefix(prefix);
+        let mut scope = "";
+        let mut query = typed;
+        let mut directory = self.directory.clone();
+        if let Some(slash) = typed.rfind('/') {
+            let (shown, rest) = typed.split_at(slash + 1);
+            let place = if shown.starts_with("~/") { expand_home(shown) } else if shown.starts_with('/') { String::from(shown) }
+                else { format!("{}/{}", self.directory, shown) };
+            if fs::metadata(&PathBuf::from(place.as_str())).is_ok_and(|metadata| metadata.is_dir()) {
+                scope = shown;
+                query = rest;
+                directory = place;
+            }
+        }
+        let pattern = search_pattern(query);
+        let Some(mut found) = search::walk(&directory, &pattern, query.contains('/'), true, interrupted) else { return Vec::new(); };
+        let Some(deeper) = search::walk(&directory, &pattern, query.contains('/'), false, interrupted) else { return Vec::new(); };
+        for path in deeper { if !found.contains(&path) { found.push(path); } }
+        let lower = query.to_lowercase();
+        let mut ranked: Vec<_> = found.iter().filter_map(|path| {
+            let score = if query.is_empty() { 1 } else { score(path, &lower) };
+            (score > 0).then(|| (score, path.split('/').filter(|part| !part.is_empty()).count(), path.encode_utf16().count(), path))
+        }).collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))).then_with(|| compare(a.3, b.3)));
+        ranked.truncate(MOST_PATHS);
+        ranked.into_iter().map(|(_, _, _, path)| {
+            let slash = if path.ends_with('/') { "/" } else { "" };
+            let plain = path.trim_end_matches('/');
+            let shown = format!("{}{}", scope, plain);
+            Item { value: completion(&format!("{}{}", shown, slash), true, quoted), label: format!("{}{}", base(plain), slash),
+                description: shown }
+        }).collect()
+    }
+}
+
+fn paint(style: Style, text: &str) -> String {
+    match style {
+        Style::Selected => crate::theme::accent(text),
+        _ => crate::theme::muted(text),
+    }
+}
+
+fn mcp_actions(typed: &str) -> Vec<Item> {
+    let typed = typed.trim_start_matches(is_space);
+    if typed.contains(is_space) { return Vec::new(); }
+    ["login", "logout", "reconnect"].into_iter().filter(|action| action.starts_with(typed)).map(|action|
+        Item { value: format!("{} ", action), label: String::from(action), description: String::new() }).collect()
+}
+
+/// The number of the line with the cursor, and the line up to there.
+fn cursor_line(editor: &Editor) -> (usize, String) {
+    let before = String::from_utf8_lossy(&editor.bytes[..editor.cursor]).into_owned();
+    let line = before.matches('\n').count();
+    (line, String::from(before.rsplit('\n').next().unwrap_or("")))
+}
+
+fn trim(text: &str) -> &str { text.trim_matches(is_space) }
+
+/// Whether a command's name is being typed.
+fn in_command_name(line: usize, before: &str) -> bool {
+    let text = before.trim_start_matches(is_space);
+    line == 0 && text.starts_with('/') && !text.contains(' ')
+}
+
+const CJK: &str = "[\\p{Script_Extensions=Han}\\p{Script_Extensions=Hiragana}\\p{Script_Extensions=Katakana}\
+\\p{Script_Extensions=Hangul}\\p{Script_Extensions=Bopomofo}]";
+
+fn char_matches(ch: char, pattern: &str) -> bool {
+    let mut bytes = [0; 4];
+    !ch.is_ascii() && regex::matches_with(pattern, "u", ch.encode_utf8(&mut bytes))
+}
+
+fn is_cjk(ch: char) -> bool { char_matches(ch, CJK) }
+
+/// Whether `ch` ends a word that isn't quoted: a space, or punctuation of Chinese, Japanese and Korean.
+fn separates(ch: char) -> bool {
+    is_space(ch) || "，．：；！？（）［］｛｝“”‘’…—".contains(ch) || char_matches(ch, &format!("(?=\\p{{Punctuation}}){}", CJK))
+}
+
+fn starts_word(before: &str) -> bool { before.chars().next_back().is_none_or(separates) }
+
+fn delimits(ch: char) -> bool { matches!(ch, ' ' | '\t' | '"' | '\'' | '=') || separates(ch) }
+
+/// The bracket that ends what `ch` opens around a path.
+fn closer(ch: char) -> Option<char> {
+    match ch { '(' => Some(')'), '[' => Some(']'), '{' => Some('}'), '<' => Some('>'), '`' => Some('`'), _ => None }
+}
+
+fn without_wrappers(before: &str) -> &str { before.trim_end_matches(|ch| closer(ch).is_some()) }
+
+/// Whether the text is one path: a quoted one that is still open, or one without a separator.
+fn is_token(text: &str) -> bool {
+    text.strip_prefix('"').is_some_and(|quoted| !quoted.contains('"')) || !text.chars().any(separates)
+}
+
+/// Whether the text ends in a word that begins with `@` or `#`.
+fn ends_in_trigger(text: &str) -> bool {
+    text.char_indices().filter(|(_, ch)| matches!(ch, '@' | '#')).any(|(at, ch)| {
+        let rest = &text[at + 1..];
+        starts_word(without_wrappers(&text[..at])) && (!rest.chars().any(separates) || (ch == '@' && is_token(rest)))
+    })
+}
+
+/// A quoted path that is still open, with the `@` before it.
+fn quoted_prefix(text: &str) -> Option<&str> {
+    if text.matches('"').count() % 2 == 0 { return None; }
+    let quote = text.rfind('"')?;
+    let start = if text[..quote].ends_with('@') { quote - 1 } else { quote };
+    let before = without_wrappers(&text[..start]);
+    (before.ends_with(delimits) || starts_word(before)).then_some(&text[start..])
+}
+
+/// The last word, without brackets that open before a path but not in it.
+fn last_word(text: &str) -> &str {
+    let mut word = text.char_indices().rfind(|(_, ch)| delimits(*ch)).map_or(text, |(at, ch)| &text[at + ch.len_utf8()..]);
+    while let Some(close) = word.chars().next().and_then(closer) {
+        if word[1..].contains(close) { break; }
+        word = &word[1..];
+    }
+    word
+}
+
+fn at_prefix(text: &str) -> Option<&str> {
+    quoted_prefix(text).filter(|prefix| prefix.starts_with('@'))
+        .or_else(|| Some(last_word(text)).filter(|word| word.starts_with('@')))
+}
+
+fn path_prefix(text: &str, forced: bool) -> Option<&str> {
+    if let Some(quoted) = quoted_prefix(text) { return Some(quoted); }
+    let word = last_word(text);
+    (forced || word.contains('/') || word.starts_with('.') || (word.is_empty() && !text.is_empty() && starts_word(text)))
+        .then_some(word)
+}
+
+/// The path in a prefix, whether `@` opened it, and whether it is quoted.
+fn parse_prefix(prefix: &str) -> (&str, bool, bool) {
+    let (path, at) = prefix.strip_prefix('@').map_or((prefix, false), |path| (path, true));
+    let (path, quoted) = path.strip_prefix('"').map_or((path, false), |path| (path, true));
+    (path, at, quoted)
+}
+
+/// A path as it goes into the prompt. A path at the start must not read as a command, so `!date` becomes `./!date` and
+/// `/export` gets quotes.
+fn completion(path: &str, at: bool, quoted: bool) -> String {
+    let path = if at && path.starts_with('!') { format!("./{}", path) } else { String::from(path) };
+    let mark = if at { "@" } else { "" };
+    let command = at && path.strip_prefix('/').is_some_and(|name| !name.is_empty() && !name.contains('/'));
+    if quoted || command || path.chars().any(separates) { format!("{}\"{}\"", mark, path) } else { format!("{}{}", mark, path) }
+}
+
+/// The line with `prefix` before the cursor replaced by `item`, and the new cursor.
+fn apply(line: &str, cursor: usize, prefix: &str, item: &Item) -> Option<(String, usize)> {
+    let quoted = parse_prefix(prefix).2;
+    let (before, after) = line.split_at(cursor);
+    let after = if quoted && item.value.ends_with('"') { after.strip_prefix('"').unwrap_or(after) } else { after };
+    let directory = item.label.ends_with('/');
+    let space = if prefix.starts_with('@') && !directory { " " } else { "" };
+    let (text, end) = slash_completion::apply(&format!("{}{}", before, after), cursor, prefix, &format!("{}{}", item.value, space))?;
+    // Inside the quotes of a directory, where the path goes on.
+    Some((text, if directory && item.value.ends_with('"') { end - 1 } else { end }))
+}
+
+fn expand_home(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    format!("{}{}", home.trim_end_matches('/'), &path[1..])
+}
+
+/// The directory of a path that doesn't end in a slash, as Node's `dirname` gives it.
+fn parent(path: &str) -> &str {
+    match path.rfind('/') { None => ".", Some(0) => "/", Some(at) => &path[..at] }
+}
+
+fn base(path: &str) -> &str { path.rsplit('/').next().unwrap_or(path) }
+
+/// Joins a relative directory and a name without `.` and with `..` taken out where it can be.
+fn join(directory: &str, name: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in directory.split('/').chain([name]) {
+        match part {
+            "" | "." => (),
+            ".." if parts.last().is_some_and(|last| *last != "..") => { parts.pop(); }
+            part => parts.push(part),
+        }
+    }
+    let joined = parts.join("/");
+    if directory.starts_with('/') { format!("/{}", joined) } else { joined }
+}
+
+/// The expression that fd compares paths with.
+fn search_pattern(query: &str) -> String {
+    let escaped = |text: &str| {
+        let mut out = String::new();
+        for ch in text.chars() {
+            if ".*+?^${}()|[]\\".contains(ch) { out.push('\\'); }
+            out.push(ch);
+        }
+        out
+    };
+    if !query.contains('/') { return escaped(query); }
+    let parts: Vec<_> = query.split('/').filter(|part| !part.is_empty()).map(escaped).collect();
+    if parts.is_empty() { return String::from(query); }
+    format!("{}{}", parts.join("[\\\\/]"), if query.ends_with('/') { "[\\\\/]" } else { "" })
+}
+
+/// How well a path fits the lowercase query, where directories come first.
+fn score(path: &str, query: &str) -> u32 {
+    let lower = path.to_lowercase();
+    let name = base(lower.trim_end_matches('/'));
+    let score = if name == query { 100 } else if name.starts_with(query) { 80 } else if name.contains(query) { 50 }
+        else if lower.contains(query) { 30 } else { return 0 };
+    score + if path.ends_with('/') { 10 } else { 0 }
+}

@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+// JavaScript regular expressions, run by QuickJS.
+
+use std::string::String;
+use std::vec::Vec;
+
+unsafe extern "C" {
+    fn pi_regex_test(pattern: *const u8, pattern_size: usize, flags: *const u8, text: *const u8, text_size: usize) -> i32;
+}
+
+fn run(pattern: &str, flags: &str, text: &str) -> i32 {
+    let mut flags = String::from(flags);
+    flags.push('\0');
+    unsafe { pi_regex_test(pattern.as_ptr(), pattern.len(), flags.as_ptr(), text.as_ptr(), text.len()) }
+}
+
+/// Whether `text` matches the JSON Schema pattern `pattern`. An invalid pattern matches nothing.
+pub fn matches(pattern: &str, text: &str) -> bool { run(pattern, "", text) == 1 }
+
+pub fn is_valid(pattern: &str) -> bool { run(pattern, "", "") >= 0 }
+
+pub fn matches_with(pattern: &str, flags: &str, text: &str) -> bool { run(pattern, flags, text) == 1 }
+
+pub fn is_valid_with(pattern: &str, flags: &str) -> bool { run(pattern, flags, "") >= 0 }
+
+unsafe extern "C" {
+    fn pi_regex_compile(pattern: *const u8, pattern_size: usize, flags: *const u8, flags_size: usize) -> i32;
+    fn pi_regex_exec(regex: i32, text: *const u16, length: usize, start: usize, found: *mut i32, room: usize) -> i32;
+}
+
+/// The most groups that an expression may have, with the whole match.
+const GROUPS: usize = 12;
+
+/// A compiled expression for UTF-16 text. It is never released, so compile each one once.
+#[derive(Clone, Copy)]
+pub struct Regex(i32);
+
+/// Where an expression and its groups matched.
+pub struct Match { found: [i32; GROUPS * 2] }
+
+impl Match {
+    pub fn start(&self) -> usize { self.found[0] as usize }
+
+    pub fn end(&self) -> usize { self.found[1] as usize }
+
+    /// What a group matched, which is empty if it took no part.
+    pub fn group<'a>(&self, index: usize, text: &'a [u16]) -> &'a [u16] {
+        let (start, end) = (self.found[index * 2], self.found[index * 2 + 1]);
+        if start < 0 || end < start { &[] } else { &text[start as usize..end as usize] }
+    }
+}
+
+impl Regex {
+    pub fn new(pattern: &str, flags: &str) -> Option<Regex> {
+        let regex = unsafe { pi_regex_compile(pattern.as_ptr(), pattern.len(), flags.as_ptr(), flags.len()) };
+        if regex < 0 { None } else { Some(Regex(regex)) }
+    }
+
+    /// The first match at `start` or after it.
+    pub fn find_at(self, text: &[u16], start: usize) -> Option<Match> {
+        let mut found = [-1; GROUPS * 2];
+        let count = unsafe { pi_regex_exec(self.0, text.as_ptr(), text.len(), start, found.as_mut_ptr(), GROUPS) };
+        if count > 0 { Some(Match { found }) } else { None }
+    }
+
+    pub fn find(self, text: &[u16]) -> Option<Match> { self.find_at(text, 0) }
+
+    /// The matches one after the other, as JavaScript finds them with the `g` flag.
+    pub fn find_all(self, text: &[u16]) -> Vec<Match> {
+        let mut matches = Vec::new();
+        let mut start = 0;
+        while start <= text.len() {
+            let Some(found) = self.find_at(text, start) else { break; };
+            start = if found.end() == found.start() { found.end() + 1 } else { found.end() };
+            matches.push(found);
+        }
+        matches
+    }
+
+    /// The text with every match replaced.
+    pub fn replace_all(self, text: &[u16], replace: &mut dyn FnMut(&Match) -> Vec<u16>) -> Vec<u16> {
+        let mut replaced = Vec::new();
+        let mut position = 0;
+        for found in self.find_all(text) {
+            replaced.extend_from_slice(&text[position..found.start()]);
+            replaced.extend(replace(&found));
+            position = found.end();
+        }
+        replaced.extend_from_slice(&text[position..]);
+        replaced
+    }
+}

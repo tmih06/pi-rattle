@@ -1,0 +1,98 @@
+#![dialect(Rust)]
+//! The calls that tools make while they run, from codemode scripts and `ctx.executeTool()`, as they are recorded on the
+//! result of the call that the model made.
+
+use crate::agent::combine_usage;
+use crate::json::{self, Value};
+use std::string::String;
+use std::time::Instant;
+use std::vec::Vec;
+
+const MAX_CALLS: usize = 256;
+const MAX_ARGUMENT_BYTES: usize = 8 * 1024;
+const MAX_ARGUMENT_BYTES_TOTAL: usize = 32 * 1024;
+const MAX_ERROR_UNITS: usize = 500;
+
+/// What the calls below one call of the model leave on its result.
+#[derive(Default)]
+struct Record { root: String, calls: Vec<Value>, incomplete: bool, argument_bytes: usize, usage: Option<Value> }
+
+/// A call that runs and can make further calls.
+struct Scope { id: String, caller: String, root: String, made: u64, call: Option<usize>, started: Instant }
+
+#[derive(Default)]
+pub struct NestedRecords { records: Vec<Record>, scopes: Vec<Scope> }
+
+fn entry(key: &str, value: Value) -> (String, Value) { (String::from(key), value) }
+
+fn count(value: usize) -> Value { Value::Number(value.to_string()) }
+
+impl NestedRecords {
+    /// Records that the call `caller` makes a call. Returns the id of the new one, which is `given` if there is one.
+    pub fn start(&mut self, caller: &str, given: Option<&str>, name: &str, args: &Value) -> String {
+        if !self.scopes.iter().any(|scope| scope.id == caller) {
+            self.scopes.push(Scope { id: String::from(caller), caller: String::new(), root: String::from(caller), made: 0, call: None, started: Instant::now() });
+            self.records.push(Record { root: String::from(caller), ..Record::default() });
+        }
+        let Some(scope) = self.scopes.iter_mut().find(|scope| scope.id == caller) else { return String::new(); };
+        scope.made += 1;
+        let id = given.map(String::from).unwrap_or_else(|| format!("{}/{}", caller, scope.made));
+        let root = scope.root.clone();
+        let mut call = None;
+        if let Some(record) = self.records.iter_mut().find(|record| record.root == root) {
+            if record.calls.len() >= MAX_CALLS { record.incomplete = true; } else {
+                let mut fields = vec![entry("id", Value::Text(id.clone())), entry("name", Value::Text(String::from(name))),
+                    entry("status", Value::Text(String::from("unfinished")))];
+                let bytes = json::stringify(args).len();
+                if bytes > MAX_ARGUMENT_BYTES || record.argument_bytes + bytes > MAX_ARGUMENT_BYTES_TOTAL {
+                    fields.push(entry("argumentsBytes", count(bytes)));
+                    record.incomplete = true;
+                } else {
+                    fields.push(entry("arguments", args.clone()));
+                    record.argument_bytes += bytes;
+                }
+                call = Some(record.calls.len());
+                record.calls.push(Value::Object(fields));
+            }
+        }
+        self.scopes.push(Scope { id: id.clone(), caller: String::from(caller), root, made: 0, call, started: Instant::now() });
+        id
+    }
+
+    /// The call that made the running call `id`.
+    pub fn caller(&self, id: &str) -> Option<&str> {
+        self.scopes.iter().find(|scope| scope.id == id && scope.root != id).map(|scope| scope.caller.as_str())
+    }
+
+    /// Notes how a call ended.
+    pub fn end(&mut self, id: &str, is_error: bool, output: &str, usage: Option<&Value>) {
+        let Some(index) = self.scopes.iter().position(|scope| scope.id == id && scope.root != id) else { return; };
+        let scope = self.scopes.remove(index);
+        let Some(record) = self.records.iter_mut().find(|record| record.root == scope.root) else { return; };
+        if let Some(usage) = usage.filter(|usage| matches!(usage, Value::Object(_))) {
+            record.usage = Some(match record.usage.take() { Some(previous) => combine_usage(previous, usage), None => usage.clone() });
+        }
+        let Some(Value::Object(fields)) = scope.call.and_then(|call| record.calls.get_mut(call)) else { return; };
+        json::set_entry(fields, String::from("status"), Value::Text(String::from(if is_error { "error" } else { "ok" })));
+        fields.push(entry("durationMs", count(((scope.started.elapsed().as_micros() + 500) / 1000) as usize)));
+        if is_error && !output.is_empty() {
+            let mut units = 0;
+            let shown = output.chars().take_while(|ch| { units += ch.len_utf16(); units <= MAX_ERROR_UNITS }).collect();
+            fields.push(entry("error", Value::Text(shown)));
+        }
+    }
+
+    /// Removes what the calls below a call of the model left: their record and what they used.
+    pub fn take(&mut self, id: &str) -> Option<(Value, Option<Value>)> {
+        let index = self.records.iter().position(|record| record.root == id)?;
+        let record = self.records.remove(index);
+        self.scopes.retain(|scope| scope.root != id);
+        let unfinished = record.calls.iter().any(|call| crate::models::field(call, "status") == Some("unfinished"));
+        Some((Value::Object(vec![entry("calls", Value::Array(record.calls)), entry("complete", Value::Bool(!record.incomplete && !unfinished))]), record.usage))
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.scopes.clear();
+    }
+}

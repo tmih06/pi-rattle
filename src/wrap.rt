@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+
+use crate::{grapheme, width};
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Default)]
+pub(crate) struct Style {
+    attributes: [bool; 10],
+    fg: Option<String>,
+    bg: Option<String>,
+    link: Option<String>,
+}
+
+impl Style {
+    pub(crate) fn apply(&mut self, code: &str) {
+        if let Some(link) = code.strip_prefix("\x1b]8;") {
+            let body = link.strip_suffix('\x07').or_else(|| link.strip_suffix("\x1b\\")).unwrap_or(link);
+            if let Some((_, url)) = body.split_once(';') {
+                self.link = (!url.is_empty()).then(|| String::from(code));
+            }
+            return;
+        }
+        let Some(params) = code.strip_prefix("\x1b[").and_then(|s| s.strip_suffix('m')) else { return; };
+        if !params.bytes().all(|c| c.is_ascii_digit() || c == b';') { return; }
+        let parts: Vec<&str> = params.split(';').collect();
+        let mut at = 0;
+        while at < parts.len() {
+            let index = parts[at].parse::<usize>().unwrap_or(0);
+            if index == 38 || index == 48 {
+                let count = match parts.get(at + 1).copied() { Some("5") => 3, Some("2") => 5, _ => 0 };
+                if count > 0 && at + count <= parts.len() {
+                    let value = Some(parts[at..at + count].join(";"));
+                    if index == 38 { self.fg = value; } else { self.bg = value; }
+                    at += count;
+                    continue;
+                }
+            }
+            match index {
+                0 => { self.attributes = [false; 10]; self.fg = None; self.bg = None; }
+                1..=5 | 7..=9 => self.attributes[index] = true,
+                21 => self.attributes[1] = false,
+                22 => { self.attributes[1] = false; self.attributes[2] = false; }
+                23..=25 | 27..=29 => self.attributes[index - 20] = false,
+                30..=37 | 90..=97 => self.fg = Some(index.to_string()),
+                40..=47 | 100..=107 => self.bg = Some(index.to_string()),
+                39 => self.fg = None,
+                49 => self.bg = None,
+                _ => (),
+            }
+            at += 1;
+        }
+    }
+
+    pub(crate) fn reopen(&self) -> String {
+        let mut codes = Vec::new();
+        for (at, &enabled) in self.attributes.iter().enumerate() {
+            if enabled { codes.push(at.to_string()); }
+        }
+        if let Some(fg) = &self.fg { codes.push(fg.clone()); }
+        if let Some(bg) = &self.bg { codes.push(bg.clone()); }
+        let mut output = if codes.is_empty() { String::new() } else { format!("\x1b[{}m", codes.join(";")) };
+        if let Some(link) = &self.link { output.push_str(link); }
+        output
+    }
+
+    fn close_row(&self, row: &mut String) {
+        if self.attributes[4] { row.push_str("\x1b[24m"); }
+        if self.attributes[9] { row.push_str("\x1b[29m"); }
+        if let Some(link) = &self.link {
+            row.push_str(if link.ends_with('\x07') { "\x1b]8;;\x07" } else { "\x1b]8;;\x1b\\" });
+        }
+    }
+}
+
+fn ansi(text: &str, start: usize) -> Option<usize> {
+    if text.as_bytes()[start] != 27 { return None; }
+    width::ansi_end(text.as_bytes(), start)
+}
+
+fn escape_codes(text: &str, mut consume: impl FnMut(&str)) {
+    let mut at = 0;
+    while let Some(found) = text[at..].find('\x1b') {
+        let start = at + found;
+        if let Some(end) = ansi(text, start) { consume(&text[start..end]); at = end; }
+        else { at = start + 1; }
+    }
+}
+
+fn cjk(ch: char) -> bool {
+    matches!(ch as u32, 0x1100..=0x11ff | 0x2e80..=0x31ff | 0x3400..=0x9fff
+        | 0xa960..=0xa97f | 0xac00..=0xd7ff | 0xf900..=0xfaff | 0xff66..=0xff9f
+        | 0x16fe2..=0x16fe3 | 0x1aff0..=0x1b16f | 0x20000..=0x323af)
+}
+
+fn tokenize(text: &str) -> Vec<(String, bool)> {
+    let mut tokens = Vec::new();
+    let mut pending = String::new();
+    let mut current = String::new();
+    let mut spaces = false;
+    let mut all_whitespace = true;
+    let mut at = 0;
+    while at < text.len() {
+        if let Some(end) = ansi(text, at) {
+            pending.push_str(&text[at..end]);
+            at = end;
+            continue;
+        }
+        let end = grapheme::next(text.as_bytes(), at);
+        let cluster = &text[at..end];
+        let space = cluster == " ";
+        let separate = cluster.chars().any(cjk);
+        if !current.is_empty() && (space != spaces || separate) {
+            tokens.push((std::mem::take(&mut current), all_whitespace));
+            all_whitespace = true;
+        }
+        current.push_str(&pending);
+        pending.clear();
+        current.push_str(cluster);
+        spaces = space;
+        all_whitespace &= cluster.chars().all(char::is_whitespace);
+        if separate {
+            tokens.push((std::mem::take(&mut current), all_whitespace));
+            all_whitespace = true;
+        }
+        at = end;
+    }
+    if current.is_empty() {
+        if let Some((last, _)) = tokens.last_mut() { last.push_str(&pending); }
+        else if !pending.is_empty() { tokens.push((pending, true)); }
+    } else {
+        current.push_str(&pending);
+        tokens.push((current, all_whitespace));
+    }
+    tokens
+}
+
+fn long_word(word: &str, columns: usize, style: &mut Style, result: &mut Vec<String>) -> (String, usize) {
+    let mut row = style.reopen();
+    let mut cells = 0;
+    let mut at = 0;
+    while at < word.len() {
+        if let Some(end) = ansi(word, at) {
+            let code = &word[at..end];
+            row.push_str(code);
+            style.apply(code);
+            at = end;
+            continue;
+        }
+        let end = grapheme::next(word.as_bytes(), at);
+        let cluster = &word[at..end];
+        let size = width::cluster(cluster);
+        if cells + size > columns {
+            style.close_row(&mut row);
+            result.push(row);
+            row = style.reopen();
+            cells = 0;
+        }
+        row.push_str(cluster);
+        cells += size;
+        at = end;
+    }
+    (row, cells)
+}
+
+fn line(text: &str, columns: usize, result: &mut Vec<String>) {
+    if width::visible(text) <= columns { result.push(String::from(text)); return; }
+    let before = result.len();
+    let mut row = String::new();
+    let mut cells = 0;
+    let mut style = Style::default();
+    for (token, space) in tokenize(text) {
+        let size = width::visible(&token);
+        if size > columns && !space {
+            if !row.is_empty() {
+                row.truncate(row.trim_end().len());
+                style.close_row(&mut row);
+                result.push(row);
+            }
+            (row, cells) = long_word(&token, columns, &mut style, result);
+            continue;
+        }
+        if cells + size > columns && cells > 0 {
+            row.truncate(row.trim_end().len());
+            if space {
+                escape_codes(&token, |code| { row.push_str(code); style.apply(code); });
+            }
+            style.close_row(&mut row);
+            result.push(row);
+            row = style.reopen();
+            cells = 0;
+            if space { continue; }
+        }
+        if space && size > columns && token.contains('\x1b') {
+            escape_codes(&token, |code| row.push_str(code));
+        } else {
+            row.push_str(&token);
+            cells += size;
+        }
+        escape_codes(&token, |code| style.apply(code));
+    }
+    if !row.is_empty() || result.len() == before { result.push(String::from(row.trim_end())); }
+}
+
+pub fn wrap(text: &str, columns: usize) -> Vec<String> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut result = Vec::new();
+    let mut style = Style::default();
+    for logical in normalized.split('\n') {
+        let mut rendered = style.reopen();
+        rendered.push_str(logical);
+        line(&rendered, columns, &mut result);
+        escape_codes(logical, |code| style.apply(code));
+    }
+    result
+}

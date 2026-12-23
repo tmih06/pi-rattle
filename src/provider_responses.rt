@@ -1,0 +1,573 @@
+#![dialect(Rust)]
+
+// The OpenAI Responses API, as in Pi's packages/ai/src/api/openai-responses.ts and openai-responses-shared.ts.
+
+use crate::json::{self, Value};
+use crate::provider::{self, Options, Request};
+use crate::provider_chat::{grammar_end, grammar_piece};
+use crate::reply::{tokens, Block, Kind, Reply, Usage};
+use crate::sse::Event;
+use crate::wire::{self, compat, entry, field, flag, integer, is_true, kind, list, mapped_level, object, role, text, tool_name, ToolSupport};
+use std::string::String;
+use std::vec::Vec;
+
+pub fn explain_limit(error: String) -> String {
+    if error.contains("subscription_sharing_usage_limit_exceeded") {
+        return format!("{}\nCheck your ChatGPT usage: https://chatgpt.com/settings/usage", error);
+    }
+    if error.contains("subscription_sharing_workplace_individual_usage_limit_exceeded") {
+        return format!("{}\nYou've reached your ChatGPT workspace's usage limit. Ask your workspace admin to increase it at admin.openai.com → Workspace → Usage limits.", error);
+    }
+    error
+}
+
+pub fn request(model: &Value, messages: &[Value], options: &Options<'_>, reply: &mut Reply) -> Result<(Request, Reader), String> {
+    let provider_name = field(model, "provider").unwrap_or("");
+    let mut request = Request::new(model, "/responses");
+    if !options.key().is_empty() { request.header("Authorization", &format!("Bearer {}", options.key())); }
+    if let Some(session) = options.cached_session() {
+        let default = if wire::is_openrouter(model) { "openrouter" } else { "openai" };
+        match compat(model, "sessionAffinityFormat").and_then(json::text).unwrap_or(default) {
+            "openrouter" => request.header("x-session-id", session),
+            format => {
+                if format == "openai" { request.header("session-id", session); }
+                request.header("x-client-request-id", session);
+            }
+        }
+    }
+    // A key that does not look like an API key is a Sign in with ChatGPT token, which rejects some fields.
+    let signed_in = provider_name == "openai" && field(model, "baseUrl") == Some("https://api.openai.com/v1") &&
+        !options.key().is_empty() && !options.key().starts_with("sk-");
+    let effort = options.effort(model);
+    let wanted = effort.map(|effort| match mapped_level(model, effort) {
+        Some(mapped @ Value::Text(_)) => mapped.clone(),
+        _ => text(effort),
+    });
+    // Changing reasoning.effort would invalidate the prompt cache, so some models take the effort between the messages.
+    let update = wanted.clone().filter(|_| flag(model, "supportsMidConvoEffort", false) && !signed_in);
+    reply.effort = update.as_ref().and_then(json::text).map(String::from);
+    let limit = options.output_limit(model, messages);
+    let in_place = flag(model, "supportsMidConvoSystemMessages", false);
+    let messages = wire::resolve(messages, in_place);
+    let grammars = flag(model, "supportsOpenAIGrammarTools", false);
+    let inputs = wire::grammar_inputs(&messages, grammars)?;
+    let support = if in_place && flag(model, "supportsAdditionalTools", false) { ToolSupport::Changes }
+        else if flag(model, "supportsToolSearch", false) { ToolSupport::Additions } else { ToolSupport::Fixed };
+    let tools = Tools { strict: flag(model, "supportsStrictMode", false), grammars };
+    let mut writer = Writer { model, tools: &tools, inputs: &inputs, support, declared: false, unavailable: Vec::new(), out: Vec::new() };
+    let transcript = wire::transcript_tools(&messages, support);
+    writer.convert(&messages, transcript.folded, update.as_ref())?;
+    let input = writer.out;
+    let cache = options.cache();
+    let explicit = flag(model, "supportsExplicitPromptCacheMode", false);
+    let long = cache == "long" && flag(model, "supportsLongCacheRetention", true);
+    request.set("model", text(field(model, "id").unwrap_or("")));
+    request.set("input", Value::Array(input));
+    request.set("stream", Value::Bool(true));
+    if compat(model, "promptCacheKeyMode").and_then(json::text) != Some("disabled") {
+        if let Some(session) = options.cached_session() { request.set("prompt_cache_key", wire::cache_key(session)); }
+    }
+    if !signed_in {
+        if long && !explicit { request.set("prompt_cache_retention", text("24h")); }
+        if explicit && cache == "none" { request.set("prompt_cache_options", object([("mode", text("explicit"))])); }
+        else if explicit && long { request.set("prompt_cache_options", object([("ttl", text("30m"))])); }
+    }
+    request.set("store", Value::Bool(false));
+    if flag(model, "supportsMaxOutputTokens", true) && !signed_in { request.set("max_output_tokens", integer(limit.max(16))); }
+    if let Some(temperature) = options.get("temperature").filter(|_| !signed_in) { request.set("temperature", temperature.clone()); }
+    if !transcript.request.is_empty() { request.set("tools", Value::Array(tools.convert(&transcript.request, false)?)); }
+    if let Some(choice) = options.get("toolChoice") { request.set("tool_choice", choice.clone()); }
+    if is_true(json::get(model, "reasoning")) {
+        let encrypted = || Value::Array(vec![text("reasoning.encrypted_content")]);
+        if let Some(wanted) = wanted {
+            let effort = if update.is_some() { text("medium") } else { wanted };
+            request.set("reasoning", object([("effort", effort), ("summary", text("auto"))]));
+            request.set("include", encrypted());
+        } else if provider_name != "github-copilot" && !matches!(mapped_level(model, "off"), Some(Value::Null)) {
+            request.set("reasoning", object([("effort", mapped_level(model, "off").cloned().unwrap_or_else(|| text("none")))]));
+        }
+        if provider_name == "xai" { request.set("include", encrypted()); }
+    }
+    for (key, value) in wire::sampling(model, effort.unwrap_or("off"), options.get("samplingParams")) { request.set(&key, value); }
+    Ok((request, Reader { inputs, open: Vec::new(), reasoning: Vec::new(), completed: false }))
+}
+
+struct Tools {
+    strict: bool,
+    grammars: bool,
+}
+
+impl Tools {
+    fn convert(&self, tools: &[Value], deferred: bool) -> Result<Vec<Value>, String> {
+        let mut out = Vec::new();
+        for tool in tools {
+            let grammar = wire::grammar(tool, self.grammars)?;
+            let mut fields = vec![entry("type", text(if grammar.is_some() { "custom" } else { "function" })),
+                entry("name", text(tool_name(tool))),
+                entry("description", json::get(tool, "description").cloned().unwrap_or_else(|| text("")))];
+            if deferred { fields.push(entry("defer_loading", Value::Bool(true))); }
+            if let Some(grammar) = grammar {
+                fields.push(entry("format", object([("type", text("grammar")), ("syntax", text(grammar.syntax)),
+                    ("definition", Value::Text(grammar.definition))])));
+            } else {
+                let strict = wire::strict_schema(tool, self.strict, wire::any_keyword)?;
+                if self.strict { fields.push(entry("strict", Value::Bool(strict.is_some()))); }
+                fields.push(entry("parameters", strict.unwrap_or_else(|| wire::parameters(tool))));
+            }
+            out.push(Value::Object(fields));
+        }
+        Ok(out)
+    }
+}
+
+fn id_part(part: &str) -> String {
+    let part = wire::identifier(part);
+    String::from(wire::clip(&part, 64).trim_end_matches('_'))
+}
+
+fn tool_call_id(model: &Value, id: &str, source: &Value) -> String {
+    let known = matches!(field(model, "provider"), Some("openai" | "openai-codex" | "opencode"));
+    let Some((call, item)) = id.split_once('|').filter(|_| known) else { return id_part(id); };
+    let item = item.split('|').next().unwrap_or("");
+    let foreign = field(source, "provider") != field(model, "provider") || field(source, "api") != field(model, "api");
+    let mut item = if foreign { format!("fc_{}", wire::short_hash(item)) } else { id_part(item) };
+    if !item.starts_with("fc_") { item = id_part(&format!("fc_{}", item)); }
+    format!("{}|{}", id_part(call), item)
+}
+
+fn input_text(value: &str) -> Value { object([("type", text("input_text")), ("text", text(value))]) }
+
+fn input_image(image: &Value) -> Value {
+    object([("type", text("input_image")), ("detail", text("auto")), ("image_url", wire::data_url(image))])
+}
+
+/// Writes a transcript as the API's input items.
+struct Writer<'a> {
+    model: &'a Value,
+    tools: &'a Tools,
+    inputs: &'a [(String, String)],
+    support: ToolSupport,
+    declared: bool,
+    /// Tools announced as removed and not declared again since.
+    unavailable: Vec<String>,
+    out: Vec<Value>,
+}
+
+impl Writer<'_> {
+    fn say(&mut self, role: &str, content: String) {
+        if !content.is_empty() { self.out.push(object([("role", text(role)), ("content", Value::Text(content))])); }
+    }
+
+    fn set_effort(&mut self, effort: &Value) {
+        self.out.push(object([("type", text("configuration_update")), ("reasoning", object([("effort", effort.clone())]))]));
+    }
+
+    fn convert(&mut self, messages: &[Value], folded: usize, effort: Option<&Value>) -> Result<(), String> {
+        let model = self.model;
+        let messages = wire::transform(messages, model, &|id, source| tool_call_id(model, id, source));
+        let developer = is_true(json::get(model, "reasoning")) && flag(model, "supportsDeveloperRole", true);
+        let instructions = if developer { "developer" } else { "system" };
+        let mut position = 0;
+        let mut systems = 0;
+        for (index, message) in messages.iter().enumerate() {
+            match role(message) {
+                "system" => {
+                    systems += 1;
+                    let anchored = systems > folded;
+                    if anchored { self.add_tools(message, &format!("system:{}", position), instructions)?; }
+                    let mut content = if index == 0 { wire::prompt_text(message) } else { wire::prompt_update(message) };
+                    if anchored {
+                        let removed: Vec<&str> = list(message, "toolsRemoved").iter().map(tool_name)
+                            .filter(|name| !list(message, "toolsAdded").iter().any(|tool| tool_name(tool) == *name)).collect();
+                        if !removed.is_empty() {
+                            if !content.is_empty() { content.push_str("\n\n"); }
+                            content.push_str("The following tools are no longer available. Do not call them:");
+                            for name in removed {
+                                content.push_str("\n- ");
+                                content.push_str(name);
+                                if !self.unavailable.iter().any(|known| known == name) { self.unavailable.push(String::from(name)); }
+                            }
+                        }
+                    }
+                    self.say(instructions, content);
+                }
+                "user" => {
+                    let content = match json::get(message, "content") {
+                        Some(Value::Text(value)) => vec![input_text(value)],
+                        _ => list(message, "content").iter().map(|block| if kind(block) == "text" {
+                            input_text(field(block, "text").unwrap_or(""))
+                        } else { input_image(block) }).collect(),
+                    };
+                    if content.is_empty() { continue; }
+                    self.out.push(object([("role", text("user")), ("content", Value::Array(content))]));
+                }
+                "assistant" => {
+                    let items = self.reply(message, position)?;
+                    if items.is_empty() { continue; }
+                    if let (true, Some(level)) = (effort.is_some() && wire::same_model(message, model), json::get(message, "providerThinkingLevel")) {
+                        self.set_effort(level);
+                    }
+                    self.out.extend(items);
+                }
+                "toolResult" => self.result(message),
+                _ => (),
+            }
+            if index > 0 || role(message) != "system" { position += 1; }
+        }
+        if let Some(effort) = effort { self.set_effort(effort); }
+        Ok(())
+    }
+
+    fn add_tools(&mut self, message: &Value, seed: &str, instructions: &str) -> Result<(), String> {
+        let added = list(message, "toolsAdded");
+        self.unavailable.retain(|name| !added.iter().any(|tool| tool_name(tool) == name));
+        if added.is_empty() { return Ok(()); }
+        if self.support == ToolSupport::Changes {
+            if self.declared {
+                let mut notice = String::from("This is an incremental tools update. Previously declared tools remain available unless explicitly marked unavailable. A tool declared again here is available again, and its latest definition replaces the earlier one.");
+                if !self.unavailable.is_empty() { notice.push_str(&format!("\nStill unavailable: {}.", self.unavailable.join(", "))); }
+                self.say(instructions, notice);
+            }
+            self.declared = true;
+            self.out.push(object([("type", text("additional_tools")), ("role", text("developer")),
+                ("tools", Value::Array(self.tools.convert(added, false)?))]));
+            return Ok(());
+        }
+        // Other models learn about new tools as if they had searched for them.
+        let names: Vec<&str> = added.iter().map(tool_name).collect();
+        let id = Value::Text(format!("pi_tool_load_{}", wire::short_hash(&format!("{}:{}", seed, names.join(",")))));
+        let item = |kind: &str, key: &str, value: Value| object([("type", text(kind)), ("call_id", id.clone()), ("execution", text("client")),
+            ("status", text("completed")), (key, value)]);
+        self.out.push(item("tool_search_call", "arguments",
+            object([("query", Value::Text(names.join(" "))), ("limit", integer(names.len() as u64))])));
+        self.out.push(item("tool_search_output", "tools", Value::Array(self.tools.convert(added, true)?)));
+        Ok(())
+    }
+
+    fn reply(&self, message: &Value, position: usize) -> Result<Vec<Value>, String> {
+        let same_api = field(message, "provider") == field(self.model, "provider") && field(message, "api") == field(self.model, "api");
+        let same = wire::same_model(message, self.model);
+        let mut items = Vec::new();
+        let mut texts = 0;
+        for block in list(message, "content") {
+            match kind(block) {
+                "thinking" => if let Some(signature) = field(block, "thinkingSignature").filter(|signature| !signature.is_empty()) {
+                    items.push(json::parse(signature).map_err(|error| format!("Invalid stored reasoning item: {}", error.message))?);
+                },
+                "text" => {
+                    let (id, phase) = text_signature(field(block, "textSignature").unwrap_or(""));
+                    let id = if id.is_empty() {
+                        if texts == 0 { format!("msg_pi_{}", position) } else { format!("msg_pi_{}_{}", position, texts) }
+                    } else if wire::units(&id) > 64 { format!("msg_{}", wire::short_hash(&id)) } else { id };
+                    texts += 1;
+                    let content = object([("type", text("output_text")), ("text", text(field(block, "text").unwrap_or(""))),
+                        ("annotations", Value::Array(Vec::new()))]);
+                    let mut item = vec![entry("type", text("message")), entry("role", text("assistant")),
+                        entry("content", Value::Array(vec![content])), entry("status", text("completed")), entry("id", Value::Text(id))];
+                    if let Some(phase) = phase { item.push(entry("phase", Value::Text(phase))); }
+                    items.push(Value::Object(item));
+                }
+                "toolCall" => {
+                    let mut parts = field(block, "id").unwrap_or("").split('|');
+                    let call = parts.next().unwrap_or("");
+                    let property = wire::grammar_input(self.inputs, tool_name(block));
+                    // The API pairs item ids with reasoning items, so an id counts only for the model that made it.
+                    let item = parts.next().filter(|item| !(same_api && !same) &&
+                        item.starts_with(if property.is_some() { "ctc_" } else { "fc_" }));
+                    let mut fields = vec![entry("type", text(if property.is_some() { "custom_tool_call" } else { "function_call" }))];
+                    if let Some(item) = item { fields.push(entry("id", text(item))); }
+                    fields.push(entry("call_id", text(call)));
+                    fields.push(entry("name", text(tool_name(block))));
+                    fields.push(entry("status", text("completed")));
+                    if let (true, Some(namespace)) = (same, json::get(block, "namespace")) { fields.push(entry("namespace", namespace.clone())); }
+                    fields.push(match property {
+                        Some(property) => entry("input", wire::grammar_argument(block, property)?),
+                        None => entry("arguments", Value::Text(json::get(block, "arguments").map(json::stringify).unwrap_or_else(|| String::from("{}")))),
+                    });
+                    items.push(Value::Object(fields));
+                }
+                _ => (),
+            }
+        }
+        Ok(items)
+    }
+
+    fn result(&mut self, message: &Value) {
+        let content = wire::joined_text(json::get(message, "content"), "\n");
+        let blank = content.trim().is_empty();
+        let output = if wire::has_images(message) && wire::accepts_images(self.model) {
+            let mut parts = if blank { Vec::new() } else { vec![input_text(&content)] };
+            parts.extend(list(message, "content").iter().filter(|block| kind(block) == "image").map(input_image));
+            Value::Array(parts)
+        } else if !blank { Value::Text(content) }
+            else { text(if wire::has_images(message) { "(see attached image)" } else { "(no tool output)" }) };
+        let grammar = wire::grammar_input(self.inputs, field(message, "toolName").unwrap_or("")).is_some();
+        let call = field(message, "toolCallId").unwrap_or("").split('|').next().unwrap_or("");
+        self.out.push(object([("type", text(if grammar { "custom_tool_call_output" } else { "function_call_output" })),
+            ("call_id", text(call)), ("output", output)]));
+    }
+}
+
+/// The id and phase of a stored message; older sessions stored the bare id.
+fn text_signature(signature: &str) -> (String, Option<String>) {
+    if signature.starts_with('{') {
+        if let Ok(parsed) = json::parse(signature) {
+            if let (Some(1), Some(id)) = (wire::count(json::get(&parsed, "v")), field(&parsed, "id")) {
+                let phase = field(&parsed, "phase").filter(|phase| matches!(*phase, "commentary" | "final_answer"));
+                return (String::from(id), phase.map(String::from));
+            }
+        }
+    }
+    (String::from(signature), None)
+}
+
+struct Slot {
+    output: u64,
+    block: usize,
+    /// The argument a grammar tool's raw text belongs to, and that text so far.
+    raw: Option<(String, String)>,
+    closed: bool,
+}
+
+pub struct Reader {
+    inputs: Vec<(String, String)>,
+    /// Output items whose end has not arrived yet.
+    open: Vec<Slot>,
+    /// Reasoning item id and the block that holds it.
+    reasoning: Vec<(String, usize)>,
+    completed: bool,
+}
+
+fn joined(item: &Value, list_key: &str, separator: &str) -> String {
+    list(item, list_key).iter().map(|part| field(part, "text").or_else(|| field(part, "refusal")).unwrap_or(""))
+        .collect::<Vec<_>>().join(separator)
+}
+
+impl Reader {
+    fn slot(&mut self, event: &Value, wanted: Kind, reply: &Reply) -> Option<usize> {
+        let output = wire::count(json::get(event, "output_index"));
+        self.open.iter().position(|slot| Some(slot.output) == output && reply.blocks[slot.block].kind == wanted)
+    }
+
+    fn begin(&mut self, event: &Value, item: &Value, reply: &mut Reply) -> Option<usize> {
+        let mut raw = None;
+        let id = || format!("{}|{}", field(item, "call_id").unwrap_or(""), field(item, "id").unwrap_or(""));
+        let mut block = match kind(item) {
+            "reasoning" => Block::new(Kind::Thinking),
+            "message" => Block::new(Kind::Text),
+            "function_call" | "custom_tool_call" => Block::call(&id(), tool_name(item)),
+            _ => return None,
+        };
+        if final_answer(item) { reply.stop = Some("stop"); }
+        block.namespace = json::get(item, "namespace").cloned();
+        match kind(item) {
+            "function_call" => block.text = String::from(field(item, "arguments").unwrap_or("")),
+            "custom_tool_call" => {
+                let property = String::from(wire::grammar_input(&self.inputs, tool_name(item)).unwrap_or("input"));
+                let input = String::from(field(item, "input").unwrap_or(""));
+                block.text = grammar_piece(true, &property, &input);
+                raw = Some((property, input));
+            }
+            _ => (),
+        }
+        let block = reply.begin(block);
+        self.open.push(Slot { output: wire::count(json::get(event, "output_index")).unwrap_or(0), block, raw, closed: false });
+        Some(self.open.len() - 1)
+    }
+
+    fn close_raw(&mut self, slot: usize, input: Option<&str>, reply: &mut Reply) -> Result<(), String> {
+        let slot = &mut self.open[slot];
+        let Some((property, so_far)) = &mut slot.raw else { return Ok(()); };
+        let input = input.unwrap_or(so_far.as_str());
+        if slot.closed {
+            if input == so_far { return Ok(()); }
+            return Err(format!("grammar tool input for property \"{}\" changed after it was closed", property));
+        }
+        let Some(rest) = input.strip_prefix(so_far.as_str()) else {
+            return Err(format!("grammar tool input for property \"{}\" changed non-monotonically", property));
+        };
+        let mut delta = grammar_piece(false, property, rest);
+        delta.push_str(&grammar_end("open", property));
+        slot.closed = true;
+        *so_far = String::from(input);
+        reply.append(slot.block, &delta);
+        Ok(())
+    }
+
+    /// Takes over the complete arguments of a call, whatever arrived in pieces before.
+    fn replace(&self, slot: usize, arguments: &str, reply: &mut Reply) {
+        let block = self.open[slot].block;
+        let rest = arguments.strip_prefix(reply.blocks[block].text.as_str()).map(String::from);
+        match rest {
+            Some(rest) if rest.is_empty() => (),
+            Some(rest) => reply.append(block, &rest),
+            None => reply.blocks[block].text = String::from(arguments),
+        }
+    }
+
+    pub fn event(&mut self, event: &Event, model: &Value, reply: &mut Reply) -> Result<bool, String> {
+        if event.data.starts_with("[DONE]") { return Ok(false); }
+        if event.data.is_empty() { return Ok(true); }
+        let data = provider::payload(event)?;
+        if let Some(error) = provider::stream_error(event, &data) { return Err(explain_limit(error)); }
+        let delta = field(&data, "delta").unwrap_or("");
+        match kind(&data) {
+            "response.created" => reply.id = json::get(&data, "response").and_then(|response| field(response, "id")).map(String::from),
+            "response.output_item.added" => { self.begin(&data, json::get(&data, "item").unwrap_or(&Value::Null), reply); }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" =>
+                if let Some(slot) = self.slot(&data, Kind::Thinking, reply) { reply.append(self.open[slot].block, delta); },
+            "response.reasoning_summary_part.done" =>
+                if let Some(slot) = self.slot(&data, Kind::Thinking, reply) { reply.append(self.open[slot].block, "\n\n"); },
+            "response.output_text.delta" | "response.refusal.delta" =>
+                if let Some(slot) = self.slot(&data, Kind::Text, reply) { reply.append(self.open[slot].block, delta); },
+            name @ ("response.function_call_arguments.delta" | "response.function_call_arguments.done" |
+                "response.custom_tool_call_input.delta" | "response.custom_tool_call_input.done") => {
+                let Some(slot) = self.slot(&data, Kind::Tool, reply) else { return Ok(true); };
+                if name.contains("custom") != self.open[slot].raw.is_some() { return Ok(true); }
+                match name {
+                    "response.function_call_arguments.delta" => reply.append(self.open[slot].block, delta),
+                    "response.function_call_arguments.done" => self.replace(slot, field(&data, "arguments").unwrap_or(""), reply),
+                    "response.custom_tool_call_input.done" => self.close_raw(slot, field(&data, "input"), reply)?,
+                    _ => {
+                        let open = &mut self.open[slot];
+                        let Some((property, so_far)) = &mut open.raw else { return Ok(true); };
+                        if open.closed { return Err(format!("grammar tool input for property \"{}\" changed after it was closed", property)); }
+                        so_far.push_str(delta);
+                        reply.append(open.block, &grammar_piece(false, property, delta));
+                    }
+                }
+            }
+            "response.output_item.done" => self.finish_item(&data, reply)?,
+            "response.completed" | "response.incomplete" => {
+                self.complete(json::get(&data, "response").unwrap_or(&Value::Null), model, reply)?;
+                return Ok(false);
+            }
+            "error" => return Err(explain_limit(format!("Error Code {}: {}", field(&data, "code").unwrap_or("undefined"),
+                field(&data, "message").unwrap_or("undefined")))),
+            "response.failed" => {
+                let response = json::get(&data, "response").unwrap_or(&Value::Null);
+                reply.raw_stop = field(response, "status").map(String::from);
+                let error = json::get(response, "error").filter(|error| !matches!(error, Value::Null));
+                let reason = json::get(response, "incomplete_details").and_then(|details| field(details, "reason"));
+                return Err(explain_limit(match (error, reason) {
+                    (Some(error), _) => format!("{}: {}", field(error, "code").unwrap_or("unknown"), field(error, "message").unwrap_or("no message")),
+                    (None, Some(reason)) => format!("incomplete: {}", reason),
+                    _ => String::from("Unknown error (no error details in response)"),
+                }));
+            }
+            _ => (),
+        }
+        Ok(true)
+    }
+
+    fn finish_item(&mut self, data: &Value, reply: &mut Reply) -> Result<(), String> {
+        let item = json::get(data, "item").unwrap_or(&Value::Null);
+        if final_answer(item) { reply.stop = Some("stop"); }
+        let wanted = match kind(item) {
+            "reasoning" => Kind::Thinking,
+            "message" => Kind::Text,
+            "function_call" | "custom_tool_call" => Kind::Tool,
+            _ => return Ok(()),
+        };
+        let output = wire::count(json::get(data, "output_index"));
+        let slot = if self.open.iter().any(|slot| Some(slot.output) == output) { self.slot(data, wanted, reply) }
+            else { self.begin(data, item, reply) };
+        let Some(slot) = slot else { return Ok(()); };
+        let index = self.open[slot].block;
+        match kind(item) {
+            "reasoning" => {
+                let summary = joined(item, "summary", "\n\n");
+                let content = if summary.is_empty() { joined(item, "content", "\n\n") } else { summary };
+                if !content.is_empty() { reply.blocks[index].text = content; }
+                reply.blocks[index].signature = Some(json::stringify(item));
+                self.reasoning.push((String::from(field(item, "id").unwrap_or("")), index));
+            }
+            "message" => {
+                reply.blocks[index].text = joined(item, "content", "");
+                let mut signature = vec![entry("v", integer(1)), entry("id", text(field(item, "id").unwrap_or("")))];
+                if let Some(phase) = field(item, "phase") { signature.push(entry("phase", text(phase))); }
+                reply.blocks[index].signature = Some(json::stringify(&Value::Object(signature)));
+            }
+            name => {
+                if (name == "custom_tool_call") != self.open[slot].raw.is_some() { return Ok(()); }
+                if name == "custom_tool_call" { self.close_raw(slot, field(item, "input"), reply)?; }
+                else if let Some(arguments) = field(item, "arguments").filter(|arguments| !arguments.is_empty()) {
+                    self.replace(slot, arguments, reply);
+                }
+                if let Some(namespace) = json::get(item, "namespace") { reply.blocks[index].namespace = Some(namespace.clone()); }
+            }
+        }
+        reply.end(index);
+        self.open.remove(slot);
+        Ok(())
+    }
+
+    fn complete(&mut self, response: &Value, model: &Value, reply: &mut Reply) -> Result<(), String> {
+        self.completed = true;
+        // Azure sends the encrypted reasoning only here.
+        for item in list(response, "output") {
+            let Some(encrypted) = field(item, "encrypted_content").filter(|content| kind(item) == "reasoning" && !content.is_empty()) else { continue; };
+            let Some((_, index)) = self.reasoning.iter().find(|(id, _)| field(item, "id") == Some(id.as_str())) else { continue; };
+            let signature = &mut reply.blocks[*index].signature;
+            let Some(Ok(Value::Object(mut stored))) = signature.as_ref().map(|signature| json::parse(signature)) else { continue; };
+            let missing = !stored.iter().any(|(key, value)| key == "encrypted_content" && json::text(value).is_some_and(|value| !value.is_empty()));
+            if missing {
+                json::set_entry(&mut stored, String::from("encrypted_content"), text(encrypted));
+                *signature = Some(json::stringify(&Value::Object(stored)));
+            }
+        }
+        // Models that use only the current turn's reasoning report every earlier one as removed; that is not news.
+        let removed: Vec<Value> = list(response, "input_transformations").iter().filter(|change| kind(change) == "reasoning" &&
+            field(change, "action") == Some("removed") && field(change, "reason") != Some("turn_boundary"))
+            .map(|change| Value::Object(["type", "id", "action", "reason"].into_iter()
+                .filter_map(|key| json::get(change, key).map(|value| entry(key, value.clone()))).collect())).collect();
+        if !removed.is_empty() { reply.note("openai_input_transformations", None, object([("transformations", Value::Array(removed))])); }
+        if let Some(id) = field(response, "id").filter(|id| !id.is_empty()) { reply.id = Some(String::from(id)); }
+        if let Some(report) = json::get(response, "usage").filter(|usage| matches!(usage, Value::Object(_))) {
+            let details = json::get(report, "input_tokens_details").unwrap_or(&Value::Null);
+            let read = tokens(details, "cached_tokens").unwrap_or(0);
+            let write = tokens(details, "cache_write_tokens").unwrap_or(0);
+            let reasoning = json::get(report, "output_tokens_details").and_then(|details| tokens(details, "reasoning_tokens")).unwrap_or(0);
+            reply.usage = Usage { input: tokens(report, "input_tokens").unwrap_or(0).saturating_sub(read).saturating_sub(write),
+                output: tokens(report, "output_tokens").unwrap_or(0), cache_read: read, cache_write: write, reasoning: Some(reasoning),
+                total: tokens(report, "total_tokens").unwrap_or(0), ..Usage::default() };
+        }
+        reply.usage.price(model);
+        let factor = match field(response, "service_tier") {
+            Some("flex") => 0.5,
+            Some("priority" | "fast") => if field(model, "id") == Some("gpt-5.5") { 2.5 } else { 2.0 },
+            _ => 1.0,
+        };
+        if factor != 1.0 { reply.usage.multiply_cost(factor); }
+        let status = field(response, "status");
+        let reason = json::get(response, "incomplete_details").and_then(|details| field(details, "reason"));
+        reply.raw_stop = match (status, reason) {
+            (status, Some(reason)) => Some(format!("{}.{}", status.unwrap_or("undefined"), reason)),
+            (status, None) => status.map(String::from),
+        };
+        reply.error = None;
+        reply.stop = Some(match status {
+            None | Some("completed" | "in_progress" | "queued") => if reply.has_calls() { "toolUse" } else { "stop" },
+            Some("incomplete") if reason == Some("max_output_tokens") => "length",
+            Some("incomplete") => {
+                reply.error = Some(reason.map(|reason| format!("Response incomplete: {}", reason))
+                    .unwrap_or_else(|| String::from("Response incomplete without a provider reason")));
+                "error"
+            }
+            Some("failed" | "cancelled") => "error",
+            Some(other) => return Err(format!("Unhandled stop reason: {}", other)),
+        });
+        Ok(())
+    }
+
+    pub fn end(self, reply: &mut Reply) -> Result<(), String> {
+        if !self.completed { return Err(String::from("OpenAI Responses stream ended before a terminal response event")); }
+        let unfinished = self.open.iter().map(|slot| &reply.blocks[slot.block]).find(|block| block.kind == Kind::Tool);
+        if let (Some("toolUse"), Some(call)) = (reply.stop, unfinished) {
+            return Err(format!("OpenAI Responses stream completed with an unfinished tool call: {} ({})", call.name, call.id));
+        }
+        Ok(())
+    }
+}
+
+fn final_answer(item: &Value) -> bool { kind(item) == "message" && field(item, "phase") == Some("final_answer") }

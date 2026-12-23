@@ -1,0 +1,172 @@
+#![dialect(Rust)]
+
+// What extensions draw in the terminal. Their components run in JavaScript and can ask for anything the program knows,
+// so they are drawn between two frames, and the terminal shows the rows that it got last.
+
+use crate::json::{self, Value};
+use crate::wire::{count, field, integer, is_true, list, object, text};
+use std::string::{String, ToString};
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Place { Header, Above, Below, Footer }
+
+struct Part { slot: String, place: Place, rows: Vec<String> }
+
+/// An entry of the transcript that an extension draws. No rows mean that the program draws it itself.
+struct Drawn { key: String, columns: usize, expanded: bool, fresh: bool, rows: Option<Vec<String>> }
+
+/// The spinner that an extension chose.
+pub struct Indicator { pub frames: Vec<String>, pub interval: u64 }
+
+#[derive(Default)]
+pub struct View {
+    parts: Vec<Part>,
+    drawn: Vec<Drawn>,
+    /// The tools and the kinds of messages and entries that extensions draw.
+    tools: Vec<String>,
+    messages: Vec<String>,
+    entries: Vec<String>,
+    known: bool,
+    shortcuts: Vec<String>,
+    pub working_message: Option<String>,
+    pub working_hidden: bool,
+    pub indicator: Option<Indicator>,
+    pub thinking_label: Option<String>,
+    /// The width that the components were drawn for.
+    columns: usize,
+    wanted: bool,
+    /// When the next timer of an extension is due.
+    pub due: Option<Instant>,
+}
+
+/// A call that draws something: what it is for, the method and what it is given.
+pub struct Request { pub key: String, pub method: &'static str, pub args: Value }
+
+impl View {
+    /// Takes over which things the extensions draw. The shortcuts come without those that the program needs itself.
+    pub fn know(&mut self, renderers: &Value, shortcuts: Vec<String>) {
+        let names = |key: &str| list(renderers, key).iter().filter_map(json::text).map(String::from).collect();
+        self.tools = names("tools");
+        self.messages = names("messages");
+        self.entries = names("entries");
+        self.shortcuts = shortcuts;
+        self.known = true;
+        self.drawn.clear();
+        self.wanted = true;
+    }
+
+    /// Forgets what the extensions of a session showed.
+    pub fn clear(&mut self) { *self = Self::default(); }
+
+    pub fn draws_tool(&self, name: &str) -> bool { self.tools.iter().any(|tool| tool == name) }
+    pub fn draws_message(&self, kind: &str) -> bool { self.messages.iter().any(|message| message == kind) }
+    pub fn draws_entry(&self, kind: &str) -> bool { self.entries.iter().any(|entry| entry == kind) }
+    /// Whether an entry can show, as far as that is known yet.
+    pub fn may_draw_entry(&self, kind: &str) -> bool { !self.known || self.draws_entry(kind) }
+    pub fn draws_transcript(&self) -> bool { !(self.tools.is_empty() && self.messages.is_empty() && self.entries.is_empty()) }
+
+    pub fn is_shortcut(&self, key: &str) -> bool { self.shortcuts.iter().any(|shortcut| shortcut == key) }
+
+    /// Adds, replaces or removes a component.
+    pub fn place(&mut self, args: &Value) {
+        let slot = field(args, "slot").unwrap_or("");
+        self.parts.retain(|part| part.slot != slot);
+        if !is_true(json::get(args, "removed")) {
+            let place = match slot {
+                "header" => Place::Header,
+                "footer" => Place::Footer,
+                _ if field(args, "placement") == Some("belowEditor") => Place::Below,
+                _ => Place::Above,
+            };
+            self.parts.push(Part { slot: String::from(slot), place, rows: Vec::new() });
+        }
+        self.wanted = true;
+    }
+
+    /// Notes that something has to be drawn again: one entry of the transcript, or all components.
+    pub fn want(&mut self, key: Option<&str>) {
+        self.wanted |= key.is_none();
+        if let Some(key) = key { self.renew(key); }
+    }
+
+    /// Notes that everything has to be drawn again.
+    pub fn renew_all(&mut self) {
+        for drawn in &mut self.drawn { drawn.fresh = false; }
+        self.wanted = true;
+    }
+
+    /// Notes that an entry of the transcript changed.
+    pub fn renew(&mut self, key: &str) {
+        for drawn in self.drawn.iter_mut().filter(|drawn| drawn.key == key) { drawn.fresh = false; }
+    }
+
+    pub fn has(&self, place: Place) -> bool { self.parts.iter().any(|part| part.place == place) }
+
+    pub fn rows(&self, place: Place) -> Vec<String> {
+        self.parts.iter().filter(|part| part.place == place).flat_map(|part| part.rows.iter().cloned()).collect()
+    }
+
+    pub fn is_due(&self) -> bool { self.due.is_some_and(|due| due <= Instant::now()) }
+
+    /// Whether the components are out of date.
+    pub fn is_stale(&self, columns: usize) -> bool { self.wanted || (self.columns != columns && !self.parts.is_empty()) }
+
+    /// What to draw to bring the components up to date.
+    pub fn requests(&mut self, columns: usize) -> Vec<Request> {
+        if !self.is_stale(columns) { return Vec::new(); }
+        self.wanted = false;
+        self.columns = columns;
+        self.parts.iter().map(|part| Request { key: part.slot.clone(), method: "component",
+            args: object([("slot", text(&part.slot)), ("width", integer(columns as u64))]) }).collect()
+    }
+
+    /// Whether an entry of the transcript has to be drawn.
+    pub fn is_missing(&self, key: &str, columns: usize, expanded: bool) -> bool {
+        !self.drawn.iter().any(|drawn| drawn.key == key && drawn.fresh && drawn.columns == columns && drawn.expanded == expanded)
+    }
+
+    /// Takes over what a request brought, and returns whether that changed anything.
+    pub fn show(&mut self, request: &Request, rows: Option<Vec<String>>, columns: usize, expanded: bool) -> bool {
+        if request.method == "component" {
+            let rows = rows.unwrap_or_default();
+            return self.parts.iter_mut().find(|part| part.slot == request.key).is_some_and(|part| {
+                let changed = part.rows != rows;
+                part.rows = rows;
+                changed
+            });
+        }
+        let before = self.drawn.iter().position(|drawn| drawn.key == request.key).map(|index| self.drawn.remove(index));
+        let changed = before.is_none_or(|before| before.rows != rows);
+        self.drawn.push(Drawn { key: request.key.clone(), columns, expanded, fresh: true, rows });
+        changed
+    }
+
+    /// The rows of an entry that an extension draws.
+    pub fn entry(&self, key: &str) -> Option<&[String]> {
+        self.drawn.iter().rev().find(|drawn| drawn.key == key).and_then(|drawn| drawn.rows.as_deref())
+    }
+
+    /// Changes how a working agent is shown.
+    pub fn working(&mut self, args: &Value) {
+        if let Some(visible) = json::get(args, "visible") { self.working_hidden = !is_true(Some(visible)); }
+        if let Some(indicator) = json::get(args, "indicator") {
+            self.indicator = matches!(indicator, Value::Object(_)).then(|| Indicator {
+                frames: match json::get(indicator, "frames") {
+                    Some(Value::Array(frames)) => frames.iter().filter_map(json::text).map(String::from).collect(),
+                    _ => crate::terminal::SPINNER.iter().map(|frame| frame.to_string()).collect(),
+                },
+                interval: count(json::get(indicator, "intervalMs")).filter(|&interval| interval > 0).unwrap_or(80),
+            });
+        }
+        if json::get(args, "visible").is_none() && json::get(args, "indicator").is_none() {
+            self.working_message = field(args, "message").map(String::from);
+        }
+    }
+
+    /// The time until something has to happen, at most `most`.
+    pub fn wait(&self, most: Duration) -> Duration {
+        self.due.map_or(most, |due| due.saturating_duration_since(Instant::now()).min(most))
+    }
+}

@@ -1,0 +1,394 @@
+#![dialect(Rust)]
+
+// What extensions reach outside of the session: files, programs, the network, keys and text as the terminal shows it.
+
+use crate::json::{self, Value};
+use crate::keybindings::Keybindings;
+use crate::tui::Component;
+use crate::terminal::EditorPane;
+use crate::wire::{count, decimal, entry, field, integer, is_true, list, object, text};
+use crate::{base64, http, models, process};
+use std::{env, fs, io, slice};
+use std::cell::{Cell, RefCell};
+use std::io::{IsTerminal, Write};
+use std::os::linux::fs::MetadataExt;
+use std::path::PathBuf;
+use std::string::{String, ToString};
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+unsafe extern "C" {
+    fn pi_kill(pid: i32, number: i32) -> i32;
+    fn pi_random(bytes: *mut u8, size: usize) -> i32;
+    fn pi_hash(algorithm: *const u8, data: *const u8, size: usize, digest: *mut u8) -> i32;
+    fn pi_uname(field: i32, text: *mut u8, capacity: usize) -> usize;
+    fn pi_chmod(path: *const u8, mode: i32) -> i32;
+}
+
+/// Why something failed, with Node's name for a system error.
+pub struct Failure {
+    pub message: String,
+    pub code: Option<String>,
+}
+
+impl Failure {
+    pub fn new(message: &str) -> Self { Failure { message: String::from(message), code: None } }
+}
+
+/// Node's name and words for the system errors that extensions look for.
+fn describe(number: i32) -> (&'static str, &'static str) {
+    match number {
+        1 => ("EPERM", "operation not permitted"),
+        2 => ("ENOENT", "no such file or directory"),
+        13 => ("EACCES", "permission denied"),
+        17 => ("EEXIST", "file already exists"),
+        18 => ("EXDEV", "cross-device link not permitted"),
+        20 => ("ENOTDIR", "not a directory"),
+        21 => ("EISDIR", "illegal operation on a directory"),
+        22 => ("EINVAL", "invalid argument"),
+        28 => ("ENOSPC", "no space left on device"),
+        36 => ("ENAMETOOLONG", "name too long"),
+        39 => ("ENOTEMPTY", "directory not empty"),
+        40 => ("ELOOP", "too many symbolic links encountered"),
+        _ => ("EIO", "i/o error"),
+    }
+}
+
+fn file_failure(number: i32, call: &str, path: &str) -> Failure {
+    let (code, words) = describe(number);
+    Failure { message: format!("{}: {}, {} '{}'", code, words, call, path), code: Some(String::from(code)) }
+}
+
+pub struct System {
+    agent_dir: String,
+    cwd: String,
+    bindings: Keybindings,
+    /// Whether the standard output shows the interactive mode instead of carrying results.
+    pub terminal: Cell<bool>,
+    editors: RefCell<Vec<EditorPane>>,
+    /// When the next timer is due.
+    pub due: Cell<Option<Instant>>,
+    /// Whether extensions drew other things or got other shortcuts since the terminal last looked.
+    pub view_changed: Cell<bool>,
+}
+
+fn random(size: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.resize(size, 0u8);
+    unsafe { pi_random(bytes.as_mut_ptr(), size); }
+    bytes
+}
+
+fn stat(metadata: &fs::Metadata) -> Value {
+    let time = |seconds: i64, nanoseconds: i64| decimal(seconds as f64 * 1000.0 + (nanoseconds / 1000) as f64 / 1000.0);
+    object([("dev", integer(metadata.st_dev())), ("ino", integer(metadata.st_ino())), ("mode", integer(metadata.st_mode() as u64)),
+        ("nlink", integer(metadata.st_nlink())), ("uid", integer(metadata.st_uid() as u64)), ("gid", integer(metadata.st_gid() as u64)),
+        ("size", integer(metadata.st_size())), ("atimeMs", time(metadata.st_atime(), metadata.st_atime_nsec())),
+        ("mtimeMs", time(metadata.st_mtime(), metadata.st_mtime_nsec())), ("ctimeMs", time(metadata.st_ctime(), metadata.st_ctime_nsec()))])
+}
+
+fn lines(lines: Vec<String>) -> Value { Value::Array(lines.into_iter().map(Value::Text).collect()) }
+
+/// The end of a text that is too long for the model, as Pi's `truncateTail` keeps it.
+fn tail(content: &str) -> Value {
+    let (max_lines, max_bytes) = (crate::truncation::MAX_LINES, crate::truncation::MAX_BYTES);
+    let kept = crate::tool_output::last_lines(content);
+    let whole = content.strip_suffix('\n').unwrap_or(content);
+    let total = if content.is_empty() { 0 } else { whole.split('\n').count() };
+    let truncation = object([("content", text(&kept.content)), ("truncated", Value::Bool(kept.by.is_some())),
+        ("truncatedBy", kept.by.map_or(Value::Null, text)), ("totalLines", integer(total as u64)), ("totalBytes", integer(content.len() as u64)),
+        ("outputLines", integer(kept.lines as u64)), ("outputBytes", integer(kept.content.len() as u64)),
+        ("lastLinePartial", Value::Bool(kept.partial)), ("firstLineExceedsLimit", Value::Bool(false)),
+        ("maxLines", integer(max_lines as u64)), ("maxBytes", integer(max_bytes as u64))]);
+    let mut reply = vec![entry("text", text(&kept.content)), entry("truncation", truncation.clone())];
+    if kept.by.is_some() { reply.push(entry("details", object([("truncation", truncation)]))); }
+    Value::Object(reply)
+}
+
+impl System {
+    pub fn new(agent_dir: &PathBuf, cwd: &PathBuf) -> Self {
+        let configured = fs::read_to_string(agent_dir.join("keybindings.json")).ok()
+            .and_then(|source| json::parse(source.trim_start_matches('\u{feff}')).ok()).unwrap_or(Value::Null);
+        Self { agent_dir: String::from(cwd.join(agent_dir).to_str().unwrap_or("")), cwd: String::from(cwd.to_str().unwrap_or("")),
+            bindings: Keybindings::load(&configured), terminal: Cell::new(false), editors: RefCell::new(Vec::new()), due: Cell::new(None), view_changed: Cell::new(true) }
+    }
+
+    fn path(&self, args: &Value, key: &str) -> String {
+        let path = PathBuf::from(self.cwd.as_str()).join(field(args, key).unwrap_or(""));
+        String::from(path.to_str().unwrap_or(""))
+    }
+
+    /// Answers a request that has nothing to do with the session, or returns None for another one.
+    pub fn request(&self, method: &str, args: &Value, interrupted: &mut dyn FnMut() -> bool) -> Option<Result<Value, Failure>> {
+        let given = |key: &str| field(args, key).unwrap_or("");
+        let size = |key: &str| count(json::get(args, key)).unwrap_or(0) as usize;
+        if let Some(call) = method.strip_prefix("fs.") { return Some(self.file(call, args)); }
+        Some(Ok(match method {
+            "cwd" => text(&self.cwd),
+            "agentDir" => text(&self.agent_dir),
+            "about" => {
+                let package = env::var("PI_PACKAGE_DIR").ok().filter(|path| !path.is_empty()).or_else(||
+                    Some(String::from(env::current_exe().ok()?.as_path().parent()?.to_str()?)));
+                object([("version", text(crate::cli::VERSION)), ("package", text(package.as_deref().unwrap_or(&self.cwd)))])
+            }
+            "env" => {
+                let variables = env::vars_os().filter_map(|(key, value)| Some((key.into_string().ok()?, Value::Text(value.into_string().ok()?)))).collect();
+                object([("env", Value::Object(variables)), ("pid", integer(std::process::id() as u64)),
+                    ("argv", Value::Array(env::args().map(Value::Text).collect())), ("tty", Value::Bool(io::stdout().is_terminal()))])
+            }
+            "write" => {
+                // What is not the program's own output goes where it cannot disturb it.
+                let fd = if size("fd") == 1 && !self.terminal.get() { 2 } else { size("fd") };
+                crate::write(fd as u32, given("text"));
+                Value::Null
+            }
+            "kill" => {
+                let number = match json::get(args, "signal") {
+                    Some(Value::Number(number)) => number.parse().unwrap_or(15),
+                    Some(Value::Text(name)) => match name.as_str() { "SIGKILL" => 9, "SIGINT" => 2, "SIGHUP" => 1, "SIGUSR1" => 10, "SIGUSR2" => 12, _ => 15 },
+                    _ => 15,
+                };
+                match unsafe { pi_kill(size("pid") as i32, number) } {
+                    0 => Value::Bool(true),
+                    3 => return Some(Err(Failure { message: String::from("kill ESRCH"), code: Some(String::from("ESRCH")) })),
+                    error => return Some(Err(Failure { message: format!("kill {}", describe(error).0), code: Some(String::from(describe(error).0)) })),
+                }
+            }
+            "size" => {
+                let (columns, rows) = crate::terminal::dimensions();
+                object([("columns", integer(columns as u64)), ("rows", integer(rows as u64))])
+            }
+            "uname" => {
+                let part = |field: i32| {
+                    let mut bytes = [0u8; 256];
+                    let size = unsafe { pi_uname(field, bytes.as_mut_ptr(), bytes.len()) };
+                    Value::Text(String::from_utf8_lossy(&bytes[..size]).into_owned())
+                };
+                let cpus = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1);
+                object([("release", part(0)), ("nodename", part(1)), ("cpus", integer(cpus as u64))])
+            }
+            "uuid" => {
+                let mut bytes = random(16);
+                bytes[6] = bytes[6] & 0x0f | 0x40;
+                bytes[8] = bytes[8] & 0x3f | 0x80;
+                let hex: String = bytes.iter().map(|byte| format!("{:02x}", byte)).collect();
+                Value::Text(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
+            }
+            "uuidv7" => return Some(crate::session_file::new_id().map(|id| text(id.trim())).map_err(Failure::new)),
+            "random" => Value::Text(base64::encode(&random(size("size").min(1024 * 1024)))),
+            "hash" => {
+                let data = base64::decode(given("data")).unwrap_or_default();
+                let algorithm = format!("{}\0", given("algorithm"));
+                let mut digest = [0u8; 64];
+                match unsafe { pi_hash(algorithm.as_ptr(), data.as_ptr(), data.len(), digest.as_mut_ptr()) } {
+                    0 => return Some(Err(Failure::new("Digest method not supported"))),
+                    size => Value::Text(base64::encode(&digest[..size as usize])),
+                }
+            }
+            "fetch" => return Some(fetch(args, interrupted)),
+            "shell" => match crate::tools::shell_command("", &Value::Null) { Ok((shell, _)) => Value::Text(shell), Err(error) => return Some(Err(Failure::new(&error))) },
+            "exec" => self.run(args, interrupted),
+            "text.width" => integer(crate::width::visible(given("text")) as u64),
+            "text.truncate" => Value::Text(crate::width::truncate(given("text"), size("limit"), given("ellipsis"), is_true(json::get(args, "pad")))),
+            "text.wrap" => lines(crate::wrap::wrap(given("text"), size("width"))),
+            "text.markdown" => {
+                let mut rows = Vec::new();
+                let options = crate::markdown::Options::default();
+                crate::markdown::Markdown::new(given("text"), size("paddingX"), size("paddingY"), &options).render(size("width"), &mut rows);
+                lines(rows)
+            }
+            "text.head" => crate::truncation::head(given("text"), count(json::get(args, "maxLines")).map_or(crate::truncation::MAX_LINES, |most| most as usize)).into_value(),
+            "text.tail" => tail(given("text")),
+            "bash.result" => {
+                let mut output = crate::tool_output::Collector::default();
+                output.push(given("output").as_bytes());
+                output.finish();
+                if json::get(args, "code").is_some() { crate::tools::bash_result(size("code") as i32, output, size("ms") as u64) }
+                else { crate::tools::bash_update(output) }
+            }
+            "text.highlight" => lines(crate::highlight::highlight(given("code"), given("language"))),
+            "text.language" => crate::highlight::language_of(given("path")).map_or(Value::Null, text),
+            "theme.version" => integer(crate::theme::version()),
+            "theme.current" => crate::theme::tell(None),
+            "theme.named" => crate::theme::tell(Some(given("name"))),
+            "theme.made" => return Some(crate::theme::tell_made(args).map_err(|error| Failure::new(&error))),
+            _ if method.starts_with("color.") => crate::color::request(&method["color.".len()..], args),
+            "text.fuzzy" => {
+                let score = crate::fuzzy::fuzzy_match(given("query"), given("text"));
+                object([("matches", Value::Bool(score.is_some())), ("score", decimal(score.unwrap_or(0.0)))])
+            }
+            "timers" => {
+                self.due.set(count(json::get(args, "ms")).map(|ms| Instant::now() + Duration::from_millis(ms)));
+                Value::Null
+            }
+            "view.changed" => {
+                self.view_changed.set(true);
+                Value::Null
+            }
+            "editor.open" => {
+                let mut editors = self.editors.borrow_mut();
+                editors.push(EditorPane::new());
+                integer(editors.len() as u64 - 1)
+            }
+            "editor.input" | "editor.text" | "editor.paste" | "editor.history" | "editor.render" | "editor.line" => {
+                let mut editors = self.editors.borrow_mut();
+                let Some(editor) = editors.get_mut(size("editor")) else { return Some(Ok(Value::Null)); };
+                let mut sent = None;
+                match method {
+                    "editor.render" => return Some(Ok(lines(editor.render(size("width").max(1), size("padding"), size("rows"))))),
+                    "editor.line" => return Some(Ok(lines(editor.line(given("prompt"), size("width"))))),
+                    "editor.input" => sent = editor.input(given("data").as_bytes(), &self.bindings, size("rows"), is_true(json::get(args, "sends"))),
+                    "editor.text" => editor.set_text(given("text")),
+                    "editor.paste" => editor.paste(given("text")),
+                    _ => editor.add_history(given("text")),
+                }
+                object([("text", Value::Text(editor.text())), ("before", Value::Text(editor.before())), ("sent", sent.map_or(Value::Null, Value::Text))])
+            }
+            "key.parse" => crate::keys::parse(given("data").as_bytes(), true).map_or(Value::Null, Value::Text),
+            "key.matches" => Value::Bool(crate::keys::parse(given("data").as_bytes(), true) == Some(crate::keys::normalize(given("key")))),
+            "key.action" => Value::Bool(crate::keys::parse(given("data").as_bytes(), true).is_some_and(|key| self.bindings.triggers(given("action"), &key))),
+            "key.text" => Value::Text(self.bindings.display(given("action"))),
+            "keys" => Value::Array(self.bindings.keys(given("action")).iter().map(|key| text(key)).collect()),
+            "frontmatter" => return Some(crate::skill_resources::parse_frontmatter(given("text")).map_err(Failure::new)),
+            "messages.toLlm" => Value::Array(list(args, "messages").iter().filter_map(crate::agent::llm_message).collect()),
+            "messages.serialize" => Value::Text(crate::summaries::serialize(list(args, "messages"))),
+            "models.clamp" => text(models::thinking_level(json::get(args, "model"), None, given("level"))),
+            "models.levels" => Value::Array(models::available_thinking_levels(json::get(args, "model"), None).into_iter().map(text).collect()),
+            "models.overflow" => {
+                let message = json::get(args, "message").unwrap_or(&Value::Null);
+                Value::Bool(field(message, "stopReason") == Some("error") &&
+                    crate::provider_errors::context_overflow(field(message, "errorMessage").unwrap_or(""), field(message, "provider")))
+            }
+            "clipboard" => {
+                let tools: [&[&str]; 3] = [&["wl-copy"], &["xclip", "-selection", "clipboard"], &["xsel", "--clipboard", "--input"]];
+                tools.iter().any(|tool| process::write_clipboard(tool, given("text")));
+                Value::Null
+            }
+            "tools.definition" => match crate::tools::declaration(given("name")) {
+                Some(Value::Object(mut fields)) => {
+                    let described = crate::tools::definition(given("name")).map(|(description, _)| description).unwrap_or_default();
+                    json::set_entry(&mut fields, String::from("name"), text(given("name")));
+                    json::set_entry(&mut fields, String::from("description"), Value::Text(described));
+                    Value::Object(fields)
+                }
+                _ => Value::Null,
+            },
+            "git.branch" => match process::run(&["git", "-C", &self.cwd, "symbolic-ref", "--quiet", "--short", "HEAD"], 1000) {
+                Ok((0, branch, _)) if !branch.trim().is_empty() => text(branch.trim()),
+                _ => Value::Null,
+            },
+            _ => return None,
+        }))
+    }
+
+    fn run(&self, args: &Value, interrupted: &mut dyn FnMut() -> bool) -> Value {
+        let argv: Vec<&str> = list(args, "argv").iter().filter_map(json::text).collect();
+        let cwd = if json::get(args, "cwd").is_some() { self.path(args, "cwd") } else { self.cwd.clone() };
+        let env = match json::get(args, "env") {
+            Some(Value::Object(variables)) => Some(variables.iter().filter_map(|(key, value)| Some(match value {
+                Value::Null => return None,
+                Value::Text(value) => format!("{}={}", key, value),
+                value => format!("{}={}", key, json::stringify(value)),
+            })).collect()),
+            _ => None,
+        };
+        let options = process::Capture { cwd: &cwd, env, input: field(args, "input").unwrap_or("").as_bytes(),
+            timeout_ms: count(json::get(args, "timeout")).unwrap_or(0) as i64, limit: count(json::get(args, "maxBuffer")).unwrap_or(0) as usize,
+            inherit: is_true(json::get(args, "inherit")) };
+        let mut stopped = false;
+        let result = process::capture(&argv, options, &mut || {
+            stopped = stopped || interrupted();
+            stopped
+        });
+        let (captured, error) = match result { Ok(captured) => (captured, None), Err(error) => (process::Captured::default(), Some(error)) };
+        let mut reply = vec![entry("stdout", Value::Text(String::from_utf8_lossy(&captured.output).into_owned())),
+            entry("stderr", Value::Text(String::from_utf8_lossy(&captured.errors).into_owned())),
+            entry("code", integer(captured.code.unwrap_or(if captured.killed { 143 } else { 128 }) as u64)),
+            entry("killed", Value::Bool(captured.killed)), entry("truncated", Value::Bool(captured.truncated)), entry("interrupted", Value::Bool(stopped))];
+        if let Some(error) = error { reply.push(entry("error", text(describe(error).0))); }
+        Value::Object(reply)
+    }
+
+    fn file(&self, call: &str, args: &Value) -> Result<Value, Failure> {
+        let path = self.path(args, "path");
+        let recursive = is_true(json::get(args, "recursive"));
+        let failed = |name: &'static str| {
+            let path = path.clone();
+            move |error: io::Error| file_failure(error.raw_os_error().unwrap_or(5), name, &path)
+        };
+        let done = |result: Result<(), Failure>| result.map(|_| Value::Null);
+        match call {
+            "read" => fs::read(&path).map(|bytes| Value::Text(base64::encode(&bytes))).map_err(failed("open")),
+            "write" => {
+                let append = is_true(json::get(args, "append"));
+                let mut options = fs::OpenOptions::new();
+                options.create(true).write(true).append(append).truncate(!append);
+                let mode = count(json::get(args, "mode"));
+                let fresh = mode.is_some() && !PathBuf::from(path.as_str()).exists();
+                let bytes = base64::decode(field(args, "data").unwrap_or("")).unwrap_or_default();
+                options.open(&path).and_then(|mut file| file.write_all(&bytes)).map_err(failed("open"))?;
+                if fresh { self.change_mode(&path, mode.unwrap_or(0o666))?; }
+                Ok(Value::Null)
+            }
+            "stat" => if is_true(json::get(args, "follow")) { fs::metadata(&path).map(|metadata| stat(&metadata)).map_err(failed("stat")) }
+                else { fs::symlink_metadata(&path).map(|metadata| stat(&metadata)).map_err(failed("lstat")) },
+            "list" => {
+                let mut names: Vec<(String, u32)> = fs::read_dir(&path).map_err(failed("scandir"))?.flatten().filter_map(|entry| {
+                    let mode = fs::symlink_metadata(entry.path()).map_or(0, |metadata| metadata.st_mode());
+                    Some((entry.file_name().into_string().ok()?, mode))
+                }).collect();
+                names.sort();
+                Ok(Value::Array(names.into_iter().map(|(name, mode)| Value::Array(vec![Value::Text(name), integer(mode as u64)])).collect()))
+            }
+            "mkdir" if recursive => {
+                let existed = PathBuf::from(path.as_str()).exists();
+                fs::create_dir_all(&path).map_err(failed("mkdir"))?;
+                Ok(if existed { Value::Null } else { text(&path) })
+            }
+            "mkdir" => done(fs::create_dir(&path).map_err(failed("mkdir"))),
+            "remove" => {
+                let Ok(metadata) = fs::symlink_metadata(&path) else {
+                    return if is_true(json::get(args, "force")) { Ok(Value::Null) } else { Err(file_failure(2, "lstat", &path)) };
+                };
+                if !metadata.is_dir() { return done(fs::remove_file(&path).map_err(failed("unlink"))); }
+                if !recursive { return Err(Failure { message: format!("Path is a directory: rm returned EISDIR (is a directory) {}", path), code: Some(String::from("ERR_FS_EISDIR")) }); }
+                done(fs::remove_dir_all(&path).map_err(failed("rm")))
+            }
+            "unlink" => done(fs::remove_file(&path).map_err(failed("unlink"))),
+            "rmdir" => done(if recursive { fs::remove_dir_all(&path) } else { fs::remove_dir(&path) }.map_err(failed("rmdir"))),
+            "rename" => done(fs::rename(&path, self.path(args, "to")).map_err(failed("rename"))),
+            "copy" => fs::copy(&path, self.path(args, "to")).map(|_| Value::Null).map_err(failed("copyfile")),
+            "realpath" => fs::canonicalize(&path).map(|real| text(real.to_str().unwrap_or(""))).map_err(failed("realpath")),
+            "access" => match process::path_access(&path, count(json::get(args, "mode")).unwrap_or(0) as i32) {
+                None => Ok(Value::Null),
+                Some(error) => Err(file_failure(error, "access", &path)),
+            },
+            "chmod" => self.change_mode(&path, count(json::get(args, "mode")).unwrap_or(0)).map(|_| Value::Null),
+            _ => Err(Failure::new("Unsupported file operation")),
+        }
+    }
+
+    fn change_mode(&self, path: &str, mode: u64) -> Result<(), Failure> {
+        let name = format!("{}\0", path);
+        match unsafe { pi_chmod(name.as_ptr(), mode as i32) } { 0 => Ok(()), error => Err(file_failure(error, "chmod", path)) }
+    }
+}
+
+fn fetch(args: &Value, interrupted: &mut dyn FnMut() -> bool) -> Result<Value, Failure> {
+    let mut headers = Vec::new();
+    for header in list(args, "headers") {
+        let Value::Array(pair) = header else { continue; };
+        if let [name, value] = pair.as_slice() { headers.push(format!("{}: {}", json::text(name).unwrap_or(""), json::text(value).unwrap_or(""))); }
+    }
+    let headers = headers.join("\n");
+    let url = field(args, "url").unwrap_or("");
+    let body = field(args, "body");
+    let mut keep_going = || !interrupted();
+    let response = match field(args, "method").unwrap_or("GET") {
+        "GET" => http::get(url, &headers, &mut keep_going),
+        "POST" => http::cancellable_exchange(url, &headers, body.unwrap_or(""), &mut |_| true, &mut keep_going),
+        method => return Err(Failure::new(&format!("{} requests are not supported by this build of pi", method))),
+    }.map_err(|code| Failure::new(&format!("request failed ({})", code)))?;
+    Ok(object([("status", integer(response.status as u64)), ("body", Value::Text(base64::encode(&response.body))),
+        ("headers", Value::Array(response.headers.into_iter().map(|(name, value)| Value::Array(vec![Value::Text(name), Value::Text(value)])).collect()))]))
+}

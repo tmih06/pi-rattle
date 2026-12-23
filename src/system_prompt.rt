@@ -1,0 +1,174 @@
+#![dialect(Rust)]
+
+// Builds the system prompt from its options, which extensions may read and change, like Pi's core/system-prompt.ts.
+
+use crate::json::{self, Value};
+use crate::wire::{field, is_true, list, object, text};
+use std::{env, fs};
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+fn package(cwd: &str) -> String {
+    let package = env::var("PI_PACKAGE_DIR").ok().filter(|path| !path.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| env::current_exe().ok().and_then(|exe| exe.as_path().parent().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(cwd)));
+    String::from(package.as_path().to_str().unwrap_or(cwd))
+}
+
+/// The prompt's options: what `selected` tools say about themselves and what `rest` adds, such as `contextFiles`.
+/// `declared` holds the tools that are not built in.
+pub fn options(cwd: &str, provider: &str, id: &str, name: &str, selected: &[Value], declared: &[(String, Value)],
+               rest: Vec<(String, Value)>) -> Value {
+    let mut snippets = Vec::new();
+    let mut guidelines = Vec::new();
+    for name in selected.iter().filter_map(json::text) {
+        let own = declared.iter().find(|(key, _)| key == name).map(|(_, tool)| tool.clone());
+        let Some(tool) = own.or_else(|| crate::tools::declaration(name)) else { continue; };
+        let snippet = field(&tool, "promptSnippet").map(|snippet| snippet.split_whitespace().collect::<Vec<_>>().join(" "));
+        if let Some(snippet) = snippet.filter(|snippet| !snippet.is_empty()) { snippets.push((String::from(name), Value::Text(snippet))); }
+        let mut rules: Vec<Value> = Vec::new();
+        for rule in list(&tool, "promptGuidelines").iter().filter_map(json::text).map(str::trim).filter(|rule| !rule.is_empty()) {
+            if !rules.iter().any(|known| json::text(known) == Some(rule)) { rules.push(text(rule)); }
+        }
+        if !rules.is_empty() { guidelines.push((String::from(name), Value::Array(rules))); }
+    }
+    let empty = || Value::Array(Vec::new());
+    let mut options = vec![
+        ("selectedTools", Value::Array(selected.to_vec())), ("hiddenTools", empty()), ("toolSnippets", Value::Object(snippets)),
+        ("toolGuidelines", Value::Object(guidelines)), ("promptGuidelines", empty()), ("appendSystemPrompt", text("")),
+        ("sections", object([])), ("model", object([("id", text(id)), ("name", text(name)), ("provider", text(provider))])),
+        ("cwd", text(cwd)), ("contextFiles", empty()), ("skills", empty()),
+    ].into_iter().map(|(key, value)| (String::from(key), value)).collect();
+    for (key, value) in rest { json::set_entry(&mut options, key, value); }
+    Value::Object(options)
+}
+
+fn rules(tools: &[&str], options: &Value) -> String {
+    let mut rules: Vec<String> = Vec::new();
+    let mut add = |rule: &str| {
+        let rule = format!("- {}", rule.trim());
+        if rule.len() > 2 && !rules.contains(&rule) { rules.push(rule); }
+    };
+    if !tools.iter().any(|name| matches!(*name, "grep" | "find" | "ls")) {
+        match (tools.contains(&"bash"), tools.contains(&"powershell")) {
+            (true, true) => add("Use bash or PowerShell for file operations like listing, searching, and finding files"),
+            (false, true) => add("Use PowerShell for file operations like listing, searching, and finding files"),
+            (true, false) => add("Use bash for file operations like ls, rg, find"),
+            _ => (),
+        }
+    }
+    let own = json::get(options, "toolGuidelines").unwrap_or(&Value::Null);
+    for rule in tools.iter().flat_map(|name| list(own, name)).filter_map(json::text) { add(rule); }
+    for rule in list(options, "promptGuidelines").iter().filter_map(json::text) { add(rule); }
+    add("Be concise in your responses");
+    add("Show file paths clearly when working with files");
+    rules.join("\n")
+}
+
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+/// Names the skills that the model may load, or nothing if there are none.
+fn skills(skills: &[Value], reader: &str) -> Option<String> {
+    let mut lines = vec![String::from("The following skills provide specialized instructions for specific tasks."),
+        String::from(match reader {
+            "read" => "Use the read tool to load a skill's file when the task matches its description.",
+            "bash" => "Use bash to load a skill's file when the task matches its description.",
+            _ => "Load a skill's file when the task matches its description.",
+        }),
+        String::from("Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls."),
+        String::new(), String::from("<available_skills>")];
+    let head = lines.len();
+    for skill in skills.iter().filter(|skill| !is_true(json::get(skill, "disableModelInvocation"))) {
+        lines.push(String::from("  <skill>"));
+        for (tag, key) in [("name", "name"), ("description", "description"), ("location", "filePath")] {
+            lines.push(format!("    <{}>{}</{}>", tag, escape_xml(field(skill, key).unwrap_or("")), tag));
+        }
+        lines.push(String::from("  </skill>"));
+    }
+    if lines.len() == head { return None; }
+    lines.push(String::from("</available_skills>"));
+    Some(lines.join("\n"))
+}
+
+/// The prompt's sections in their order. All but the preamble stand in a tag of their name.
+pub fn sections(options: &Value) -> Result<Value, String> {
+    let custom = match json::get(options, "sections") { Some(Value::Object(sections)) => sections.as_slice(), _ => &[] };
+    for (name, _) in custom {
+        let valid = name.starts_with(|ch: char| ch.is_ascii_lowercase())
+            && name.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
+        if !valid || name == "preamble" { return Err(format!("Invalid system prompt section name: {}", name)); }
+    }
+    let cwd = field(options, "cwd").unwrap_or("");
+    let selected: Vec<&str> = list(options, "selectedTools").iter().filter_map(json::text).collect();
+    let hidden = list(options, "hiddenTools");
+    let declared: Vec<&str> = selected.iter().copied().filter(|name| !hidden.iter().any(|hidden| json::text(hidden) == Some(*name))).collect();
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut set = |name: &str, content: String| match sections.iter_mut().find(|(key, _)| key == name) {
+        Some(section) => section.1 = content,
+        None => sections.push((String::from(name), content)),
+    };
+    if let Some(prompt) = field(options, "customPrompt").filter(|prompt| !prompt.is_empty()) {
+        set("preamble", String::from(prompt));
+    } else {
+        set("preamble", String::from("You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code."));
+        let known = json::get(options, "toolSnippets").unwrap_or(&Value::Null);
+        let snippets: Vec<String> = declared.iter().filter_map(|name| Some(format!("- {}: {}", name, field(known, name).filter(|snippet| !snippet.is_empty())?))).collect();
+        set("tools", format!("{}\n\nAdditional tools may be available.", if snippets.is_empty() { String::from("(none)") } else { snippets.join("\n") }));
+        set("rules", rules(&declared, options));
+        let package = package(cwd);
+        set("docs", format!("Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: {package}/README.md\n- Additional docs: {package}/docs\n- Examples: {package}/examples (extensions, custom tools, SDK)\n- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references."));
+    }
+    if let Some(added) = field(options, "appendSystemPrompt").filter(|added| !added.is_empty()) { set("addendum", String::from(added)); }
+    let files = list(options, "contextFiles");
+    if !files.is_empty() {
+        let mut parts = vec![String::from("Project-specific instructions and guidelines:")];
+        parts.extend(files.iter().map(|file| format!("<project_instructions path=\"{}\">\n{}\n</project_instructions>",
+            field(file, "path").unwrap_or(""), field(file, "content").unwrap_or(""))));
+        set("project_context", parts.join("\n\n"));
+    }
+    let reader = ["read", "bash"].into_iter().find(|name| declared.contains(name))
+        .or_else(|| ["read", "bash"].iter().any(|name| selected.contains(name)).then_some("indirect"));
+    if let Some(section) = reader.and_then(|reader| skills(list(options, "skills"), reader)) { set("skills", section); }
+    if let Some(model @ Value::Object(_)) = json::get(options, "model") {
+        let part = |key: &str| field(model, key).unwrap_or("");
+        let id = if part("id") == part("name") { String::new() } else { format!("id: {}, ", part("id")) };
+        set("model", format!("You are powered by the model {} ({}provider: {}).", part("name"), id, part("provider")));
+    }
+    set("cwd", String::from(cwd));
+    for (name, content) in custom {
+        if let Some(content) = json::text(content).filter(|content| !content.is_empty()) { set(name, String::from(content)); }
+    }
+    Ok(Value::Object(sections.into_iter().map(|(name, content)| {
+        let content = if name == "preamble" { content } else { format!("<{}>\n{}\n</{}>", name, content, name) };
+        (name, Value::Text(content))
+    }).collect()))
+}
+
+/// The whole prompt as the model reads it.
+pub fn render(options: &Value) -> Result<String, String> {
+    if let Some(forced) = field(options, "forceSystemPrompt") { return Ok(String::from(forced)); }
+    let Value::Object(sections) = sections(options)? else { return Ok(String::new()); };
+    Ok(sections.iter().filter_map(|(_, section)| json::text(section)).collect::<Vec<_>>().join("\n\n"))
+}
+
+/// A prompt that was given as text or as the file that holds it.
+pub fn from_input(input: &str) -> String {
+    match fs::read_to_string(input) {
+        Ok(content) => String::from(content.strip_prefix('\u{feff}').unwrap_or(&content)),
+        Err(_) => String::from(input),
+    }
+}
+
+/// The project's or the user's file that replaces or extends the prompt.
+pub fn file(name: &str, agent_dir: &PathBuf, cwd: &PathBuf, trusted: bool) -> Option<String> {
+    file_path(name, agent_dir, cwd, trusted).map(|path| from_input(path.to_str().unwrap_or("")))
+}
+
+pub fn file_path(name: &str, agent_dir: &PathBuf, cwd: &PathBuf, trusted: bool) -> Option<PathBuf> {
+    let project = cwd.join(".pi").join(name);
+    let path = if trusted && project.exists() { project } else { agent_dir.join(name) };
+    path.exists().then_some(path)
+}

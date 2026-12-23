@@ -1,0 +1,3664 @@
+#![dialect(Rust)]
+
+use crate::editor::{visual_rows, Editor, Key};
+use crate::grapheme;
+use crate::keybindings::Keybindings;
+use crate::json::{self, Value};
+use crate::highlight;
+use crate::loaded_resources::Listing;
+use crate::row_cache::{Fingerprint, RowCache};
+use crate::markdown::{self, Markdown, TextStyle};
+use crate::theme::{self, fg, Token};
+use crate::theme_sync::{Step, ThemeSync};
+use crate::model_selector::ModelSelector;
+use crate::models::field;
+use crate::program_status;
+use crate::select_list::{Item, SelectList, Style};
+use crate::autocomplete::{Argument, Autocomplete, Confirmed};
+use crate::terminal_image::{self, ImageProtocol, TerminalCapabilities};
+use crate::extension_view::{Place, Request, View};
+use crate::tui::{editor_border, Box, Component, Container, EditorViewport, Input, Spacer, Text, TruncatedText, Tui};
+use crate::{tool_views, width, wrap};
+use core::cell::RefCell;
+use std::collections::VecDeque;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::string::String;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+unsafe extern "C" {
+    fn pi_terminal_start(alternate: i32) -> i32;
+    fn pi_terminal_private_directory(name: *mut u8) -> i32;
+    fn pi_terminal_run(packed: *const u8, length: usize) -> i32;
+    fn pi_terminal_suspend();
+    fn pi_terminal_alternate(alternate: i32) -> i32;
+    fn pi_terminal_stop(connected: i32, inline_finish: *const u8, inline_len: usize);
+    fn pi_terminal_signal() -> i32;
+    fn pi_terminal_bound_exit(seconds: u32);
+    fn pi_terminal_watch_cleanup(seconds: u32);
+    fn pi_terminal_write(text: *const u8, len: usize) -> i32;
+    fn pi_terminal_disconnected() -> i32;
+    fn pi_terminal_input_pending() -> i32;
+    fn pi_terminal_read(byte: &mut u8, escape_timeout: i32) -> i32;
+    fn pi_terminal_modify_other_keys(enabled: i32) -> i32;
+    fn pi_terminal_size() -> u32;
+}
+
+pub struct Terminal {
+    fullscreen: bool,
+    print_transcript_on_exit: bool,
+    tui: Tui,
+    /// What the terminal's own scrollback showed before the screen changed.
+    inline: Option<Tui>,
+    editor_padding: usize,
+    transcript: Vec<TranscriptEntry>,
+    output_pad: usize,
+    footer: Footer,
+    size: u32,
+    editor: Editor,
+    history_keys: [Vec<String>; 2],
+    editor_viewport: EditorViewport,
+    /// What extensions draw.
+    pub view: View,
+    /// The names of MCP tools and how their calls are titled.
+    pub mcp_labels: Vec<(String, String)>,
+    /// How many entries of the transcript extensions could draw so far, which gives each its key.
+    keyed: usize,
+    escape: Vec<u8>,
+    /// The name of the last key that a selector got.
+    pressed: Option<String>,
+    /// What the prompt asks for instead of a message, with the hint below it.
+    question: Option<Question>,
+    suggested_report: bool,
+    /// The command that edits the prompt elsewhere.
+    external_editor: String,
+    escape_timeout: i32,
+    keyboard_protocol: crate::terminal_input::KeyboardProtocol,
+    paste: Option<crate::terminal_input::BracketedPaste>,
+    expanded: bool,
+    /// Whether the header shows all that it has although the output of tools is folded.
+    pub unfolded: bool,
+    /// What stands in place of the prompt.
+    blocker: Option<String>,
+    lost: bool,
+    capabilities: TerminalCapabilities,
+    show_images: bool,
+    markdown: markdown::Options,
+    image_width: usize,
+    cell_dimensions: (u32, u32),
+    autocomplete: Autocomplete,
+    pub program_status: Rc<RefCell<ProgramStatus>>,
+    bindings: Keybindings,
+    printable_echo: crate::terminal_input::KittyPrintableEcho,
+    redraw_pending: bool,
+    cleared: Option<Instant>,
+    escaped: Option<Instant>,
+    pub hide_thinking: bool,
+    /// Whether the agent works while the prompt stays open.
+    live: bool,
+    activity: Option<Activity>,
+    /// What waits for the agent, as rows below the transcript.
+    queued: Vec<String>,
+    /// The transcript entry of the reply that is arriving.
+    streaming: Option<usize>,
+    retries: u64,
+    stale: bool,
+    drawn: Instant,
+    /// The color of the prompt's borders, which tells the thinking level.
+    accent: Token,
+    started: Instant,
+    settled: Settled,
+    cache: RefCell<RowCache>,
+    /// The commands of the user that run or ran beside the agent.
+    pending: Vec<TranscriptEntry>,
+    /// How many of them began before the queue last changed, which stands below those.
+    before_queue: usize,
+    /// What is being read from the clipboard for the prompt.
+    clipboard: VecDeque<std::sync::mpsc::Receiver<Result<Option<String>, String>>>,
+    themes: ThemeSync,
+    /// The version of the theme that is on the screen.
+    theme_version: u64,
+    /// What is wrong with the theme that is set.
+    pub theme_problem: Option<String>,
+    /// Keys that came while the terminal was asked for its colors.
+    held: VecDeque<u8>,
+}
+
+/// What a key asks for.
+pub enum Action {
+    Line(String),
+    /// A key that an extension handles.
+    Shortcut(String),
+    /// Extensions have something to draw, or a timer of theirs is due.
+    Wake,
+    /// A prompt for after the current run.
+    FollowUp(String),
+    Interrupt,
+    Dequeue,
+    /// Hands the terminal back to the shell.
+    Suspend,
+    ExternalEditor,
+    /// Inserts what the clipboard holds.
+    PasteClipboard,
+    /// The shell continued the program.
+    Resumed,
+    Exit,
+    CycleThinking,
+    ToggleThinking,
+    CycleModel(bool),
+    Command(&'static str),
+}
+
+/// Actions that a single key stands for.
+const APP_KEYS: &[(&str, fn() -> Action)] = &[
+    ("app.interrupt", || Action::Interrupt), ("app.message.dequeue", || Action::Dequeue),
+    ("app.thinking.cycle", || Action::CycleThinking), ("app.thinking.toggle", || Action::ToggleThinking),
+    ("app.model.cycleForward", || Action::CycleModel(true)), ("app.model.cycleBackward", || Action::CycleModel(false)),
+    ("app.clipboard.pasteImage", || Action::PasteClipboard), ("app.suspend", || Action::Suspend), ("app.editor.external", || Action::ExternalEditor),
+    ("app.model.select", || Action::Command("/model")), ("app.message.copy", || Action::Command("/copy")),
+    ("app.session.new", || Action::Command("/new")), ("app.session.tree", || Action::Command("/tree")), ("app.session.fork", || Action::Command("/fork")),
+    ("app.session.resume", || Action::Command("/resume")),
+];
+
+pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Milliseconds between spinner frames, and between redraws while a reply arrives.
+const SPINNER_FRAME: u128 = 80;
+const REDRAW: u128 = 33;
+/// Bytes kept of the output of a running command.
+const SHOWN_OUTPUT: usize = 50 * 1024;
+
+/// What the agent is doing, for the prompt's upper border.
+enum ActivityKind { Working, Compacting(String), Summarizing(String), Retrying { attempt: u64, most: u64, until: Instant } }
+
+struct Activity { kind: ActivityKind, started: Instant, frame: usize }
+
+/// The rows of the transcript entries that no longer change during a run.
+#[derive(Default)]
+struct Settled { entries: usize, columns: usize, rows: Vec<String> }
+
+pub struct ProgramStatus {
+    supported: bool,
+    pending: bool,
+    latest: String,
+    progress_enabled: bool,
+    progress: Option<Instant>,
+}
+
+impl ProgramStatus {
+    fn progress_enabled(settings: &Value) -> bool {
+        matches!(json::get(json::get(settings, "terminal").unwrap_or(&Value::Null), "showTerminalProgress"),
+            Some(Value::Bool(true)))
+    }
+
+    pub fn set_progress(&mut self, active: bool) -> Result<(), &'static str> {
+        if !self.progress_enabled { return Ok(()); }
+        self.progress = active.then(Instant::now);
+        write(if active { "\x1b]9;4;3\x07" } else { "\x1b]9;4;0\x07" })
+    }
+
+    pub fn refresh_progress(&mut self) -> Result<(), &'static str> {
+        if self.progress.is_some_and(|started| started.elapsed() >= Duration::from_secs(1)) {
+            self.set_progress(true)?;
+        }
+        Ok(())
+    }
+
+    pub fn report(&mut self, state: &str, message: &str) -> Result<(), &'static str> {
+        let report = program_status::format_status(state, "pi", "", message);
+        if report != self.latest {
+            self.latest = report;
+            if self.supported { write(&self.latest)?; }
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, input: &[u8]) -> Result<(), &'static str> {
+        if std::str::from_utf8(input).is_ok_and(program_status::is_reply) {
+            if self.pending {
+                self.pending = false;
+                self.supported = true;
+                if !self.latest.is_empty() { write(&self.latest)?; }
+            }
+        } else if input.starts_with(b"\x1b[?") && input.ends_with(b"c") &&
+            input[3..input.len() - 1].iter().all(|byte| byte.is_ascii_digit() || *byte == b';') {
+            self.pending = false;
+        }
+        Ok(())
+    }
+}
+
+enum TranscriptEntry {
+    Header(bool),
+    /// What was loaded at the start.
+    Resources(Listing),
+    Notice(String),
+    Status(String, StatusKind),
+    NewSession,
+    SessionInfo(String),
+    BugHint,
+    /// Part of the header, so the space comes after it.
+    ScopeNotice(String),
+    MarkdownPanel(&'static str, String),
+    /// What is new since the last start, in full or in one line.
+    News { notes: String, full: bool, apart: bool },
+    User(String),
+    Assistant(Value),
+    ReadTool { id: String, args: Value, result: Option<Value> },
+    WriteTool { id: String, args: Value, result: Option<Value> },
+    EditTool { id: String, args: Value, result: Option<Value> },
+    SearchTool { id: String, name: &'static str, args: Value, result: Option<Value> },
+    ShellTool { id: String, args: Value, result: Option<Value> },
+    GenericTool { id: String, name: String, args: Value, result: Option<Value> },
+    Custom { key: String, label: String, body: String, message: Value },
+    /// An entry of the session that only shows if an extension draws it.
+    Entry { key: String, entry: Value },
+    Skill { name: String, body: String },
+    Bash { command: String, excluded: bool, result: Value },
+    Summary { tokens_before: Option<String>, body: String },
+    CompactedHistory(String),
+}
+
+impl TranscriptEntry {
+    /// What an extension that draws the entry is known by.
+    fn key(&self) -> Option<&str> {
+        match self {
+            TranscriptEntry::ReadTool { id: key, .. } | TranscriptEntry::WriteTool { id: key, .. } | TranscriptEntry::EditTool { id: key, .. }
+                | TranscriptEntry::SearchTool { id: key, .. } | TranscriptEntry::ShellTool { id: key, .. } | TranscriptEntry::GenericTool { id: key, .. }
+                | TranscriptEntry::Custom { key, .. } | TranscriptEntry::Entry { key, .. } => Some(key.as_str()),
+            _ => None,
+        }
+    }
+
+    fn tool_name(&self) -> Option<&str> {
+        Some(match self {
+            TranscriptEntry::ReadTool { .. } => "read",
+            TranscriptEntry::WriteTool { .. } => "write",
+            TranscriptEntry::EditTool { .. } => "edit",
+            TranscriptEntry::ShellTool { .. } => "bash",
+            TranscriptEntry::SearchTool { name, .. } => *name,
+            TranscriptEntry::GenericTool { name, .. } => name.as_str(),
+            _ => return None,
+        })
+    }
+
+    /// A number for what the entry shows, if it is worth to be remembered.
+    fn fingerprint(&self, index: usize, before: Option<&TranscriptEntry>, hidden_thinking: Option<&str>) -> Option<u64> {
+        let mut print = Fingerprint::new();
+        print.number(index as u64);
+        // An empty line keeps it apart from some of them.
+        print.number(match before {
+            None => 0,
+            Some(TranscriptEntry::Header(_)) => 1,
+            Some(TranscriptEntry::Resources(_)) => 2,
+            Some(TranscriptEntry::User(_) | TranscriptEntry::Assistant(_)) => 3,
+            Some(TranscriptEntry::Notice(_) | TranscriptEntry::SessionInfo(_) | TranscriptEntry::MarkdownPanel(..) | TranscriptEntry::ScopeNotice(_)
+                | TranscriptEntry::News { .. } | TranscriptEntry::Entry { .. }) => 4,
+            _ => 5,
+        });
+        match self {
+            TranscriptEntry::Assistant(message) => {
+                print.number(10);
+                print.value(message);
+                if let Some(label) = hidden_thinking { print.text(label); }
+            }
+            TranscriptEntry::User(text) => { print.number(11); print.text(text); }
+            TranscriptEntry::MarkdownPanel(title, text) => { print.number(12); print.text(title); print.text(text); }
+            TranscriptEntry::News { notes, full, apart } => {
+                print.number(13 + 2 * *full as u64 + *apart as u64);
+                print.text(notes);
+            }
+            TranscriptEntry::ReadTool { args, result, .. } | TranscriptEntry::WriteTool { args, result, .. } | TranscriptEntry::EditTool { args, result, .. }
+                | TranscriptEntry::SearchTool { args, result, .. } | TranscriptEntry::ShellTool { args, result, .. } | TranscriptEntry::GenericTool { args, result, .. } => {
+                print.number(20);
+                print.text(self.tool_name().unwrap_or(""));
+                print.value(args);
+                print.result(result.as_ref());
+            }
+            TranscriptEntry::Bash { command, excluded, result } => { print.number(21 + *excluded as u64); print.text(command); print.value(result); }
+            TranscriptEntry::Custom { label, body, .. } => { print.number(23); print.text(label); print.text(body); }
+            TranscriptEntry::Skill { name, body } => { print.number(24); print.text(name); print.text(body); }
+            TranscriptEntry::Summary { tokens_before, body } => { print.number(25); print.text(tokens_before.as_deref().unwrap_or("-")); print.text(body); }
+            _ => return None,
+        }
+        Some(print.finish())
+    }
+
+    /// A tool call's id, arguments and result.
+    fn tool(&mut self) -> Option<(&str, &mut Value, &mut Option<Value>)> {
+        match self {
+            TranscriptEntry::ReadTool { id, args, result } | TranscriptEntry::WriteTool { id, args, result }
+                | TranscriptEntry::EditTool { id, args, result } | TranscriptEntry::SearchTool { id, args, result, .. }
+                | TranscriptEntry::ShellTool { id, args, result } | TranscriptEntry::GenericTool { id, args, result, .. } =>
+                Some((id.as_str(), args, result)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum StatusKind {
+    Replace, Info, Warning, Error,
+    /// Like `Replace`, for a text that has links and is safe to write.
+    Links,
+}
+
+#[derive(Clone, Copy)]
+struct Transcript<'a> {
+    view: &'a View,
+    mcp_labels: &'a [(String, String)],
+    entries: &'a [TranscriptEntry],
+    /// Entries before this one are left out.
+    first: usize,
+    hide_thinking: bool,
+    pad: usize,
+    true_color: bool,
+    expanded: bool,
+    unfolded: bool,
+    hyperlinks: bool,
+    markdown: &'a markdown::Options,
+    images: Option<ImageProtocol>,
+    image_width: usize,
+    cell_dimensions: (u32, u32),
+    cache: &'a RefCell<RowCache>,
+}
+
+pub fn safe_text(text: &str) -> String {
+    text.chars().filter(|&ch| matches!(ch, '\t' | '\r' | '\n') || !ch.is_control()).collect()
+}
+
+/// The lines that a file tool shows, without the empty ones at the end.
+/// Like `safe_text`, but keeps colors and other styles.
+fn styled_text(text: &str) -> String {
+    let mut shown = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("\x1b[") {
+        shown.push_str(&safe_text(before));
+        let end = after.bytes().take_while(|byte| byte.is_ascii_digit() || matches!(byte, b';' | b':')).count();
+        rest = after;
+        if after[end..].starts_with('m') {
+            shown.push_str(&format!("\x1b[{}", &after[..=end]));
+            rest = &after[end + 1..];
+        }
+    }
+    shown.push_str(&safe_text(rest));
+    shown
+}
+
+fn tool_source(source: &str, language: Option<&str>) -> Vec<String> {
+    let mut rows = match language {
+        Some(language) => highlight::highlight(source, language),
+        None => source.trim_end_matches('\n').split('\n').map(|row| fg(Token::ToolOutput, row)).collect(),
+    };
+    while rows.last().is_some_and(|row| row.is_empty()) { rows.pop(); }
+    rows
+}
+
+/// The terminal's columns and rows.
+pub fn dimensions() -> (usize, usize) { terminal_dimensions(unsafe { pi_terminal_size() }) }
+
+fn terminal_dimensions(size: u32) -> (usize, usize) {
+    let dimension = |reported: u32, variable: &str, fallback: usize| {
+        if reported != 0 { return reported as usize; }
+        env::var(variable).ok().and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value != 0).unwrap_or(fallback)
+    };
+    (dimension(size & 0xffff, "COLUMNS", 80), dimension(size >> 16, "LINES", 24))
+}
+
+#[derive(Default)]
+struct Footer {
+    cwd: String,
+    stats: String,
+    /// What extensions show below.
+    statuses: String,
+    /// Shown before the model if there is room for both.
+    provider: String,
+    show_provider: bool,
+    model: String,
+    /// The provider and model of the last answer that said which credits it used, and which those were.
+    credits: Option<(String, String, bool)>,
+}
+
+fn pad_row(row: &mut String, width: usize) {
+    for _ in width::visible(row.as_str())..width { row.push(' '); }
+}
+
+fn header_row(spans: &[(&str, &str)], width: usize, lines: &mut Vec<String>) {
+    let mut row = String::new();
+    let mut cells = 0;
+    for &(text, style) in spans {
+        if text.is_empty() { continue; }
+        row.push_str(style);
+        for ch in text.chars() {
+            let size = width::cluster(ch.encode_utf8(&mut [0; 4]));
+            if size > width { continue; }
+            if cells + size > width {
+                row.push_str("\x1b[0m");
+                lines.push(std::mem::take(&mut row));
+                cells = 0;
+                row.push_str(style);
+            }
+            row.push(ch);
+            cells += size;
+        }
+        if !style.is_empty() { row.push_str("\x1b[0m"); }
+    }
+    for _ in cells..width { row.push(' '); }
+    lines.push(row);
+}
+
+fn render_header(details: bool, expanded: bool, true_color: bool, width: usize, lines: &mut Vec<String>) {
+    let (top, coral, blue, yellow) = if true_color {
+        ("\x1b[38;2;228;138;122;48;2;79;142;179m", "\x1b[38;2;228;138;122m", "\x1b[38;2;79;142;179m", "\x1b[38;2;234;182;93m")
+    } else {
+        ("\x1b[38;5;174;48;5;67m", "\x1b[38;5;174m", "\x1b[38;5;67m", "\x1b[38;5;179m")
+    };
+    let (faint, quiet) = (theme::start(Token::Dim), theme::start(Token::Muted));
+    let (faint, quiet) = (faint.as_str(), quiet.as_str());
+    lines.push(String::new());
+    header_row(&[(" ", ""), ("▀", top), ("▀█", coral), ("  ", ""), ("v1.10.0", faint)], width, lines);
+    let mut row = vec![(" ", ""), ("█▀", blue), (" ", ""), ("█", yellow), (" ", "")];
+    if expanded { row.extend([("escape", faint), (" to interrupt", quiet)]); } else {
+        row.extend([("escape", faint), (" interrupt · ", quiet), ("ctrl+c/ctrl+d", faint), (" clear/exit · ", quiet), ("/", faint),
+            (" commands · ", quiet), ("!", faint), (" bash · ", quiet), ("ctrl+o", faint), (" more", quiet)]);
+    }
+    header_row(&row, width, lines);
+    if expanded {
+        for (key, action) in [("ctrl+c", " to clear"), ("ctrl+c twice", " to exit"), ("ctrl+d", " to exit (empty)"), ("ctrl+z", " to suspend"),
+            ("ctrl+k", " to delete to end"), ("shift+tab", " to cycle thinking level"), ("ctrl+p/shift+ctrl+p", " to cycle models"),
+            ("ctrl+l", " to select model"), ("ctrl+o", " to expand tools"), ("ctrl+t", " to expand thinking"),
+            ("ctrl+g", " for external editor"), ("/", " for commands"), ("!", " to run bash"), ("!!", " to run bash (no context)"),
+            ("alt+enter", " to queue follow-up"), ("alt+up", " to edit all queued messages"),
+            ("ctrl+v", " to paste files on macOS, images, or text"), ("drop files", " to attach")] {
+            header_row(&[(" ", ""), (key, faint), (action, quiet)], width, lines);
+        }
+    } else {
+        let hint = if details { "Press ctrl+o to show full startup help and loaded resources." }
+            else { "Press ctrl+o to show full startup help." };
+        header_row(&[(" ", ""), (hint, faint)], width, lines);
+    }
+    header_row(&[], width, lines);
+    header_row(&[(" ", ""), ("Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.", faint)], width, lines);
+    lines.push(String::new());
+}
+
+impl Component for Footer {
+    fn render(&self, width: usize, lines: &mut Vec<String>) {
+        if self.cwd.is_empty() { return; }
+        let path = width::truncate(&theme::dim(&self.cwd), width, &theme::dim("..."), false);
+        lines.push(path);
+        let mut stats = width::truncate(&theme::resolve_colors(&self.stats), width, "...", false);
+        let left = width::visible(stats.as_str());
+        let full = self.show_provider.then(|| format!("({}) {}", self.provider, self.model)).filter(|full| left + 2 + width::visible(full) <= width);
+        let model = width::truncate(full.as_ref().unwrap_or(&self.model).as_str(), width.saturating_sub(left + 2), "", false);
+        // A color inside of them ends the dimness, but not that of the model.
+        stats = theme::dim(&stats);
+        if !model.is_empty() { stats.push_str(&theme::dim(&format!("{}{}", " ".repeat(width.saturating_sub(left + width::visible(&model))), model))); }
+        lines.push(stats);
+        if !self.statuses.is_empty() {
+            let statuses = self.statuses.replace(['\r', '\n', '\t'], " ").split(' ').filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+            lines.push(width::truncate(&statuses, width, &theme::dim("..."), false));
+        }
+    }
+}
+
+struct EditorRows(Vec<String>);
+
+struct ModelRows<'a> {
+    selector: &'a ModelSelector,
+    input: Input<'a>,
+}
+
+impl Component for ModelRows<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        fn render_rows(rows: &[String], columns: usize, lines: &mut Vec<String>) {
+            for row in rows {
+                if row.is_empty() { lines.push(String::new()); }
+                else { Text::new(row.as_str(), 0, 0).render(columns, lines); }
+            }
+        }
+        let border = theme::border(columns);
+        lines.extend([border.clone(), String::new()]);
+        let mut rows = Vec::new();
+        self.selector.render_hint(&mut rows);
+        render_rows(&rows, columns, lines);
+        lines.push(String::new());
+        self.input.render(columns, lines);
+        lines.push(String::new());
+        rows.clear();
+        self.selector.render_items(&mut rows);
+        render_rows(&rows, columns, lines);
+        lines.push(String::new());
+        Text::new(&theme::dim("  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel"), 0, 0).render(columns, lines);
+        lines.push(border);
+    }
+}
+
+struct ThinkingRows<'a> {
+    list: &'a SelectList<'a>,
+    input: Input<'a>,
+}
+
+impl Component for ThinkingRows<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let border = theme::border(columns);
+        lines.extend([border.clone(), String::new()]);
+        Text::new("Thinking Level", 0, 0).render(columns, lines);
+        lines.push(String::new());
+        Text::new("Shift+Tab cycles thinking levels in-session", 0, 0).render(columns, lines);
+        lines.push(String::new());
+        self.input.render(columns, lines);
+        lines.push(String::new());
+        self.list.render(columns, lines);
+        lines.push(String::new());
+        Text::new(&theme::dim("  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel"), 0, 0).render(columns, lines);
+        lines.push(border);
+    }
+}
+
+struct TrustRows<'a> {
+    cwd: &'a PathBuf,
+    saved: Option<&'a (PathBuf, bool)>,
+    trusted: bool,
+    options: &'a [(String, &'a PathBuf, bool)],
+    index: usize,
+}
+
+impl Component for TrustRows<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let border = theme::border(columns);
+        lines.extend([border.clone(), String::new()]);
+        Text::new(&theme::title("Project trust"), 1, 0).render(columns, lines);
+        let decision = self.saved.map_or_else(|| String::from("none"), |(path, trusted)| {
+            format!("{} ({}{})", trust_label(*trusted), if path != self.cwd { "inherited from " } else { "" },
+                safe_text(path.to_str().unwrap_or("")))
+        });
+        let cwd = safe_text(self.cwd.to_str().unwrap_or(""));
+        Text::new(&theme::muted(&cwd), 1, 0).render(columns, lines);
+        lines.push(String::new());
+        Text::new(&format!("{}\n{}", theme::muted(&format!("Saved decision: {}", decision)),
+            theme::muted(&format!("Current session: {}", trust_label(self.trusted)))), 1, 0).render(columns, lines);
+        lines.push(String::new());
+        for (index, (label, path, trusted)) in self.options.iter().enumerate() {
+            let current = if self.saved.is_some_and(|(saved_path, decision)| saved_path == *path && decision == trusted) {
+                theme::accent("✓ ")
+            } else { String::from("  ") };
+            let row = if index == self.index { format!("{}{}{}", theme::accent("→ "), current, theme::accent(label)) }
+                else { format!("  {}{}", current, fg(Token::Text, label)) };
+            Text::new(&row, 1, 0).render(columns, lines);
+        }
+        lines.push(String::new());
+        Text::new(&format!("{}  {}  {}", theme::hint("↑↓", "navigate"), theme::hint("enter", "save"), theme::hint("escape/ctrl+c", "cancel")), 1, 0).render(columns, lines);
+        lines.extend([String::new(), border]);
+    }
+}
+
+/// Makes a directory for temporary files that only the user can read.
+pub fn private_directory(prefix: &str) -> Option<PathBuf> {
+    let mut directory = format!("{}\0", env::temp_dir().join(format!("{}XXXXXX", prefix)).to_str()?).into_bytes();
+    if unsafe { pi_terminal_private_directory(directory.as_mut_ptr()) } != 0 { return None; }
+    directory.pop();
+    Some(PathBuf::from(String::from_utf8_lossy(&directory).as_ref()))
+}
+
+pub fn trust_label(trusted: bool) -> &'static str {
+    if trusted { "trusted" } else { "untrusted" }
+}
+
+struct ForkRows<'a> {
+    messages: &'a [(&'a str, &'a str)],
+    index: usize,
+}
+
+impl Component for ForkRows<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let border = theme::border(columns);
+        lines.push(String::new());
+        Text::new(&theme::bold("Fork from Message"), 1, 0).render(columns, lines);
+        Text::new(&theme::muted("Select a user message to copy the active path up to that point into a new session"),
+            1, 0).render(columns, lines);
+        lines.extend([String::new(), border.clone(), String::new()]);
+        let start = self.index.saturating_sub(5).min(self.messages.len().saturating_sub(10));
+        let end = (start + 10).min(self.messages.len());
+        for index in start..end {
+            let body = safe_text(self.messages[index].1).replace('\n', " ");
+            let body = width::truncate(body.trim(), columns.saturating_sub(2), "…", false);
+            lines.push(if index == self.index {
+                format!("{}{}", theme::accent("› "), theme::bold(&body))
+            } else { format!("  {}", body) });
+            lines.push(theme::muted(&format!("  Message {} of {}", index + 1, self.messages.len())));
+            lines.push(String::new());
+        }
+        if self.messages.len() > 10 {
+            lines.push(theme::muted(&format!("  ({}/{})", self.index + 1, self.messages.len())));
+        }
+        lines.extend([String::new(), border]);
+    }
+}
+
+impl Component for EditorRows {
+    fn render(&self, _width: usize, lines: &mut Vec<String>) {
+        lines.extend(self.0.iter().cloned());
+    }
+}
+
+impl EditorRows {
+    fn layout(text: &str, offset: usize, width: usize, padding: usize, height: usize, viewport: &mut EditorViewport,
+              border: &dyn Fn(char, usize) -> String) -> (Self, (usize, usize)) {
+        let content = width.saturating_sub(padding * 2).max(1);
+        // The cursor may stand in the padding.
+        let inner = if padding == 0 { content.saturating_sub(1).max(1) } else { content };
+        let margin = " ".repeat(padding);
+        let rows = visual_rows(text, inner);
+        let cursor = rows.iter().rposition(|row| row.start <= offset).unwrap_or(0);
+        let (start, end) = viewport.visible_rows(cursor, rows.len(), height);
+        let mut frame = vec![border('↑', start)];
+        let mut column = 0;
+        for (index, range) in rows[start..end].iter().enumerate() {
+            let mut row = margin.clone();
+            let mut position = range.start;
+            let mut cursor_byte = row.len();
+            while position < range.end {
+                let next = grapheme::next(text.as_bytes(), position);
+                let cluster = &text[position..next];
+                if position < offset { cursor_byte = row.len(); }
+                if width::cluster(cluster) <= inner {
+                    if cluster == "\t" { row.push_str("   "); }
+                    else if !cluster.chars().any(char::is_control) { row.push_str(cluster); }
+                }
+                if next <= offset { cursor_byte = row.len(); }
+                position = next;
+            }
+            pad_row(&mut row, width);
+            if start + index == cursor {
+                column = width::visible(&row[..cursor_byte]);
+                if cursor_byte < row.len() {
+                    let end = grapheme::next(row.as_bytes(), cursor_byte);
+                    row.insert_str(end, "\x1b[27m");
+                    row.insert_str(cursor_byte, "\x1b[7m");
+                }
+            }
+            frame.push(row);
+        }
+        frame.push(border('↓', rows.len() - end));
+        (Self(frame), (end - cursor, (column + 1).min(width)))
+    }
+}
+
+/// Stands for thinking that is not shown.
+const HIDDEN_THINKING: &str = "Thinking...";
+
+impl Component for Transcript<'_> {
+    fn render(&self, width: usize, lines: &mut Vec<String>) {
+        let label = self.view.thinking_label.as_deref().unwrap_or(HIDDEN_THINKING);
+        for (index, entry) in self.entries.iter().enumerate().skip(self.first) {
+            if let Some(rows) = entry.key().and_then(|key| self.view.entry(key)) {
+                lines.extend_from_slice(rows);
+                continue;
+            }
+            let Some(part) = entry.fingerprint(index, index.checked_sub(1).map(|before| &self.entries[before]), self.hide_thinking.then_some(label)) else {
+                self.render_entry(index, width, lines);
+                continue;
+            };
+            if self.cache.borrow_mut().show(part, lines) { continue; }
+            let start = lines.len();
+            self.render_entry(index, width, lines);
+            self.cache.borrow_mut().keep(part, &lines[start..]);
+        }
+    }
+}
+
+impl Transcript<'_> {
+    /// A number for everything besides the entries that decides how they look.
+    fn look(&self, width: usize) -> u64 {
+        let mut print = Fingerprint::new();
+        let cells = self.cell_dimensions;
+        for number in [width, self.pad, self.true_color as usize, self.expanded as usize, self.unfolded as usize, self.hyperlinks as usize,
+            self.markdown.hyperlinks as usize, self.markdown.show_link_urls as usize, self.markdown.file_links as usize, self.image_width, cells.0 as usize, cells.1 as usize,
+            match self.images { None => 0, Some(ImageProtocol::Kitty { .. }) => 1, Some(_) => 2 }] { print.number(number as u64); }
+        print.number(theme::version());
+        print.text(&self.markdown.code_indent);
+        for (tool, label) in self.mcp_labels { print.text(tool); print.text(label); }
+        print.finish()
+    }
+
+    fn render_entry(&self, index: usize, width: usize, lines: &mut Vec<String>) {
+        let entry = &self.entries[index];
+        let text = match entry {
+            TranscriptEntry::Entry { .. } => return,
+            TranscriptEntry::Header(_) if self.view.has(Place::Header) => {
+                lines.extend(self.view.rows(Place::Header));
+                return;
+            }
+            TranscriptEntry::Header(details) => {
+                render_header(*details, self.expanded || self.unfolded, self.true_color, width, lines);
+                return;
+            }
+            TranscriptEntry::Notice(text) => {
+                lines.extend(wrap::wrap(&safe_text(text).replace('\t', "   "), width));
+                return;
+            }
+            TranscriptEntry::Status(text, kind) => {
+                lines.push(String::new());
+                let (color, prefix, padding) = match kind {
+                    StatusKind::Warning => (Token::Warning, "Warning: ", 1),
+                    StatusKind::Error => (Token::Error, "Error: ", self.pad),
+                    _ => (Token::Dim, "", 1),
+                };
+                let styled = fg(color, &format!("{}{}", prefix, if matches!(kind, StatusKind::Links) { text.clone() } else { styled_text(text) }));
+                Text::new(&styled, padding, 0).render(width, lines);
+                return;
+            }
+            TranscriptEntry::BugHint => {
+                Text::new(&theme::muted("If this looks like a pi bug, use /bug to send a report to the developers."), self.pad, 0).render(width, lines);
+                return;
+            }
+            TranscriptEntry::NewSession => {
+                lines.push(String::new());
+                Text::new(&theme::accent("✓ New session started"), 1, 1).render(width, lines);
+                return;
+            }
+            TranscriptEntry::Resources(listing) => {
+                if listing.apart { lines.push(String::new()); }
+                for part in if self.expanded || self.unfolded { &listing.full } else { &listing.short } {
+                    Text::new(&theme::resolve_colors(part), 0, 0).render(width, lines);
+                    lines.push(String::new());
+                }
+                return;
+            }
+            TranscriptEntry::ScopeNotice(text) => {
+                Text::new(&theme::resolve_colors(text), 1, 0).render(width, lines);
+                lines.push(String::new());
+                return;
+            }
+            TranscriptEntry::SessionInfo(text) => {
+                lines.push(String::new());
+                Text::new(&theme::resolve_colors(text), 1, 0).render(width, lines);
+                return;
+            }
+            TranscriptEntry::News { notes, full, apart } => {
+                if *apart { lines.push(String::new()); }
+                let border = theme::border(width.max(1));
+                lines.push(border.clone());
+                if *full {
+                    Text::new(&theme::bold(&theme::accent("What's New")), 1, 0).render(width, lines);
+                    lines.push(String::new());
+                    Markdown::new(notes, 1, 0, self.markdown).render(width, lines);
+                    lines.push(String::new());
+                } else {
+                    let newest = crate::changelog::newest(notes).unwrap_or_else(|| String::from(crate::cli::VERSION));
+                    Text::new(&format!("Updated to v{}. Use {} to view full changelog.", newest, theme::bold("/changelog")), 1, 0).render(width, lines);
+                }
+                lines.push(border);
+                return;
+            }
+            TranscriptEntry::MarkdownPanel(title, text) => {
+                let border = theme::border(width.max(1));
+                lines.extend([String::new(), border.clone()]);
+                Text::new(&theme::bold(&theme::accent(title)), 1, 0).render(width, lines);
+                lines.push(String::new());
+                Markdown::new(text, 1, 1, self.markdown).render(width, lines);
+                lines.push(border);
+                return;
+            }
+            TranscriptEntry::Custom { label, body, .. } => {
+                lines.push(String::new());
+                let label = message_label(label);
+                let label = Text::new(&label, 0, 0);
+                let content = Markdown { style: TextStyle::Colored(Token::CustomMessageText), ..Markdown::new(body, 0, 0, self.markdown) };
+                Box::new(vec![&label, &Spacer::new(1), &content], self.pad, 1, Some(&message_panel)).render(width, lines);
+                return;
+            }
+            TranscriptEntry::Skill { name, body } => {
+                if index > 0 && !matches!(self.entries[index - 1], TranscriptEntry::Header(_) | TranscriptEntry::Resources(_)) {
+                    lines.push(String::new());
+                }
+                if self.expanded {
+                    let label = message_label("skill");
+                    let label = Text::new(&label, 0, 0);
+                    let source = format!("**{}**\n\n{}", name, body);
+                    let content = Markdown { style: TextStyle::Colored(Token::CustomMessageText), ..Markdown::new(&source, 0, 0, self.markdown) };
+                    Box::new(vec![&label, &content], self.pad, 1, Some(&message_panel)).render(width, lines);
+                } else {
+                    Box::new(vec![&Text::new(&skill_row(name, ""), 0, 0)], self.pad, 1, Some(&message_panel)).render(width, lines);
+                }
+                return;
+            }
+            TranscriptEntry::Bash { command, excluded, result } => {
+                render_bash(command, *excluded, result, width, self.pad, self.expanded, lines);
+                return;
+            }
+            TranscriptEntry::ReadTool { args, result, .. } => {
+                lines.push(String::new());
+                let title = read_tool_call(args, self.expanded, self.hyperlinks);
+                let title = Text::new(&title, 0, 0);
+                let error = result.as_ref().is_some_and(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))));
+                let blocks = match result.as_ref().and_then(|value| json::get(value, "content")) {
+                    Some(Value::Array(blocks)) => blocks.as_slice(),
+                    _ => &[],
+                };
+                let images = blocks.iter().filter(|block| field(block, "type") == Some("image"));
+                let mut output = String::new();
+                if self.expanded || error {
+                    let text = blocks.iter().filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n");
+                    let mut decoder = crate::bash_output::Decoder::default();
+                    output = decoder.push(text.as_bytes());
+                    output.push_str(&decoder.finish());
+                    if self.images.is_none() {
+                        for image in images.clone() {
+                            let mime = field(image, "mimeType").unwrap_or("image/unknown");
+                            let dimensions = field(image, "data").and_then(|data| terminal_image::image_dimensions(data, mime));
+                            if !output.is_empty() { output.push('\n'); }
+                            output.push_str(&terminal_image::image_fallback(mime, dimensions, None, None, false));
+                        }
+                    }
+                }
+                let output = safe_text(&output).replace('\t', "   ");
+                let language = if error { None } else { highlight::language_of(tool_path_argument(args, "path").unwrap_or("")) };
+                let output = tool_source(&output, language);
+                let shown = if self.expanded { output.len() } else { output.len().min(10) };
+                let hidden = output.len() - shown;
+                let mut output = output[..shown].join("\n");
+                if self.expanded || error {
+                    if hidden > 0 { output.push_str(&tool_views::unfold(&format!("\n... ({} more lines,", hidden))); }
+                    if let Some(note) = result.as_ref().and_then(read_limit) { output.push_str(&format!("\n{}", theme::warning(&note))); }
+                }
+                let blind = result.as_ref().and_then(|result| json::get(result, "details")).and_then(|details| field(details, "imageUnsupportedByModel"));
+                if let Some(model) = blind {
+                    let folded = !self.expanded && !error;
+                    output = format!("{}{}{}", if folded { "" } else { &output }, if folded { "" } else { "\n" },
+                        theme::warning(&format!("[{} does not support images; it saw a placeholder instead]", safe_text(model))));
+                }
+                let gap = Spacer::new(1);
+                let body = Text::new(&output, 0, 0);
+                let mut children: Vec<&dyn Component> = vec![&title];
+                if self.expanded || error || blind.is_some() {
+                    children.push(&gap);
+                    children.push(&body);
+                }
+                let panel = tool_views::panel(result.as_ref());
+                Box::new(children, self.pad, 1, Some(&panel)).render(width, lines);
+                if let Some(protocol) = self.images {
+                    for (image_index, image) in images.enumerate() {
+                        let (Some(data), Some(mime_type)) = (field(image, "data"), field(image, "mimeType")) else { continue; };
+                        let protocol = match protocol {
+                            ImageProtocol::Kitty { .. } => ImageProtocol::Kitty {
+                                id: Some((index as u32).wrapping_mul(65537).wrapping_add(image_index as u32 + 1)),
+                            },
+                            protocol => protocol,
+                        };
+                        lines.push(String::new());
+                        terminal_image::Image { data, mime_type, dimensions: None, cell_dimensions: self.cell_dimensions,
+                            protocol: Some(protocol), max_width: self.image_width, max_height: None,
+                            filename: None, home: None, hyperlinks: false,
+                            fallback_style: Some(&|value| fg(Token::ToolOutput, value)),
+                        }.render(width, lines);
+                    }
+                }
+                return;
+            }
+            TranscriptEntry::WriteTool { args, result, .. } => {
+                let path = tool_path(tool_path_argument(args, "path"), self.hyperlinks);
+                let mut call = format!("{} {}", tool_views::title("write"), path);
+                match json::get(args, "content") {
+                    Some(Value::Text(content)) if !content.is_empty() => {
+                        let content = safe_text(content).replace('\r', "").replace('\t', "   ");
+                        let rows = tool_source(&content, highlight::language_of(tool_path_argument(args, "path").unwrap_or("")));
+                        let preview = if self.expanded { rows.len() } else { rows.len().min(10) };
+                        call.push_str("\n\n");
+                        for (index, row) in rows[..preview].iter().enumerate() {
+                            if index > 0 { call.push('\n'); }
+                            call.push_str(row);
+                        }
+                        if preview < rows.len() {
+                            call.push_str(&tool_views::unfold(&format!("\n... ({} more lines, {} total,", rows.len() - preview, rows.len())));
+                        }
+                    }
+                    Some(Value::Text(_) | Value::Null) | None => (),
+                    _ => call.push_str(&format!("\n\n{}", theme::error("[invalid content arg - expected string]"))),
+                }
+                let output = result.as_ref().filter(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))))
+                    .and_then(|value| match json::get(value, "content") {
+                        Some(Value::Array(blocks)) => Some(blocks.iter().filter(|block| field(block, "type") == Some("text"))
+                            .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n")),
+                        _ => None,
+                    }).filter(|output| !output.is_empty())
+                    .map(|output| format!("\n{}", theme::error(&safe_text(&output))));
+                let call = Text::new(&call, 0, 0);
+                let body = Text::new(output.as_deref().unwrap_or(""), 0, 0);
+                lines.push(String::new());
+                Box::new(vec![&call, &body], self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
+                return;
+            }
+            TranscriptEntry::SearchTool { name, args, result, .. } => {
+                let call = search_tool_call(name, args, self.hyperlinks);
+                let output = result.as_ref().map(|result| search_tool_output(name, result, self.expanded)).unwrap_or_default();
+                let call = Text::new(&call, 0, 0);
+                let body = Text::new(&output, 0, 0);
+                lines.push(String::new());
+                Box::new(vec![&call, &body], self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
+                return;
+            }
+            TranscriptEntry::ShellTool { args, result, .. } => {
+                render_shell_tool(args, result.as_ref(), self.expanded, width, self.pad, lines);
+                return;
+            }
+            TranscriptEntry::GenericTool { name, args, result, .. } => {
+                let look = tool_views::Look { expanded: self.expanded, pad: self.pad, images: self.images.is_some() };
+                if name == "codemode" {
+                    tool_views::render_codemode(args, result.as_ref(), look, width, lines);
+                    return;
+                }
+                let label = self.mcp_labels.iter().find(|(tool, _)| tool == name).map(|(_, label)| label.clone());
+                if let Some(label) = label.or_else(|| crate::export_html::mcp_label(name)) {
+                    tool_views::render_mcp(&label, args, result.as_ref(), look, width, lines);
+                    return;
+                }
+                let mut text = format!("{}\n\n{}", tool_views::title(&safe_text(name)), json::stringify_pretty(args));
+                let output = result.as_ref().map(|result| tool_text(result, 0, self.images.is_some())).unwrap_or_default();
+                if !output.is_empty() { text.push('\n'); text.push_str(&output); }
+                lines.push(String::new());
+                Box::new(vec![&Text::new(&text, 0, 0)], self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
+                return;
+            }
+            TranscriptEntry::EditTool { args, result, .. } => {
+                let call = search_tool_call("edit", args, self.hyperlinks);
+                let body = if let Some(diff) = result.as_ref().and_then(|result| json::get(result, "details"))
+                    .and_then(|details| field(details, "diff")) {
+                    render_edit_diff(diff)
+                } else if let Some(Value::Array(blocks)) = result.as_ref()
+                    .filter(|result| matches!(json::get(result, "isError"), Some(Value::Bool(true))))
+                    .and_then(|result| json::get(result, "content")) {
+                    let error = blocks.iter().filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n");
+                    theme::error(&safe_text(&error))
+                } else { String::new() };
+                let call = Text::new(&call, 0, 0);
+                let has_body = !body.is_empty();
+                let body = Text::new(&body, 0, 0);
+                let mut children: Vec<&dyn Component> = vec![&call];
+                let gap = Spacer::new(1);
+                if has_body { children.push(&gap); children.push(&body); }
+                lines.push(String::new());
+                Box::new(children, self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
+                return;
+            }
+            TranscriptEntry::Summary { .. } | TranscriptEntry::CompactedHistory(_) => {
+                lines.push(String::new());
+                let folded = |text: &str| format!("{}{}{}", fg(Token::CustomMessageText, text), theme::dim("ctrl+o"), fg(Token::CustomMessageText, " to expand)"));
+                let (label, description) = match entry {
+                    TranscriptEntry::Summary { tokens_before: Some(tokens), .. } =>
+                        ("compaction", folded(&format!("Compacted from {} tokens (", tokens))),
+                    TranscriptEntry::CompactedHistory(tokens) => ("earlier messages compacted",
+                        format!("{}{}", fg(Token::CustomMessageText, &format!("Messages before this point ({} tokens) were compacted into the summary below. ", tokens)),
+                            theme::dim("/tree shows the full history."))),
+                    _ => ("branch", folded("Branch summary (")),
+                };
+                let label = message_label(label);
+                let label = Text::new(&label, 0, 0);
+                let markdown_source;
+                let markdown;
+                let description_text = Text::new(&description, 0, 0);
+                let content: &dyn Component = match entry {
+                    TranscriptEntry::Summary { tokens_before, body } if self.expanded => {
+                        let title = tokens_before.as_ref().map_or_else(|| String::from("Branch Summary"),
+                            |tokens| format!("Compacted from {} tokens", tokens));
+                        markdown_source = format!("**{}**\n\n{}", title, body);
+                        markdown = Markdown { style: TextStyle::Colored(Token::CustomMessageText), ..Markdown::new(&markdown_source, 0, 0, self.markdown) };
+                        &markdown
+                    }
+                    _ => &description_text,
+                };
+                Box::new(vec![&label, &Spacer::new(1), content], self.pad, 1, Some(&message_panel)).render(width, lines);
+                return;
+            }
+            TranscriptEntry::Assistant(message) => {
+                self.render_reply(message, width, lines);
+                return;
+            }
+            TranscriptEntry::User(text) => text,
+        };
+        if text.trim().is_empty() { return; }
+        if index > 0 && matches!(self.entries[index - 1],
+            TranscriptEntry::User(_) | TranscriptEntry::Assistant(_) | TranscriptEntry::ReadTool { .. } | TranscriptEntry::Status(_, _) |
+            TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. } | TranscriptEntry::WriteTool { .. } |
+            TranscriptEntry::CompactedHistory(_) | TranscriptEntry::Custom { .. } | TranscriptEntry::Skill { .. } |
+            TranscriptEntry::SearchTool { .. } | TranscriptEntry::ShellTool { .. } | TranscriptEntry::EditTool { .. } |
+            TranscriptEntry::GenericTool { .. } | TranscriptEntry::BugHint) {
+            lines.push(String::new());
+        }
+        let text = safe_text(text);
+        Markdown { as_written: true, style: TextStyle::Colored(Token::UserMessageText), panel: Some(Token::UserMessageBg),
+            ..Markdown::new(&text, self.pad, 1, self.markdown) }.render(width, lines);
+    }
+
+    fn render_reply(&self, message: &Value, width: usize, lines: &mut Vec<String>) {
+        let blocks = match json::get(message, "content") { Some(Value::Array(blocks)) => blocks.as_slice(), _ => &[] };
+        // A blank line precedes the first block and follows thinking, but only when another block comes.
+        let mut spaced = false;
+        let mut index = 0;
+        while index < blocks.len() {
+            let block = &blocks[index];
+            index += 1;
+            let thinking = field(block, "type") == Some("thinking");
+            let mut text = match field(block, "type") {
+                Some("text") => safe_text(field(block, "text").unwrap_or("").trim()),
+                Some("thinking") => safe_text(field(block, "thinking").unwrap_or("").trim()),
+                _ => continue,
+            };
+            while thinking && blocks.get(index).is_some_and(|block| field(block, "type") == Some("thinking")) {
+                let more = field(&blocks[index], "thinking").unwrap_or("").trim();
+                index += 1;
+                if more.is_empty() { continue; }
+                if !text.is_empty() { text.push_str("\n\n"); }
+                text.push_str(&safe_text(more));
+            }
+            if text.is_empty() { continue; }
+            if !spaced { lines.push(String::new()); }
+            spaced = !thinking;
+            if thinking && self.hide_thinking {
+                let label = self.view.thinking_label.as_deref().unwrap_or(HIDDEN_THINKING);
+                Text::new(&format!("\x1b[3m{}\x1b[23m", fg(Token::ThinkingText, label)), self.pad, 0).render(width, lines);
+                continue;
+            }
+            Markdown { style: if thinking { TextStyle::Thinking } else { TextStyle::Plain }, ..Markdown::new(&text, self.pad, 0, self.markdown) }
+                .render(width, lines);
+        }
+        let calls = blocks.iter().any(|block| field(block, "type") == Some("toolCall"));
+        let reason = field(message, "errorMessage").filter(|reason| !reason.is_empty());
+        let ending = match field(message, "stopReason") {
+            Some("length") => String::from("Response was truncated before completion."),
+            Some("aborted") if !calls => String::from(reason.filter(|reason| *reason != "Request was aborted").unwrap_or("Operation aborted")),
+            Some("error") if !calls => format!("Error: {}", safe_text(reason.unwrap_or("Unknown error"))),
+            _ => return,
+        };
+        lines.push(String::new());
+        Text::new(&theme::error(&ending), self.pad, 0).render(width, lines);
+    }
+}
+
+/// A prompt that asks for something else than a message.
+struct Question { title: String, about: String, hint: String, problem: String }
+
+impl Question {
+    /// What comes after the prompt.
+    fn below(&self, columns: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.problem.is_empty() {
+            Text::new(&theme::warning(&safe_text(&self.problem)), 1, 0).render(columns, &mut lines);
+        }
+        lines.push(String::new());
+        Text::new(&self.hint, 1, 0).render(columns, &mut lines);
+        lines.extend([String::new(), theme::border(columns)]);
+        lines
+    }
+}
+
+struct QuestionRows<'a> { title: &'a str, about: &'a str, prompt: &'a EditorRows, below: &'a [String] }
+
+impl Component for QuestionRows<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        lines.extend([theme::border(columns), String::new()]);
+        Text::new(&theme::accent(self.title), 1, 0).render(columns, lines);
+        lines.push(String::new());
+        if !self.about.is_empty() {
+            Text::new(&fg(Token::Text, self.about), 1, 0).render(columns, lines);
+            lines.push(String::new());
+        }
+        self.prompt.render(columns, lines);
+        lines.extend_from_slice(self.below);
+    }
+}
+
+/// The transcript with what waits below it.
+struct Document<'a> { settled: &'a [String], transcript: Transcript<'a>, pending: Transcript<'a>, later: Transcript<'a>, queued: &'a [String] }
+
+impl Component for Document<'_> {
+    fn render(&self, width: usize, lines: &mut Vec<String>) {
+        let view = self.transcript.view;
+        // Without the program's own header there is no place for that of an extension yet.
+        if view.has(Place::Header) && !self.transcript.entries.iter().any(|entry| matches!(entry, TranscriptEntry::Header(_))) {
+            lines.extend(view.rows(Place::Header));
+        }
+        lines.extend_from_slice(self.settled);
+        self.transcript.render(width, lines);
+        self.pending.render(width, lines);
+        if !self.queued.is_empty() { lines.push(String::new()); }
+        for row in self.queued {
+            TruncatedText { text: &theme::dim(row), padding_x: 1, padding_y: 0 }.render(width, lines);
+        }
+        self.later.render(width, lines);
+    }
+}
+
+/// The panel of messages that are not the user's or the model's.
+fn message_panel(row: &str) -> String { theme::bg(Token::CustomMessageBg, row) }
+
+fn message_label(name: &str) -> String { fg(Token::CustomMessageLabel, &format!("\x1b[1m[{}]\x1b[22m", name)) }
+
+/// A skill that was read or called, on a single row.
+fn skill_row(name: &str, range: &str) -> String {
+    format!("{}{}{}{}", fg(Token::CustomMessageLabel, "\x1b[1m[skill]\x1b[22m "), fg(Token::CustomMessageText, name),
+        if range.is_empty() { String::new() } else { theme::warning(range) }, theme::dim(" (ctrl+o to expand)"))
+}
+
+impl Activity {
+    fn new(kind: ActivityKind) -> Self { Self { kind, started: Instant::now(), frame: 0 } }
+
+    fn message(&self, interrupt: &str, view: &View) -> String {
+        match &self.kind {
+            ActivityKind::Working => view.working_message.clone().unwrap_or_else(|| String::from("Working")),
+            ActivityKind::Compacting(label) | ActivityKind::Summarizing(label) => format!("{} ({} to cancel)", label, interrupt),
+            ActivityKind::Retrying { attempt, most, until } => {
+                let left = until.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000);
+                format!("Retrying ({}/{}) in {}s... ({} to cancel)", attempt, most, left, interrupt)
+            }
+        }
+    }
+
+    /// The prompt's upper border with the spinner and the message in it.
+    fn border(&self, width: usize, hidden: usize, interrupt: &str, accent: Token, view: &View) -> String {
+        // An extension brings its spinner with colors of its own.
+        let own = view.indicator.as_ref().filter(|_| matches!(self.kind, ActivityKind::Working))
+            .map(|indicator| indicator.frames.get(self.frame).cloned().unwrap_or_default());
+        let (spinner_style, message_style) = match self.kind {
+            ActivityKind::Retrying { .. } => (Token::Warning, Token::Muted),
+            ActivityKind::Summarizing(_) => (Token::Accent, Token::Muted),
+            _ => (accent, accent),
+        };
+        let mut message = String::new();
+        let spinner = own.unwrap_or_else(|| fg(spinner_style, SPINNER[self.frame % SPINNER.len()]));
+        let spinner_size = width::visible(&spinner);
+        let gap = usize::from(spinner_size > 0);
+        message.push_str(&width::truncate(&self.message(interrupt, view), width.saturating_sub(5 + spinner_size + gap).max(1), "", false));
+        let mut size = width::visible(&message) + spinner_size + gap;
+        let overflow = if hidden > 0 { format!(" ↑ {} more ", hidden) } else { String::new() };
+        let overflow_size = width::visible(&overflow);
+        let start = width.saturating_sub(overflow_size) / 2;
+        let fits = |size: usize| hidden > 0 && overflow_size + 2 <= width && start >= size + 5;
+        if hidden > 0 && !fits(size) {
+            message.clear();
+            size = spinner_size;
+        }
+        let status = |rest: String| {
+            let message = if message.is_empty() { String::new() } else { format!("{}{}", " ".repeat(gap), fg(message_style, &message)) };
+            format!("{}{}{}", spinner, message, fg(accent, &rest))
+        };
+        if fits(size) {
+            return fg(accent, "── ") + &status(format!(" {}{}{}", "─".repeat(start - size - 4), overflow, "─".repeat(width - start - overflow_size)));
+        }
+        if width >= size + 5 { return fg(accent, "── ") + &status(format!(" {}", "─".repeat(width - size - 4))); }
+        let prefix = width.saturating_sub(spinner_size).min(3);
+        fg(accent, &"─".repeat(prefix)) + &spinner + &fg(accent, &"─".repeat(width.saturating_sub(prefix + spinner_size)))
+    }
+}
+
+fn tool_path_argument<'a>(args: &'a Value, fallback: &str) -> Option<&'a str> {
+    match json::get(args, "file_path").filter(|value| !matches!(value, Value::Null))
+        .or_else(|| json::get(args, fallback)) {
+        Some(Value::Text(path)) => Some(path),
+        Some(Value::Null) | None => Some(""),
+        _ => None,
+    }
+}
+
+pub fn short_path(path: &str, home: Option<&str>) -> String {
+    home.and_then(|home| path.strip_prefix(home)).filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+        .map_or_else(|| safe_text(path), |suffix| format!("~{}", safe_text(suffix)))
+}
+
+fn tool_path(path: Option<&str>, hyperlinks: bool) -> String {
+    let Some(path) = path else { return theme::error("[invalid arg]"); };
+    if path.is_empty() { return fg(Token::ToolOutput, "..."); }
+    let home = env::home_dir();
+    let home = home.as_ref().and_then(|path| path.as_path().to_str());
+    let styled = theme::accent(&short_path(path, home));
+    if !hyperlinks || path.chars().any(char::is_control) { return styled; }
+    let resolved = if path == "~" { home.map(String::from) }
+        else if let Some(relative) = path.strip_prefix("~/") { home.map(|home| format!("{}/{}", home, relative)) }
+        else if path.starts_with('/') { Some(String::from(path)) }
+        else { env::current_dir().ok().and_then(|dir| dir.as_path().to_str().map(|cwd| format!("{}/{}", cwd, path))) };
+    let Some(resolved) = resolved else { return styled; };
+    let mut parts = Vec::new();
+    for part in resolved.split('/') {
+        match part { "" | "." => (), ".." => { parts.pop(); }, _ => parts.push(part) }
+    }
+    terminal_image::file_hyperlink(&styled, &format!("/{}", parts.join("/")))
+}
+
+fn search_tool_call(name: &str, args: &Value, hyperlinks: bool) -> String {
+    let arg = |key: &str| match json::get(args, key) {
+        Some(Value::Text(value)) => Some(value.as_str()),
+        None | Some(Value::Null) => Some(""),
+        _ => None,
+    };
+    let invalid = theme::error("[invalid arg]");
+    let mut call = format!("{} ", tool_views::title(name));
+    let path = arg("path").map(|path| if path.is_empty() { "." } else { path });
+    if name == "edit" {
+        call.push_str(&tool_path(tool_path_argument(args, "path"), hyperlinks));
+        return call;
+    } else if name == "ls" {
+        call.push_str(&tool_path(path, hyperlinks));
+    } else {
+        let home = env::home_dir();
+        let home = home.as_ref().and_then(|path| path.as_path().to_str());
+        let shown = path.map(|path| short_path(path, home));
+        match arg("pattern") {
+            Some(pattern) if name == "grep" => call.push_str(&theme::accent(&format!("/{}/", safe_text(pattern)))),
+            Some(pattern) => call.push_str(&theme::accent(&safe_text(pattern))),
+            None => call.push_str(&invalid),
+        }
+        call.push_str(&fg(Token::ToolOutput, &format!(" in {}", shown.as_deref().unwrap_or(&invalid))));
+        if name == "grep" {
+            if let Some(glob) = arg("glob").filter(|value| !value.is_empty()) {
+                call.push_str(&fg(Token::ToolOutput, &format!(" ({})", safe_text(glob))));
+            }
+        }
+    }
+    if let Some(limit) = json::get(args, "limit") {
+        let limit = safe_text(&json::stringify(limit));
+        call.push_str(&fg(Token::ToolOutput, &if name == "grep" { format!(" limit {}", limit) } else { format!(" (limit {})", limit) }));
+    }
+    call
+}
+
+fn diff_words(text: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut start = 0;
+    let mut previous = 0;
+    for (at, ch) in text.char_indices() {
+        let class = if ch.is_whitespace() { 1 } else if ch.is_alphanumeric() || ch == '_' { 2 } else { 3 };
+        if at > start && (class != previous || class == 3) {
+            words.push(&text[start..at]);
+            start = at;
+        }
+        previous = class;
+    }
+    if start < text.len() { words.push(&text[start..]); }
+    words
+}
+
+fn accent_diff_pair(old: &str, new: &str) -> (String, String) {
+    let left = diff_words(old);
+    let right = diff_words(new);
+    let mut prefix = 0;
+    while prefix < left.len().min(right.len()) && left[prefix] == right[prefix] { prefix += 1; }
+    let mut suffix = 0;
+    while suffix < left.len().min(right.len()) - prefix && left[left.len() - 1 - suffix] == right[right.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let paint = |words: &[&str]| {
+        let changed = words[prefix..words.len() - suffix].concat();
+        let trimmed = changed.trim_start();
+        let mut styled = words[..prefix].concat();
+        styled.push_str(&changed[..changed.len() - trimmed.len()]);
+        if !trimmed.is_empty() { styled.push_str(&format!("\x1b[7m{}\x1b[27m", trimmed)); }
+        styled.push_str(&words[words.len() - suffix..].concat());
+        styled
+    };
+    (paint(&left), paint(&right))
+}
+
+fn render_edit_diff(diff: &str) -> String {
+    let rows: Vec<_> = diff.split('\n').map(|row| safe_text(row).replace('\t', "   ")).collect();
+    let mut rendered = Vec::new();
+    let mut row = 0;
+    while row < rows.len() {
+        let current = &rows[row];
+        let single = current.starts_with('-') && (row == 0 || !rows[row - 1].starts_with('-'))
+            && rows.get(row + 1).is_some_and(|line| line.starts_with('+'))
+            && !rows.get(row + 2).is_some_and(|line| line.starts_with('+'));
+        if single {
+            let columns = |line: &str| line.as_bytes().iter().skip(1).position(|&byte| byte.is_ascii_digit())
+                .and_then(|start| line[start + 1..].find(' ').map(|end| start + end + 2));
+            if let (Some(old), Some(new)) = (columns(current), columns(&rows[row + 1])) {
+                let next = &rows[row + 1];
+                let (left, right) = accent_diff_pair(&current[old..], &next[new..]);
+                rendered.push(fg(Token::ToolDiffRemoved, &format!("{}{}", &current[..old], left)));
+                rendered.push(fg(Token::ToolDiffAdded, &format!("{}{}", &next[..new], right)));
+                row += 2;
+                continue;
+            }
+        }
+        rendered.push(fg(match current.as_bytes().first() {
+            Some(b'-') => Token::ToolDiffRemoved,
+            Some(b'+') => Token::ToolDiffAdded,
+            _ => Token::ToolDiffContext,
+        }, current));
+        row += 1;
+    }
+    rendered.join("\n")
+}
+
+fn search_tool_output(name: &str, result: &Value, expanded: bool) -> String {
+    let mut output = String::new();
+    if let Some(Value::Array(blocks)) = json::get(result, "content") {
+        let blocks = blocks.iter().filter(|block| field(block, "type") == Some("text"))
+            .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n");
+        let text = cleaned_tool_text(&blocks);
+        let text = text.trim();
+        if !text.is_empty() {
+            let rows: Vec<_> = text.split('\n').collect();
+            let limit = if expanded { rows.len() } else { rows.len().min(if name == "grep" { 15 } else { 20 }) };
+            for row in &rows[..limit] { output.push_str(&format!("\n{}", fg(Token::ToolOutput, row))); }
+            if limit < rows.len() {
+                output.push_str(&tool_views::unfold(&format!("\n... ({} more lines,", rows.len() - limit)));
+            }
+        }
+    }
+    if let Some(details) = json::get(result, "details") {
+        let (key, label) = match name {
+            "ls" => ("entryLimitReached", "entries"),
+            "find" => ("resultLimitReached", "results"),
+            _ => ("matchLimitReached", "matches"),
+        };
+        let mut warnings = Vec::new();
+        if let Some(Value::Number(limit)) = json::get(details, key).filter(|value| !matches!(value, Value::Number(number) if number == "0")) {
+            warnings.push(format!("{} {} limit", limit, label));
+        }
+        if let Some(truncation) = json::get(details, "truncation")
+            .filter(|value| matches!(json::get(value, "truncated"), Some(Value::Bool(true)))) {
+            let limit = match json::get(truncation, "maxBytes") {
+                Some(Value::Number(bytes)) => bytes.parse::<usize>().unwrap_or(50 * 1024),
+                _ => 50 * 1024,
+            };
+            warnings.push(format!("{} limit", crate::tools::format_size(limit)));
+        }
+        if name == "grep" && matches!(json::get(details, "linesTruncated"), Some(Value::Bool(true))) {
+            warnings.push(String::from("some lines truncated"));
+        }
+        if !warnings.is_empty() { output.push_str(&format!("\n{}", theme::warning(&format!("[Truncated: {}]", warnings.join(", "))))); }
+    }
+    output
+}
+
+fn cleaned_tool_text(text: &str) -> String {
+    let mut decoder = crate::bash_output::Decoder::default();
+    let mut cleaned = decoder.push(text.as_bytes());
+    cleaned.push_str(&decoder.finish());
+    cleaned.replace('\r', "")
+}
+
+/// What the result of a tool says after its first `skip` blocks. Images are named if they are not shown.
+pub fn tool_text(result: &Value, skip: usize, images: bool) -> String {
+    let Some(Value::Array(blocks)) = json::get(result, "content") else { return String::new(); };
+    let blocks = || blocks.iter().skip(skip);
+    let texts = blocks().filter(|block| field(block, "type") == Some("text")).map(|block| safe_text(&cleaned_tool_text(field(block, "text").unwrap_or(""))));
+    let named = blocks().filter(|block| !images && field(block, "type") == Some("image")).map(|block| {
+        let mime = field(block, "mimeType").unwrap_or("image/unknown");
+        let size = field(block, "data").and_then(|data| terminal_image::image_dimensions(data, mime));
+        terminal_image::image_fallback(mime, size, None, None, false)
+    });
+    let named: Vec<String> = named.collect();
+    let mut output = texts.collect::<Vec<_>>().join("\n");
+    if !named.is_empty() && !output.is_empty() { output.push('\n'); }
+    output.push_str(&named.join("\n"));
+    output
+}
+
+/// How long a tool ran, or runs so far.
+pub fn tool_duration(result: &Value) -> Option<String> {
+    let (value, label) = json::get(result, "durationMs").map(|value| (value, "Took"))
+        .or_else(|| json::get(result, "elapsedMs").map(|value| (value, "Elapsed")))?;
+    let Value::Number(ms) = value else { return None; };
+    let ms = ms.parse::<f64>().ok()? as u64;
+    let seconds = ms / 1000;
+    let shown = if seconds < 60 { format!("{:.1}s", ms as f64 / 1000.0) }
+        else if seconds < 3600 { format!("{}m {}s", seconds / 60, seconds % 60) }
+        else { format!("{}h {}m {}s", seconds / 3600, seconds / 60 % 60, seconds % 60) };
+    Some(format!("{} {}", label, shown))
+}
+
+fn render_shell_tool(args: &Value, result: Option<&Value>, expanded: bool, columns: usize, pad: usize,
+    lines: &mut Vec<String>) {
+    let command = match json::get(args, "command") {
+        Some(Value::Text(command)) if !command.is_empty() => safe_text(command),
+        None | Some(Value::Null | Value::Text(_)) => fg(Token::ToolOutput, "..."),
+        _ => theme::error("[invalid arg]"),
+    };
+    let mut header = tool_views::title(&format!("$ {}", command));
+    if let Some(Value::Number(timeout)) = json::get(args, "timeout").filter(|v| !matches!(v, Value::Number(t) if t == "0")) {
+        header.push_str(&theme::muted(&format!(" (timeout {}s)", timeout)));
+    }
+    let header = Text::new(&header, 0, 0);
+    let mut children: Vec<&dyn Component> = vec![&header];
+    let blocks = match result.and_then(|result| json::get(result, "content")) {
+        Some(Value::Array(blocks)) => blocks.iter().filter(|block| field(block, "type") == Some("text"))
+            .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    };
+    let cleaned = cleaned_tool_text(&blocks);
+    let (cleaned, warning) = shell_limit(cleaned.trim(), result);
+    let mut styled = cleaned.split('\n').map(|row| fg(Token::ToolOutput, row)).collect::<Vec<_>>().join("\n");
+    if expanded { styled.insert(0, '\n'); }
+    let body = Text::new(&styled, 0, 0);
+    let preview = tool_views::Preview { text: &styled, rows: 5, from_end: true };
+    let gap = Spacer::new(1);
+    if !cleaned.is_empty() {
+        if expanded { children.push(&body); }
+        else { children.push(&gap); children.push(&preview); }
+    }
+    let duration = result.and_then(tool_duration).map(|duration| format!("\n{}", theme::muted(&duration))).unwrap_or_default();
+    let timer = Text::new(&duration, 0, 0);
+    let warning = Text::new(&warning, 0, 0);
+    children.extend([&warning as &dyn Component, &timer]);
+    lines.push(String::new());
+    Box::new(children, pad, 1, Some(&tool_views::panel(result))).render(columns, lines);
+}
+
+/// What a shell command printed without the note for the model that not all of it is there, and one for the user instead.
+fn shell_limit<'a>(output: &'a str, result: Option<&Value>) -> (&'a str, String) {
+    let details = result.and_then(|result| json::get(result, "details"));
+    let detail = |key: &str| details.and_then(|details| field(details, key));
+    let (path, problem) = (detail("fullOutputPath"), detail("fullOutputError"));
+    let truncation = details.and_then(|details| json::get(details, "truncation"))
+        .filter(|truncation| matches!(json::get(truncation, "truncated"), Some(Value::Bool(true))));
+    let mut output = output;
+    if let (Some(_), Some(marker), true, Some(at)) = (truncation, path.or(problem), output.ends_with(']'), output.rfind("\n\n[")) {
+        if tool_views::is_final(result) && output[at..].contains(marker) { output = output[..at].trim_end(); }
+    }
+    let mut warnings = Vec::new();
+    if let Some(path) = path { warnings.push(format!("Full output: {}", safe_text(path))); }
+    else if let Some(problem) = problem { warnings.push(format!("Could not save the full output: {}", safe_text(problem))); }
+    if let Some(truncation) = truncation {
+        let count = |key: &str| json::get(truncation, key).map(json::stringify).unwrap_or_default();
+        warnings.push(if field(truncation, "truncatedBy") == Some("lines") {
+            format!("Truncated: showing {} of {} lines", count("outputLines"), count("totalLines"))
+        } else { format!("Truncated: {} lines shown ({} limit)", count("outputLines"), byte_limit(truncation)) });
+    }
+    let warning = if warnings.is_empty() { String::new() } else { format!("\n{}", theme::warning(&format!("[{}]", warnings.join(". ")))) };
+    (output, warning)
+}
+
+fn byte_limit(truncation: &Value) -> String {
+    let limit = match json::get(truncation, "maxBytes") { Some(Value::Number(bytes)) => bytes.parse::<usize>().ok(), _ => None };
+    crate::tools::format_size(limit.unwrap_or(50 * 1024))
+}
+
+/// Why the read tool did not return the rest of a file.
+fn read_limit(result: &Value) -> Option<String> {
+    let truncation = json::get(json::get(result, "details")?, "truncation")?;
+    let is = |key: &str| matches!(json::get(truncation, key), Some(Value::Bool(true)));
+    if !is("truncated") { return None; }
+    if is("firstLineExceedsLimit") { return Some(format!("[First line exceeds {} limit]", byte_limit(truncation))); }
+    let count = |key: &str| json::get(truncation, key).map(json::stringify);
+    let shown = count("outputLines").unwrap_or_default();
+    Some(if field(truncation, "truncatedBy") == Some("lines") {
+        format!("[Truncated: showing {} of {} lines ({} line limit)]", shown, count("totalLines").unwrap_or_default(),
+            count("maxLines").unwrap_or_else(|| String::from("2000")))
+    } else { format!("[Truncated: {} lines shown ({} limit)]", shown, byte_limit(truncation)) })
+}
+
+/// A call of the read tool. Skills, Pi's own documentation and instruction files are named by what they are until the call is unfolded.
+fn read_tool_call(args: &Value, expanded: bool, hyperlinks: bool) -> String {
+    let given = tool_path_argument(args, "path");
+    let range = read_range(args);
+    if let Some((kind, name)) = given.filter(|path| !expanded && !path.is_empty()).and_then(known_file) {
+        if kind == "skill" { return skill_row(&safe_text(&name), &range); }
+        return format!("{} {}{}{}", tool_views::title(&format!("read {}", kind)), theme::accent(&safe_text(&name)), theme::warning(&range),
+            theme::dim(" (ctrl+o to expand)"));
+    }
+    format!("{} {}{}", tool_views::title("read"), tool_path(given, hyperlinks), if range.is_empty() { range } else { theme::warning(&range) })
+}
+
+/// The kind of a file that is known by its name or its place, and what it is called.
+fn known_file(path: &str) -> Option<(&'static str, String)> {
+    let path = crate::tool_paths::place(path).ok()?;
+    let (directory, name) = path.rsplit_once('/')?;
+    if name == "SKILL.md" {
+        let skill = directory.rsplit('/').next().unwrap_or("");
+        return Some(("skill", String::from(if skill.is_empty() { name } else { skill })));
+    }
+    if !matches!(name, "AGENTS.override.md" | "AGENTS.md" | "AGENTS.MD" | "CLAUDE.md" | "CLAUDE.MD") { return None; }
+    let cwd = env::current_dir().ok()?;
+    let inside = cwd.as_path().to_str().and_then(|cwd| path.strip_prefix(cwd)).and_then(|rest| rest.strip_prefix('/')).map(String::from);
+    Some(("resource", inside.unwrap_or(path)))
+}
+
+/// The lines that a call of the read tool asks for, as in `:3-7`.
+pub fn read_range(args: &Value) -> String {
+    let offset = json::get(args, "offset").filter(|value| !matches!(value, Value::Null));
+    let limit = json::get(args, "limit").filter(|value| !matches!(value, Value::Null));
+    if offset.is_none() && limit.is_none() { return String::new(); }
+    let parse = |value: &Value| match value {
+        Value::Number(value) | Value::Text(value) => value.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        _ => None,
+    };
+    let Some(start) = offset.map(parse).unwrap_or(Some(1.0)) else { return String::new(); };
+    if let Some(limit) = limit {
+        let Some(count) = parse(limit) else { return String::new(); };
+        let end = start + count - 1.0;
+        if end != 0.0 { return format!(":{}-{}", start, end); }
+    }
+    format!(":{}", start)
+}
+
+fn render_bash(command: &str, excluded: bool, result: &Value, columns: usize,
+    pad: usize, expanded: bool, lines: &mut Vec<String>) {
+    let color = if excluded { Token::Dim } else { Token::BashMode };
+    let border = fg(color, &"─".repeat(columns));
+    lines.push(String::new());
+    lines.push(border.clone());
+    let header = fg(color, &theme::bold(&format!("$ {}", safe_text(command))));
+    Text::new(&header, pad, 0).render(columns, lines);
+    let output = safe_text(field(result, "output").unwrap_or("")).replace("\r\n", "\n").replace('\r', "\n");
+    let mut logical: Vec<_> = if output.is_empty() { Vec::new() } else { output.split('\n').collect() };
+    let hidden = logical.len().saturating_sub(20);
+    if hidden > 0 && !expanded { logical.drain(..hidden); }
+    if !logical.is_empty() {
+        let mut styled = String::new();
+        for line in logical {
+            styled.push_str(&format!("\n{}", theme::muted(line)));
+        }
+        let mut preview = Vec::new();
+        Text::new(&styled, pad, 0).render(columns, &mut preview);
+        if !expanded && preview.len() > 20 { preview.drain(..preview.len() - 20); }
+        lines.append(&mut preview);
+    }
+    let mut status = String::new();
+    if hidden > 0 {
+        let (start, action) = if expanded { (String::from("("), "to collapse") } else { (format!("... {} more lines (", hidden), "to expand") };
+        status.push_str(&format!("\n{}{}{}", theme::muted(&start), theme::hint("ctrl+o", action), theme::muted(")")));
+    }
+    if let Some(running) = field(result, "running") {
+        let frame = match json::get(result, "frame") { Some(Value::Number(frame)) => frame.parse().unwrap_or(0), _ => 0 };
+        lines.push(String::new());
+        status = format!("{} {}", fg(color, SPINNER[frame]), theme::muted(running));
+    } else if matches!(json::get(result, "cancelled"), Some(Value::Bool(true))) {
+        status.push_str(&format!("\n{}", theme::warning("(cancelled)")));
+    } else if let Some(Value::Number(code)) = json::get(result, "exitCode") {
+        if code != "0" { status.push_str(&format!("\n{}", theme::error(&format!("(exit {})", code)))); }
+    }
+    if matches!(json::get(result, "truncated"), Some(Value::Bool(true))) {
+        let note = if let Some(path) = field(result, "fullOutputPath") {
+            format!("Output truncated. Full output: {}", safe_text(path))
+        } else if let Some(error) = field(result, "fullOutputError") {
+            format!("Output truncated. Could not save the full output: {}", safe_text(error))
+        } else { String::from("Output truncated") };
+        status.push_str(&format!("\n{}", theme::warning(&note)));
+    }
+    Text::new(&status, pad, 0).render(columns, lines);
+    lines.push(border);
+}
+
+impl Terminal {
+    fn history_bindings(keybindings: &Keybindings) -> [Vec<String>; 2] {
+        ["tui.editor.historyPrevious", "tui.editor.historyNext"].map(|action| keybindings.keys(action).to_vec())
+    }
+
+    fn autocomplete_max_visible(settings: &Value) -> usize {
+        match json::get(settings, "autocompleteMaxVisible") {
+            Some(Value::Number(value)) => value.parse::<f64>().ok().filter(|value| value.is_finite())
+                .map_or(5, |value| (value as usize).clamp(3, 20)),
+            _ => 5,
+        }
+    }
+
+    /// The width of images, from the settings of the terminal.
+    fn image_width(settings: &Value) -> usize {
+        match json::get(settings, "imageWidthCells") {
+            Some(Value::Number(value)) => value.parse::<f64>().ok().filter(|width| width.is_finite())
+                .map_or(60, |width| (width.floor() as usize).max(1)),
+            _ => 60,
+        }
+    }
+
+    fn editor_padding(settings: &Value) -> usize {
+        match json::get(settings, "editorPaddingX") {
+            Some(Value::Number(value)) => value.parse::<f64>().ok().filter(|value| *value >= 0.0).map_or(0, |value| value as usize),
+            _ => 0,
+        }
+    }
+
+    fn hide_thinking(settings: &Value) -> bool { matches!(json::get(settings, "hideThinkingBlock"), Some(Value::Bool(true))) }
+
+    fn markdown_options(settings: &Value, hyperlinks: bool) -> markdown::Options {
+        let settings = json::get(settings, "markdown").unwrap_or(&Value::Null);
+        markdown::Options { hyperlinks, show_link_urls: matches!(json::get(settings, "showLinkUrls"), Some(Value::Bool(true))),
+            code_indent: String::from(field(settings, "codeBlockIndent").unwrap_or("  ")), file_links: true }
+    }
+
+    /// Takes the terminal. `chosen` is the theme for this run if it isn't the one of the settings.
+    pub fn start(fullscreen: bool, output_pad: usize, settings: &Value, keybindings: &Keybindings, chosen: Option<&str>) -> Result<Self, &'static str> {
+        let themes = ThemeSync::new(chosen, json::get(settings, "theme").and_then(json::text));
+        let autocomplete_max_visible = Self::autocomplete_max_visible(settings);
+        let progress_enabled = ProgramStatus::progress_enabled(settings);
+        let mut markdown = Self::markdown_options(settings, false);
+        let hide_thinking = Self::hide_thinking(settings);
+        let editor_padding = Self::editor_padding(settings);
+        let external_editor = Self::external_editor(settings);
+        let settings = json::get(settings, "terminal").unwrap_or(&Value::Null);
+        let hyperlinks = json::get(settings, "hyperlinks");
+        let mut capabilities = terminal_image::detect_capabilities(|name| env::var(name).ok(), || {
+            match hyperlinks {
+                Some(Value::Bool(enabled)) => *enabled,
+                _ => tmux_hyperlinks(),
+            }
+        });
+        if let Some(Value::Bool(enabled)) = hyperlinks { capabilities.hyperlinks = *enabled; }
+        if let Some(Value::Bool(enabled)) = json::get(settings, "trueColor") { capabilities.true_color = *enabled; }
+        theme::set_true_color(capabilities.true_color);
+        capabilities.images = match json::get(settings, "images") {
+            Some(Value::Bool(false)) => None,
+            Some(Value::Text(name)) if name == "kitty" => Some(ImageProtocol::Kitty { id: None }),
+            Some(Value::Text(name)) if name == "iterm2" => Some(ImageProtocol::ITerm2),
+            _ => capabilities.images,
+        };
+        if fullscreen && matches!(capabilities.images, Some(ImageProtocol::ITerm2)) {
+            capabilities.images = None;
+        }
+        let show_images = !matches!(json::get(settings, "showImages"), Some(Value::Bool(false)));
+        let image_width = Self::image_width(settings);
+        if unsafe { pi_terminal_start(fullscreen as i32) } != 0 { return Err("Could not initialize terminal"); }
+        let status_override = env::var("PI_PROGRAM_STATUS").ok();
+        let status_pending = !matches!(status_override.as_deref(), Some("0" | "1"));
+        let tui = Tui::new(fullscreen).preserve_inline_height(env::var("TERMUX_VERSION").is_ok_and(|value| !value.is_empty()));
+        markdown.hyperlinks = capabilities.hyperlinks;
+        let mut terminal = Self { fullscreen, print_transcript_on_exit: false, tui, transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
+            editor: Editor::new(), editor_viewport: EditorViewport::default(), view: View::default(), mcp_labels: Vec::new(), keyed: 0, pressed: None, question: None, suggested_report: false, external_editor,
+            history_keys: Self::history_bindings(keybindings),
+            escape: Vec::new(), escape_timeout: crate::terminal_input::escape_timeout(
+                env::var("PI_TUI_ESC_TIMEOUT").ok().as_deref(),
+                env::var("SSH_CONNECTION").ok().as_deref(), env::var("SSH_TTY").ok().as_deref()),
+            keyboard_protocol: crate::terminal_input::KeyboardProtocol::start(),
+            paste: None, expanded: false, unfolded: false, blocker: None, lost: false,
+            capabilities, show_images, markdown, image_width, cell_dimensions: (9, 18),
+            autocomplete: Autocomplete::new(autocomplete_max_visible), editor_padding, inline: None,
+            bindings: keybindings.clone(), printable_echo: crate::terminal_input::KittyPrintableEcho::default(), redraw_pending: false,
+            cleared: None, escaped: None, hide_thinking, live: false, activity: None, queued: Vec::new(), streaming: None, retries: 0,
+            stale: false, drawn: Instant::now(), accent: Token::ThinkingOff, started: Instant::now(), settled: Settled::default(), cache: RefCell::new(RowCache::default()), pending: Vec::new(), before_queue: 0, clipboard: VecDeque::new(),
+            themes, theme_version: 0, theme_problem: None, held: VecDeque::new(),
+            program_status: Rc::new(RefCell::new(ProgramStatus {
+                supported: status_override.as_deref() == Some("1"), pending: status_pending, latest: String::new(),
+                progress_enabled, progress: None,
+            })) };
+        let status_query = if status_pending { program_status::QUERY } else { "" };
+        terminal.write(&format!("\x1b[?u{}\x1b[c", status_query))?;
+        if terminal.capabilities.images.is_some() { terminal.write("\x1b[16t")?; }
+        let step = terminal.themes.apply();
+        terminal.write(&step.write)?;
+        terminal.theme_problem = step.problem;
+        terminal.theme_version = theme::version();
+        Ok(terminal)
+    }
+
+    /// Gives the terminal a moment to tell its colors, so that the first screen has them.
+    pub fn await_colors(&mut self) -> Result<(), &'static str> {
+        while self.themes.waits() && Self::signal() == 0 && !self.lost {
+            self.themes.tick();
+            if unsafe { pi_terminal_input_pending() } == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let mut byte = 0;
+            if unsafe { pi_terminal_read(&mut byte, 0) } != 1 { break; }
+            if self.escape.is_empty() && byte != 27 {
+                self.held.push_back(byte);
+            } else if self.push_escape(byte) {
+                if !self.receive_terminal_reply()? { self.held.extend(self.escape.iter().copied()); }
+                self.escape.clear();
+            }
+        }
+        // The start of a key that isn't complete.
+        if crate::terminal_colors::color_reply_body(&self.escape).is_none() { self.held.extend(std::mem::take(&mut self.escape)); }
+        self.notice_theme();
+        Ok(())
+    }
+
+    fn has_input(&self) -> bool { !self.held.is_empty() || unsafe { pi_terminal_input_pending() } != 0 }
+
+    /// What the settings menu shows as the chosen theme.
+    pub fn theme_selection(&self) -> String { self.themes.selection() }
+
+    /// Shows the theme of a setting from now on.
+    pub fn choose_theme(&mut self, setting: &str) -> Result<(), &'static str> {
+        let step = self.themes.choose(setting);
+        self.follow_theme(step)
+    }
+
+    /// Shows the theme that is set, after the settings or theme files changed.
+    pub fn renew_theme(&mut self, settings: &Value) -> Result<(), &'static str> {
+        self.themes.save(json::get(settings, "theme").and_then(json::text));
+        let step = self.themes.apply();
+        self.follow_theme(step)
+    }
+
+    fn follow_theme(&mut self, step: Step) -> Result<(), &'static str> {
+        self.write(&step.write)?;
+        self.notice_theme();
+        match step.problem { Some(problem) => self.status(problem, StatusKind::Error), None => Ok(()) }
+    }
+
+    /// Shows a theme while it is only looked at.
+    pub fn preview_theme(&mut self, setting: &str) {
+        self.themes.preview(setting);
+        self.notice_theme();
+    }
+
+    /// Shows the theme that an extension names.
+    pub fn name_theme(&mut self, name: &str) -> Result<(), String> {
+        let (write, shown) = self.themes.choose_name(name);
+        self.write(&write)?;
+        self.notice_theme();
+        shown
+    }
+
+    /// Shows a theme that an extension made.
+    pub fn show_theme(&mut self, made: theme::Theme) -> Result<(), &'static str> {
+        let write = self.themes.choose_made(made);
+        self.notice_theme();
+        self.write(&write)
+    }
+
+    /// Lets everything be drawn again when the theme is another one than on the screen.
+    fn notice_theme(&mut self) {
+        self.themes.tick();
+        if self.theme_version == theme::version() { return; }
+        self.theme_version = theme::version();
+        self.view.renew_all();
+        self.settled = Settled::default();
+        self.stale = true;
+        self.redraw_pending = true;
+    }
+
+    /// Limits session cleanup once the terminal is gone.
+    pub fn bound_cleanup(lost: bool) {
+        unsafe { if lost { pi_terminal_bound_exit(5) } else { pi_terminal_watch_cleanup(5) } }
+    }
+
+    pub fn signal() -> u8 { unsafe { pi_terminal_signal() as u8 } }
+
+    fn read_byte(&mut self, byte: &mut u8) -> i32 {
+        let timeout = if self.escape.as_slice() == b"\x1b" { self.escape_timeout }
+            else if self.view.due.is_some() { (self.view.wait(Duration::from_millis(100)).as_millis() as i32).max(1) }
+            else { 0 };
+        if let Some(held) = (!self.held.is_empty()).then(|| self.held.pop_front()).flatten() { *byte = held; return 1; }
+        unsafe { pi_terminal_read(byte, timeout) }
+    }
+
+    pub fn write(&self, text: &str) -> Result<(), &'static str> {
+        write(text)
+    }
+
+    pub fn finish(mut self, settings: &Value) {
+        self.print_transcript_on_exit = self.fullscreen
+            && json::get(settings, "fullscreenExitOutput").and_then(json::text) != Some("resume-hint");
+    }
+
+    pub fn columns(&self) -> usize { terminal_dimensions(unsafe { pi_terminal_size() }).0 }
+
+    /// What to press for an action, for the hints below a selector.
+    pub fn hint(&self, action: &str, text: &str) -> String { theme::hint(&self.bindings.display(action), text) }
+
+    /// Whether the terminal shows all colors instead of 256.
+    pub fn has_true_color(&self) -> bool { self.capabilities.true_color }
+
+    /// Whether a key that `custom` returned is bound to the action.
+    pub fn is_key(&self, action: &str, input: &str) -> bool {
+        crate::keys::parse(input.as_bytes(), self.keyboard_protocol.kitty()).is_some_and(|key| self.bindings.matches(action, &key))
+    }
+
+    /// Copies `text` and says so with `done`.
+    pub fn copy(&mut self, text: &str, done: &str) -> Result<(), &'static str> {
+        let has = |key| env::var(key).is_ok_and(|value| !value.is_empty());
+        let termux = has("TERMUX_VERSION");
+        let wayland = has("WAYLAND_DISPLAY");
+        let x11 = has("DISPLAY");
+        let remote = has("SSH_CONNECTION") || has("SSH_CLIENT") || has("MOSH_CONNECTION") ||
+            env::var("PI_CLIPBOARD_OSC52").ok().as_deref() == Some("1");
+        let write = |args: &[&str]| crate::process::write_clipboard(args, text);
+        let copied = (termux && write(&["termux-clipboard-set"])) ||
+            (wayland && write(&["wl-copy", "-t", "text/plain"])) ||
+            (x11 && (write(&["xclip", "-selection", "clipboard"]) || write(&["xsel", "--clipboard", "--input"])));
+        let osc = remote || (!copied && !termux && !wayland && !x11);
+        let oversized = osc && text.len() > 75000;
+        if osc && !oversized {
+            self.write(&format!("\x1b]52;c;{}\x07", crate::base64::encode(text.as_bytes())))?;
+        }
+        if copied || (osc && !oversized) {
+            return self.status(String::from(done), StatusKind::Replace);
+        }
+        let error = if oversized { "Clipboard unavailable: text exceeds the OSC 52 size limit" }
+            else if termux { "Clipboard unavailable: install the Termux:API app and `termux-api` package" }
+            else if wayland { "Clipboard unavailable: install `wl-clipboard` (`wl-copy`) or check Wayland access" }
+            else if x11 { "Clipboard unavailable: install `xclip` or `xsel`, or check X11 access" }
+            else { "Clipboard unavailable" };
+        self.status(String::from(error), StatusKind::Error)
+    }
+
+    pub fn set_footer(&mut self, cwd: String, stats: String, provider: &str, model: String, thinking: &str) {
+        self.accent = match thinking {
+            "minimal" => Token::ThinkingMinimal,
+            "low" => Token::ThinkingLow,
+            "medium" => Token::ThinkingMedium,
+            "high" => Token::ThinkingHigh,
+            "xhigh" => Token::ThinkingXhigh,
+            "max" => Token::ThinkingMax,
+            _ => Token::ThinkingOff,
+        };
+        self.footer = Footer { cwd, stats, statuses: std::mem::take(&mut self.footer.statuses), provider: String::from(provider), show_provider: self.footer.show_provider, model,
+            credits: self.footer.credits.take() };
+    }
+
+    /// Notes whether an answer was paid from a plan, or that it did not say. Returns whether the plan was used up with it.
+    pub fn set_credits(&mut self, provider: &str, model: &str, plan: Option<bool>) -> bool {
+        let used_up = plan == Some(false) && self.uses_plan(provider, model) == Some(true);
+        self.footer.credits = plan.map(|plan| (String::from(provider), String::from(model), plan));
+        used_up
+    }
+
+    pub fn uses_plan(&self, provider: &str, model: &str) -> Option<bool> {
+        self.footer.credits.as_ref().filter(|(known, id, _)| known == provider && id == model).map(|(_, _, plan)| *plan)
+    }
+
+    /// Whether the footer says which provider the model belongs to.
+    pub fn show_provider(&mut self, shown: bool) { self.footer.show_provider = shown; }
+
+    pub fn is_fullscreen(&self) -> bool { self.fullscreen }
+
+    /// Whether the terminal can show images.
+    pub fn draws_images(&self) -> bool { self.capabilities.images.is_some() }
+
+    /// Moves between the terminal's own scrollback and a screen of its own.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), &'static str> {
+        if self.fullscreen == fullscreen { return Ok(()); }
+        if unsafe { pi_terminal_alternate(fullscreen as i32) } < 0 { return Err("Could not write to terminal"); }
+        self.fullscreen = fullscreen;
+        let inline = self.inline.take().unwrap_or_else(|| Tui::new(false)
+            .preserve_inline_height(env::var("TERMUX_VERSION").is_ok_and(|value| !value.is_empty())));
+        let previous = std::mem::replace(&mut self.tui, if fullscreen { Tui::new(true) } else { inline });
+        if fullscreen { self.inline = Some(previous); }
+        Ok(())
+    }
+
+    fn render(&mut self, editor: Option<(&str, usize)>) -> Result<(), &'static str> {
+        if editor.is_none() && self.live { return self.draw_editor(); }
+        self.render_controls(editor, None)
+    }
+
+    fn render_controls(&mut self, editor: Option<(&str, usize)>, selector: Option<&dyn Component>) -> Result<(), &'static str> {
+        let size = unsafe { pi_terminal_size() };
+        self.size = size;
+        let (columns, rows) = terminal_dimensions(size);
+        self.stale = false;
+        self.drawn = Instant::now();
+        let running = self.transcript.iter().rposition(|entry| matches!(entry, TranscriptEntry::Bash { result, .. } if json::get(result, "running").is_some()));
+        let stable = if self.live { self.streaming.into_iter().chain(running).min().unwrap_or(self.transcript.len()).min(self.transcript.len()) } else { 0 };
+        let mut settled = std::mem::take(&mut self.settled);
+        let mut transcript = Transcript { view: &self.view, mcp_labels: &self.mcp_labels, entries: &self.transcript[..stable], first: 0, hide_thinking: self.hide_thinking,
+            pad: self.output_pad, expanded: self.expanded, unfolded: self.unfolded,
+            hyperlinks: self.capabilities.hyperlinks, true_color: self.capabilities.true_color,
+            markdown: &self.markdown,
+            images: if self.show_images { self.capabilities.images } else { None }, image_width: self.image_width,
+            cell_dimensions: self.cell_dimensions, cache: &self.cache };
+        self.cache.borrow_mut().begin(transcript.look(columns));
+        if settled.columns != columns || settled.entries > stable { settled = Settled { columns, ..Settled::default() }; }
+        if settled.entries < stable {
+            transcript.first = settled.entries;
+            transcript.render(columns, &mut settled.rows);
+            settled.entries = stable;
+        }
+        transcript.entries = &self.transcript;
+        transcript.first = stable;
+        let (before, after) = self.pending.split_at(self.before_queue.min(self.pending.len()));
+        let (pending, later) = (Transcript { entries: before, first: 0, ..transcript }, Transcript { entries: after, first: 0, ..transcript });
+        let document = Document { settled: &settled.rows, transcript, pending, later, queued: &self.queued };
+        let interrupt = self.bindings.display("app.interrupt");
+        let activity = self.activity.as_ref().filter(|activity| !(self.view.working_hidden && matches!(activity.kind, ActivityKind::Working)));
+        // Green for a command.
+        let accent = if self.question.is_some() { Token::BorderMuted }
+            else if editor.is_some_and(|(text, _)| text.trim_start().starts_with('!')) { Token::BashMode } else { self.accent };
+        let border = |direction: char, hidden: usize| activity.filter(|_| direction == '↑').map_or_else(|| fg(accent, &editor_border(columns, direction, hidden)),
+            |activity| activity.border(columns, hidden, &interrupt, accent, &self.view));
+        let padding = if self.question.is_some() { 0 } else { self.editor_padding }.min(columns.saturating_sub(1) / 2);
+        let editor = editor.map(|(text, offset)| {
+            let (mut editor, (mut from_end, column)) = EditorRows::layout(text, offset, columns, padding, rows, &mut self.editor_viewport, &border);
+            if let Some(menu) = self.autocomplete.list() {
+                let previous = editor.0.len();
+                menu.render(columns.saturating_sub(padding * 2).max(1), &mut editor.0);
+                for row in &mut editor.0[previous..] {
+                    row.insert_str(0, &" ".repeat(padding));
+                    let padding = columns.saturating_sub(width::visible(row));
+                    row.push_str(&" ".repeat(padding));
+                }
+                from_end += editor.0.len() - previous;
+            }
+            (editor, (from_end, column))
+        });
+        let below = self.question.as_ref().map(|question| question.below(columns)).unwrap_or_default();
+        let question = self.question.as_ref().zip(editor.as_ref())
+            .map(|(question, (prompt, _))| QuestionRows { title: &question.title, about: &question.about, prompt, below: &below });
+        let blocker = self.blocker.as_ref().filter(|_| selector.is_none() && question.is_none()).map(|message| Text::new(message, 1, 1));
+        let selector = selector.or_else(|| blocker.as_ref().map(|text| text as &dyn Component));
+        let mut controls = Container::new(Vec::new());
+        let widget_spacer = Spacer::new(1);
+        let above = EditorRows(self.view.rows(Place::Above));
+        let under = EditorRows(if self.view.has(Place::Below) { self.view.rows(Place::Below) } else { Vec::new() });
+        let own_footer = self.view.has(Place::Footer).then(|| EditorRows(self.view.rows(Place::Footer)));
+        if let Some(input) = selector.or_else(|| question.as_ref().map(|question| question as &dyn Component))
+            .or_else(|| editor.as_ref().map(|(input, _)| input as &dyn Component)) {
+            if rows >= 5 {
+                controls.add_child(&widget_spacer);
+                controls.add_child(&above);
+            }
+            controls.add_child(input);
+            if rows >= 5 { controls.add_child(&under); }
+        }
+        let show_footer = (editor.is_some() || selector.is_some()) && rows >= 5 && !self.footer.cwd.is_empty();
+        let cursor = editor.as_ref().map(|(_, (from_end, column))| {
+            (*from_end + below.len() + if rows >= 5 { under.0.len() } else { 0 } +
+                if show_footer { own_footer.as_ref().map_or(2, |footer| footer.0.len()) } else { 0 }, *column)
+        });
+        if show_footer { controls.add_child(own_footer.as_ref().map_or(&self.footer as &dyn Component, |footer| footer as &dyn Component)); }
+        let drawn = self.tui.render(columns, rows, &document, &controls, cursor, write);
+        self.settled = settled;
+        self.cache.borrow_mut().end();
+        drawn
+    }
+
+    pub fn line(&mut self, text: &str) -> Result<(), &'static str> {
+        self.transcript.push(TranscriptEntry::Notice(String::from(text)));
+        self.render(None)
+    }
+
+    pub fn bash(&mut self, command: &str, excluded: bool, result: Value) -> Result<(), &'static str> {
+        self.transcript.push(TranscriptEntry::Bash { command: String::from(command), excluded, result });
+        self.render(None)
+    }
+
+    pub fn summary(&mut self, tokens_before: Option<u64>, body: &str) -> Result<(), &'static str> {
+        let tokens_before = tokens_before.map(group_tokens);
+        self.transcript.push(TranscriptEntry::Summary { tokens_before, body: String::from(body) });
+        self.render(None)
+    }
+
+    pub fn start_compacted_history(&mut self, tokens: u64) {
+        self.transcript.retain(|entry| matches!(entry, TranscriptEntry::Header(_)));
+        self.transcript.push(TranscriptEntry::CompactedHistory(group_tokens(tokens)));
+    }
+
+    pub fn end_compacted_history(&mut self, tokens: u64, body: &str) -> Result<(), &'static str> {
+        if matches!(self.transcript.last(), Some(TranscriptEntry::CompactedHistory(_))) {
+            self.transcript.pop();
+        }
+        self.summary(Some(tokens), body)
+    }
+
+    pub fn header(&mut self, details: bool) -> Result<(), &'static str> {
+        self.transcript.push(TranscriptEntry::Header(details));
+        self.render(None)
+    }
+
+    /// Shows what was loaded below the header, instead of what stood there. All of it when `unfolded`, until the output of tools is folded.
+    pub fn resources(&mut self, listing: Option<Listing>) -> Result<(), &'static str> {
+        let known = self.transcript.iter().position(|entry| matches!(entry, TranscriptEntry::Resources(_)));
+        if let Some(index) = known {
+            if matches!(&self.transcript[index], TranscriptEntry::Resources(shown) if Some(shown) == listing.as_ref()) { return Ok(()); }
+            self.transcript.remove(index);
+        } else if listing.is_none() { return Ok(()); }
+        if let Some(listing) = listing {
+            let index = known.unwrap_or_else(|| self.transcript.iter().take_while(|entry| matches!(entry, TranscriptEntry::Header(_) | TranscriptEntry::ScopeNotice(_))).count());
+            self.transcript.insert(index, TranscriptEntry::Resources(listing));
+        }
+        self.settled = Settled::default();
+        self.render(None)
+    }
+
+    pub fn scope_notice(&mut self, text: String) -> Result<(), &'static str> {
+        self.transcript.push(TranscriptEntry::ScopeNotice(text));
+        self.render(None)
+    }
+
+    /// Says once how to report an error.
+    pub fn suggest_report(&mut self) -> Result<(), &'static str> {
+        if std::mem::replace(&mut self.suggested_report, true) { return Ok(()); }
+        self.transcript.push(TranscriptEntry::BugHint);
+        self.render(None)
+    }
+
+    pub fn session_info(&mut self, text: String) -> Result<(), &'static str> {
+        self.transcript.push(TranscriptEntry::SessionInfo(text));
+        self.render(None)
+    }
+
+    pub fn markdown_panel(&mut self, title: &'static str, text: String) -> Result<(), &'static str> {
+        self.transcript.push(TranscriptEntry::MarkdownPanel(title, text));
+        self.render(None)
+    }
+
+    /// Shows what is new since the last start.
+    pub fn news(&mut self, notes: String, full: bool) -> Result<(), &'static str> {
+        let apart = self.transcript.iter().any(|entry| !matches!(entry, TranscriptEntry::Header(_) | TranscriptEntry::Resources(_) | TranscriptEntry::ScopeNotice(_)));
+        self.transcript.push(TranscriptEntry::News { notes, full, apart });
+        self.render(None)
+    }
+
+    pub fn status(&mut self, text: String, kind: StatusKind) -> Result<(), &'static str> {
+        self.push_status(text, kind);
+        self.render(None)
+    }
+
+    fn push_status(&mut self, text: String, kind: StatusKind) {
+        self.settled.entries = self.settled.entries.min(self.transcript.len());
+        if matches!(kind, StatusKind::Replace | StatusKind::Links) && matches!(self.transcript.last(), Some(TranscriptEntry::Status(_, StatusKind::Replace | StatusKind::Links))) {
+            self.transcript.pop();
+        }
+        self.transcript.push(TranscriptEntry::Status(text, kind));
+    }
+
+    fn toggle_expansion(&mut self) {
+        if self.question.is_some() { return; }
+        self.expanded = !self.expanded;
+        self.unfolded = false;
+        self.settled = Settled::default();
+        self.push_status(format!("Tool output: {}", if self.expanded { "expanded" } else { "collapsed" }), StatusKind::Replace);
+    }
+
+    /// Says that the session is a new one.
+    pub fn announce_session(&mut self) -> Result<(), &'static str> {
+        self.transcript.push(TranscriptEntry::NewSession);
+        self.render(None)
+    }
+
+    pub fn new_session(&mut self) -> Result<(), &'static str> {
+        self.program_status.borrow_mut().report("idle", "")?;
+        self.transcript.retain(|entry| matches!(entry, TranscriptEntry::Header(_)));
+        self.render(None)
+    }
+
+    /// Drops what isn't part of the header, so that the conversation can be shown afresh.
+    pub fn clear_conversation(&mut self) {
+        self.transcript.retain(|entry| matches!(entry, TranscriptEntry::Header(_) | TranscriptEntry::Resources(_) | TranscriptEntry::ScopeNotice(_)));
+        self.settled = Settled::default();
+    }
+
+    /// Lets the user choose a model, and whether to save it as the default. `refresh` can change the models meanwhile.
+    pub fn select_model(&mut self, selector: &mut ModelSelector, initial_query: &str, refresh: &mut dyn FnMut(&mut ModelSelector))
+        -> Result<Option<(Value, bool)>, &'static str> {
+        let mut query = Editor::new();
+        query.set_value(initial_query);
+        loop {
+            let rendered = String::from_utf8_lossy(&query.bytes);
+            selector.set_query(rendered.as_ref());
+            refresh(selector);
+            let input = Input { prompt: "> ", value: rendered.as_ref(),
+                cursor: String::from_utf8_lossy(&query.bytes[..query.cursor]).len(),
+                placeholder: "", placeholder_style: None };
+            self.render_controls(None, Some(&ModelRows { selector, input }))?;
+            if Self::signal() != 0 { break; }
+            let mut byte = 0;
+            match self.read_byte(&mut byte) {
+                0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); break; }
+                0 => continue,
+                1 => (),
+                -2 => { self.lost = true; break; }
+                _ if Self::signal() != 0 => break,
+                _ => return Err("Could not read from terminal"),
+            }
+            let action = if !self.escape.is_empty() || byte == 27 {
+                if !self.push_escape(byte) { continue; }
+                self.take_selector_sequence()?
+            } else {
+                match byte {
+                    3 => Some(Sequence::Clear),
+                    9 => { selector.input("\t"); None }
+                    13 => Some(Sequence::Submit),
+                    19 => Some(Sequence::Save),
+                    32..=126 | 128..=255 => { query.insert(byte, false); None }
+                    _ => control_key(byte).map(Sequence::Edit),
+                }
+            };
+            match action {
+                Some(Sequence::Clear | Sequence::Cancel) => break,
+                Some(Sequence::Submit | Sequence::Save) => {
+                    if let Some(model) = selector.selected() {
+                        return Ok(Some((model.clone(), matches!(action, Some(Sequence::Save)))));
+                    }
+                }
+                Some(Sequence::Edit(Key::Up)) => selector.input("\x1b[A"),
+                Some(Sequence::Edit(Key::Down)) => selector.input("\x1b[B"),
+                Some(Sequence::Page(true, _)) => selector.input("\x1b[5~"),
+                Some(Sequence::Page(false, _)) => selector.input("\x1b[6~"),
+                Some(Sequence::Edit(key)) => query.edit(key),
+                Some(Sequence::Text(ch)) if !ch.is_control() => {
+                    for &byte in ch.encode_utf8(&mut [0; 4]).as_bytes() { query.insert(byte, false); }
+                }
+                _ => (),
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn select_thinking(&mut self, levels: &[&'static str], current: &str, default: &str)
+        -> Result<Option<(&'static str, bool)>, &'static str> {
+        let paint = |style: Style, text: &str| match style {
+            Style::Selected => theme::accent(text),
+            _ => theme::muted(text),
+        };
+        let items = levels.iter().map(|&level| {
+            let desc = match level {
+                "off" => "No reasoning", "minimal" => "Very brief reasoning", "low" => "Light reasoning",
+                "medium" => "Moderate reasoning", "high" => "Deep reasoning", "xhigh" => "Extra-high reasoning",
+                _ => "Maximum reasoning",
+            };
+            let description = if default == level { format!("{} · default", desc) } else { String::from(desc) };
+            let label = format!("{}{}", if level == current { "✓ " } else { "  " }, level);
+            Item { value: String::from(level), label, description }
+        }).collect();
+        let mut list = SelectList::new(items, levels.len());
+        list.bounds = (12, 32);
+        list.paint = Some(&paint);
+        list.select(levels.iter().position(|&level| level == current).unwrap_or(0));
+        let mut query = Editor::new();
+        let mut rendered = String::new();
+        loop {
+            let before = String::from_utf8_lossy(&query.bytes[..query.cursor]);
+            let input = Input { prompt: "> ", value: &rendered, cursor: before.len(),
+                placeholder: "", placeholder_style: None };
+            self.render_controls(None, Some(&ThinkingRows { list: &list, input }))?;
+            if Self::signal() != 0 { break; }
+            let mut byte = 0;
+            match self.read_byte(&mut byte) {
+                0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); break; }
+                0 => continue,
+                1 => (),
+                -2 => { self.lost = true; break; }
+                _ if Self::signal() != 0 => break,
+                _ => return Err("Could not read from terminal"),
+            }
+            let action = if !self.escape.is_empty() || byte == 27 {
+                if !self.push_escape(byte) { continue; }
+                self.take_selector_sequence()?
+            } else {
+                match byte {
+                    3 => Some(Sequence::Clear),
+                    13 => Some(Sequence::Submit),
+                    19 => Some(Sequence::Save),
+                    32..=126 | 128..=255 => { query.insert(byte, false); None }
+                    _ => control_key(byte).map(Sequence::Edit),
+                }
+            };
+            match action {
+                Some(Sequence::Clear | Sequence::Cancel) => break,
+                Some(Sequence::Submit | Sequence::Save) => {
+                    if let Some(item) = list.selected() {
+                        let persist = matches!(action, Some(Sequence::Save));
+                        return Ok(levels.iter().find(|&&level| level == item.value).map(|&level| (level, persist)));
+                    }
+                }
+                Some(Sequence::Edit(Key::Up)) => { list.navigate("\x1b[A"); }
+                Some(Sequence::Edit(Key::Down)) => { list.navigate("\x1b[B"); }
+                Some(Sequence::Edit(key)) => query.edit(key),
+                Some(Sequence::Text(ch)) if !ch.is_control() => {
+                    for &byte in ch.encode_utf8(&mut [0; 4]).as_bytes() { query.insert(byte, false); }
+                }
+                _ => (),
+            }
+            let updated = String::from_utf8_lossy(&query.bytes);
+            if updated.as_ref() != rendered.as_str() {
+                list.filter(updated.as_ref());
+                rendered = updated.into_owned();
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn select_trust(&mut self, cwd: &PathBuf, saved: Option<&(PathBuf, bool)>, trusted: bool)
+        -> Result<Option<Vec<(PathBuf, Option<bool>)>>, &'static str> {
+        let parent = cwd.parent().map(|path| path.to_path_buf());
+        let mut options = vec![(String::from("Trust"), cwd, true)];
+        if let Some(parent) = parent.as_ref() {
+            options.push((format!("Trust parent folder ({})", safe_text(parent.to_str().unwrap_or(""))), parent, true));
+        }
+        options.push((String::from("Do not trust"), cwd, false));
+        let mut index = options.iter().position(|(_, path, trusted)| {
+            saved.is_some_and(|(saved_path, decision)| saved_path == *path && decision == trusted)
+        }).unwrap_or(0);
+        loop {
+            self.render_controls(None, Some(&TrustRows { cwd, saved, trusted, options: &options, index }))?;
+            if Self::signal() != 0 { return Ok(None); }
+            let mut byte = 0;
+            match self.read_byte(&mut byte) {
+                0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); return Ok(None); }
+                0 => continue,
+                1 => (),
+                -2 => { self.lost = true; return Ok(None); }
+                _ if Self::signal() != 0 => return Ok(None),
+                _ => return Err("Could not read from terminal"),
+            }
+            let action = if !self.escape.is_empty() || byte == 27 {
+                if !self.push_escape(byte) { continue; }
+                self.take_selector_sequence()?
+            } else {
+                match byte {
+                    3 => Some(Sequence::Clear),
+                    10 | 13 => Some(Sequence::Submit),
+                    b'j' | b'k' => Some(Sequence::Text(byte as char)),
+                    _ => None,
+                }
+            };
+            match action {
+                Some(Sequence::Clear | Sequence::Cancel) => return Ok(None),
+                Some(Sequence::Edit(Key::Up) | Sequence::Text('k')) => index = index.saturating_sub(1),
+                Some(Sequence::Edit(Key::Down) | Sequence::Text('j')) => index = (index + 1).min(options.len() - 1),
+                Some(Sequence::Submit | Sequence::Text('\n')) => {
+                    let (_, path, trusted) = &options[index];
+                    let mut updates = vec![((*path).clone(), Some(*trusted))];
+                    if *path != cwd { updates.push((cwd.clone(), None)); }
+                    return Ok(Some(updates));
+                }
+                _ => (),
+            }
+        }
+    }
+
+    pub fn user_message(&mut self, text: &str) -> Result<(), &'static str> {
+        if text.trim().is_empty() { return Ok(()); }
+        if let Some((name, body, rest)) = skill_block(text) {
+            self.transcript.push(TranscriptEntry::Skill { name: safe_text(name), body: safe_text(body) });
+            if !rest.is_empty() { self.transcript.push(TranscriptEntry::User(String::from(rest))); }
+            return self.render(None);
+        }
+        self.transcript.push(TranscriptEntry::User(String::from(text)));
+        self.render(None)
+    }
+
+    /// Shows the reply that is arriving. Its rows are redrawn by `tick`.
+    pub fn update_reply(&mut self, message: Value) {
+        let calls: Vec<Value> = match json::get(&message, "content") {
+            Some(Value::Array(blocks)) => blocks.iter().filter(|block| field(block, "type") == Some("toolCall")).cloned().collect(),
+            _ => Vec::new(),
+        };
+        let entry = TranscriptEntry::Assistant(message);
+        match self.streaming.and_then(|index| self.transcript.get_mut(index)) {
+            Some(shown) => *shown = entry,
+            None => {
+                self.streaming = Some(self.transcript.len());
+                self.transcript.push(entry);
+            }
+        }
+        for call in &calls { self.show_call(call); }
+        self.stale = true;
+    }
+
+    fn show_call(&mut self, call: &Value) {
+        let Some(id) = field(call, "id") else { return; };
+        let args = json::get(call, "arguments").unwrap_or(&Value::Null).clone();
+        let first = self.streaming.unwrap_or(0);
+        for entry in &mut self.transcript[first..] {
+            if let Some((key, shown, _)) = entry.tool() {
+                if key == id {
+                    *shown = args;
+                    self.view.renew(id);
+                    return;
+                }
+            }
+        }
+        let (id, result) = (String::from(id), None);
+        self.transcript.push(match field(call, "name") {
+            Some("read") => TranscriptEntry::ReadTool { id, args, result },
+            Some("write") => TranscriptEntry::WriteTool { id, args, result },
+            Some("edit") => TranscriptEntry::EditTool { id, args, result },
+            Some("bash") => TranscriptEntry::ShellTool { id, args, result },
+            Some("ls") => TranscriptEntry::SearchTool { id, name: "ls", args, result },
+            Some("find") => TranscriptEntry::SearchTool { id, name: "find", args, result },
+            Some("grep") => TranscriptEntry::SearchTool { id, name: "grep", args, result },
+            Some(name) => TranscriptEntry::GenericTool { id, name: String::from(name), args, result },
+            None => return,
+        });
+    }
+
+    pub fn assistant_message(&mut self, message: &Value) -> Result<(), &'static str> {
+        let mut message = message.clone();
+        let mut failure = None;
+        if matches!(field(&message, "stopReason"), Some("aborted" | "error")) {
+            let aborted = field(&message, "stopReason") == Some("aborted");
+            let reason = if !aborted { String::from(field(&message, "errorMessage").unwrap_or("Error")) }
+                else if self.retries > 0 { format!("Aborted after {} retry attempt{}", self.retries, if self.retries > 1 { "s" } else { "" }) }
+                else { String::from("Operation aborted") };
+            if let (true, Value::Object(fields)) = (aborted, &mut message) {
+                json::set_entry(fields, String::from("errorMessage"), Value::Text(reason.clone()));
+            }
+            failure = Some(reason);
+        }
+        let first = self.streaming.unwrap_or(self.transcript.len());
+        self.update_reply(message);
+        if let Some(reason) = failure {
+            for entry in &mut self.transcript[first..] {
+                let Some((_, _, result)) = entry.tool() else { continue; };
+                *result = Some(Value::Object(vec![(String::from("content"), Value::Array(vec![Value::Object(vec![
+                    (String::from("type"), Value::Text(String::from("text"))), (String::from("text"), Value::Text(reason.clone()))])])),
+                    (String::from("isError"), Value::Bool(true))]));
+            }
+        }
+        // Results still change the rows of its tool calls, so the reply counts as arriving until the next one.
+        if !self.live { self.streaming = None; }
+        self.render(None)
+    }
+
+    pub fn tool_result(&mut self, result: Value) -> Result<(), &'static str> {
+        if self.tool_update(result) { self.render(None) } else { Ok(()) }
+    }
+
+    /// Shows a result, or the output so far, in the row of its tool call.
+    pub fn tool_update(&mut self, result: Value) -> bool {
+        let Some(id) = field(&result, "toolCallId").map(String::from) else { return false; };
+        for entry in self.transcript.iter_mut().rev() {
+            let Some((key, _, shown)) = entry.tool() else { continue; };
+            if key != id { continue; }
+            *shown = Some(result);
+            self.stale = true;
+            self.view.renew(&id);
+            return true;
+        }
+        false
+    }
+
+    // A run of the agent, with the prompt open below it.
+
+    pub fn begin_run(&mut self) -> Result<(), &'static str> {
+        self.live = true;
+        self.retries = 0;
+        self.settled = Settled::default();
+        self.render(None)
+    }
+
+    pub fn end_run(&mut self) {
+        self.live = false;
+        self.activity = None;
+        self.streaming = None;
+        self.queued.clear();
+        self.settled = Settled::default();
+    }
+
+    /// The next message starts below what is there.
+    pub fn next_message(&mut self) { self.streaming = None; }
+
+    pub fn working(&mut self) { self.set_activity(Some(ActivityKind::Working)); }
+
+    pub fn compacting(&mut self, reason: Option<&str>) {
+        self.set_activity(Some(ActivityKind::Compacting(String::from(match reason {
+            Some("manual") => "Compacting context...",
+            Some("overflow") => "Context overflow detected, Auto-compacting...",
+            _ => "Auto-compacting...",
+        }))));
+    }
+
+    pub fn summarizing_branch(&mut self) {
+        self.set_activity(Some(ActivityKind::Summarizing(String::from("Summarizing branch..."))));
+    }
+
+    pub fn retrying(&mut self, attempt: u64, most: u64, delay: u64) {
+        self.retries = attempt;
+        self.set_activity(Some(ActivityKind::Retrying { attempt, most, until: Instant::now() + Duration::from_millis(delay) }));
+    }
+
+    pub fn resting(&mut self) { self.set_activity(None); }
+
+    pub fn settle_retries(&mut self) { self.retries = 0; }
+
+    fn set_activity(&mut self, kind: Option<ActivityKind>) {
+        self.activity = kind.map(Activity::new);
+        self.stale = true;
+    }
+
+    /// Shows what waits for the agent, from a `queue_update` event.
+    pub fn show_queue(&mut self, event: &Value) {
+        self.before_queue = self.pending.len();
+        self.queued.clear();
+        for (key, label) in [("steering", "Steering"), ("followUp", "Follow-up")] {
+            if let Some(Value::Array(messages)) = json::get(event, key) {
+                self.queued.extend(messages.iter().filter_map(json::text).map(|message| format!("{}: {}", label, safe_text(message))));
+            }
+        }
+        if !self.queued.is_empty() {
+            self.queued.push(format!("↳ {} to edit all queued messages", self.bindings.label("app.message.dequeue")));
+        }
+        self.stale = true;
+    }
+
+    /// Puts queued prompts before what is being typed.
+    pub fn restore_draft(&mut self, mut prompts: Vec<String>) {
+        prompts.push(String::from_utf8_lossy(&self.editor.bytes).into_owned());
+        prompts.retain(|prompt| !prompt.trim().is_empty());
+        self.set_draft(prompts.join("\n\n"));
+        self.stale = true;
+    }
+
+    /// Says how many queued prompts went back to the prompt.
+    pub fn restored(&mut self, prompts: Vec<String>) -> Result<(), &'static str> {
+        let count = prompts.len();
+        if count > 0 { self.restore_draft(prompts); }
+        self.status(if count == 0 { String::from("No queued messages to restore") } else {
+            format!("Restored {} queued message{} to editor", count, if count > 1 { "s" } else { "" })
+        }, StatusKind::Replace)
+    }
+
+    /// Shows a command that the user started, until `finish_bash`.
+    pub fn start_bash(&mut self, command: &str, excluded: bool) -> Result<(), &'static str> {
+        let cancel = self.bindings.display("app.interrupt");
+        self.add_bash(command, excluded, Value::Object(vec![(String::from("output"), Value::Text(String::new())),
+            (String::from("running"), Value::Text(format!("Running... ({} to cancel)", cancel)))]))
+    }
+
+    /// Shows a command of the user. While the agent works it stands below the conversation.
+    pub fn add_bash(&mut self, command: &str, excluded: bool, result: Value) -> Result<(), &'static str> {
+        let entry = TranscriptEntry::Bash { command: String::from(command), excluded, result };
+        if self.live { self.pending.push(entry); } else { self.transcript.push(entry); }
+        self.render(None)
+    }
+
+    /// Puts the commands of the user that ran beside the agent into the conversation.
+    pub fn settle_bash(&mut self) { self.transcript.append(&mut self.pending); }
+
+    /// The command of the user that runs.
+    fn running_bash(&mut self) -> Option<&mut Value> {
+        self.pending.iter_mut().rev().chain(self.transcript.iter_mut().rev()).find_map(|entry| match entry {
+            TranscriptEntry::Bash { result, .. } if json::get(result, "running").is_some() => Some(result),
+            _ => None,
+        })
+    }
+
+    pub fn bash_chunk(&mut self, chunk: &str) {
+        let Some(Value::Object(fields)) = self.running_bash() else { return; };
+        if let Some((_, Value::Text(output))) = fields.iter_mut().find(|(key, _)| key == "output") {
+            output.push_str(chunk);
+            // Only the end is ever shown.
+            if output.len() > 2 * SHOWN_OUTPUT {
+                let mut start = output.len() - SHOWN_OUTPUT;
+                while !output.is_char_boundary(start) { start += 1; }
+                output.drain(..start);
+            }
+        }
+        self.stale = true;
+    }
+
+    /// Lets the sign of the running command move.
+    pub fn turn_bash(&mut self) {
+        let frame = (self.started.elapsed().as_millis() / SPINNER_FRAME) as usize % SPINNER.len();
+        let Some(Value::Object(fields)) = self.running_bash() else { return; };
+        json::set_entry(fields, String::from("frame"), Value::Number(frame.to_string()));
+        self.stale |= self.drawn.elapsed().as_millis() >= SPINNER_FRAME;
+    }
+
+    /// Notes how the running command ended, or with None that it could not run.
+    pub fn finish_bash(&mut self, result: Option<Value>) {
+        let Some(shown) = self.running_bash() else { return; };
+        match result {
+            Some(result) => *shown = result,
+            None => if let Value::Object(fields) = shown { fields.retain(|(key, _)| key == "output"); },
+        }
+        self.stale = true;
+    }
+
+    /// Draws the prompt with what is new above it.
+    pub fn redraw(&mut self) -> Result<(), &'static str> { self.draw_editor() }
+
+    pub fn bash_warning(&mut self) -> Result<(), &'static str> {
+        let cancel = self.bindings.display("app.interrupt");
+        self.status(format!("A bash command is already running. Press {} to cancel it first.", cancel), StatusKind::Warning)
+    }
+
+    pub fn toggle_thinking(&mut self) -> Result<(), &'static str> {
+        self.hide_thinking = !self.hide_thinking;
+        self.settled = Settled::default();
+        self.status(format!("Thinking blocks: {}", if self.hide_thinking { "hidden" } else { "visible" }), StatusKind::Replace)
+    }
+
+    /// Reads what was typed since the last call without waiting, and keeps the screen moving.
+    pub fn poll(&mut self) -> Result<Option<Action>, &'static str> {
+        while Self::signal() == 0 && !self.lost && (self.escape.as_slice() == b"\x1b" || self.has_input()) {
+            let mut byte = 0;
+            let count = self.read_byte(&mut byte);
+            let ended = count == 0 && self.escape.as_slice() != b"\x1b";
+            // Nothing takes what is typed while something stands in place of the prompt.
+            if self.blocker.is_some() && self.question.is_none() && !ended { continue; }
+            if let Some(action) = self.receive(count, byte)? { return Ok(Some(action)); }
+            if ended { break; }
+        }
+        self.notice_theme();
+        self.take_clipboard()?;
+        self.stale |= std::mem::take(&mut self.redraw_pending);
+        let elapsed = self.drawn.elapsed().as_millis();
+        if let Some(activity) = self.activity.as_mut() {
+            let (count, interval) = self.view.indicator.as_ref().filter(|_| matches!(activity.kind, ActivityKind::Working))
+                .map_or((SPINNER.len(), SPINNER_FRAME), |indicator| (indicator.frames.len().max(1), indicator.interval as u128));
+            let frame = (activity.started.elapsed().as_millis() / interval) as usize % count;
+            self.stale |= frame != activity.frame;
+            activity.frame = frame;
+        }
+        self.turn_bash();
+        if self.live && !self.lost && Self::signal() == 0 && ((self.stale && elapsed >= REDRAW) || self.size != unsafe { pi_terminal_size() }) {
+            self.draw_editor()?;
+        }
+        Ok(None)
+    }
+
+    /// Draws what changed, unless it was only just drawn.
+    pub fn refresh(&mut self) -> Result<(), &'static str> {
+        if self.live && self.drawn.elapsed().as_millis() >= REDRAW { self.poll_redraw()?; }
+        Ok(())
+    }
+
+    /// Shows the prompt while a command works that takes a moment.
+    pub fn show_empty_prompt(&mut self) -> Result<(), &'static str> { self.render_controls(Some(("", 0)), None) }
+
+    pub fn poll_redraw(&mut self) -> Result<(), &'static str> {
+        if self.stale { self.render(None)?; }
+        Ok(())
+    }
+
+    pub fn knows_command(&self, command: &str) -> bool {
+        command.strip_prefix('/').is_some_and(|name| name == "mcp" || self.autocomplete.knows(name))
+    }
+
+    /// Escape without a running agent: whether it was pressed twice at an empty prompt.
+    pub fn escape_twice(&mut self) -> Result<bool, &'static str> {
+        if self.editor.bytes.trim_ascii_start().starts_with(b"!") {
+            self.editor.clear();
+            return Ok(false);
+        }
+        if !self.editor.bytes.trim_ascii().is_empty() { return Ok(false); }
+        let twice = self.escaped.take().is_some_and(|time| time.elapsed().as_millis() < 500);
+        if !twice { self.escaped = Some(Instant::now()); }
+        Ok(twice)
+    }
+
+    pub fn select_fork(&mut self, messages: &[(&str, &str)]) -> Result<Option<usize>, &'static str> {
+        let Some(mut index) = messages.len().checked_sub(1) else { return Ok(None); };
+        loop {
+            self.render_controls(None, Some(&ForkRows { messages, index }))?;
+            if Self::signal() != 0 { return Ok(None); }
+            let mut byte = 0;
+            match self.read_byte(&mut byte) {
+                0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); return Ok(None); }
+                0 => continue,
+                1 => (),
+                -2 => { self.lost = true; return Ok(None); }
+                _ if Self::signal() != 0 => return Ok(None),
+                _ => return Err("Could not read from terminal"),
+            }
+            let action = if !self.escape.is_empty() || byte == 27 {
+                if !self.push_escape(byte) { continue; }
+                self.take_selector_sequence()?
+            } else {
+                match byte {
+                    3 => Some(Sequence::Clear),
+                    10 | 13 => Some(Sequence::Submit),
+                    _ => None,
+                }
+            };
+            match action {
+                Some(Sequence::Clear | Sequence::Cancel) => return Ok(None),
+                Some(Sequence::Edit(Key::Up)) => index = index.checked_sub(1).unwrap_or(messages.len() - 1),
+                Some(Sequence::Edit(Key::Down)) => index = (index + 1) % messages.len(),
+                Some(Sequence::Page(true, _)) => index = index.saturating_sub(10),
+                Some(Sequence::Page(false, _)) => index = (index + 10).min(messages.len() - 1),
+                Some(Sequence::Submit | Sequence::Text('\n')) => return Ok(Some(index)),
+                _ => (),
+            }
+        }
+    }
+
+    pub fn has_draft(&self) -> bool { !self.editor.bytes.trim_ascii().is_empty() }
+
+    pub fn draft(&self) -> String { String::from_utf8_lossy(&self.editor.bytes).into_owned() }
+
+    pub fn set_statuses(&mut self, statuses: String) { self.footer.statuses = statuses; }
+
+    pub fn set_draft(&mut self, text: String) {
+        self.autocomplete.forget();
+        self.editor.bytes = text.into_bytes();
+        self.editor.cursor = self.editor.bytes.len();
+    }
+
+    pub fn add_history(&mut self, text: &str) { self.editor.add_history(text); }
+
+    pub fn custom_message(&mut self, label: &str, body: String, message: Value) -> Result<(), &'static str> {
+        let key = self.next_key();
+        self.transcript.push(TranscriptEntry::Custom { key, label: safe_text(label), body, message });
+        self.render(None)
+    }
+
+    /// Adds an entry of the session that extensions may draw. During a reply it goes above it.
+    pub fn session_entry(&mut self, entry: Value) {
+        if !self.view.may_draw_entry(field(&entry, "customType").unwrap_or("")) { return; }
+        let key = self.next_key();
+        let entry = TranscriptEntry::Entry { key, entry };
+        match self.streaming.as_mut() {
+            Some(index) if *index < self.transcript.len() => {
+                self.transcript.insert(*index, entry);
+                *index += 1;
+            }
+            _ => self.transcript.push(entry),
+        }
+        self.stale = true;
+    }
+
+    fn next_key(&mut self) -> String {
+        self.keyed += 1;
+        format!("entry {}", self.keyed)
+    }
+
+    /// Whether extensions have something to do for the screen.
+    pub fn wakes(&self) -> bool {
+        let (columns, _) = terminal_dimensions(unsafe { pi_terminal_size() });
+        self.view.is_due() || self.view.is_stale(columns) || self.view.draws_transcript() && self.transcript.iter().any(|entry| self.wants(entry, columns))
+    }
+
+    fn wants(&self, entry: &TranscriptEntry, columns: usize) -> bool {
+        let known = match entry {
+            TranscriptEntry::Custom { message, .. } => field(message, "customType").is_some_and(|kind| self.view.draws_message(kind)),
+            TranscriptEntry::Entry { entry, .. } => field(entry, "customType").is_some_and(|kind| self.view.draws_entry(kind)),
+            _ => entry.tool_name().is_some_and(|name| self.view.draws_tool(name)),
+        };
+        known && entry.key().is_some_and(|key| self.view.is_missing(key, columns, self.expanded))
+    }
+
+    /// What extensions have to draw for the next frame.
+    pub fn extension_requests(&mut self) -> Vec<Request> {
+        let (columns, _) = terminal_dimensions(unsafe { pi_terminal_size() });
+        let mut requests = self.view.requests(columns);
+        if !self.view.draws_transcript() { return requests; }
+        for entry in self.transcript.iter().filter(|entry| self.wants(entry, columns)) {
+            let key = entry.key().unwrap_or("");
+            let mut args = vec![(String::from("width"), Value::Number(columns.to_string())), (String::from("expanded"), Value::Bool(self.expanded)),
+                (String::from("outputPad"), Value::Number(self.output_pad.to_string()))];
+            let method = match entry {
+                TranscriptEntry::Custom { message, .. } => {
+                    args.push((String::from("message"), message.clone()));
+                    "renderMessage"
+                }
+                TranscriptEntry::Entry { entry, .. } => {
+                    args.push((String::from("entry"), entry.clone()));
+                    "renderEntry"
+                }
+                TranscriptEntry::ReadTool { args: given, result, .. } | TranscriptEntry::WriteTool { args: given, result, .. }
+                    | TranscriptEntry::EditTool { args: given, result, .. } | TranscriptEntry::SearchTool { args: given, result, .. }
+                    | TranscriptEntry::ShellTool { args: given, result, .. } | TranscriptEntry::GenericTool { args: given, result, .. } => {
+                    args.push((String::from("id"), Value::Text(String::from(key))));
+                    args.push((String::from("name"), Value::Text(String::from(entry.tool_name().unwrap_or("")))));
+                    args.push((String::from("args"), given.clone()));
+                    let done = result.as_ref().is_some_and(|result| field(result, "role") == Some("toolResult"));
+                    args.push((String::from("isPartial"), Value::Bool(!done)));
+                    if let Some(result) = result { args.push((String::from("result"), result.clone())); }
+                    "renderTool"
+                }
+                _ => continue,
+            };
+            requests.push(Request { key: String::from(key), method, args: Value::Object(args) });
+        }
+        requests
+    }
+
+    /// Takes over what an extension drew.
+    pub fn show_extension(&mut self, request: &Request, rows: Option<Vec<String>>) {
+        let (columns, _) = terminal_dimensions(unsafe { pi_terminal_size() });
+        if !self.view.show(request, rows, columns, self.expanded) { return; }
+        self.stale = true;
+        if request.method == "component" && request.key != "header" { return; }
+        let at = if request.method == "component" { Some(0) } else { self.transcript.iter().position(|entry| entry.key() == Some(request.key.as_str())) };
+        if at.is_some_and(|at| at < self.settled.entries) { self.settled = Settled::default(); }
+    }
+
+    /// Takes over what the extensions of the session draw, and which keys they handle.
+    pub fn know_extensions(&mut self, renderers: &Value, shortcuts: Vec<String>) {
+        self.view.know(renderers, shortcuts);
+        let view = &self.view;
+        self.transcript.retain(|shown| !matches!(shown, TranscriptEntry::Entry { entry, .. } if !field(entry, "customType").is_some_and(|kind| view.draws_entry(kind))));
+        self.redraw_transcript();
+    }
+
+    pub fn redraw_transcript(&mut self) {
+        self.settled = Settled::default();
+        self.stale = true;
+    }
+
+    /// Whether a key does something that extensions cannot take over.
+    pub fn reserves(&self, key: &str) -> bool {
+        ["app.interrupt", "app.clear", "app.exit", "app.suspend", "app.thinking.cycle", "app.model.cycleForward", "app.model.cycleBackward",
+            "app.model.select", "app.tools.expand", "app.thinking.toggle", "app.editor.external", "app.message.copy", "app.message.followUp",
+            "tui.input.submit", "tui.select.confirm", "tui.select.cancel", "tui.input.copy", "tui.editor.deleteToLineEnd"].iter()
+            .any(|action| self.bindings.triggers(action, key))
+    }
+
+    pub fn are_tools_expanded(&self) -> bool { self.expanded }
+
+    pub fn expand_tools(&mut self, expanded: bool) {
+        self.expanded = expanded;
+        self.settled = Settled::default();
+        self.stale = true;
+    }
+
+    /// Shows what an extension draws in place of the prompt, and returns the keys pressed until something is due.
+    pub fn custom(&mut self, rows: Vec<String>, wait: Duration) -> Result<Option<Vec<String>>, &'static str> {
+        self.render_controls(None, Some(&EditorRows(rows)))?;
+        let mut keys = Vec::new();
+        let until = Instant::now() + wait;
+        self.escape.clear();
+        let mut typed = Vec::new();
+        loop {
+            if Self::signal() != 0 || self.lost { return Ok(None); }
+            let waiting = !self.escape.is_empty() || !typed.is_empty() || self.paste.is_some();
+            if !waiting && !self.has_input() {
+                let version = self.theme_version;
+                self.notice_theme();
+                if self.theme_version != version { return Ok(Some(keys)); }
+                let left = until.saturating_duration_since(Instant::now());
+                if !keys.is_empty() || left.is_zero() || self.size != unsafe { pi_terminal_size() } { return Ok(Some(keys)); }
+                std::thread::sleep(left.min(Duration::from_millis(5)));
+                continue;
+            }
+            let mut byte = 0;
+            match self.read_byte(&mut byte) {
+                0 => {
+                    if self.escape.as_slice() == b"\x1b" { keys.push(String::from("\x1b")); }
+                    self.escape.clear();
+                    continue;
+                }
+                1 => (),
+                -2 => { self.lost = true; return Ok(None); }
+                _ => continue,
+            }
+            if let Some(paste) = self.paste.as_mut() {
+                if let Some(content) = paste.push(byte) {
+                    keys.push(format!("\x1b[200~{}\x1b[201~", String::from_utf8_lossy(content)));
+                    self.paste = None;
+                }
+            } else if !self.escape.is_empty() || byte == 27 {
+                if self.push_escape(byte) {
+                    if self.receive_terminal_reply()? {
+                        self.escape.clear();
+                        continue;
+                    }
+                    if self.escape.as_slice() == crate::terminal_input::PASTE_START {
+                        self.paste = Some(crate::terminal_input::BracketedPaste::default());
+                    } else { keys.push(String::from_utf8_lossy(&self.escape).into_owned()); }
+                    self.escape.clear();
+                }
+            } else {
+                typed.push(byte);
+                match std::str::from_utf8(&typed) {
+                    Ok(text) => keys.push(String::from(text)),
+                    Err(error) if error.error_len().is_none() => continue,
+                    Err(_) => (),
+                }
+                typed.clear();
+            }
+        }
+    }
+
+    fn draw_editor(&mut self) -> Result<(), &'static str> {
+        let mut buffer = String::from_utf8_lossy(&self.editor.bytes[..self.editor.cursor]).into_owned();
+        let cursor = buffer.len();
+        buffer.push_str(&String::from_utf8_lossy(&self.editor.bytes[self.editor.cursor..]));
+        self.render(Some((buffer.as_str(), cursor)))
+    }
+
+    pub fn set_commands(&mut self, commands: Vec<Item>, cwd: &str) { self.autocomplete.set_commands(commands, cwd); }
+
+    /// What a command can be given, as suggestions.
+    pub fn set_arguments(&mut self, command: &'static str, arguments: Vec<Argument>) {
+        self.autocomplete.set_arguments(command, arguments);
+    }
+
+    pub fn reload_settings(&mut self, settings: &Value, keybindings: &Keybindings) {
+        self.history_keys = Self::history_bindings(keybindings);
+        self.bindings = keybindings.clone();
+        self.hide_thinking = Self::hide_thinking(settings);
+        self.autocomplete.set_most_visible(Self::autocomplete_max_visible(settings));
+        self.markdown = Self::markdown_options(settings, self.capabilities.hyperlinks);
+        self.output_pad = usize::from(!matches!(json::get(settings, "outputPad"), Some(Value::Number(value)) if value == "0"));
+        self.editor_padding = Self::editor_padding(settings);
+        self.external_editor = Self::external_editor(settings);
+        let terminal = json::get(settings, "terminal").unwrap_or(&Value::Null);
+        self.show_images = !matches!(json::get(terminal, "showImages"), Some(Value::Bool(false)));
+        self.image_width = Self::image_width(terminal);
+        self.settled = Settled::default();
+        self.program_status.borrow_mut().progress_enabled = ProgramStatus::progress_enabled(settings);
+    }
+
+    pub fn reload_progress(&mut self, resources: &str) -> Result<(), &'static str> {
+        self.blocker = Some(theme::muted(&format!("Reloading {}...", resources)));
+        self.render(None)
+    }
+
+    /// Gives the prompt its place back.
+    pub fn unblock(&mut self) -> Result<(), &'static str> {
+        self.poll()?;
+        self.blocker = None;
+        Ok(())
+    }
+
+    /// Finds what the prompt should suggest, unless the next key is already there.
+    fn suggest(&mut self) {
+        if self.question.is_some() { return self.autocomplete.forget(); }
+        let held = !self.held.is_empty();
+        self.autocomplete.settle(&mut self.editor, &mut || held || unsafe { pi_terminal_input_pending() } != 0);
+    }
+
+    /// Puts what was typed into the prompt.
+    fn insert_typed(&mut self, bytes: &[u8]) {
+        let before = self.editor.bytes.len();
+        for &byte in bytes { self.editor.insert(byte, false); }
+        // A key that names where to jump isn't text.
+        if self.editor.bytes.len() != before { self.autocomplete.typed(&self.editor); }
+    }
+
+    /// Waits for the next action at the prompt, or None once the terminal went away.
+    pub fn input(&mut self) -> Result<Option<Action>, &'static str> {
+        if self.lost { return Ok(None); }
+        self.draw_editor()?;
+        while Self::signal() == 0 {
+            let mut byte = 0;
+            let count = self.read_byte(&mut byte);
+            match self.receive(count, byte)? {
+                Some(Action::Exit) if self.question.is_some() => (),
+                Some(Action::Exit) => { self.render(None)?; return Ok(None); }
+                Some(action) => return Ok(Some(action)),
+                None if self.lost => break,
+                None if self.question.is_none() && self.escape.is_empty() && self.paste.is_none() && self.wakes() => return Ok(Some(Action::Wake)),
+                None => (),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Inserts what came from the clipboard into the prompt.
+    fn take_clipboard(&mut self) -> Result<(), &'static str> {
+        if self.question.is_some() { return Ok(()); }
+        let Some(Ok(content)) = self.clipboard.front().map(|clipboard| clipboard.try_recv()) else { return Ok(()); };
+        self.clipboard.pop_front();
+        match content {
+            Ok(Some(text)) => {
+                self.autocomplete.cancel();
+                self.editor.paste(text.as_bytes());
+                self.redraw_pending = true;
+            }
+            Ok(None) => (),
+            Err(error) => self.status(format!("Failed to paste from clipboard: {}", error), StatusKind::Error)?,
+        }
+        Ok(())
+    }
+
+    /// Handles what `read_byte` returned.
+    fn receive(&mut self, count: i32, byte: u8) -> Result<Option<Action>, &'static str> {
+        match count {
+            0 => {
+                let escape = self.escape.as_slice() == b"\x1b";
+                if crate::terminal_colors::color_reply_body(&self.escape).is_none() { self.escape.clear(); }
+                if escape { return self.interrupt(); }
+                self.notice_theme();
+                self.take_clipboard()?;
+                if self.redraw_pending || self.size != unsafe { pi_terminal_size() } {
+                    self.suggest();
+                    self.draw_editor()?;
+                    self.redraw_pending = false;
+                }
+                return Ok(None);
+            }
+            1 => (),
+            -2 => { self.lost = true; return Ok(None); }
+            _ if Self::signal() != 0 => return Ok(None),
+            _ => return Err("Could not read from terminal"),
+        }
+        if let Some(paste) = self.paste.as_mut() {
+            if let Some(content) = paste.push(byte) {
+                self.editor.paste(content);
+                self.paste = None;
+                self.draw_input_frame()?;
+            }
+            return Ok(None);
+        }
+        if self.escape.is_empty() {
+            let (suppress, preceding) = self.printable_echo.observe(byte);
+            if suppress { return Ok(None); }
+            if !preceding.is_empty() {
+                let preceding = preceding.to_vec();
+                self.insert_typed(&preceding);
+                self.redraw_pending = true;
+            }
+        }
+        if !self.escape.is_empty() || byte == 27 {
+            if self.push_escape(byte) {
+                if self.receive_terminal_reply()? {
+                    self.escape.clear();
+                    self.notice_theme();
+                    if self.redraw_pending { self.draw_input_frame()?; }
+                    return Ok(None);
+                }
+                match self.escape.as_slice() {
+                    crate::terminal_input::PASTE_START => {
+                        self.paste = Some(crate::terminal_input::BracketedPaste::default());
+                        self.autocomplete.cancel();
+                    }
+                    sequence => {
+                        let input = sequence.to_vec();
+                        if let Some(action) = self.app_action(&input) {
+                            self.escape.clear();
+                            return self.act(action);
+                        }
+                        let sequence = input.as_slice();
+                        let key = history_key(&self.history_keys, sequence).map(Sequence::Edit)
+                            .or_else(|| kitty_key(sequence)).or_else(|| escape_key(sequence).map(Sequence::Edit));
+                        match key {
+                            Some(Sequence::Edit(Key::Up)) if self.autocomplete.is_open() => self.autocomplete.navigate("\x1b[A"),
+                            Some(Sequence::Edit(Key::Down)) if self.autocomplete.is_open() => self.autocomplete.navigate("\x1b[B"),
+                            Some(Sequence::Page(up, _)) if self.autocomplete.is_open() => self.autocomplete.navigate(if up { "\x1b[5~" } else { "\x1b[6~" }),
+                            Some(Sequence::Cancel) => { self.escape.clear(); return self.interrupt(); }
+                            Some(Sequence::Tab) => self.autocomplete.tab(&mut self.editor),
+                            Some(Sequence::Edit(key)) => self.edit_input(key),
+                            Some(Sequence::Page(up, control)) if control || !self.fullscreen => {
+                                let (columns, rows) = terminal_dimensions(self.size);
+                                self.editor.page(up, columns.saturating_sub(1).max(1), (rows * 3 / 10).max(5));
+                            }
+                            Some(Sequence::Text(ch)) => {
+                                self.printable_echo.expect(sequence);
+                                let mut bytes = [0; 4];
+                                self.insert_typed(ch.encode_utf8(&mut bytes).as_bytes());
+                            }
+                            Some(Sequence::Submit) => if self.enter() { self.escape.clear(); return self.submit(); },
+                            Some(Sequence::Clear) => if let Some(action) = self.clear() { self.escape.clear(); return Ok(Some(action)); },
+                            Some(Sequence::Eof) if self.editor.bytes.is_empty() => return Ok(Some(Action::Exit)),
+                            Some(Sequence::Eof) => self.edit_input(Key::Delete),
+                            Some(Sequence::Expand) => self.toggle_expansion(),
+                            None if self.question.is_some() && sequence == b"\x1b\r" => self.editor.insert(b'\n', false),
+                            _ => (),
+                        }
+                    }
+                }
+                self.escape.clear();
+                if self.paste.is_none() { self.draw_input_frame()?; }
+            }
+            return Ok(None);
+        }
+        if byte < 32 && !matches!(byte, 9 | 10 | 13) {
+            if let Some(action) = self.app_action(&[byte]) { return self.act(action); }
+        }
+        if let Some(key) = history_key(&self.history_keys, &[byte]) {
+            self.edit_input(key);
+            self.draw_input_frame()?;
+            return Ok(None);
+        }
+        match byte {
+            b'\n' => {
+                self.autocomplete.cancel();
+                self.editor.insert(b'\n', false);
+            }
+            b'\r' => if self.enter() { return self.submit(); },
+            4 if self.editor.bytes.is_empty() => return Ok(Some(Action::Exit)),
+            3 => if let Some(action) = self.clear() { return Ok(Some(action)); },
+            15 => self.toggle_expansion(),
+            9 => self.autocomplete.tab(&mut self.editor),
+            32..=126 | 128..=255 => self.insert_typed(&[byte]),
+            _ => {
+                if let Some(key) = control_key(byte) { self.edit_input(key); }
+                else { return Ok(None); }
+            }
+        }
+        self.draw_input_frame()?;
+        Ok(None)
+    }
+
+    fn interrupt(&mut self) -> Result<Option<Action>, &'static str> {
+        if self.autocomplete.is_open() {
+            self.autocomplete.cancel();
+            self.draw_editor()?;
+            return Ok(None);
+        }
+        Ok(self.bindings.triggers("app.interrupt", "escape").then_some(Action::Interrupt))
+    }
+
+    /// The application's action for a key, which comes before the prompt's own keys.
+    fn app_action(&mut self, input: &[u8]) -> Option<Action> {
+        // A key that was let go.
+        if input.starts_with(b"\x1b[") && input[..input.len() - 1].ends_with(b":3") { return None; }
+        let key = crate::keys::parse(input, self.keyboard_protocol.kitty())?;
+        if key == "escape" || history_key(&self.history_keys, input).is_some() { return None; }
+        if self.question.is_none() && self.view.is_shortcut(&key) { return Some(Action::Shortcut(key)); }
+        if self.question.is_some() {
+            return self.bindings.triggers("app.editor.external", &key).then_some(Action::ExternalEditor);
+        }
+        if self.bindings.triggers("app.message.followUp", &key) {
+            if self.editor.bytes.trim_ascii().is_empty() { return None; }
+            return Some(Action::FollowUp(self.take_line()));
+        }
+        APP_KEYS.iter().find(|(action, _)| self.bindings.triggers(action, &key)).map(|(_, make)| make())
+    }
+
+    /// Clears the prompt, or leaves when asked twice.
+    fn clear(&mut self) -> Option<Action> {
+        if self.question.is_some() { return Some(Action::Interrupt); }
+        if self.cleared.replace(Instant::now()).is_some_and(|time| time.elapsed().as_millis() < 500) { return Some(Action::Exit); }
+        self.editor.clear();
+        self.autocomplete.forget();
+        None
+    }
+
+    fn edit_input(&mut self, key: Key) {
+        self.editor.edit(key);
+        match key {
+            Key::HistoryPrevious | Key::HistoryNext => { self.autocomplete.cancel(); }
+            Key::Backspace | Key::Delete => self.autocomplete.erased(&self.editor),
+            Key::Left | Key::Right | Key::Up | Key::Down => self.autocomplete.moved(),
+            _ => (),
+        }
+    }
+
+    /// Whether Enter sends the prompt.
+    fn enter(&mut self) -> bool {
+        if matches!(self.autocomplete.confirm(&mut self.editor), Confirmed::Applied) { return false; }
+        !self.editor.backslash_newline()
+    }
+
+    fn draw_input_frame(&mut self) -> Result<(), &'static str> {
+        let suggests = self.autocomplete.is_open() || self.autocomplete.is_pending();
+        if suggests && self.has_input() {
+            self.redraw_pending = true;
+        } else {
+            self.suggest();
+            self.draw_editor()?;
+            self.redraw_pending = false;
+        }
+        Ok(())
+    }
+
+    fn push_escape(&mut self, byte: u8) -> bool {
+        if crate::terminal_colors::discard_interrupted_color_reply(&mut self.escape, byte) { return false; }
+        self.escape.push(byte);
+        escape_complete(&self.escape, byte)
+    }
+
+    /// Takes what the terminal said about itself, and returns whether that is all that `escape` is.
+    fn receive_terminal_reply(&mut self) -> Result<bool, &'static str> {
+        self.program_status.borrow_mut().receive(&self.escape)?;
+        // The first answer about the terminal's attributes is the one that the keyboard waits for.
+        let own = self.keyboard_protocol.awaits(&self.escape);
+        if let Some(fallback) = self.keyboard_protocol.negotiate(&self.escape) {
+            if unsafe { pi_terminal_modify_other_keys(fallback as i32) } != 0 {
+                return Err("Could not write to terminal");
+            }
+        }
+        if !own {
+            let write = self.themes.receive(&self.escape);
+            if !write.is_empty() { self.write(&write)?; }
+        }
+        if let Some(size) = terminal_image::cell_size_response(&self.escape) {
+            self.cell_dimensions = size;
+            self.redraw_pending = true;
+            return Ok(true);
+        }
+        Ok(self.escape.starts_with(b"\x1b]") || self.escape.starts_with(b"\x1b[?"))
+    }
+
+    fn external_editor(settings: &Value) -> String {
+        json::get(settings, "externalEditor").and_then(json::text).filter(|command| !command.trim().is_empty()).map(String::from)
+            .or_else(|| ["VISUAL", "EDITOR"].iter().find_map(|name| env::var(name).ok().filter(|command| !command.is_empty())))
+            .unwrap_or_else(|| String::from("nano"))
+    }
+
+    /// Gives the terminal back as it was before the start.
+    fn leave(&mut self, transcript: bool) {
+        let _ = self.program_status.borrow_mut().set_progress(false);
+        let _ = self.write(self.themes.leave());
+        let finish = if self.fullscreen { String::new() } else { self.tui.finish_inline() };
+        unsafe { pi_terminal_stop(1, finish.as_bytes().as_ptr(), finish.len()); }
+        if transcript && self.fullscreen {
+            // What was said stays readable above whatever comes next.
+            self.tui = Tui::new(false);
+            let live = std::mem::replace(&mut self.live, false);
+            if self.render_controls(None, None).is_ok() { let _ = self.write(&self.tui.finish_inline()); }
+            self.live = live;
+            self.tui = Tui::new(true);
+        }
+    }
+
+    /// Takes the terminal again after `leave`.
+    fn return_to(&mut self) -> Result<(), &'static str> {
+        if unsafe { pi_terminal_start(self.fullscreen as i32) } != 0 { return Err("Could not initialize terminal"); }
+        self.keyboard_protocol = crate::terminal_input::KeyboardProtocol::start();
+        self.write(&format!("\x1b[?u\x1b[c{}", self.themes.return_to()))?;
+        self.tui.redraw();
+        self.draw_editor()
+    }
+
+    fn suspend(&mut self) -> Result<(), &'static str> {
+        self.leave(false);
+        unsafe { pi_terminal_suspend(); }
+        self.return_to()
+    }
+
+    /// Edits the prompt in the user's own editor.
+    fn edit_outside(&mut self) -> Result<(), &'static str> {
+        let command = self.external_editor.clone();
+        self.leave(true);
+        self.write(&format!("Launching external editor: {}\nPi will resume when the editor exits.\n", command))?;
+        let edited = Self::run_editor(&command, &self.editor.bytes);
+        let problem = match edited {
+            Ok(text) => {
+                self.set_draft(text);
+                None
+            }
+            Err(problem) => Some(problem),
+        };
+        match (self.question.as_mut(), problem) {
+            (Some(question), problem) => question.problem = problem.unwrap_or_default(),
+            (None, Some(problem)) => self.push_status(problem, StatusKind::Replace),
+            (None, None) => (),
+        }
+        self.return_to()
+    }
+
+    fn run_editor(command: &str, text: &[u8]) -> Result<String, String> {
+        let failed = |error: &str| format!("External editor failed: {}; prompt unchanged", error);
+        let Some(directory) = private_directory("pi-editor-") else { return Err(failed("could not create a temporary directory")); };
+        let file = directory.join("prompt.md");
+        let edited = if fs::write(&file, text).is_err() { Err(failed("could not write the prompt")) } else {
+            let mut packed = String::new();
+            for part in command.split(' ').chain(file.to_str()) {
+                packed.push_str(part);
+                packed.push('\0');
+            }
+            match unsafe { pi_terminal_run(packed.as_ptr(), packed.len()) } {
+                0 => match fs::read(&file) {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                        Ok(String::from(text.strip_suffix('\n').unwrap_or(text)))
+                    }
+                    Err(_) => Err(failed("could not read the edited prompt")),
+                },
+                -1 => Err(format!("Failed to launch external editor: {}", command)),
+                code if code < 256 => Err(format!("External editor exited with code {}; prompt unchanged", code)),
+                signal => Err(format!("External editor exited with {}; prompt unchanged", match signal - 256 {
+                    1 => String::from("SIGHUP"), 2 => String::from("SIGINT"), 3 => String::from("SIGQUIT"), 6 => String::from("SIGABRT"),
+                    9 => String::from("SIGKILL"), 11 => String::from("SIGSEGV"), 13 => String::from("SIGPIPE"), 15 => String::from("SIGTERM"),
+                    signal => format!("signal {}", signal),
+                })),
+            }
+        };
+        let _ = fs::remove_dir_all(&directory);
+        edited
+    }
+
+    /// Does what only concerns the terminal itself, and passes other actions on.
+    fn act(&mut self, action: Action) -> Result<Option<Action>, &'static str> {
+        match action {
+            Action::Suspend => self.suspend().map(|()| Some(Action::Resumed)),
+            Action::ExternalEditor => self.edit_outside().map(|()| None),
+            Action::PasteClipboard => {
+                self.clipboard.push_back(crate::clipboard::read());
+                Ok(None)
+            }
+            action => Ok(Some(action)),
+        }
+    }
+
+    pub fn bindings(&self) -> &Keybindings { &self.bindings }
+
+    pub fn rows(&self) -> usize { terminal_dimensions(unsafe { pi_terminal_size() }).1 }
+
+    /// Whether the key that a selector got last is one for `action`.
+    pub fn pressed(&self, action: &str) -> bool {
+        self.pressed.as_deref().is_some_and(|key| self.bindings.triggers(action, key))
+    }
+
+    fn name_key(&mut self, input: &[u8]) {
+        self.pressed = crate::keys::parse(input, self.keyboard_protocol.kitty()).map(|key| match key.as_bytes() {
+            [letter @ b'A'..=b'Z'] => format!("shift+{}", char::from(letter.to_ascii_lowercase())),
+            _ => key,
+        });
+    }
+
+    /// Asks for a text of several lines in a prompt of its own.
+    pub fn ask(&mut self, title: &str, prefill: &str) -> Result<Option<String>, &'static str> { self.ask_about(title, "", prefill) }
+
+    /// The same with a text that says more about the question.
+    pub fn ask_about(&mut self, title: &str, about: &str, prefill: &str) -> Result<Option<String>, &'static str> {
+        let hint = |action: &str, text: &str| theme::hint(&self.bindings.display(action), text);
+        let hint = [hint("tui.input.submit", "submit"), hint("tui.input.newLine", "newline"), hint("tui.select.cancel", "cancel"),
+            hint("app.editor.external", "external editor")].join("  ");
+        let mut editor = std::mem::replace(&mut self.editor, Editor::new());
+        let mut autocomplete = std::mem::take(&mut self.autocomplete);
+        let mut viewport = std::mem::take(&mut self.editor_viewport);
+        if !prefill.is_empty() { self.set_draft(String::from(prefill)); }
+        self.question = Some(Question { title: String::from(title), about: String::from(about), hint, problem: String::new() });
+        let answer = loop {
+            match self.input() {
+                Ok(Some(Action::Line(line))) => break Ok(Some(line)),
+                Ok(Some(Action::Interrupt) | None) => break Ok(None),
+                Ok(Some(_)) => (),
+                Err(error) => break Err(error),
+            }
+        };
+        self.question = None;
+        std::mem::swap(&mut self.editor, &mut editor);
+        std::mem::swap(&mut self.autocomplete, &mut autocomplete);
+        std::mem::swap(&mut self.editor_viewport, &mut viewport);
+        answer
+    }
+
+    /// Draws a selector in place of the prompt and waits for its next key.
+    pub fn press(&mut self, selector: &dyn Component) -> Result<Press, &'static str> {
+        self.press_any(selector).map(|press| if matches!(press, Press::Clear) { Press::Cancel } else { press })
+    }
+
+    /// Waits for a key as `press` does, but tells Ctrl+C from Escape.
+    pub fn press_any(&mut self, selector: &dyn Component) -> Result<Press, &'static str> {
+        loop {
+            match self.press_soon(selector)? { Press::None => (), press => return Ok(press) }
+        }
+    }
+
+    /// Waits for a key only shortly and gives `Press::None` if none came.
+    pub fn press_soon(&mut self, selector: &dyn Component) -> Result<Press, &'static str> {
+        self.notice_theme();
+        self.render_controls(None, Some(selector))?;
+        if Self::signal() != 0 { return Ok(Press::Closed); }
+        let mut byte = 0;
+        match self.read_byte(&mut byte) {
+            0 if self.escape.as_slice() == b"\x1b" => {
+                self.escape.clear();
+                self.name_key(b"\x1b");
+                return Ok(Press::Cancel);
+            }
+            0 => return Ok(Press::None),
+            1 => (),
+            -2 => { self.lost = true; return Ok(Press::Closed); }
+            _ if Self::signal() != 0 => return Ok(Press::Closed),
+            _ => return Err("Could not read from terminal"),
+        }
+        if !self.escape.is_empty() || byte == 27 {
+            if !self.push_escape(byte) { return Ok(Press::None); }
+            if self.receive_terminal_reply()? {
+                self.escape.clear();
+                return Ok(Press::None);
+            }
+            let input = self.escape.clone();
+            self.name_key(&input);
+            if self.escape.as_slice() == b"\x1b[Z" {
+                self.escape.clear();
+                return Ok(Press::BackTab);
+            }
+            if matches!(self.escape.as_slice(), b"\x1b[1;3A" | b"\x1b[1;3B") {
+                let up = self.escape.ends_with(b"A");
+                self.escape.clear();
+                return Ok(Press::Move(up));
+            }
+            let control = std::str::from_utf8(&self.escape).ok().and_then(|text| text.strip_prefix("\x1b[")?.strip_suffix("u")?
+                .split_once(";5")?.0.parse::<u8>().ok()).filter(|code| (97..=122).contains(code));
+            if let Some(code) = control {
+                self.escape.clear();
+                return Ok(match code { b'c' => Press::Clear, _ => Press::Control(code) });
+            }
+            match self.take_selector_sequence()? {
+                Some(Sequence::Cancel) => return Ok(Press::Cancel),
+                Some(Sequence::Clear) => return Ok(Press::Clear),
+                Some(Sequence::Submit | Sequence::Text('\n')) => return Ok(Press::Submit),
+                Some(Sequence::Tab) => return Ok(Press::Tab),
+                Some(Sequence::Page(up, _)) => return Ok(Press::Page(up)),
+                Some(Sequence::Edit(Key::Up)) => return Ok(Press::Up),
+                Some(Sequence::Edit(Key::Down)) => return Ok(Press::Down),
+                Some(Sequence::Edit(key)) => return Ok(Press::Edit(key)),
+                Some(Sequence::Text(ch)) if !ch.is_control() => return Ok(Press::Text(ch)),
+                _ if self.pressed.is_some() => return Ok(Press::Other),
+                _ => return Ok(Press::None),
+            }
+        }
+        self.name_key(&[byte]);
+        return Ok(match byte {
+            3 => Press::Clear,
+            9 => Press::Tab,
+            10 | 13 => Press::Submit,
+            8 | 127 => Press::Edit(Key::Backspace),
+            1..=26 => Press::Control(byte + 96),
+            32..=126 | 128..=255 => Press::Byte(byte),
+            _ => match control_key(byte) { Some(key) => Press::Edit(key), None => return Ok(Press::None) },
+        });
+    }
+
+    fn take_selector_sequence(&mut self) -> Result<Option<Sequence>, &'static str> {
+        let action = if self.receive_terminal_reply()? { None } else {
+            kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit))
+        };
+        self.escape.clear();
+        self.notice_theme();
+        Ok(action)
+    }
+
+    pub fn lost(&self) -> bool { self.lost || unsafe { pi_terminal_disconnected() != 0 } }
+
+    fn take_line(&mut self) -> String {
+        self.autocomplete.forget();
+        let input = self.editor.take();
+        self.editor_viewport = EditorViewport::default();
+        self.add_history(input.as_str());
+        input
+    }
+
+    fn submit(&mut self) -> Result<Option<Action>, &'static str> {
+        let input = self.take_line();
+        self.render(None)?;
+        Ok(Some(Action::Line(input)))
+    }
+}
+
+fn skill_block(text: &str) -> Option<(&str, &str, &str)> {
+    let (name, block) = text.strip_prefix("<skill name=\"")?.split_once("\" location=\"")?;
+    let (location, block) = block.split_once("\">\n")?;
+    if name.is_empty() || location.is_empty() || name.contains('"') || location.contains('"') { return None; }
+    for (end, _) in block.match_indices("\n</skill>") {
+        let tail = &block[end + "\n</skill>".len()..];
+        if tail.is_empty() { return Some((name, &block[..end], "")); }
+        if let Some(rest) = tail.strip_prefix("\n\n").filter(|rest| !rest.is_empty()) {
+            return Some((name, &block[..end], rest.trim()));
+        }
+    }
+    None
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        if self.lost() {
+            unsafe { pi_terminal_stop(0, core::ptr::null(), 0); }
+            return;
+        }
+        let mut status = self.program_status.borrow_mut();
+        let _ = status.set_progress(false);
+        if status.supported && !status.latest.is_empty() {
+            let _ = self.write(&program_status::format_status("clear", "", "", ""));
+        }
+        let _ = self.write(self.themes.leave());
+        let finish = if self.fullscreen { String::new() } else { self.tui.finish_inline() };
+        unsafe { pi_terminal_stop(1, finish.as_bytes().as_ptr(), finish.len()); }
+        drop(status);
+        if self.print_transcript_on_exit && !self.transcript.is_empty() {
+            self.tui = Tui::new(false);
+            if self.render(None).is_ok() {
+                let _ = self.write(&self.tui.finish_inline());
+            }
+        }
+    }
+}
+
+/// A key for a selector. `Closed` means that the terminal went away or a signal arrived.
+pub enum Press {
+    Up, Down, Page(bool), Submit, Cancel, Clear, Tab, BackTab, Move(bool), Control(u8), Edit(Key), Text(char), Byte(u8), Closed,
+    /// A key without a use of its own, for `Terminal::pressed`.
+    Other,
+    None,
+}
+
+impl Press {
+    /// Applies an editing key to a selector's search text.
+    pub fn edit(self, query: &mut Editor) {
+        match self {
+            Press::Edit(key) => query.edit(key),
+            Press::Byte(byte) => query.insert(byte, false),
+            Press::Text(ch) => for &byte in ch.encode_utf8(&mut [0; 4]).as_bytes() { query.insert(byte, false); },
+            Press::Control(letter) => if let Some(key) = control_key(letter - 96) { query.edit(key); },
+            _ => (),
+        }
+    }
+}
+
+/// An editor that an extension shows in a component of its own.
+pub struct EditorPane {
+    editor: Editor,
+    viewport: EditorViewport,
+    /// The width that the text had when it was last drawn, where the cursor moves by rows.
+    columns: usize,
+}
+
+impl EditorPane {
+    pub fn new() -> Self { Self { editor: Editor::new(), viewport: EditorViewport::default(), columns: 79 } }
+
+    pub fn text(&self) -> String { String::from_utf8_lossy(&self.editor.bytes).into_owned() }
+
+    /// The text before the cursor.
+    pub fn before(&self) -> String { String::from_utf8_lossy(&self.editor.bytes[..self.editor.cursor]).into_owned() }
+
+    pub fn set_text(&mut self, text: &str) { self.editor.set_value(text); }
+
+    pub fn paste(&mut self, text: &str) { self.editor.paste(text.as_bytes()); }
+
+    pub fn add_history(&mut self, text: &str) { self.editor.add_history(text); }
+
+    /// Handles a key or pasted text, and returns the text when it is sent.
+    pub fn input(&mut self, input: &[u8], bindings: &Keybindings, rows: usize, sends: bool) -> Option<String> {
+        if let Some(pasted) = input.strip_prefix(crate::terminal_input::PASTE_START) {
+            self.editor.paste(pasted.strip_suffix(b"\x1b[201~").unwrap_or(pasted));
+            return None;
+        }
+        let sequence = history_key(&Terminal::history_bindings(bindings), input).map(Sequence::Edit).or_else(|| match input {
+            [b'\r'] => Some(Sequence::Submit),
+            [b'\n'] | b"\x1b\r" => Some(Sequence::Text('\n')),
+            [byte @ (0..=31 | 127)] => control_key(*byte).map(Sequence::Edit),
+            _ => kitty_key(input).or_else(|| escape_key(input).map(Sequence::Edit)),
+        });
+        match sequence {
+            Some(Sequence::Submit) if sends && !self.editor.backslash_newline() => return Some(self.editor.take()),
+            Some(Sequence::Edit(key)) => self.editor.edit(key),
+            Some(Sequence::Page(up, _)) => self.editor.page(up, self.columns, (rows * 3 / 10).max(5)),
+            Some(Sequence::Text(ch)) => for &byte in ch.encode_utf8(&mut [0; 4]).as_bytes() { self.editor.insert(byte, false); },
+            Some(Sequence::Eof) => self.editor.edit(Key::Delete),
+            None if !input.first().is_some_and(|byte| *byte < 32) => for &byte in input { self.editor.insert(byte, false); },
+            _ => (),
+        }
+        None
+    }
+
+    /// The text on one row after a prompt, moved sideways where it is too long.
+    pub fn line(&self, prompt: &str, width: usize) -> Vec<String> {
+        let mut rows = Vec::new();
+        Input { prompt, value: &self.text(), cursor: self.editor.cursor, placeholder: "", placeholder_style: None }.render(width, &mut rows);
+        rows
+    }
+
+    /// The rows with a plain border above and below.
+    pub fn render(&mut self, width: usize, padding: usize, rows: usize) -> Vec<String> {
+        let padding = padding.min(width.saturating_sub(1) / 2);
+        self.columns = width.saturating_sub(padding * 2).saturating_sub(usize::from(padding == 0)).max(1);
+        let text = self.text();
+        EditorRows::layout(&text, self.editor.cursor, width, padding, (rows * 3 / 10).max(5), &mut self.viewport,
+            &|direction, hidden| editor_border(width, direction, hidden)).0.0
+    }
+}
+
+enum Sequence {
+    Edit(Key), Page(bool, bool), Text(char), Tab, Submit, Clear, Eof, Save, Cancel, Expand,
+}
+
+pub fn group_tokens(count: u64) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index != 0 && (digits.len() - index) % 3 == 0 { grouped.push(','); }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+fn escape_complete(sequence: &[u8], byte: u8) -> bool {
+    if sequence.starts_with(b"\x1b]") {
+        if let Some(complete) = crate::terminal_colors::color_reply_complete(sequence) { return complete; }
+    }
+    if sequence.starts_with(b"\x1b]7501;") || b"\x1b]7501;".starts_with(sequence) && sequence.len() >= 2 {
+        return byte == 7 || sequence.ends_with(b"\x1b\\") || sequence.len() > 4096;
+    }
+    if sequence == b"\x1b[[" { return false; }
+    (sequence.len() == 2 && byte != b'[' && byte != b'O')
+        || (sequence.len() > 2 && (64..=126).contains(&byte)) || sequence.len() > 32
+}
+
+fn kitty_key(bytes: &[u8]) -> Option<Sequence> {
+    match bytes {
+        b"\x1b[[5~" => return Some(Sequence::Page(true, false)),
+        b"\x1b[[6~" => return Some(Sequence::Page(false, false)),
+        b"\x1b[5^" => return Some(Sequence::Page(true, true)),
+        b"\x1b[6^" => return Some(Sequence::Page(false, true)),
+        _ => (),
+    }
+    let text = std::str::from_utf8(bytes).ok()?.strip_prefix("\x1b[")?;
+    let mut kind = text.as_bytes().last().copied()?;
+    if !matches!(kind, b'A' | b'B' | b'D' | b'C' | b'H' | b'F' | b'~' | b'u') { return None; }
+    let mut fields = text[..text.len() - 1].split(';');
+    let mut codes = fields.next()?.split(':');
+    let mut code = codes.next()?.parse::<u32>().ok()?;
+    let shifted = codes.next().and_then(|value| value.parse::<u32>().ok());
+    let base = codes.next().and_then(|value| value.parse::<u32>().ok());
+    let mut mods = fields.next().unwrap_or("1").split(':');
+    let modifiers = mods.next()?.parse::<u32>().ok()?.checked_sub(1)? & !(64 | 128);
+    if mods.next().is_some_and(|event| event != "1" && event != "2") { return None; }
+    if kind == b'~' && code == 27 {
+        code = fields.next()?.parse::<u32>().ok()?;
+        if fields.next().is_some() { return None; }
+        kind = b'u';
+    }
+    let edit = match kind {
+        b'A' | b'B' | b'D' | b'C' if code == 1 => match (kind, modifiers) {
+            (b'A', 0) => Key::Up, (b'B', 0) => Key::Down,
+            (b'D', 0) => Key::Left, (b'C', 0) => Key::Right,
+            (b'D', 2 | 4) => Key::WordLeft, (b'C', 2 | 4) => Key::WordRight,
+            _ => return None,
+        },
+        b'H' if code == 1 && modifiers == 0 => Key::Home,
+        b'F' if code == 1 && modifiers == 0 => Key::End,
+        b'~' if code == 3 => match modifiers {
+            0 | 1 => Key::Delete, 2 => Key::KillWordRight, _ => return None,
+        },
+        b'~' if matches!(code, 5 | 6) && matches!(modifiers, 0 | 4) => {
+            return Some(Sequence::Page(code == 5, modifiers == 4));
+        }
+        b'u' => match (if modifiers & !1 == 0 { code } else { base.unwrap_or(code) }, modifiers) {
+            (9, 0) => return Some(Sequence::Tab),
+            (13 | 57414, 0) => return Some(Sequence::Submit),
+            (13 | 57414, 1) | (106, 4) => return Some(Sequence::Text('\n')),
+            (99, 4) => return Some(Sequence::Clear),
+            (115, 4) => return Some(Sequence::Save),
+            (27 | 57344, 0) => return Some(Sequence::Cancel),
+            (100, 4) => return Some(Sequence::Eof),
+            (111, 4) => return Some(Sequence::Expand),
+            (57417, 0) => Key::Left,
+            (57418, 0) => Key::Right,
+            (57417, 2 | 4) => Key::WordLeft,
+            (57418, 2 | 4) => Key::WordRight,
+            (57419, 0) => Key::Up,
+            (57420, 0) => Key::Down,
+            (57421 | 57422, 0 | 4) => return Some(Sequence::Page(code == 57421, modifiers == 4)),
+            (57423, 0) => Key::Home,
+            (57424, 0) => Key::End,
+            (57426, 0 | 1) => Key::Delete,
+            (57426, 2) => Key::KillWordRight,
+            (127, 0 | 1) => Key::Backspace,
+            (127, 2) => Key::KillWordLeft,
+            (45 | 95, 4 | 5) => Key::Undo,
+            (93, 4) => Key::JumpForward,
+            (93, 6) => Key::JumpBackward,
+            (98, 2) => Key::WordLeft,
+            (102, 2) => Key::WordRight,
+            (100, 2) => Key::KillWordRight,
+            (121, 2) => Key::YankPop,
+            (code @ 97..=122, 4) => control_key((code - 96) as u8)?,
+            (code, 0 | 1) => {
+                let point = if modifiers == 1 { shifted.unwrap_or(code) } else { code };
+                let point = crate::terminal_input::kitty_keypad_codepoint(point);
+                if (57344..=63743).contains(&point) { return None; }
+                let ch = char::from_u32(point)?;
+                return (!ch.is_control()).then_some(Sequence::Text(ch));
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Sequence::Edit(edit))
+}
+
+fn history_key(bindings: &[Vec<String>; 2], input: &[u8]) -> Option<Key> {
+    if bindings.iter().all(Vec::is_empty) { return None; }
+    let mut letters = [0; 1];
+    let (modifiers, name) = match input {
+        [code @ 1..=26] if !matches!(code, 8 | 9 | 10 | 13) => (4, char::from(*code + 96).encode_utf8(&mut letters) as &str),
+        b"\x1b[A" | b"\x1bOA" => (0, "up"),
+        b"\x1b[B" | b"\x1bOB" => (0, "down"),
+        b"\x1b[D" | b"\x1bOD" => (0, "left"),
+        b"\x1b[C" | b"\x1bOC" => (0, "right"),
+        [27, code @ b'a'..=b'z'] => (2, char::from(*code).encode_utf8(&mut letters) as &str),
+        [code @ b'a'..=b'z'] => (0, char::from(*code).encode_utf8(&mut letters) as &str),
+        _ => {
+            let report = std::str::from_utf8(input).ok()?.strip_prefix("\x1b[")?;
+            if !report.as_bytes().last().is_some_and(u8::is_ascii_alphabetic) { return None; }
+            let (fields, kind) = report.split_at(report.len().checked_sub(1)?);
+            let (codes, mods) = fields.split_once(';').unwrap_or((fields, "1"));
+            let (mods, event) = mods.split_once(':').unwrap_or((mods, "1"));
+            if !matches!(event, "1" | "2") { return None; }
+            let mods = mods.parse::<u32>().ok()?.checked_sub(1)? & !(64 | 128);
+            let mut codes = codes.split(':');
+            let code = codes.next()?.parse::<u32>().ok()?;
+            let name = match (kind, code) {
+                ("A", 1) => "up", ("B", 1) => "down", ("C", 1) => "right", ("D", 1) => "left",
+                ("u", code) => {
+                    let code = codes.nth(1).and_then(|base| base.parse::<u32>().ok()).unwrap_or(code);
+                    let letter = char::from_u32(code)?.to_ascii_lowercase();
+                    if !letter.is_ascii_lowercase() { return None; }
+                    letter.encode_utf8(&mut letters)
+                }
+                _ => return None,
+            };
+            (mods, name)
+        }
+    };
+    let matches = |key: &str| {
+        let mut remaining = key;
+        let mut expected = 0;
+        while let Some((prefix, rest)) = remaining.split_once('+') {
+            expected |= match prefix { "shift" => 1, "alt" => 2, "ctrl" => 4, "super" => 8, _ => return false };
+            remaining = rest;
+        }
+        modifiers == expected && name == remaining
+    };
+    if bindings[0].iter().any(|binding| matches(binding)) { Some(Key::HistoryPrevious) }
+    else if bindings[1].iter().any(|binding| matches(binding)) { Some(Key::HistoryNext) }
+    else { None }
+}
+
+fn control_key(byte: u8) -> Option<Key> {
+    Some(match byte {
+        1 => Key::Home, 2 => Key::Left, 4 => Key::Delete, 5 => Key::End, 6 => Key::Right,
+        8 | 127 => Key::Backspace, 11 => Key::KillEnd, 21 => Key::KillStart,
+        23 => Key::KillWordLeft, 25 => Key::Yank, 29 => Key::JumpForward, 31 => Key::Undo,
+        _ => return None,
+    })
+}
+
+fn escape_key(sequence: &[u8]) -> Option<Key> {
+    Some(match sequence {
+        b"\x1b[A" | b"\x1bOA" => Key::Up,
+        b"\x1b[B" | b"\x1bOB" => Key::Down,
+        b"\x1b[D" | b"\x1bOD" => Key::Left,
+        b"\x1b[C" | b"\x1bOC" => Key::Right,
+        b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" | b"\x1b[7~" => Key::Home,
+        b"\x1b[F" | b"\x1bOF" | b"\x1b[4~" | b"\x1b[8~" => Key::End,
+        b"\x1b[1;3D" | b"\x1b[1;5D" | b"\x1bb" => Key::WordLeft,
+        b"\x1b[1;3C" | b"\x1b[1;5C" | b"\x1bf" => Key::WordRight,
+        b"\x1b[3~" | b"\x1b[3;2~" => Key::Delete,
+        b"\x1b\x7f" | b"\x1b\x08" => Key::KillWordLeft,
+        b"\x1bd" | b"\x1b[3;3~" => Key::KillWordRight,
+        b"\x1by" => Key::YankPop,
+        b"\x1b\x1d" => Key::JumpBackward,
+        _ => return None,
+    })
+}
+
+fn write(text: &str) -> Result<(), &'static str> {
+    if unsafe { pi_terminal_write(text.as_ptr(), text.len()) } == 0 { Ok(()) }
+    else { Err("Could not write to terminal") }
+}
+
+fn tmux_hyperlinks() -> bool {
+    crate::process::run(&["tmux", "display-message", "-p", "#{client_termfeatures}"], 250)
+        .is_ok_and(|(code, output, _)| code == 0 && output.split(',').any(|feature| feature.trim() == "hyperlinks"))
+}

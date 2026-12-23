@@ -1,0 +1,213 @@
+#![dialect(Rust)]
+
+// Source code in the colors of the theme, by highlight.js.
+
+use crate::theme::{self, Token};
+use std::string::String;
+use std::thread_local;
+use std::cell::RefCell;
+use std::vec::Vec;
+
+/// highlight.js, which ends with a zero byte for the engine.
+const LIBRARY: &str = concat!(include_str!("highlight.min.js"), "\0");
+
+unsafe extern "C" {
+    fn pi_highlight(library: *const u8, library_size: usize, code: *const u8, code_size: usize,
+        language: *const u8, language_size: usize, size: *mut usize) -> *mut u8;
+    fn pi_highlight_release(html: *mut u8);
+}
+
+/// Code that was shown lately, because every redraw asks for it again.
+struct Shown { theme: u64, language: String, code: String, rows: Vec<String> }
+
+const KEPT: usize = 64;
+
+thread_local! {
+    static SHOWN: RefCell<Vec<Shown>> = RefCell::new(Vec::new());
+}
+
+/// A color of the theme or a decoration.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Style { Bold, Italic, Underline, Strike, Colored(Token) }
+
+impl Style {
+    pub fn start(self) -> String {
+        match self {
+            Style::Bold => String::from("\x1b[1m"),
+            Style::Italic => String::from("\x1b[3m"),
+            Style::Underline => String::from("\x1b[4m"),
+            Style::Strike => String::from("\x1b[9m"),
+            Style::Colored(token) => theme::start(token),
+        }
+    }
+
+    fn end(self) -> &'static str {
+        match self {
+            Style::Bold => "\x1b[22m",
+            Style::Italic => "\x1b[23m",
+            Style::Underline => "\x1b[24m",
+            Style::Strike => "\x1b[29m",
+            Style::Colored(token) => theme::end(token),
+        }
+    }
+}
+
+/// Text with a decoration that goes on after the same one ends inside it, and that stops at the end of each line.
+pub fn decorate(text: &str, style: Style) -> String {
+    if text.is_empty() { return String::new(); }
+    let (start, end) = (style.start(), style.end());
+    format!("{}{}{}", start, text.replace(end, &format!("{}{}", end, start)).replace('\n', &format!("{}\n{}", end, start)), end)
+}
+
+fn style(scope: &str) -> Option<Style> {
+    Some(Style::Colored(match scope {
+        "keyword" | "name" => Token::SyntaxKeyword,
+        "built_in" | "class" | "type" => Token::SyntaxType,
+        "literal" | "number" => Token::SyntaxNumber,
+        "regexp" | "string" => Token::SyntaxString,
+        "subst" => Token::Text,
+        "comment" | "doctag" => Token::SyntaxComment,
+        "meta" => Token::Muted,
+        "function" | "title" => Token::SyntaxFunction,
+        "tag" | "punctuation" => Token::SyntaxPunctuation,
+        "attr" | "variable" | "params" => Token::SyntaxVariable,
+        "operator" => Token::SyntaxOperator,
+        "addition" => Token::ToolDiffAdded,
+        "deletion" => Token::ToolDiffRemoved,
+        "emphasis" => return Some(Style::Italic),
+        "strong" => return Some(Style::Bold),
+        "link" => return Some(Style::Underline),
+        _ => return None,
+    }))
+}
+
+/// The style of a class such as `hljs-selector-tag`, which can be that of its first word.
+fn class_style(tag: &str) -> Option<Style> {
+    let classes = tag.split_once("class=\"")?.1.split('"').next()?;
+    let scope = classes.split_ascii_whitespace().find_map(|class| class.strip_prefix("hljs-"))?;
+    style(scope).or_else(|| style(scope.split_once('.')?.0)).or_else(|| style(scope.split_once('-')?.0))
+}
+
+fn flush(text: &mut String, styles: &[Option<Style>], rows: &mut Vec<String>) {
+    let style = styles.iter().rev().flatten().next().copied().unwrap_or(Style::Colored(Token::Text));
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 { rows.push(String::new()); }
+        if line.is_empty() { continue; }
+        let line = match style { Style::Colored(token) => theme::fg(token, line), _ => decorate(line, style) };
+        rows.last_mut().unwrap().push_str(&line);
+    }
+    text.clear();
+}
+
+fn render(html: &str) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut text = String::new();
+    let mut styles = Vec::new();
+    let mut rest = html;
+    while let Some(next) = rest.chars().next() {
+        if rest.starts_with("<span ") {
+            if let Some(end) = rest.find('>') {
+                flush(&mut text, &styles, &mut rows);
+                styles.push(class_style(&rest[..end]));
+                rest = &rest[end + 1..];
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("</span>") {
+            flush(&mut text, &styles, &mut rows);
+            styles.pop();
+            rest = after;
+            continue;
+        }
+        let entity = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>'), ("&quot;", '"'), ("&#x27;", '\'')].into_iter()
+            .find(|(entity, _)| rest.starts_with(entity));
+        let (length, character) = entity.map_or((next.len_utf8(), next), |(entity, character)| (entity.len(), character));
+        text.push(character);
+        rest = &rest[length..];
+    }
+    flush(&mut text, &styles, &mut rows);
+    rows
+}
+
+/// The lines of the code with their colors. Code in an unknown language has a single one.
+pub fn highlight(code: &str, language: &str) -> Vec<String> {
+    let plain = || code.split('\n').map(|line| theme::fg(Token::MdCodeBlock, line)).collect();
+    if language.is_empty() { return plain(); }
+    let known = SHOWN.with(|shown| {
+        let mut shown = shown.borrow_mut();
+        let index = shown.iter().position(|shown| shown.theme == theme::version() && shown.language == language && shown.code == code)?;
+        let entry = shown.remove(index);
+        let rows = entry.rows.clone();
+        shown.push(entry);
+        Some(rows)
+    });
+    if let Some(rows) = known { return rows; }
+    let mut size = 0;
+    let html = unsafe {
+        pi_highlight(LIBRARY.as_ptr(), LIBRARY.len() - 1, code.as_ptr(), code.len(), language.as_ptr(), language.len(), &mut size)
+    };
+    let rows = if html.is_null() { plain() } else {
+        let copy = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(html, size) }).into_owned();
+        unsafe { pi_highlight_release(html); }
+        render(&copy)
+    };
+    SHOWN.with(|shown| {
+        let mut shown = shown.borrow_mut();
+        if shown.len() == KEPT { shown.remove(0); }
+        shown.push(Shown { theme: theme::version(), language: String::from(language), code: String::from(code), rows: rows.clone() });
+    });
+    rows
+}
+
+/// The language of a file by its name's extension.
+pub fn language_of(path: &str) -> Option<&'static str> {
+    Some(match path.rsplit('.').next()?.to_lowercase().as_str() {
+        "ts" | "tsx" => "typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "py" => "python",
+        "rb" => "ruby",
+        "rs" => "rust",
+        "go" => "go",
+        "java" => "java",
+        "kt" => "kotlin",
+        "swift" => "swift",
+        "dart" => "dart",
+        "groovy" | "gradle" => "groovy",
+        "nix" => "nix",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" => "cpp",
+        "cs" => "csharp",
+        "php" => "php",
+        "sh" | "bash" | "zsh" => "bash",
+        "fish" => "fish",
+        "ps1" => "powershell",
+        "sql" => "sql",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "scss" => "scss",
+        "sass" => "sass",
+        "less" => "less",
+        "json" => "json",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "xml" => "xml",
+        "md" | "markdown" => "markdown",
+        "dockerfile" => "dockerfile",
+        "makefile" => "makefile",
+        "cmake" => "cmake",
+        "lua" => "lua",
+        "perl" => "perl",
+        "r" => "r",
+        "scala" => "scala",
+        "clj" => "clojure",
+        "ex" | "exs" => "elixir",
+        "erl" => "erlang",
+        "hs" => "haskell",
+        "ml" => "ocaml",
+        "vim" => "vim",
+        "graphql" => "graphql",
+        "proto" => "protobuf",
+        "tf" | "hcl" => "hcl",
+        _ => return None,
+    })
+}

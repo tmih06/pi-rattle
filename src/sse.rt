@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+
+use std::mem;
+use std::string::String;
+use std::vec::Vec;
+
+pub struct Event {
+    pub event: Option<String>,
+    pub data: String,
+    pub raw: Vec<String>,
+}
+
+pub struct Decoder {
+    pending: Vec<u8>,
+    skip_lf: bool,
+    first_line: bool,
+    event: Option<String>,
+    data: Vec<String>,
+    raw: Vec<String>,
+    pub last_event_id: Option<String>,
+    pub retry_ms: Option<u64>,
+}
+
+impl Decoder {
+    pub fn new() -> Self {
+        Self {
+            pending: Vec::new(), skip_lf: false, first_line: true,
+            event: None, data: Vec::new(), raw: Vec::new(),
+            last_event_id: None, retry_ms: None,
+        }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<Event> {
+        let mut events = Vec::new();
+        for &byte in bytes {
+            let skip = self.skip_lf && byte == b'\n';
+            self.skip_lf = byte == b'\r';
+            if skip {
+                continue;
+            }
+            if byte == b'\r' || byte == b'\n' {
+                if let Some(event) = self.line() {
+                    events.push(event);
+                }
+            } else {
+                self.pending.push(byte);
+            }
+        }
+        events
+    }
+
+    pub fn end(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        if !self.pending.is_empty() {
+            if let Some(event) = self.line() {
+                events.push(event);
+            }
+        }
+        if let Some(event) = self.flush() {
+            events.push(event);
+        }
+        self.skip_lf = false;
+        self.first_line = true;
+        events
+    }
+
+    fn line(&mut self) -> Option<Event> {
+        let mut bytes = self.pending.as_slice();
+        if self.first_line {
+            self.first_line = false;
+            if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+                bytes = &bytes[3..];
+            }
+        }
+        let line = String::from_utf8_lossy(bytes).into_owned();
+        self.pending.clear();
+        if line.is_empty() {
+            return self.flush();
+        }
+        if !line.starts_with(':') {
+            let (field, value) = line.split_once(':').unwrap_or((line.as_str(), ""));
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            match field {
+                "event" => self.event = Some(String::from(value)),
+                "data" => self.data.push(String::from(value)),
+                "id" if !value.contains('\0') => self.last_event_id = Some(String::from(value)),
+                "retry" if value.bytes().all(|byte| byte.is_ascii_digit()) => {
+                    if let Ok(delay) = value.parse() { self.retry_ms = Some(delay); }
+                }
+                _ => (),
+            }
+        }
+        self.raw.push(line);
+        None
+    }
+
+    fn flush(&mut self) -> Option<Event> {
+        let event = self.event.take();
+        let raw = mem::take(&mut self.raw);
+        if self.data.is_empty() && event.as_ref().map(|value| value.is_empty()).unwrap_or(true) {
+            return None;
+        }
+        let mut data = String::new();
+        for (index, line) in self.data.iter().enumerate() {
+            if index != 0 {
+                data.push('\n');
+            }
+            data.push_str(line.as_str());
+        }
+        self.data.clear();
+        Some(Event { event, data, raw })
+    }
+}

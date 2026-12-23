@@ -1,0 +1,612 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::edits;
+use crate::process;
+use crate::search;
+use crate::text_diff;
+use crate::tool_output::{Collector, Utf8};
+use crate::tool_paths::{candidates, check_change, failure, find_entry, find_file, io_failure, place};
+use crate::truncation::{self, MAX_BYTES};
+use crate::unicode;
+use crate::wire;
+use std::cell::{Cell, RefCell};
+use std::env;
+use std::{fs, io};
+use std::io::Read;
+use std::path::PathBuf;
+use std::string::{String, ToString};
+use std::time::Instant;
+use std::vec::Vec;
+
+
+/// Pi's declaration of a built-in tool: `parameters`, `outputSchema`, and its prompt snippet and guidelines.
+pub fn declaration(name: &str) -> Option<Value> {
+    let Ok(Value::Object(tools)) = json::parse(include_str!("tools.json")) else { return None; };
+    tools.into_iter().find(|(key, _)| key.as_str() == name).map(|(_, tool)| tool)
+}
+
+pub fn definition(name: &str) -> Option<(String, Value)> {
+    let tool = declaration(name)?;
+    let description = if name == "codemode" { crate::codemode::description() } else {
+        String::from(json::get(&tool, "description").and_then(json::text)?)
+    };
+    Some((description, json::get(&tool, "parameters")?.clone()))
+}
+
+/// Runs a built-in tool. `images` are the limits for images that it reads.
+pub fn run(name: &str, args: &Value, images: Option<&crate::image::Limits>) -> Option<Result<Value, String>> {
+    let result = match name {
+        "read" => read(args, images),
+        "write" => write(args),
+        "edit" => edit(args),
+        "ls" => list(args),
+        "bash" => bash(args, Shell::default()),
+        "powershell" => Err(String::from("The powershell tool is only available on Windows.")),
+        "grep" => search::grep(args),
+        "find" => search::find(args),
+        _ => return None,
+    };
+    Some(result)
+}
+
+/// Where the bash tool runs its commands and who follows them.
+#[derive(Default)]
+pub struct Shell<'a> {
+    pub settings: Option<&'a Value>,
+    /// What commands learn about the session, such as `PI_MODEL`.
+    pub session: Vec<(&'static str, String)>,
+    /// Receives the output so far while the command runs.
+    pub on_update: Option<&'a mut dyn FnMut(Value)>,
+    pub should_cancel: Option<&'a mut dyn FnMut() -> bool>,
+}
+
+const SESSION_VARIABLES: [&str; 5] = ["PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"];
+
+fn finite_timeout(args: &Value) -> Result<i32, String> {
+    let seconds = match json::get(args, "timeout") {
+        None => return Ok(0),
+        Some(Value::Number(value)) => value.as_str().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    if !seconds.is_finite() || seconds <= 0.0 { return Err(String::from("Invalid timeout: must be a finite number of seconds")); }
+    if seconds * 1000.0 > 2147483647.0 { return Err(String::from("Invalid timeout: maximum is 2147483.647 seconds")); }
+    Ok(((seconds * 1000.0) as i32).max(1))
+}
+
+/// The configured shell, and the command with the configured prefix.
+pub fn shell_command(command: &str, settings: &Value) -> Result<(String, String), String> {
+    let path = crate::settings::shell_path(settings).map_err(String::from)?;
+    let shell = match path.as_ref().map(|path| path.as_str()).filter(|path| !path.is_empty()) {
+        Some(path) => {
+            let resolved = PathBuf::from(path);
+            if !resolved.exists() { return Err(format!("Custom shell path not found: {}", path)); }
+            if resolved.is_absolute() { resolved } else {
+                env::current_dir().map_err(|_| String::from("could not read current directory"))?.join(resolved)
+            }
+        }
+        None if fs::metadata("/bin/bash").is_ok() => PathBuf::from("/bin/bash"),
+        None => {
+            let bash = env::var_os("PATH").and_then(|path| env::split_paths(&path)
+                .map(|dir| dir.join("bash")).find(|path| path.is_file()));
+            bash.unwrap_or_else(|| PathBuf::from("sh"))
+        }
+    };
+    let command = match crate::settings::shell_command_prefix(settings) {
+        Some(prefix) if !prefix.is_empty() => format!("{}\n{}", prefix, command),
+        _ => String::from(command),
+    };
+    let shell = shell.to_str().ok_or_else(|| String::from("shell path is not UTF-8"))?;
+    Ok((String::from(shell), command))
+}
+
+/// Runs the bash tool.
+pub fn bash(args: &Value, shell: Shell<'_>) -> Result<Value, String> {
+    let command = required(args, "command")?;
+    let timeout = finite_timeout(args)?;
+    let (program, command) = shell_command(command, shell.settings.unwrap_or(&Value::Null))?;
+    let environment: Vec<(&str, Option<&str>)> = SESSION_VARIABLES.iter().map(|name| (*name,
+        shell.session.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str()))).collect();
+    let started = Instant::now();
+    let collector = RefCell::new(Collector::default());
+    let mut on_update = shell.on_update;
+    let mut should_cancel = shell.should_cancel;
+    if let Some(update) = on_update.as_deref_mut() { update(Value::Object(vec![(String::from("content"), Value::Array(Vec::new()))])); }
+    let completion = {
+        let dirty = Cell::new(false);
+        let mut receive = |bytes: &[u8]| {
+            collector.borrow_mut().push(bytes);
+            dirty.set(true);
+        };
+        let mut updated: Option<Instant> = None;
+        let mut poll = || {
+            if let Some(update) = on_update.as_deref_mut() {
+                if dirty.get() && updated.is_none_or(|time| time.elapsed().as_millis() >= 100) {
+                    dirty.set(false);
+                    updated = Some(Instant::now());
+                    let snapshot = collector.borrow_mut().snapshot();
+                    update(result(snapshot.content, Some(snapshot.details.unwrap_or(Value::Object(Vec::new())))));
+                }
+            }
+            should_cancel.as_deref_mut().is_some_and(|cancel| cancel())
+        };
+        process::run_controlled(&[program.as_str(), "-c", command.as_str()], timeout, &environment, Some(&mut receive), Some(&mut poll))
+            .map_err(String::from)?
+    };
+    let mut collector = collector.into_inner();
+    collector.finish();
+    let exit = match completion {
+        process::Completion::Exited(code, ..) => return Ok(bash_result(code, collector, started.elapsed().as_millis() as u64)),
+        process::Completion::Cancelled(..) => return Err(with_status(collector.snapshot().text(""), "Command aborted")),
+        process::Completion::TimedOut(_, exit) => exit,
+    };
+    let mut status = format!("Command timed out after {} seconds", match json::get(args, "timeout") {
+        Some(Value::Number(value)) => value.as_str(),
+        _ => "",
+    });
+    if let Some((code, millis)) = exit {
+        status.push_str(format!(". The shell exited with code {} after {} seconds, but background processes it started kept writing output until the timeout.",
+            code, tenths(millis as u128)).as_str());
+    }
+    Err(with_status(collector.snapshot().text(""), &status))
+}
+
+fn with_status(text: String, status: &str) -> String {
+    if text.is_empty() { String::from(status) } else { format!("{}\n\n{}", text, status) }
+}
+
+fn tenths(millis: u128) -> String {
+    let tenths = (millis + 50) / 100;
+    if tenths % 10 == 0 { (tenths / 10).to_string() } else { format!("{}.{}", tenths / 10, tenths % 10) }
+}
+
+/// What a running command printed so far, as an update of the tool.
+pub fn bash_update(mut output: Collector) -> Value {
+    let snapshot = output.snapshot();
+    result(snapshot.content, Some(snapshot.details.unwrap_or(Value::Object(Vec::new()))))
+}
+
+pub fn bash_result(code: i32, mut output: Collector, millis: u64) -> Value {
+    let snapshot = output.snapshot();
+    let mut display = snapshot.text("(no output)");
+    if code != 0 { display = with_status(display, &format!("Command exited with code {}", code)); }
+    let mut structured = output.whole();
+    structured.push((String::from("exit_code"), Value::Number(code.to_string())));
+    structured.push((String::from("wall_time_seconds"), Value::Number(tenths(millis as u128))));
+    let Value::Object(mut fields) = result(display, snapshot.details) else { unreachable!(); };
+    fields.push((String::from("structuredContent"), Value::Object(structured)));
+    if code != 0 { fields.push((String::from("isError"), Value::Bool(true))); }
+    Value::Object(fields)
+}
+
+pub fn run_session_bash(command: &str, settings: &Value, mut on_chunk: Option<&mut dyn FnMut(&str)>,
+                        mut should_cancel: Option<&mut dyn FnMut() -> bool>) -> Result<Value, String> {
+    let (shell, command) = shell_command(command, settings)?;
+    let mut decoder = crate::bash_output::Decoder::default();
+    let mut output = String::new();
+    let code = {
+        let mut receive = |bytes: &[u8]| {
+            let text = decoder.push(bytes);
+            if !text.is_empty() {
+                if let Some(callback) = on_chunk.as_deref_mut() { callback(text.as_str()); }
+                if output.len() <= 1024 * 1024 { output.push_str(text.as_str()); }
+            }
+        };
+        let mut cancel = || match should_cancel.as_deref_mut() {
+            Some(callback) => callback(),
+            None => false,
+        };
+        match process::run_controlled(&[shell.as_str(), "-c", command.as_str()], 0, &[], Some(&mut receive), Some(&mut cancel))
+            .map_err(String::from)? {
+            process::Completion::Exited(code, _, _) => Some(code),
+            process::Completion::Cancelled(..) => None,
+            process::Completion::TimedOut(..) => return Err(String::from("command timed out")),
+        }
+    };
+    let rest = decoder.finish();
+    if !rest.is_empty() {
+        if let Some(callback) = on_chunk { callback(rest.as_str()); }
+        if output.len() <= 1024 * 1024 { output.push_str(rest.as_str()); }
+    }
+    let truncated = output.len() > 1024 * 1024;
+    Ok(session_bash_result(code, code.is_none(), output.as_str(), truncated))
+}
+
+#[derive(Default)]
+pub struct BashOutput {
+    decoder: crate::bash_output::Decoder,
+    output: String,
+    truncated: bool,
+}
+
+impl BashOutput {
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        let delta = self.decoder.push(bytes);
+        self.append(delta.as_str());
+        delta
+    }
+
+    pub fn finish(&mut self) -> String {
+        let delta = self.decoder.finish();
+        self.append(delta.as_str());
+        delta
+    }
+
+    fn append(&mut self, delta: &str) {
+        self.output.push_str(delta);
+        if self.output.len() > 1024 * 1024 {
+            let mut start = self.output.len() - 1024 * 1024;
+            while !self.output.is_char_boundary(start) { start += 1; }
+            self.output = String::from(&self.output[start..]);
+            self.truncated = true;
+        }
+    }
+
+    pub fn result(self, code: Option<i32>, cancelled: bool) -> Value {
+        session_bash_result(code, cancelled, self.output.as_str(), self.truncated)
+    }
+}
+
+fn session_bash_result(code: Option<i32>, cancelled: bool, output: &str, truncated: bool) -> Value {
+    let tail = bash_tail(output);
+    let mut result = vec![
+        (String::from("output"), Value::Text(String::from(tail))),
+        (String::from("cancelled"), Value::Bool(cancelled)),
+        (String::from("truncated"), Value::Bool(truncated || tail.len() != output.len())),
+    ];
+    if !cancelled {
+        if let Some(code) = code { result.insert(1, (String::from("exitCode"), Value::Number(code.to_string()))); }
+    }
+    Value::Object(result)
+}
+
+pub fn bash_tail(source: &str) -> &str {
+    let mut bytes = 0;
+    let mut lines = 0;
+    let trimmed = source.strip_suffix('\n').unwrap_or(source);
+    for line in trimmed.rsplit('\n') {
+        let addition = line.len() + if lines > 0 || trimmed.len() != source.len() { 1 } else { 0 };
+        if lines == 2000 || addition > MAX_BYTES - bytes { break; }
+        bytes += addition;
+        lines += 1;
+    }
+    if bytes == 0 && !source.is_empty() {
+        let mut start = source.len().saturating_sub(MAX_BYTES);
+        while !source.is_char_boundary(start) { start += 1; }
+        bytes = source.len() - start;
+    }
+    &source[source.len() - bytes..]
+}
+
+pub fn relativize_find_path(path: &str, root: &str) -> String {
+    if !path.starts_with('/') { return String::from(path); }
+    relative_find_segments(path, root, false)
+}
+
+pub fn normalize_absolute_find_root(path: &str) -> String {
+    format!("/{}", path_segments(path).join("/"))
+}
+
+pub fn relativize_windows_find_path(path: &str, root: &str) -> String {
+    let path = path.replace('\\', "/");
+    let root = root.replace('\\', "/");
+    let (target_volume, target) = windows_volume(path.as_str());
+    let (base_volume, base) = windows_volume(root.as_str());
+    if target.starts_with('/') && base.starts_with('/') &&
+        target_volume.to_lowercase() == base_volume.to_lowercase() {
+        relative_find_segments(target, base, true)
+    } else {
+        path
+    }
+}
+
+fn windows_volume(path: &str) -> (&str, &str) {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return path.split_at(2);
+    }
+    if let Some(share) = path.strip_prefix("//") {
+        if let Some((server, rest)) = share.split_once('/') {
+            if let Some((name, _)) = rest.split_once('/') {
+                if !server.is_empty() && !name.is_empty() {
+                    return path.split_at(3 + server.len() + name.len());
+                }
+            }
+        }
+    }
+    ("", path)
+}
+
+fn relative_find_segments(path: &str, root: &str, ignore_case: bool) -> String {
+    let target = path_segments(path);
+    let base = path_segments(root);
+    let common = target.iter().zip(base.iter()).take_while(|(a, b)|
+        a == b || (ignore_case && a.to_lowercase() == b.to_lowercase())).count();
+    let mut relative = String::new();
+    for _ in common..base.len() {
+        if !relative.is_empty() { relative.push('/'); }
+        relative.push_str("..");
+    }
+    for part in &target[common..] {
+        if !relative.is_empty() { relative.push('/'); }
+        relative.push_str(part);
+    }
+    if path.ends_with('/') { relative.push('/'); }
+    relative
+}
+
+fn path_segments(path: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => (),
+            ".." => { parts.pop(); }
+            _ => parts.push(part),
+        }
+    }
+    parts
+}
+
+/// Lines of a file, selected without keeping the rest in memory.
+struct Selected { head: truncation::Head, first_line_bytes: usize, total: usize }
+
+/// Selects `limit` lines from `start`, counted from 0. Lines past what can be shown are only counted.
+struct Selection {
+    start: usize,
+    end: usize,
+    line: usize,
+    kept: String,
+    line_start: usize,
+    full: bool,
+    selected: usize,
+    bytes: usize,
+    line_bytes: usize,
+    first_line_bytes: usize,
+    last_empty: bool,
+}
+
+impl Selection {
+    fn new(start: usize, limit: Option<usize>) -> Self {
+        Self { start, end: limit.map_or(usize::MAX, |limit| start.saturating_add(limit)), line: 0, kept: String::new(), line_start: 0,
+            full: false, selected: 0, bytes: 0, line_bytes: 0, first_line_bytes: 0, last_empty: true }
+    }
+
+    fn selecting(&self) -> bool { self.line >= self.start && self.line < self.end }
+
+    fn push(&mut self, text: &str) {
+        for piece in text.split_inclusive('\n') {
+            let (part, ended) = match piece.strip_suffix('\n') { Some(part) => (part, true), None => (piece, false) };
+            if self.selecting() {
+                if !self.full && self.line_bytes <= MAX_BYTES { self.kept.push_str(part); }
+                self.line_bytes += part.len();
+                self.bytes += part.len();
+                if ended {
+                    self.finish_line();
+                    if self.line + 1 < self.end {
+                        self.bytes += 1;
+                        if !self.full { self.kept.push('\n'); }
+                        self.line_start = self.kept.len();
+                    }
+                }
+            }
+            if ended { self.line += 1; }
+        }
+    }
+
+    fn finish_line(&mut self) {
+        // One line past the limits is kept, since a trailing empty line doesn't count as cut.
+        if self.selected > truncation::MAX_LINES || self.line_start > MAX_BYTES { self.full = true; }
+        if self.selected == 0 { self.first_line_bytes = self.line_bytes; }
+        self.selected += 1;
+        self.last_empty = self.line_bytes == 0;
+        self.line_bytes = 0;
+    }
+
+    fn finish(mut self) -> Selected {
+        if self.selecting() { self.finish_line(); }
+        let mut head = truncation::head(&self.kept, truncation::MAX_LINES);
+        head.total_lines = if self.bytes == 0 { 0 } else { self.selected - usize::from(self.last_empty) };
+        head.total_bytes = self.bytes;
+        Selected { head, first_line_bytes: self.first_line_bytes, total: self.line + 1 }
+    }
+}
+
+/// Where JavaScript's `slice` puts an offset: negative ones count from the end, fractions are dropped.
+fn slice_offset(offset: f64, length: usize) -> usize {
+    let offset = offset.trunc();
+    if offset < 0.0 { (length as f64 + offset).max(0.0) as usize } else { offset.min(length as f64) as usize }
+}
+
+fn read(args: &Value, images: Option<&crate::image::Limits>) -> Result<Value, String> {
+    let (found, failure) = find_file(required(args, "path")?, false)?;
+    if let Some(failure) = failure { return Err(failure.message); }
+    let failed = |error: io::Error| io_failure(&error, "read", None);
+    let mut file = fs::File::open(&found.path).map_err(|error| io_failure(&error, "open", Some(&found.path)))?;
+    let mut bytes = Vec::new();
+    (&mut file).take(4100).read_to_end(&mut bytes).map_err(failed)?;
+    if let Some(mime) = crate::cli_files::image_mime(&bytes) {
+        file.read_to_end(&mut bytes).map_err(failed)?;
+        return Ok(match crate::image::prepare(&bytes, mime, images) {
+            Ok(prepared) => {
+                let mut note = format!("Read image file {} [{}]", found.spelling, prepared.mime);
+                for hint in &prepared.hints { note.push('\n'); note.push_str(hint); }
+                image_result(note, prepared)
+            }
+            Err(message) => read_result(format!("Read image file {} [{}]\n{}", found.spelling, mime, message), None),
+        });
+    }
+    let offset = wire::number(json::get(args, "offset"));
+    let limit = wire::number(json::get(args, "limit"));
+    // Like Pi, 0 and a missing offset both start at the first line.
+    let start = offset.map_or(0.0, |offset| (offset - 1.0).max(0.0));
+    let whole = |number: Option<f64>| number.is_none_or(|number| number.trunc() == number);
+    let selected = if whole(offset) && whole(limit) && limit.is_none_or(|limit| limit >= 0.0) {
+        let mut selection = Selection::new(start as usize, limit.map(|limit| limit as usize));
+        let mut decoder = Utf8::keeping_mark();
+        selection.push(&decoder.push(&bytes, false));
+        let mut chunk = Vec::new();
+        chunk.resize(64 * 1024, 0u8);
+        loop {
+            let count = file.read(&mut chunk).map_err(failed)?;
+            if count == 0 { break; }
+            selection.push(&decoder.push(&chunk[..count], false));
+        }
+        selection.push(&decoder.push(&[], true));
+        selection.finish()
+    } else {
+        file.read_to_end(&mut bytes).map_err(failed)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.split('\n').collect();
+        let from = slice_offset(start, lines.len());
+        let end = limit.map_or(lines.len(), |limit| slice_offset((start + limit).min(lines.len() as f64), lines.len()));
+        let head = truncation::head(&lines[from..end.max(from)].join("\n"), truncation::MAX_LINES);
+        Selected { head, first_line_bytes: lines.get(from).map_or(0, |line| line.len()), total: lines.len() }
+    };
+    let Selected { head, first_line_bytes, total } = selected;
+    let print = |number: f64| match wire::decimal(number) { Value::Number(number) => number, _ => String::new() };
+    if start >= total as f64 {
+        return Err(format!("Offset {} is beyond end of file ({} lines total)", print(offset.unwrap_or(0.0)), total));
+    }
+    let first = print(start + 1.0);
+    if head.first_too_long {
+        let notice = format!("[Line {} is {}, exceeds {} limit. Use bash: sed -n '{}p' {} | head -c {}]",
+            first, format_size(first_line_bytes), format_size(MAX_BYTES), first, found.spelling, MAX_BYTES);
+        return Ok(read_result(notice, Some(wire::object([("truncation", head.into_value())]))));
+    }
+    let mut output = head.content.clone();
+    if let Some(by) = head.by {
+        let last = start + head.lines as f64;
+        output.push_str(&format!("\n\n[Showing lines {}-{} of {}{}. Use offset={} to continue.]", first, print(last), total,
+            if by == "lines" { String::new() } else { format!(" ({} limit)", format_size(MAX_BYTES)) }, print(last + 1.0)));
+        return Ok(read_result(output, Some(wire::object([("truncation", head.into_value())]))));
+    }
+    if let Some(end) = limit.map(|limit| (start + limit).min(total as f64)).filter(|end| *end < total as f64) {
+        output.push_str(&format!("\n\n[{} more lines in file. Use offset={} to continue.]", print(total as f64 - end), print(end + 1.0)));
+    }
+    Ok(read_result(output, None))
+}
+
+fn image_result(note: String, prepared: crate::image::Prepared) -> Value {
+    let mut image = vec![wire::entry("type", wire::text("image")), wire::entry("data", Value::Text(prepared.data)),
+        wire::entry("mimeType", Value::Text(prepared.mime))];
+    let mut response = result(note.clone(), None);
+    if let Value::Object(fields) = &mut response {
+        if let Some((_, Value::Array(content))) = fields.iter_mut().find(|(key, _)| key == "content") {
+            content.push(Value::Object(image.clone()));
+        }
+        image.push(wire::entry("note", Value::Text(note)));
+        fields.push(wire::entry("structuredContent", Value::Object(image)));
+    }
+    response
+}
+
+fn read_result(output: String, details: Option<Value>) -> Value {
+    let structured = Value::Text(output.clone());
+    let mut response = result(output, details);
+    if let Value::Object(fields) = &mut response {
+        fields.push((String::from("structuredContent"), structured));
+    }
+    response
+}
+
+pub(crate) fn format_size(bytes: usize) -> String {
+    if bytes < 1024 { return format!("{}B", bytes); }
+    let (unit, suffix) = if bytes < 1024 * 1024 { (1024, "KB") } else { (1024 * 1024, "MB") };
+    let tenths = (bytes * 10 + unit / 2) / unit;
+    format!("{}.{}{}", tenths / 10, tenths % 10, suffix)
+}
+
+fn write(args: &Value) -> Result<Value, String> {
+    let spelling = required(args, "path")?;
+    let data = required(args, "content")?;
+    let path = place(spelling)?;
+    check_change(&path)?;
+    let parent = PathBuf::from(path.as_str()).parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+    fs::create_dir_all(&parent).map_err(|error| {
+        // Node reports a file in the way of the parent itself as existing.
+        let in_the_way = fs::metadata(&parent).is_ok_and(|metadata| !metadata.is_dir());
+        let parent = parent.as_path().to_string_lossy();
+        if in_the_way { failure(17, "mkdir", Some(&parent)).message } else { io_failure(&error, "mkdir", Some(&parent)) }
+    })?;
+    fs::write(&path, data.as_bytes()).map_err(|error| io_failure(&error, "open", Some(&path)))?;
+    Ok(result(format!("Successfully wrote to {}", spelling), None))
+}
+
+fn edit(args: &Value) -> Result<Value, String> {
+    let mut args = args.clone();
+    edits::prepare(&mut args);
+    let requested = wire::list(&args, "edits");
+    if requested.is_empty() { return Err(String::from("Edit tool input is invalid. edits must contain at least one replacement.")); }
+    let mut edits = Vec::new();
+    for edit in requested {
+        edits.push(edits::Edit { old: String::from(required(edit, "oldText")?), new: String::from(required(edit, "newText")?) });
+    }
+    let path = required(&args, "path")?;
+    for candidate in candidates(path)? { check_change(&candidate.path)?; }
+    let (found, failure) = find_file(path, true)?;
+    let shown = &found.spelling;
+    if let Some(failure) = failure { return Err(format!("Could not edit file: {}. Error code: {}.", shown, failure.code)); }
+    let bytes = fs::read(&found.path).map_err(|error| io_failure(&error, "read", None))?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let content = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let original = edits::with_line_feeds(content);
+    let applied = edits::apply(&original, &edits, shown)?;
+    let difference = text_diff::difference(shown, &original, &applied.text, &applied.replacements);
+    let mut output = String::from(&raw[..raw.len() - content.len()]);
+    if original == content { output.push_str(&applied.text); } else { output.push_str(&edits::restore(content, &applied.replacements)); }
+    fs::write(&found.path, output.as_bytes()).map_err(|error| io_failure(&error, "open", Some(&found.path)))?;
+    let mut details = vec![wire::entry("diff", Value::Text(difference.shown)), wire::entry("patch", Value::Text(difference.patch))];
+    if let Some(line) = difference.first_changed { details.push(wire::entry("firstChangedLine", wire::integer(line as u64))); }
+    Ok(result(format!("Successfully replaced {} block(s) in {}.", edits.len(), shown), Some(Value::Object(details))))
+}
+
+fn list(args: &Value) -> Result<Value, String> {
+    let path = find_entry(wire::field(args, "path").filter(|path| !path.is_empty()).unwrap_or("."))?.path;
+    if process::path_access(&path, process::EXISTS).is_some() { return Err(format!("Path not found: {}", path)); }
+    let metadata = fs::metadata(&path).map_err(|error| io_failure(&error, "stat", Some(&path)))?;
+    if !metadata.is_dir() { return Err(format!("Not a directory: {}", path)); }
+    let unreadable = |error: io::Error| format!("Cannot read directory: {}", io_failure(&error, "scandir", Some(&path)));
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&path).map_err(unreadable)? {
+        let name = entry.map_err(unreadable)?.file_name().to_string_lossy().into_owned();
+        names.push((name.to_lowercase(), name));
+    }
+    names.sort_by(|left, right| unicode::compare_names(&left.0, &right.0));
+    let limit = search::limit(args, 500);
+    let mut rows = Vec::new();
+    let mut limited = false;
+    for (_, mut name) in names {
+        if rows.len() >= limit { limited = true; break; }
+        // An entry that can't be examined, such as a dangling link, is left out.
+        let Ok(metadata) = fs::metadata(format!("{}/{}", path, name)) else { continue; };
+        if metadata.is_dir() { name.push('/'); }
+        rows.push(name);
+    }
+    if rows.is_empty() { return Ok(result(String::from("(empty directory)"), None)); }
+    let head = truncation::head(&rows.join("\n"), truncation::NO_LIMIT);
+    let mut output = head.content.clone();
+    let mut notices = Vec::new();
+    let mut details = Vec::new();
+    if limited {
+        notices.push(format!("{} entries limit reached. Use limit={} for more", limit, limit.saturating_mul(2)));
+        details.push(wire::entry("entryLimitReached", wire::integer(limit as u64)));
+    }
+    if head.by.is_some() {
+        notices.push(format!("{} limit reached", format_size(MAX_BYTES)));
+        details.push(wire::entry("truncation", head.into_value()));
+    }
+    if !notices.is_empty() { output.push_str(&format!("\n\n[{}]", notices.join(". "))); }
+    Ok(result(output, if details.is_empty() { None } else { Some(Value::Object(details)) }))
+}
+
+pub fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    json::get(args, key).and_then(json::text).ok_or_else(|| format!("expected string parameter {}", key))
+}
+
+pub fn result(output: String, details: Option<Value>) -> Value {
+    let content = Value::Object(vec![(String::from("type"), Value::Text(String::from("text"))),
+        (String::from("text"), Value::Text(output))]);
+    let mut fields = vec![(String::from("content"), Value::Array(vec![content]))];
+    if let Some(details) = details { fields.push((String::from("details"), details)); }
+    Value::Object(fields)
+}

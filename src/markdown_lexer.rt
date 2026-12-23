@@ -1,0 +1,1059 @@
+#![dialect(Rust)]
+
+// Markdown as blocks and spans. This is marked 18 with GitHub's flavor, marked-cjk-friendly's emphasis and Pi's own
+// rules, which decide what Pi shows. The expressions are in `markdown_rules.json`; the licenses in `marked-license.txt`.
+
+use crate::json::{self, Value};
+use crate::regex::{Match, Regex};
+use std::string::String;
+use std::thread_local;
+use std::vec::Vec;
+
+/// Text as JavaScript counts it, because the expressions and the lengths that go with them do.
+pub type Wide = Vec<u16>;
+
+pub fn wide(text: &str) -> Wide { text.encode_utf16().collect() }
+
+pub fn narrow(text: &[u16]) -> String { String::from_utf16_lossy(text) }
+
+pub struct Token {
+    pub kind: Kind,
+    /// The source, by which blocks are counted off.
+    pub raw: Wide,
+    pub text: Wide,
+    pub tokens: Vec<Token>,
+    /// Text whose spans are still to be found.
+    inline: Option<Wide>,
+    /// What this took the place of. It is not shown, but a tag that it leaves open still counts.
+    replaced: Vec<Token>,
+}
+
+pub enum Kind {
+    Space,
+    Code { language: String },
+    Heading(usize),
+    Rule,
+    Quote,
+    List { start: Option<u64>, loose: bool, items: Vec<Item> },
+    Html,
+    Definition,
+    Table { header: Vec<Cell>, rows: Vec<Vec<Cell>> },
+    Paragraph,
+    Text,
+    Escape,
+    Link(String),
+    Image,
+    Emphasis,
+    Strong,
+    CodeSpan,
+    Break,
+    Strike,
+    /// A formula, and whether its end is still to come.
+    Formula(bool),
+    FormulaBlock(bool),
+}
+
+pub struct Item {
+    pub raw: Wide,
+    pub task: bool,
+    pub checked: bool,
+    text: Wide,
+    pub tokens: Vec<Token>,
+}
+
+pub struct Cell { text: Wide, pub tokens: Vec<Token> }
+
+struct Definition { name: Wide, target: Wide }
+
+macro_rules! rules {
+    ($($name:ident)*) => {
+        #[derive(Clone, Copy)]
+        struct Rules { $($name: Regex),* }
+
+        impl Rules {
+            fn load() -> Rules {
+                let source = json::parse(include_str!("markdown_rules.json")).unwrap_or(Value::Null);
+                let rule = |name: &str| {
+                    let Some(Value::Array(rule)) = json::get(&source, name) else { return None; };
+                    let (pattern, flags) = (json::text(rule.first()?)?, json::text(rule.get(1)?)?);
+                    // Most rules are for the start of the text, which the engine would look for at every position without `y`.
+                    let first = pattern.starts_with('^') && !flags.contains('g');
+                    Regex::new(pattern, &std::format!("{}{}", flags, if first { "y" } else { "" }))
+                };
+                Rules { $($name: rule(stringify!($name)).expect("invalid Markdown rule")),* }
+            }
+        }
+    };
+}
+
+rules! {
+    newline block_code fences heading hr blockquote list html definition table setext paragraph block_text
+    escape tag link reference short_reference reference_search emphasis_start punctuation code_span line_break autolink
+    url url_end text escaped skip cjk cjk_or_punctuation asterisk_end underscore_end cjk_punctuation
+}
+
+thread_local! {
+    static RULES: Rules = Rules::load();
+}
+
+pub fn is_space(unit: u16) -> bool {
+    matches!(unit, 9..=13 | 32 | 0xa0 | 0x1680 | 0x2000..=0x200a | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff)
+}
+
+const NEWLINE: u16 = 10;
+const SPACE: u16 = 32;
+const TAB: u16 = 9;
+const BACKSLASH: u16 = 92;
+
+fn trim_start(text: &[u16]) -> &[u16] {
+    &text[text.iter().position(|unit| !is_space(*unit)).unwrap_or(text.len())..]
+}
+
+fn trim_end(text: &[u16]) -> &[u16] {
+    &text[..text.iter().rposition(|unit| !is_space(*unit)).map_or(0, |index| index + 1)]
+}
+
+pub fn trim(text: &[u16]) -> &[u16] { trim_start(trim_end(text)) }
+
+fn trim_end_of(text: &[u16], unit: u16) -> &[u16] {
+    &text[..text.iter().rposition(|other| *other != unit).map_or(0, |index| index + 1)]
+}
+
+fn starts(text: &[u16], prefix: &str) -> bool {
+    let mut units = text.iter();
+    prefix.encode_utf16().all(|unit| units.next() == Some(&unit))
+}
+
+fn find(text: &[u16], wanted: &str, from: usize) -> Option<usize> {
+    let wanted = wide(wanted);
+    if from > text.len() || wanted.is_empty() { return None; }
+    text[from..].windows(wanted.len()).position(|window| window == wanted.as_slice()).map(|index| index + from)
+}
+
+fn first_line(text: &[u16]) -> &[u16] { &text[..text.iter().position(|unit| *unit == NEWLINE).unwrap_or(text.len())] }
+
+pub fn lines(text: &[u16]) -> Vec<&[u16]> { text.split(|unit| *unit == NEWLINE).collect() }
+
+fn join(lines: &[&[u16]]) -> Wide {
+    let mut joined = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 { joined.push(NEWLINE); }
+        joined.extend_from_slice(line);
+    }
+    joined
+}
+
+fn append_line(text: &mut Wide, line: &[u16]) {
+    text.push(NEWLINE);
+    text.extend_from_slice(line);
+}
+
+/// Spaces at the start of the text.
+fn indentation(text: &[u16]) -> usize { text.iter().take_while(|unit| **unit == SPACE).count() }
+
+fn is_blank(text: &[u16]) -> bool { text.iter().all(|unit| matches!(*unit, SPACE | TAB)) }
+
+fn repeated(unit: u8, count: usize) -> Wide { vec![unit as u16; count] }
+
+fn count_chars(text: &[u16]) -> usize { text.iter().filter(|unit| !(0xdc00..0xe000).contains(*unit)).count() }
+
+fn is_digit(unit: Option<&u16>) -> bool { unit.is_some_and(|unit| (48..58).contains(unit)) }
+
+/// The code point at a position, with the units it takes.
+fn char_at(text: &[u16], index: usize) -> Option<&[u16]> {
+    let unit = *text.get(index)?;
+    let pair = (0xd800..0xdc00).contains(&unit) && text.get(index + 1).is_some_and(|unit| (0xdc00..0xe000).contains(unit));
+    Some(&text[index..index + if pair { 2 } else { 1 }])
+}
+
+fn lower(text: &[u16]) -> Wide { wide(&narrow(text).to_lowercase()) }
+
+/// Runs of white space as single spaces.
+fn collapse(text: &[u16]) -> Wide {
+    let mut collapsed = Vec::new();
+    let mut spaced = false;
+    for unit in text {
+        if !is_space(*unit) { collapsed.push(*unit); } else if !spaced { collapsed.push(SPACE); }
+        spaced = is_space(*unit);
+    }
+    collapsed
+}
+
+fn trim_blank_lines(text: &[u16]) -> &[u16] {
+    let lines = lines(text);
+    let kept = lines.iter().rposition(|line| !is_blank(line)).map_or(0, |index| index + 1);
+    // A single blank line stays.
+    if lines.len() - kept <= 1 { return text; }
+    let length = lines[..kept].iter().map(|line| line.len() + 1).sum::<usize>();
+    &text[..length.saturating_sub(1)]
+}
+
+/// The line without the indentation of a code block.
+fn unindent_code(line: &[u16]) -> &[u16] {
+    let spaces = indentation(line);
+    if spaces < 4 && line.get(spaces) == Some(&TAB) { return &line[spaces + 1..]; }
+    &line[spaces.min(4)..]
+}
+
+fn expand_tabs(line: &[u16], indent: usize) -> Wide {
+    let mut column = indent;
+    let mut expanded = Vec::new();
+    for unit in line {
+        let count = if *unit == TAB { 4 - column % 4 } else { 1 };
+        if *unit == TAB { expanded.extend(repeated(b' ', count)); } else { expanded.push(*unit); }
+        // A pair is one character.
+        if !(0xdc00..0xe000).contains(unit) { column += count; }
+    }
+    expanded
+}
+
+fn tabs_to_spaces(line: &[u16]) -> Wide {
+    line.iter().flat_map(|unit| if *unit == TAB { repeated(b' ', 4) } else { vec![*unit] }).collect()
+}
+
+fn after_quote_marker(line: &[u16]) -> Option<&[u16]> {
+    let spaces = indentation(line);
+    if spaces > 3 || line.get(spaces) != Some(&62) { return None; }
+    let rest = &line[spaces + 1..];
+    Some(if matches!(rest.first(), Some(&(SPACE | TAB))) { &rest[1..] } else { rest })
+}
+
+fn strip_quote_markers(text: &[u16]) -> Wide {
+    join(&lines(text).into_iter().map(|line| after_quote_marker(line).unwrap_or(line)).collect::<Vec<_>>())
+}
+
+/// Whether a line could underline a heading.
+fn is_underline(line: &[u16]) -> bool {
+    let line = trim_end_of(&line[indentation(line).min(3)..], SPACE);
+    !line.is_empty() && (line.iter().all(|unit| *unit == 61) || line.iter().all(|unit| *unit == 45))
+}
+
+/// The length of `[ ] ` or `[x] ` at the start of an item.
+fn task_marker(text: &[u16]) -> Option<usize> {
+    if text.len() < 4 || text[0] != 91 || !matches!(text[1], SPACE | 120 | 88) || text[2] != 93 { return None; }
+    let spaces = indentation(&text[3..]);
+    if spaces == 0 { None } else { Some(3 + spaces) }
+}
+
+fn is_task(text: &[u16]) -> bool { task_marker(text).is_some_and(|length| text.get(length).is_some_and(|unit| !is_space(*unit))) }
+
+/// What can end a list item, after at most as much indentation as the item has.
+fn begins(line: &[u16], indent: usize, prefixes: &[&str]) -> bool {
+    let spaces = indentation(line);
+    spaces <= indent.saturating_sub(1).min(3) && prefixes.iter().any(|prefix| starts(&line[spaces..], prefix))
+}
+
+fn begins_bullet(line: &[u16], indent: usize) -> bool {
+    let spaces = indentation(line);
+    if spaces > indent.saturating_sub(1).min(3) { return false; }
+    let rest = &line[spaces..];
+    let digits = rest.iter().take_while(|unit| is_digit(Some(*unit))).count();
+    let length = match rest.get(digits) {
+        Some(&(42 | 43 | 45)) if digits == 0 => 1,
+        Some(&(46 | 41)) if (1..=9).contains(&digits) => digits + 1,
+        _ => return false,
+    };
+    matches!(rest.get(length), None | Some(&(SPACE | TAB)))
+}
+
+fn begins_rule(line: &[u16], indent: usize) -> bool {
+    let spaces = indentation(line);
+    if spaces > indent.saturating_sub(1).min(3) { return false; }
+    let Some(first) = line.get(spaces).filter(|unit| matches!(**unit, 42 | 45 | 95)) else { return false; };
+    let rest = &line[spaces..];
+    rest.iter().all(|unit| unit == first || *unit == SPACE) && rest.iter().filter(|unit| *unit == first).count() >= 3
+}
+
+fn begins_html(line: &[u16], indent: usize) -> bool {
+    let spaces = indentation(line);
+    if spaces > indent.saturating_sub(1).min(3) || line.get(spaces) != Some(&60) { return false; }
+    let rest = &line[spaces + 1..];
+    starts(rest, "!--") || rest.first().is_some_and(|unit| (65..91).contains(unit) || (97..123).contains(unit)) && rest.contains(&62)
+}
+
+/// The cells of a table's row.
+fn split_cells(row: &[u16], count: Option<usize>) -> Vec<Wide> {
+    let mut cells = vec![Vec::new()];
+    for (index, unit) in row.iter().enumerate() {
+        let slashes = row[..index].iter().rev().take_while(|unit| **unit == BACKSLASH).count();
+        if *unit == 124 && slashes % 2 == 0 { cells.push(Vec::new()); } else { cells.last_mut().unwrap().push(*unit); }
+    }
+    if trim(&cells[0]).is_empty() { cells.remove(0); }
+    if cells.last().is_some_and(|cell| trim(cell).is_empty()) { cells.pop(); }
+    if let Some(count) = count.filter(|count| *count > 0) { cells.resize(count, Vec::new()); }
+    cells.iter().map(|cell| {
+        let cell = trim(cell);
+        let mut text = Vec::new();
+        for (index, unit) in cell.iter().enumerate() {
+            if *unit == BACKSLASH && cell.get(index + 1) == Some(&124) { continue; }
+            text.push(*unit);
+        }
+        text
+    }).collect()
+}
+
+/// The index of the parenthesis that closes more than the text opens, or None if there is none, or an error if one is
+/// left open.
+fn closing_parenthesis(text: &[u16]) -> Result<Option<usize>, ()> {
+    if !text.contains(&41) { return Ok(None); }
+    let mut level = 0;
+    let mut index = 0;
+    while index < text.len() {
+        match text[index] {
+            BACKSLASH => index += 1,
+            40 => level += 1,
+            41 => {
+                level -= 1;
+                if level < 0 { return Ok(Some(index)); }
+            }
+            _ => (),
+        }
+        index += 1;
+    }
+    if level > 0 { Err(()) } else { Ok(None) }
+}
+
+fn token(kind: Kind, raw: &[u16], text: &[u16]) -> Token {
+    Token { kind, raw: raw.to_vec(), text: text.to_vec(), tokens: Vec::new(), inline: None, replaced: Vec::new() }
+}
+
+fn block(kind: Kind, raw: &[u16], text: &[u16]) -> Token {
+    Token { inline: Some(text.to_vec()), ..token(kind, raw, text) }
+}
+
+fn is_text(token: Option<&Token>) -> bool { token.is_some_and(|token| matches!(token.kind, Kind::Paragraph | Kind::Text)) }
+
+fn replace_last(tokens: &mut Vec<Token>, token: Token) {
+    let replaced = tokens.pop();
+    tokens.push(Token { replaced: replaced.into_iter().collect(), ..token });
+}
+
+/// The last text with a task's box whose spans are still to be found.
+fn last_task(tokens: &mut Vec<Token>) -> Option<&mut Wide> {
+    for token in tokens.iter_mut().rev() {
+        if token.inline.as_ref().is_some_and(|text| is_task(text)) { return token.inline.as_mut(); }
+        let found = match &mut token.kind {
+            Kind::List { items, .. } => items.iter_mut().rev().find_map(|item| last_task(&mut item.tokens)),
+            Kind::Table { header, rows } => header.iter_mut().chain(rows.iter_mut().flatten()).rev()
+                .map(|cell| &mut cell.text).find(|text| is_task(text)),
+            _ => last_task(&mut token.tokens),
+        };
+        if found.is_some() { return found; }
+        if let Some(text) = last_task(&mut token.replaced) { return Some(text); }
+    }
+    None
+}
+
+/// Adds a line to a paragraph.
+fn extend(token: &mut Token, raw: &[u16], text: &[u16]) {
+    if token.raw.last() != Some(&NEWLINE) { token.raw.push(NEWLINE); }
+    token.raw.extend_from_slice(raw);
+    append_line(&mut token.text, text);
+    token.inline = Some(token.text.clone());
+}
+
+// Formulas.
+
+fn is_escaped(text: &[u16], index: usize) -> bool {
+    text[..index].iter().rev().take_while(|unit| **unit == BACKSLASH).count() % 2 == 1
+}
+
+fn closing_delimiter(text: &[u16], closing: &str, start: usize) -> Option<usize> {
+    let mut index = find(text, closing, start)?;
+    while is_escaped(text, index) { index = find(text, closing, index + closing.len())?; }
+    Some(index)
+}
+
+fn is_name(unit: Option<&u16>) -> bool { unit.is_some_and(|unit| (65..91).contains(unit) || (97..123).contains(unit)) }
+
+fn looks_like_formula(text: &[u16]) -> bool {
+    let signs = wide("_^=+*/<>()[]|±≤≥≠≈∈→⇒∞∫∑√-");
+    text.iter().enumerate().any(|(index, unit)| signs.contains(unit) || *unit == BACKSLASH && is_name(text.get(index + 1)))
+}
+
+fn inline_formula(source: &[u16]) -> Option<Token> {
+    let (opening, closing) = if starts(source, "$$") { ("$$", "$$") } else if starts(source, "\\(") { ("\\(", "\\)") }
+        else if starts(source, "\\[") { ("\\[", "\\]") }
+        else if source.first() == Some(&36) && !source.get(1).is_some_and(|unit| is_space(*unit)) { ("$", "$") } else { return None; };
+    let start = opening.len();
+    let Some(end) = closing_delimiter(source, closing, start) else {
+        let rest = &source[start..];
+        let open = opening.starts_with('\\') || !is_digit(rest.first()) && !rest.contains(&NEWLINE) && looks_like_formula(rest);
+        return if open { Some(token(Kind::Formula(true), source, rest)) } else { None };
+    };
+    let text = &source[start..end];
+    let after = &source[end + 1..];
+    if opening == "$" {
+        let variable = {
+            let name = text.iter().take_while(|unit| (65..91).contains(*unit) || is_digit(Some(*unit)) || **unit == 95).count();
+            name > 0 && !is_digit(text.first()) && (name == text.len() || name + 1 == text.len()
+                && !is_name(text.last()) && !text.last().is_some_and(|unit| is_space(*unit)))
+        };
+        if text.last().is_some_and(|unit| is_space(*unit)) || is_digit(after.first()) || text.contains(&96) ||
+            variable && (is_name(after.first()) || after.first() == Some(&95)) { return None; }
+    }
+    if text.is_empty() || text.contains(&NEWLINE) { return None; }
+    Some(token(Kind::Formula(false), &source[..end + closing.len()], text))
+}
+
+fn is_table_delimiter(line: &[u16]) -> bool {
+    let spaces = indentation(line);
+    if spaces > 3 { return false; }
+    let line = &line[spaces..];
+    let line = if line.first() == Some(&124) { &line[1..] } else { line };
+    let blank = |cell: &[u16]| cell.iter().all(|unit| matches!(*unit, SPACE | TAB));
+    let mut cells: Vec<&[u16]> = line.split(|unit| *unit == 124).collect();
+    if cells.len() > 1 && blank(cells[cells.len() - 1]) { cells.pop(); }
+    cells.iter().all(|cell| {
+        let first = cell.iter().position(|unit| !matches!(*unit, SPACE | TAB)).unwrap_or(cell.len());
+        let last = cell.iter().rposition(|unit| !matches!(*unit, SPACE | TAB)).map_or(first, |index| index + 1);
+        let cell = &cell[first..last];
+        let cell = if cell.first() == Some(&58) { &cell[1..] } else { cell };
+        let cell = if cell.last() == Some(&58) { &cell[..cell.len() - 1] } else { cell };
+        !cell.is_empty() && cell.iter().all(|unit| *unit == 45)
+    })
+}
+
+fn contains_table(text: &[u16]) -> bool {
+    lines(text).windows(2).any(|pair| (pair[1].contains(&124) || pair[0].contains(&124)) && is_table_delimiter(pair[1]))
+}
+
+fn block_formula(source: &[u16]) -> Option<Token> {
+    let spaces = indentation(source);
+    if spaces > 3 { return None; }
+    let closing = if starts(&source[spaces..], "$$") { "$$" } else if starts(&source[spaces..], "\\[") { "\\]" } else { return None; };
+    let opened = spaces + 2;
+    let mut start = opened;
+    while matches!(source.get(start), Some(&(SPACE | TAB))) { start += 1; }
+    if source.get(start) == Some(&NEWLINE) { start += 1; }
+    // The first delimiter with nothing after it on its line.
+    let mut from = start;
+    while let Some(index) = find(source, closing, from) {
+        let mut end = index + 2;
+        while matches!(source.get(end), Some(&(SPACE | TAB))) { end += 1; }
+        if end < source.len() && source[end] != NEWLINE { from = index + 1; continue; }
+        let text = &source[start..index];
+        if text.is_empty() || contains_table(text) { break; }
+        return Some(token(Kind::FormulaBlock(false), &source[..(end + 1).min(source.len())], trim(text)));
+    }
+    let text = &source[start..];
+    if text.is_empty() || contains_table(text) || closing == "$$" && !looks_like_formula(text) { return None; }
+    Some(token(Kind::FormulaBlock(true), source, text))
+}
+
+/// Where a formula block could begin in a paragraph, up to the next blank line.
+fn next_block_formula(source: &[u16]) -> Option<usize> {
+    let mut position = 0;
+    for (index, line) in source.split(|unit| *unit == NEWLINE).enumerate() {
+        if index > 0 && is_blank(line) && position + line.len() < source.len() { return None; }
+        let spaces = indentation(line);
+        if spaces <= 3 && (starts(&line[spaces..], "$$") || starts(&line[spaces..], "\\[")) { return Some(position); }
+        position += line.len() + 1;
+    }
+    None
+}
+
+fn next_inline_formula(source: &[u16]) -> Option<usize> {
+    source.iter().enumerate().position(|(index, unit)|
+        *unit == 36 || *unit == BACKSLASH && matches!(source.get(index + 1), Some(&(40 | 91))))
+}
+
+pub struct Lexer {
+    rules: Rules,
+    definitions: Vec<Definition>,
+    in_link: bool,
+    link_found: bool,
+    top: bool,
+    depth: usize,
+}
+
+/// Blocks or spans inside each other, beyond which the text stays as it is.
+const DEEPEST: usize = 200;
+
+/// The blocks of a text, with what is in them.
+pub fn lex(source: &str) -> Vec<Token> {
+    let mut lexer = Lexer { rules: RULES.with(|rules| *rules), definitions: Vec::new(), in_link: false, link_found: false, top: true, depth: 0 };
+    let source = wide(&source.replace("\r\n", "\n").replace('\r', "\n"));
+    let mut tokens = Vec::new();
+    lexer.blocks(&source, &mut tokens, false);
+    lexer.fill(&mut tokens);
+    tokens
+}
+
+impl Lexer {
+    /// Finds the spans of blocks, once all definitions are known.
+    fn fill(&mut self, tokens: &mut Vec<Token>) {
+        for token in tokens {
+            self.fill(&mut token.replaced);
+            if let Some(text) = token.inline.take() { token.tokens = self.spans(&text); } else { self.fill(&mut token.tokens); }
+            match &mut token.kind {
+                Kind::List { items, .. } => for item in items { self.fill(&mut item.tokens); },
+                Kind::Table { header, rows } => for cell in header.iter_mut().chain(rows.iter_mut().flatten()) {
+                    cell.tokens = self.spans(&cell.text);
+                },
+                _ => (),
+            }
+        }
+    }
+
+    fn blocks(&mut self, mut source: &[u16], tokens: &mut Vec<Token>, mut clipped: bool) {
+        self.depth += 1;
+        while !source.is_empty() {
+            let rules = self.rules;
+            let next = if let Some(token) = block_formula(source) { token }
+            else if let Some(found) = rules.newline.find(source).filter(|found| found.end() > 0) {
+                let raw = &source[..found.end()];
+                source = &source[raw.len()..];
+                match tokens.last_mut().filter(|_| raw.len() == 1) {
+                    Some(last) => last.raw.push(NEWLINE),
+                    None => tokens.push(token(Kind::Space, raw, &[])),
+                }
+                continue;
+            } else if let Some(found) = rules.block_code.find(source) {
+                let raw = trim_blank_lines(&source[..found.end()]);
+                source = &source[raw.len()..];
+                let text = join(&lines(raw).into_iter().map(unindent_code).collect::<Vec<_>>());
+                if is_text(tokens.last()) { extend(tokens.last_mut().unwrap(), raw, &text); }
+                else { tokens.push(token(Kind::Code { language: String::new() }, raw, &text)); }
+                continue;
+            } else if let Some(found) = rules.fences.find(source) {
+                let raw = &source[..found.end()];
+                let indent = raw.iter().take_while(|unit| is_space(**unit)).count();
+                let text = join(&lines(found.group(3, source)).into_iter().map(|line| {
+                    let spaces = line.iter().take_while(|unit| is_space(**unit)).count();
+                    if starts(&raw[indent..], "```") && spaces >= indent { &line[indent..] } else { line }
+                }).collect::<Vec<_>>());
+                let language = narrow(&self.unescape(trim(found.group(2, source))));
+                token(Kind::Code { language }, raw, &text)
+            } else if let Some(found) = rules.heading.find(source) {
+                let mut text = trim(found.group(2, source));
+                let trimmed = trim_end_of(text, 35);
+                // The closing marks need a space before them.
+                if trimmed.last().is_none_or(|unit| *unit == SPACE) { text = trim(trimmed); }
+                block(Kind::Heading(found.group(1, source).len()), trim_end_of(&source[..found.end()], NEWLINE), text)
+            } else if let Some(found) = rules.hr.find(source) {
+                token(Kind::Rule, trim_end_of(&source[..found.end()], NEWLINE), &[])
+            } else if let Some(token) = self.quote(source) { token }
+            else if let Some(token) = self.list(source) { token }
+            else if let Some(found) = rules.html.find(source) {
+                let raw = trim_blank_lines(&source[..found.end()]);
+                token(Kind::Html, raw, raw)
+            } else if let Some(found) = rules.definition.find(source) {
+                let raw = trim_end_of(&source[..found.end()], NEWLINE);
+                if is_text(tokens.last()) { extend(tokens.last_mut().unwrap(), raw, raw); }
+                else {
+                    let name = collapse(&lower(found.group(1, source)));
+                    if !self.definitions.iter().any(|definition| definition.name == name) {
+                        let target = found.group(2, source);
+                        let target = if target.len() > 1 && target[0] == 60 && target.last() == Some(&62) && !target.contains(&NEWLINE)
+                            { &target[1..target.len() - 1] } else { target };
+                        let target = self.unescape(target);
+                        self.definitions.push(Definition { name, target });
+                        tokens.push(token(Kind::Definition, raw, &[]));
+                    }
+                }
+                source = &source[raw.len()..];
+                continue;
+            } else if let Some(token) = self.table(source) { token }
+            else if let Some(found) = rules.setext.find(source) {
+                let level = if found.group(2, source).first() == Some(&61) { 1 } else { 2 };
+                block(Kind::Heading(level), trim_end_of(&source[..found.end()], NEWLINE), trim(found.group(1, source)))
+            } else {
+                // A paragraph ends where a formula begins.
+                let cut = next_block_formula(&source[1..]).map_or(source, |index| &source[..index + 1]);
+                if let Some(found) = rules.paragraph.find(cut).filter(|_| self.top) {
+                    let text = found.group(1, cut);
+                    let text = if text.last() == Some(&NEWLINE) { &text[..text.len() - 1] } else { text };
+                    let raw = &cut[..found.end()];
+                    match tokens.last_mut().filter(|last| clipped && matches!(last.kind, Kind::Paragraph)) {
+                        Some(last) => extend(last, raw, text),
+                        None => tokens.push(block(Kind::Paragraph, raw, text)),
+                    }
+                    clipped = cut.len() != source.len();
+                    source = &source[raw.len()..];
+                } else {
+                    let raw = first_line(source);
+                    match tokens.last_mut().filter(|last| matches!(last.kind, Kind::Text)) {
+                        Some(last) => extend(last, raw, raw),
+                        None => tokens.push(block(Kind::Text, raw, raw)),
+                    }
+                    source = &source[raw.len().max(1)..];
+                }
+                continue;
+            };
+            source = &source[next.raw.len().max(1).min(source.len())..];
+            tokens.push(next);
+        }
+        self.top = true;
+        self.depth -= 1;
+    }
+
+    fn quote(&mut self, source: &[u16]) -> Option<Token> {
+        if self.depth > DEEPEST { return None; }
+        let found = self.rules.blockquote.find(source)?;
+        let whole = trim_end_of(&source[..found.end()], NEWLINE);
+        let mut rest: Vec<Wide> = lines(whole).into_iter().map(|line| line.to_vec()).collect();
+        let (mut raw, mut text) = (Vec::new(), Vec::new());
+        let mut tokens: Vec<Token> = Vec::new();
+        while !rest.is_empty() {
+            // Up to where the paragraph goes on without a marker.
+            let mut quoted = false;
+            let mut count = 0;
+            for line in &rest {
+                let marked = indentation(line) <= 3 && line.get(indentation(line)) == Some(&62);
+                if quoted && !marked { break; }
+                quoted |= marked;
+                count += 1;
+            }
+            let current: Vec<Wide> = rest.drain(..count).collect();
+            let current_raw = join(&current.iter().map(|line| line.as_slice()).collect::<Vec<_>>());
+            // A line that only continues must not underline a heading.
+            let shifted: Vec<Wide> = current.iter().enumerate().map(|(index, line)| {
+                if index == 0 || !is_underline(line) { return line.clone(); }
+                let mut shifted = repeated(b' ', 4);
+                shifted.extend_from_slice(&line[indentation(line)..]);
+                shifted
+            }).collect();
+            let current_text = strip_quote_markers(&join(&shifted.iter().map(|line| line.as_slice()).collect::<Vec<_>>()));
+            if raw.is_empty() { raw = current_raw; } else { append_line(&mut raw, &current_raw); }
+            if text.is_empty() { text = current_text.clone(); } else { append_line(&mut text, &current_text); }
+            let top = std::mem::replace(&mut self.top, true);
+            self.blocks(&current_text, &mut tokens, true);
+            self.top = top;
+            if rest.is_empty() { break; }
+            let continuation = join(&rest.iter().map(|line| line.as_slice()).collect::<Vec<_>>());
+            let Some(last) = tokens.last() else { continue; };
+            let last_raw = last.raw.clone();
+            match last.kind {
+                Kind::Code { .. } => break,
+                Kind::Quote => {
+                    let old = last.text.len();
+                    let mut nested = last_raw;
+                    append_line(&mut nested, &strip_quote_markers(&continuation));
+                    let Some(replacement) = self.quote(&nested) else { break; };
+                    append_line(&mut raw, &continuation);
+                    text.truncate(text.len().saturating_sub(old));
+                    text.extend_from_slice(&replacement.text);
+                    replace_last(&mut tokens, replacement);
+                    break;
+                }
+                Kind::List { .. } => {
+                    let mut nested = last_raw.clone();
+                    append_line(&mut nested, &continuation);
+                    let Some(replacement) = self.list(&nested) else { break; };
+                    raw.truncate(raw.len().saturating_sub(last_raw.len()));
+                    raw.extend_from_slice(&replacement.raw);
+                    text.truncate(text.len().saturating_sub(last_raw.len()));
+                    text.extend_from_slice(&replacement.raw);
+                    rest = lines(&nested[replacement.raw.len()..]).into_iter().map(|line| line.to_vec()).collect();
+                    replace_last(&mut tokens, replacement);
+                }
+                _ => (),
+            }
+        }
+        Some(Token { tokens, ..token(Kind::Quote, &raw, &text) })
+    }
+
+    fn list(&mut self, mut source: &[u16]) -> Option<Token> {
+        if self.depth > DEEPEST { return None; }
+        let found = self.rules.list.find(source)?;
+        let bullet = trim(found.group(1, source)).to_vec();
+        let ordered = bullet.len() > 1;
+        let start = if ordered { narrow(&bullet[..bullet.len() - 1]).parse::<u64>().ok() } else { None };
+        let mark = *bullet.last()?;
+        let mut items: Vec<Item> = Vec::new();
+        let mut list_raw = Vec::new();
+        let (mut loose, mut ends_blank) = (false, false);
+        while !source.is_empty() {
+            // The next item with the same kind of mark.
+            let spaces = indentation(source);
+            let digits = source[spaces.min(source.len())..].iter().take_while(|unit| is_digit(Some(*unit))).count();
+            let marker = spaces + digits + 1;
+            if spaces > 3 || source.get(marker - 1) != Some(&mark) || (digits > 0) != ordered || digits > 9 { break; }
+            let first = first_line(source);
+            if !matches!(first.get(marker), None | Some(&(SPACE | TAB))) { break; }
+            if self.rules.hr.find(source).is_some() { break; }
+            let mut raw = source[..(first.len() + 1).min(source.len())].to_vec();
+            source = &source[raw.len()..];
+            let mut line = expand_tabs(&first[marker..], marker);
+            let mut blank = trim(&line).is_empty();
+            let mut contents = Vec::new();
+            let indent = if blank { marker + 1 } else {
+                // More than four spaces are the start of indented code.
+                let indent = match indentation(&line) { indent if indent > 4 => 1, indent => indent };
+                contents.extend_from_slice(&line[indent..]);
+                indent + marker
+            };
+            let next = first_line(source);
+            if blank && is_blank(next) {
+                raw.extend_from_slice(next);
+                raw.push(NEWLINE);
+                source = &source[(next.len() + 1).min(source.len())..];
+            } else {
+                while !source.is_empty() {
+                    let next = first_line(source);
+                    let expanded = tabs_to_spaces(next);
+                    let interrupts = |line: &[u16]| begins(line, indent, &["```", "~~~", "#"]) || begins_rule(line, indent);
+                    if interrupts(next) || begins_html(next, indent) || begins(next, indent, &[">"]) || begins_bullet(next, indent) { break; }
+                    let next_blank = trim(next).is_empty();
+                    let dedented = &expanded[indent.min(expanded.len())..];
+                    if next_blank || indentation(&expanded) >= indent && indentation(&expanded) < expanded.len() {
+                        append_line(&mut contents, dedented);
+                    } else {
+                        // The paragraph goes on, unless the last line was something else.
+                        let shown = tabs_to_spaces(&line);
+                        if blank || indentation(&shown) >= 4 && indentation(&shown) < shown.len() || interrupts(&line) { break; }
+                        append_line(&mut contents, next);
+                    }
+                    blank = next_blank;
+                    raw.extend_from_slice(next);
+                    raw.push(NEWLINE);
+                    line = dedented.to_vec();
+                    source = &source[(next.len() + 1).min(source.len())..];
+                }
+            }
+            if !loose {
+                if ends_blank { loose = true; }
+                else {
+                    let lines = lines(&raw);
+                    ends_blank = lines.len() > 2 && is_blank(lines[lines.len() - 1]) && is_blank(lines[lines.len() - 2]);
+                }
+            }
+            list_raw.extend_from_slice(&raw);
+            items.push(Item { raw, task: is_task(&contents), checked: false, text: contents, tokens: Vec::new() });
+        }
+        let last = items.last_mut()?;
+        last.raw.truncate(trim_end(&last.raw).len());
+        last.text.truncate(trim_end(&last.text).len());
+        list_raw.truncate(trim_end(&list_raw).len());
+        for item in &mut items {
+            self.top = false;
+            self.blocks(&item.text, &mut item.tokens, false);
+            loose |= item.tokens.iter().any(|token| matches!(token.kind, Kind::Space) &&
+                token.raw.iter().filter(|unit| **unit == NEWLINE).count() > 1);
+        }
+        for index in 0..items.len() {
+            let item = &mut items[index];
+            item.task &= is_text(item.tokens.first());
+            if !item.task { continue; }
+            item.checked = find(&item.raw, "[", 0).is_some_and(|index| item.raw.get(index + 1).is_some_and(|unit| *unit != SPACE));
+            let first = &mut item.tokens[0];
+            if let Some(length) = task_marker(&first.raw) { first.raw.drain(..length); }
+            if let Some(length) = task_marker(&first.text) { first.text.drain(..length); }
+            // As in marked, this can be a heading or a cell of another item.
+            if let Some(text) = items.iter_mut().rev().find_map(|item| last_task(&mut item.tokens)) {
+                if let Some(length) = task_marker(text) { text.drain(..length); }
+            }
+        }
+        Some(token(Kind::List { start, loose, items }, &list_raw, &[]))
+    }
+
+    fn table(&mut self, source: &[u16]) -> Option<Token> {
+        let found = self.rules.table.find(source)?;
+        let delimiter = found.group(2, source);
+        if !delimiter.iter().any(|unit| matches!(*unit, 58 | 124)) { return None; }
+        let cells = |row: &[u16], count| -> Vec<Cell> {
+            split_cells(row, count).into_iter().map(|text| Cell { text, tokens: Vec::new() }).collect()
+        };
+        let header = cells(found.group(1, source), None);
+        let delimiter = if delimiter.first() == Some(&124) { &delimiter[1..] } else { delimiter };
+        let delimiter = trim_end_of(delimiter, SPACE);
+        let delimiter = if delimiter.last() == Some(&124) { &delimiter[..delimiter.len() - 1] } else { delimiter };
+        if header.len() != delimiter.split(|unit| *unit == 124).count() { return None; }
+        let body = found.group(3, source);
+        let mut rows = Vec::new();
+        if !trim(body).is_empty() {
+            let mut body = lines(body);
+            if body.len() > 1 && is_blank(body[body.len() - 1]) { body.pop(); }
+            rows = body.into_iter().map(|row| cells(row, Some(header.len()))).collect();
+        }
+        Some(token(Kind::Table { header, rows }, trim_end_of(&source[..found.end()], NEWLINE), &[]))
+    }
+
+    fn unescape(&self, text: &[u16]) -> Wide { self.rules.escaped.replace_all(text, &mut |found| found.group(1, text).to_vec()) }
+
+    fn target(&self, name: &[u16]) -> Option<&Definition> { self.definitions.iter().find(|definition| definition.name == name) }
+
+    /// Whether the text of a link has a link in it, so that it cannot be one.
+    fn holds_link(&self, text: &[u16]) -> bool {
+        if !text.contains(&91) { return false; }
+        if self.rules.skip.find_all(text).iter().any(|found| self.rules.link.find(&text[found.start()..found.end()]).is_some() &&
+            (found.start() == 0 || text[found.start() - 1] != 33)) { return true; }
+        self.rules.reference_search.find_all(text).iter().any(|found| {
+            let candidate = &text[found.start()..found.end()];
+            let name = candidate.iter().rposition(|unit| *unit == 91).unwrap_or(0);
+            candidate[0] != 33 && self.target(&candidate[name + 1..candidate.len() - 1]).is_some() &&
+                !(name > 1 && self.holds_link(&candidate[1..name - 1]))
+        })
+    }
+
+    fn mask_references(&self, text: &[u16]) -> Wide {
+        self.rules.reference_search.replace_all(text, &mut |found| {
+            let candidate = &text[found.start()..found.end()];
+            let name = candidate.iter().rposition(|unit| *unit == 91).unwrap_or(0);
+            if self.target(&candidate[name + 1..candidate.len() - 1]).is_none() { return candidate.to_vec(); }
+            let mut masked = vec![91];
+            if name > 1 && candidate[0] != 33 && self.holds_link(&candidate[1..name - 1]) {
+                masked.extend(self.mask_references(&candidate[1..name - 1]));
+                masked.extend([93, 91]);
+                masked.extend(repeated(b'a', candidate.len() - name - 2));
+            } else { masked.extend(repeated(b'a', candidate.len() - 2)); }
+            masked.push(93);
+            masked
+        })
+    }
+
+    /// The spans of a text.
+    fn spans(&mut self, source: &[u16]) -> Vec<Token> {
+        if self.depth > DEEPEST { return vec![token(Kind::Text, source, source)]; }
+        self.depth += 1;
+        let rules = self.rules;
+        // The text with everything hidden that emphasis passes over, of the same length.
+        let mut masked = if !self.definitions.is_empty() && source.contains(&91) { self.mask_references(source) } else { source.to_vec() };
+        if masked.contains(&BACKSLASH) {
+            masked = rules.escaped.replace_all(&masked, &mut |found| repeated(b'+', found.end() - found.start()));
+        }
+        if masked.iter().any(|unit| matches!(*unit, 60 | 91 | 96)) {
+            masked = rules.skip.replace_all(&masked, &mut |found| {
+                let mut hidden = vec![91];
+                hidden.extend(repeated(b'a', (found.end() - found.start()).saturating_sub(2)));
+                hidden.push(93);
+                hidden
+            });
+        }
+        let mut tokens: Vec<Token> = Vec::new();
+        let mut rest = source;
+        let mut previous: Option<u16> = None;
+        while !rest.is_empty() {
+            let before = previous.take();
+            if let Some(token) = self.span(rest, &masked, before) {
+                rest = &rest[token.raw.len().max(1).min(rest.len())..];
+                match tokens.last_mut().filter(|last| matches!((&last.kind, &token.kind), (Kind::Text, Kind::Text))) {
+                    Some(last) => {
+                        last.raw.extend_from_slice(&token.raw);
+                        last.text.extend_from_slice(&token.text);
+                    }
+                    None => tokens.push(token),
+                }
+                continue;
+            }
+            let cut = next_inline_formula(&rest[1..]).map_or(rest, |index| &rest[..index + 1]);
+            let length = rules.text.find(cut).map_or(1, |found| found.end().max(1));
+            let raw = &rest[..length];
+            rest = &rest[length..];
+            previous = if raw.last() == Some(&95) { before } else { raw.last().copied() };
+            match tokens.last_mut().filter(|last| matches!(last.kind, Kind::Text)) {
+                Some(last) => {
+                    last.raw.extend_from_slice(raw);
+                    last.text.extend_from_slice(raw);
+                }
+                None => tokens.push(token(Kind::Text, raw, raw)),
+            }
+        }
+        self.depth -= 1;
+        tokens
+    }
+
+    /// The span at the start of the text, if it is more than plain text.
+    fn span(&mut self, source: &[u16], masked: &[u16], before: Option<u16>) -> Option<Token> {
+        let rules = self.rules;
+        if let Some(token) = inline_formula(source) { return Some(token); }
+        let first = source[0];
+        if first == BACKSLASH {
+            if let Some(found) = rules.escape.find(source) { return Some(token(Kind::Escape, &source[..found.end()], found.group(1, source))); }
+        }
+        if first == 60 {
+            if let Some(found) = rules.tag.find(source) {
+                let raw = &source[..found.end()];
+                let shown = narrow(raw).to_ascii_lowercase();
+                if !self.in_link && shown.starts_with("<a ") { self.in_link = true; }
+                else if self.in_link && shown.starts_with("</a>") { self.in_link = false; }
+                return Some(token(Kind::Html, raw, raw));
+            }
+        }
+        if matches!(first, 33 | 91) {
+            if let Some(token) = self.link(source) { return Some(token); }
+            if let Some(token) = self.reference(source) { return token; }
+        }
+        if matches!(first, 42 | 95) {
+            if let Some(token) = self.emphasis(source, masked, before) { return Some(token); }
+        }
+        if first == 96 {
+            if let Some(found) = rules.code_span.find(source) {
+                let text: Wide = found.group(2, source).iter().map(|unit| if *unit == NEWLINE { SPACE } else { *unit }).collect();
+                let padded = text.first() == Some(&SPACE) && text.last() == Some(&SPACE) && text.iter().any(|unit| *unit != SPACE);
+                let text = if padded { &text[1..text.len() - 1] } else { text.as_slice() };
+                return Some(token(Kind::CodeSpan, &source[..found.end()], text));
+            }
+        }
+        if let Some(found) = rules.line_break.find(source) { return Some(token(Kind::Break, &source[..found.end()], &[])); }
+        if first == 126 {
+            if let Some(token) = self.strike(source) { return Some(token); }
+        }
+        if first == 60 {
+            if let Some(found) = rules.autolink.find(source) {
+                let text = found.group(1, source);
+                let href = if found.group(2, source).is_empty() { narrow(text) } else { std::format!("mailto:{}", narrow(text)) };
+                return Some(Token { tokens: vec![token(Kind::Text, text, text)], ..token(Kind::Link(href), &source[..found.end()], text) });
+            }
+        }
+        if self.in_link { return None; }
+        let link = self.url(source)?;
+        // A bare address ends at punctuation of a language that puts no space after it.
+        match rules.cjk_punctuation.find(&link.raw) {
+            Some(found) => self.url(&link.raw[..found.start()]),
+            None => Some(link),
+        }
+    }
+
+    fn link(&mut self, source: &[u16]) -> Option<Token> {
+        let found = self.rules.link.find(source)?;
+        let mut raw = &source[..found.end()];
+        let mut target = found.group(2, source);
+        let trimmed = trim(target);
+        if trimmed.first() == Some(&60) {
+            if trimmed.last() != Some(&62) { return None; }
+            let inner = &trimmed[..trimmed.len() - 1];
+            if (inner.len() - trim_end_of(inner, BACKSLASH).len()) % 2 == 1 { return None; }
+        } else if let Some(end) = closing_parenthesis(target).ok()? {
+            let start = if source[0] == 33 { 5 } else { 4 };
+            target = &target[..end];
+            raw = trim(&raw[..(start + found.group(1, source).len() + end).min(raw.len())]);
+        }
+        let mut href = trim(target);
+        if href.first() == Some(&60) { href = &href[1..(href.len() - 1).max(1)]; }
+        let href = self.unescape(href);
+        self.finish_link(&found, source, raw, href)
+    }
+
+    /// None if this is no reference, or Some(None) if it is one that cannot be shown as a link.
+    fn reference(&mut self, source: &[u16]) -> Option<Option<Token>> {
+        let found = match self.rules.reference.find(source) { Some(found) => found, None => self.rules.short_reference.find(source)? };
+        let name = match found.group(2, source) { [] => found.group(1, source), name => name };
+        let Some(target) = self.target(&lower(&collapse(name))).map(|definition| definition.target.clone()) else {
+            return Some(Some(token(Kind::Text, &source[..1], &source[..1])));
+        };
+        self.finish_link(&found, source, &source[..found.end()], target).map(Some)
+    }
+
+    fn finish_link(&mut self, found: &Match, source: &[u16], raw: &[u16], href: Wide) -> Option<Token> {
+        let label = found.group(1, source);
+        let text: Wide = label.iter().enumerate().filter(|(index, unit)| !(**unit == BACKSLASH && matches!(label.get(index + 1), Some(&(91 | 93)))))
+            .map(|(_, unit)| *unit).collect();
+        let image = source[0] == 33;
+        self.in_link = true;
+        let outer = std::mem::replace(&mut self.link_found, false);
+        let tokens = self.spans(&text);
+        let nested = std::mem::replace(&mut self.link_found, outer);
+        self.in_link = false;
+        if !image {
+            if nested { return None; }
+            self.link_found = true;
+        }
+        Some(Token { tokens, ..token(if image { Kind::Image } else { Kind::Link(narrow(&href)) }, raw, &text) })
+    }
+
+    fn is_cjk(&self, text: &[u16]) -> bool { self.rules.cjk.find(text).is_some() }
+
+    /// Whether the character before the text is Chinese, Japanese or Korean, or punctuation.
+    fn follows_cjk(&self, before: &[u16], source: &[u16], masked: &[u16]) -> bool {
+        if self.rules.cjk_or_punctuation.find(before).is_some() { return true; }
+        let position = masked.len().saturating_sub(source.len());
+        if before.is_empty() || position == 0 { return false; }
+        let mut index = position - 1;
+        // The character that a variation selector belongs to.
+        if (0xfe00..=0xfe0e).contains(&masked[index]) && index > 0 { index -= 1; }
+        if (0xdc00..0xe000).contains(&masked[index]) && index > 0 {
+            let Some(pair) = char_at(masked, index - 1).filter(|pair| pair.len() == 2) else { return false; };
+            let code = 0x10000 + ((pair[0] as u32 - 0xd800) << 10) + (pair[1] as u32 - 0xdc00);
+            return (917760..=917999).contains(&code) || self.is_cjk(pair);
+        }
+        self.is_cjk(&masked[index..index + 1])
+    }
+
+    fn emphasis(&mut self, source: &[u16], masked: &[u16], before: Option<u16>) -> Option<Token> {
+        let rules = self.rules;
+        let opening = rules.emphasis_start.find(source)?;
+        let group = |index| opening.group(index, source);
+        if (1..=4).all(|index| group(index).is_empty()) { return None; }
+        let previous: Wide = before.into_iter().collect();
+        if !group(4).is_empty() && char::from_u32(before.unwrap_or(32) as u32).is_some_and(char::is_alphanumeric) { return None; }
+        let next = if group(1).is_empty() { group(3) } else { group(1) };
+        if !(next.is_empty() || previous.is_empty() || rules.punctuation.find(&previous).is_some() ||
+            self.follows_cjk(&previous, source, masked) || self.is_cjk(next)) { return None; }
+        let run = count_chars(&source[..opening.end()]) - 1;
+        let (mut open, mut passed) = (run as i64, 0i64);
+        let inside_run = before == Some(source[0]);
+        let ends = if source[0] == 42 { rules.asterisk_end } else { rules.underscore_end };
+        let masked = &masked[masked.len().saturating_sub(source.len()).saturating_add(run).min(masked.len())..];
+        let mut position = 0;
+        while let Some(found) = ends.find_at(masked, position) {
+            position = if found.end() == found.start() { found.end() + 1 } else { found.end() };
+            let Some(kind) = (1..=6).find(|index| !found.group(*index, masked).is_empty()) else {
+                if position > masked.len() { break; }
+                continue;
+            };
+            let mut length = count_chars(found.group(kind, masked));
+            let first = char_at(masked, found.start()).unwrap_or(&[]);
+            let beside_cjk = kind <= 4 && (self.is_cjk(first) || char_at(masked, found.end()).is_some_and(|next| self.is_cjk(next)));
+            if matches!(kind, 3 | 4) && !beside_cjk {
+                open += length as i64;
+                continue;
+            }
+            if kind >= 5 || beside_cjk {
+                if run % 3 != 0 && (run + length) % 3 == 0 {
+                    passed += length as i64;
+                    continue;
+                }
+                if inside_run && kind >= 5 { break; }
+            }
+            open -= length as i64;
+            if open > 0 { continue; }
+            length = (length as i64).min(length as i64 + open + passed).max(0) as usize;
+            let raw = &source[..(run + found.start() + first.len() + length).min(source.len())];
+            let (kind, marks) = if run.min(length) % 2 == 1 { (Kind::Emphasis, 1) } else { (Kind::Strong, 2) };
+            let text = &raw[marks.min(raw.len())..raw.len().saturating_sub(marks).max(marks.min(raw.len()))];
+            return Some(Token { tokens: self.spans(text), ..token(kind, raw, text) });
+        }
+        None
+    }
+
+    /// Text between two tildes on each side. One is not enough, and neither side may face a space.
+    fn strike(&mut self, source: &[u16]) -> Option<Token> {
+        if !starts(source, "~~") || source.get(2).is_none_or(|unit| is_space(*unit) || *unit == 126) { return None; }
+        let mut index = 2;
+        // Whether the last character can stand before the closing marks.
+        let mut closable = false;
+        loop {
+            let unit = *source.get(index)?;
+            if closable && unit == 126 && source.get(index + 1) == Some(&126) && source.get(index + 2) != Some(&126) {
+                let text = &source[2..index];
+                return Some(Token { tokens: self.spans(text), ..token(Kind::Strike, &source[..index + 2], text) });
+            }
+            if unit == BACKSLASH {
+                // An escaped character, but not an escaped line break.
+                if source.get(index + 1).is_none_or(|unit| matches!(*unit, NEWLINE | 0x2028 | 0x2029)) { return None; }
+                closable = true;
+                index += 2;
+            } else {
+                closable = unit != 126 && !is_space(unit);
+                index += 1;
+            }
+        }
+    }
+
+    fn url(&self, source: &[u16]) -> Option<Token> {
+        let found = self.rules.url.find(source)?;
+        let mut raw = &source[..found.end()];
+        let href = if found.group(2, source) == [64] { std::format!("mailto:{}", narrow(raw)) } else {
+            // Punctuation at the end belongs to the sentence.
+            loop {
+                let length = self.rules.url_end.find(raw).map_or(0, |found| found.end() - found.start());
+                if length >= raw.len() { break; }
+                raw = &raw[..length];
+            }
+            if narrow(found.group(1, source)) == "www." { std::format!("http://{}", narrow(raw)) } else { narrow(raw) }
+        };
+        Some(Token { tokens: vec![token(Kind::Text, raw, raw)], ..token(Kind::Link(href), raw, raw) })
+    }
+}

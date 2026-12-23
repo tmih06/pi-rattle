@@ -1,0 +1,271 @@
+#![dialect(Rust)]
+
+// A model's reply while it arrives: its content blocks, what it cost and how it ended. Every model API writes into the
+// same reply, and each change is also recorded as a step for whoever shows the reply live.
+
+use crate::json::{self, Value};
+use crate::tool_arguments;
+use crate::wire::{self, count, entry, integer, number, object, text};
+use std::string::String;
+use std::string::ToString;
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind { Text, Thinking, Tool }
+
+pub struct Block {
+    pub kind: Kind,
+    /// Visible text, reasoning, or the JSON of a call's arguments.
+    pub text: String,
+    /// What the API needs back to accept the block again.
+    pub signature: Option<String>,
+    pub redacted: bool,
+    pub id: String,
+    pub name: String,
+    /// Arguments that arrived whole.
+    pub arguments: Option<Value>,
+    pub namespace: Option<Value>,
+}
+
+impl Block {
+    pub fn new(kind: Kind) -> Self {
+        Self { kind, text: String::new(), signature: None, redacted: false, id: String::new(), name: String::new(),
+            arguments: None, namespace: None }
+    }
+
+    pub fn call(id: &str, name: &str) -> Self {
+        let mut block = Self::new(Kind::Tool);
+        block.id = String::from(id);
+        block.name = String::from(name);
+        block
+    }
+
+    pub fn value(&self, finished: bool) -> Value {
+        let mut fields = Vec::new();
+        let signature_key = match self.kind {
+            Kind::Text => {
+                fields.push(entry("type", text("text")));
+                fields.push(entry("text", text(&self.text)));
+                "textSignature"
+            }
+            Kind::Thinking => {
+                fields.push(entry("type", text("thinking")));
+                fields.push(entry("thinking", text(&self.text)));
+                "thinkingSignature"
+            }
+            Kind::Tool => {
+                let (arguments, problem) = match &self.arguments {
+                    Some(arguments) if self.text.is_empty() => (arguments.clone(), None),
+                    _ if finished => tool_arguments::finished(&self.text),
+                    _ => (tool_arguments::partial(&self.text), None),
+                };
+                fields.push(entry("type", text("toolCall")));
+                fields.push(entry("id", text(&self.id)));
+                fields.push(entry("name", text(&self.name)));
+                fields.push(entry("arguments", arguments));
+                if let Some(problem) = problem { fields.push(entry("argumentsError", Value::Text(problem))); }
+                if let Some(namespace) = &self.namespace { fields.push(entry("namespace", namespace.clone())); }
+                "thoughtSignature"
+            }
+        };
+        if let Some(signature) = &self.signature { fields.push(entry(signature_key, text(signature))); }
+        if self.redacted { fields.push(entry("redacted", Value::Bool(true))); }
+        Value::Object(fields)
+    }
+}
+
+pub enum Step {
+    Begin(usize, Value),
+    Delta(usize, String),
+    End(usize, Value),
+}
+
+#[derive(Default)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// The part of `cache_write` that is kept for an hour.
+    pub cache_write_long: Option<u64>,
+    pub reasoning: Option<u64>,
+    /// The part of `output` that went into images.
+    pub image_output: Option<u64>,
+    pub total: u64,
+    /// Input, output, cache reads, cache writes and their total.
+    pub cost: [f64; 5],
+    /// Whether the provider reported the total itself.
+    pub from_provider: Option<bool>,
+}
+
+impl Usage {
+    pub fn sum(&mut self) { self.total = self.input + self.output + self.cache_read + self.cache_write; }
+
+    pub fn price(&mut self, model: &Value) {
+        let cost = json::get(model, "cost").unwrap_or(&Value::Null);
+        let tokens = (self.input + self.cache_read + self.cache_write) as f64;
+        let mut rates = cost;
+        let mut reached = -1.0;
+        for tier in wire::list(cost, "tiers") {
+            let above = number(json::get(tier, "inputTokensAbove")).unwrap_or(0.0);
+            if tokens > above && above > reached {
+                rates = tier;
+                reached = above;
+            }
+        }
+        let rate = |key: &str| number(json::get(rates, key)).unwrap_or(0.0);
+        let long = self.cache_write_long.unwrap_or(0) as f64;
+        let short = self.cache_write as f64 - long;
+        // Image models have a price of their own for the tokens of images, which are all of them if nothing else is said.
+        let image_rate = number(json::get(cost, "imageOutput"));
+        let images = if image_rate.is_none() { 0 } else { self.output.min(self.image_output.unwrap_or(self.output)) };
+        let written = rate("output") * (self.output - images) as f64 + image_rate.unwrap_or(0.0) * images as f64;
+        self.cost = [rate("input") / 1000000.0 * self.input as f64, written / 1000000.0,
+            rate("cacheRead") / 1000000.0 * self.cache_read as f64,
+            (rate("cacheWrite") * short + rate("input") * 2.0 * long) / 1000000.0, 0.0];
+        self.total_cost();
+        self.from_provider = Some(false);
+    }
+
+    fn total_cost(&mut self) { self.cost[4] = self.cost[0] + self.cost[1] + self.cost[2] + self.cost[3]; }
+
+    pub fn multiply_cost(&mut self, factor: f64) {
+        for part in self.cost.iter_mut() { *part *= factor; }
+        self.total_cost();
+    }
+
+    /// Uses the amount OpenRouter says it billed, when its accounting is complete.
+    pub fn billed(&mut self, reported: &Value) {
+        let amount = |value: Option<&Value>| number(value).filter(|value| *value >= 0.0);
+        let Some(charged) = amount(json::get(reported, "cost")) else { return; };
+        let upstream = match json::get(reported, "is_byok") {
+            Some(Value::Bool(false)) => Some(0.0),
+            Some(Value::Bool(true)) => json::get(reported, "cost_details").and_then(|details| {
+                match json::get(details, "upstream_inference_cost") {
+                    Some(Value::Null) => Some(amount(json::get(details, "upstream_inference_prompt_cost"))? +
+                        amount(json::get(details, "upstream_inference_completions_cost"))?),
+                    cost => amount(cost),
+                }
+            }),
+            _ => None,
+        };
+        if let Some(upstream) = upstream {
+            self.cost[4] = charged + upstream;
+            self.from_provider = Some(true);
+        }
+    }
+
+    pub fn value(&self) -> Value {
+        let mut cost: Vec<(String, Value)> = ["input", "output", "cacheRead", "cacheWrite", "total"].into_iter()
+            .zip(self.cost).map(|(key, value)| entry(key, wire::decimal(value))).collect();
+        if let Some(reported) = self.from_provider { cost.push(entry("totalFromProvider", Value::Bool(reported))); }
+        let mut fields = vec![entry("input", integer(self.input)), entry("output", integer(self.output)),
+            entry("cacheRead", integer(self.cache_read)), entry("cacheWrite", integer(self.cache_write)),
+            entry("totalTokens", integer(self.total)), entry("cost", Value::Object(cost))];
+        if let Some(long) = self.cache_write_long { fields.push(entry("cacheWrite1h", integer(long))); }
+        if let Some(reasoning) = self.reasoning { fields.push(entry("reasoning", integer(reasoning))); }
+        if let Some(images) = self.image_output { fields.push(entry("imageOutput", integer(images))); }
+        Value::Object(fields)
+    }
+}
+
+pub struct Reply {
+    pub blocks: Vec<Block>,
+    pub usage: Usage,
+    /// The usage in Pi's own form, from an API that reports it so.
+    pub reported_usage: Option<Value>,
+    pub stop: Option<&'static str>,
+    pub error: Option<String>,
+    pub raw_stop: Option<String>,
+    pub id: Option<String>,
+    /// The model that answered, when it is not the one that was asked.
+    pub answered_by: Option<String>,
+    /// The effort sent for this reply, for APIs that replay it.
+    pub effort: Option<String>,
+    pub diagnostics: Vec<Value>,
+    pub steps: Vec<Step>,
+    started: u128,
+}
+
+pub fn now() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis()).unwrap_or(0)
+}
+
+impl Reply {
+    pub fn new() -> Self {
+        Self { blocks: Vec::new(), usage: Usage::default(), reported_usage: None, stop: None, error: None, raw_stop: None, id: None,
+            answered_by: None, effort: None, diagnostics: Vec::new(), steps: Vec::new(), started: now() }
+    }
+
+    pub fn begin(&mut self, block: Block) -> usize {
+        let index = self.blocks.len();
+        self.steps.push(Step::Begin(index, block.value(false)));
+        self.blocks.push(block);
+        index
+    }
+
+    /// Adds to a block's text, or to the JSON of a call's arguments.
+    pub fn append(&mut self, index: usize, delta: &str) {
+        self.blocks[index].text.push_str(delta);
+        self.steps.push(Step::Delta(index, String::from(delta)));
+    }
+
+    pub fn end(&mut self, index: usize) { self.steps.push(Step::End(index, self.blocks[index].value(true))); }
+
+    pub fn has_calls(&self) -> bool { self.blocks.iter().any(|block| block.kind == Kind::Tool) }
+
+    pub fn note(&mut self, kind: &str, error: Option<&str>, details: Value) {
+        let mut fields = vec![entry("type", text(kind)), entry("timestamp", Value::Number(now().to_string()))];
+        if let Some(error) = error { fields.push(entry("error", object([("message", text(error))]))); }
+        fields.push(entry("details", details));
+        self.diagnostics.push(Value::Object(fields));
+    }
+
+    fn usage_value(&self) -> Value { self.reported_usage.clone().unwrap_or_else(|| self.usage.value()) }
+
+    /// The message as far as it has arrived, without its content.
+    pub fn head(&self, model: &Value) -> Value {
+        let usage = self.usage_value();
+        let mut fields = vec![entry("role", text("assistant")), entry("content", Value::Array(Vec::new()))];
+        for (key, source) in [("api", "api"), ("provider", "provider"), ("model", "id")] {
+            fields.push(entry(key, text(wire::field(model, source).unwrap_or(""))));
+        }
+        if let Some(effort) = &self.effort { fields.push(entry("providerThinkingLevel", text(effort))); }
+        fields.push(entry("usage", usage));
+        fields.push(entry("stopReason", text("pending")));
+        fields.push(entry("timestamp", Value::Number(self.started.to_string())));
+        for (key, value) in [("responseId", &self.id), ("responseModel", &self.answered_by)] {
+            if let Some(value) = value.as_ref().filter(|value| !value.is_empty()) { fields.push(entry(key, text(value))); }
+        }
+        Value::Object(fields)
+    }
+
+    /// The finished message. `failure` replaces whatever stop reason the model gave.
+    pub fn message(self, model: &Value, failure: Option<(&'static str, String)>) -> Value {
+        let (finished, usage) = (failure.is_none(), self.usage_value());
+        let (stop, error) = match failure {
+            Some((stop, error)) => (stop, Some(error)),
+            None => (self.stop.unwrap_or("stop"), self.error),
+        };
+        let mut fields = vec![entry("role", text("assistant")),
+            entry("content", Value::Array(self.blocks.iter().map(|block| block.value(finished)).collect()))];
+        for (key, source) in [("api", "api"), ("provider", "provider"), ("model", "id")] {
+            fields.push(entry(key, text(wire::field(model, source).unwrap_or(""))));
+        }
+        if let Some(effort) = &self.effort { fields.push(entry("providerThinkingLevel", text(effort))); }
+        fields.push(entry("usage", usage));
+        fields.push(entry("stopReason", text(stop)));
+        fields.push(entry("timestamp", Value::Number(self.started.to_string())));
+        for (key, value) in [("responseId", self.id), ("responseModel", self.answered_by), ("rawStopReason", self.raw_stop),
+            ("errorMessage", error)] {
+            if let Some(value) = value.filter(|value| !value.is_empty()) { fields.push(entry(key, Value::Text(value))); }
+        }
+        if !self.diagnostics.is_empty() { fields.push(entry("diagnostics", Value::Array(self.diagnostics))); }
+        fields.push(entry("durationMs", Value::Number(now().saturating_sub(self.started).to_string())));
+        Value::Object(fields)
+    }
+}
+
+/// A token count of a provider's usage report; absent and null count as not reported.
+pub fn tokens(usage: &Value, key: &str) -> Option<u64> { count(json::get(usage, key)) }

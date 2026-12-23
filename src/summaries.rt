@@ -1,0 +1,331 @@
+#![dialect(Rust)]
+
+//! What a model is asked for when a conversation is compacted or left for another branch.
+
+use crate::json::{self, Value};
+use crate::models::field;
+use crate::session_file::estimate;
+use std::string::String;
+use std::vec::Vec;
+
+/// The most characters of a tool's result that a summary is made from.
+const RESULT_LENGTH: usize = 2000;
+
+pub const SYSTEM: &str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
+
+const FIRST: &str = r#"The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
+
+Use this EXACT format:
+
+## Goal
+[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned by user]
+- [Or "(none)" if none were mentioned]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Any data, examples, or references needed to continue]
+- [Or "(none)" if not applicable]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+const UPDATE: &str = r#"The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
+
+Update the existing structured summary with new information. RULES:
+- PRESERVE all existing information from the previous summary
+- ADD new progress, decisions, and context from the new messages
+- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
+- UPDATE "Next Steps" based on what was accomplished
+- PRESERVE exact file paths, function names, and error messages
+- If something is no longer relevant, you may remove it
+
+Use this EXACT format:
+
+## Goal
+[Preserve existing goals, add new ones if the task expanded]
+
+## Constraints & Preferences
+- [Preserve existing, add new ones discovered]
+
+## Progress
+### Done
+- [x] [Include previously done items AND newly completed items]
+
+### In Progress
+- [ ] [Current work - update based on progress]
+
+### Blocked
+- [Current blockers - remove if resolved]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+
+## Next Steps
+1. [Update based on current state]
+
+## Critical Context
+- [Preserve important context, add new if needed]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+const TURN: &str = "The messages above are earlier context from an ongoing conversation. Later messages are stored separately and do not need to be reconstructed.
+
+Create a concise checkpoint of the user's request and the progress shown above. This checkpoint will be placed before the later messages so the conversation can continue with the necessary context.
+
+## Original Request
+[What did the user ask for?]
+
+## Progress So Far
+- [Key decisions and work completed in these messages]
+
+## Context Needed to Continue
+- [Information from these messages needed to understand the later work]
+
+Only summarize information explicitly present above. Do not infer or recreate later messages.";
+
+const BRANCH: &str = r#"Create a structured summary of this conversation branch for context when returning later.
+
+Use this EXACT format:
+
+## Goal
+[What was the user trying to accomplish in this branch?]
+
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned]
+- [Or "(none)" if none were mentioned]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Work that was started but not finished]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [What should happen next to continue this work]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+const BRANCH_PREAMBLE: &str = "The user explored a different conversation branch before returning here.
+Summary of that exploration:
+
+";
+
+/// The files that a conversation read and changed.
+#[derive(Clone, Default)]
+pub struct Files { read: Vec<String>, modified: Vec<String> }
+
+fn add(paths: &mut Vec<String>, path: &str) {
+    if !paths.iter().any(|known| known == path) { paths.push(String::from(path)); }
+}
+
+fn paths<'a>(details: &'a Value, key: &str) -> impl Iterator<Item = &'a str> {
+    match json::get(details, key) { Some(Value::Array(paths)) => paths.as_slice(), _ => &[] }.iter().filter_map(json::text)
+}
+
+impl Files {
+    fn call(&mut self, call: &Value) {
+        let Some(path) = json::get(call, "arguments").and_then(|arguments| field(arguments, "path")).filter(|path| !path.is_empty()) else { return; };
+        match field(call, "name") {
+            Some("read") => add(&mut self.read, path),
+            Some("write" | "edit") => add(&mut self.modified, path),
+            _ => (),
+        }
+    }
+
+    /// Adds the files of the tool calls in a message, or of those that a script made.
+    pub fn message(&mut self, message: &Value) {
+        let calls = match field(message, "role") {
+            Some("assistant") => json::get(message, "content"),
+            Some("toolResult") => json::get(message, "nestedCalls").and_then(|nested| json::get(nested, "calls")),
+            _ => None,
+        };
+        let Some(Value::Array(calls)) = calls else { return; };
+        let nested = field(message, "role") == Some("toolResult");
+        for call in calls.iter().filter(|call| nested || field(call, "type") == Some("toolCall")) { self.call(call); }
+    }
+
+    /// Adds the files that an earlier summary was about, unless an extension wrote it.
+    pub fn summary(&mut self, entry: &Value) {
+        if matches!(json::get(entry, "fromHook"), Some(Value::Bool(true))) { return; }
+        let Some(details) = json::get(entry, "details") else { return; };
+        for path in paths(details, "readFiles") { add(&mut self.read, path); }
+        for path in paths(details, "modifiedFiles") { add(&mut self.modified, path); }
+    }
+
+    /// The files that were only read and those that were changed.
+    fn lists(&self) -> (Vec<String>, Vec<String>) {
+        let sorted = |paths: Vec<String>| {
+            let mut paths = paths;
+            paths.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            paths
+        };
+        (sorted(self.read.iter().filter(|path| !self.modified.contains(path)).cloned().collect()), sorted(self.modified.clone()))
+    }
+
+    pub fn details(&self) -> Value {
+        let (read, modified) = self.lists();
+        let array = |paths: Vec<String>| Value::Array(paths.into_iter().map(Value::Text).collect());
+        Value::Object(vec![(String::from("readFiles"), array(read)), (String::from("modifiedFiles"), array(modified))])
+    }
+
+    /// Names the files at the end of a summary.
+    pub fn append(&self, summary: &mut String) {
+        let (read, modified) = self.lists();
+        for (tag, paths) in [("read-files", read), ("modified-files", modified)] {
+            if !paths.is_empty() { summary.push_str(&format!("\n\n<{}>\n{}\n</{}>", tag, paths.join("\n"), tag)); }
+        }
+    }
+}
+
+/// What to compact and what to keep.
+pub struct Preparation {
+    pub keep_from: String,
+    pub messages: Vec<Value>,
+    /// The start of the turn that is cut in two.
+    pub turn: Vec<Value>,
+    pub split: bool,
+    pub tokens: u64,
+    pub previous: Option<String>,
+    pub files: Files,
+}
+
+pub fn text_blocks(message: &Value, separator: &str) -> String {
+    match json::get(message, "content") {
+        Some(Value::Text(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks.iter().filter(|block| field(block, "type") == Some("text"))
+            .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join(separator),
+        _ => String::new(),
+    }
+}
+
+fn shortened(text: &str) -> String {
+    let length: usize = text.chars().map(char::len_utf16).sum();
+    if length <= RESULT_LENGTH { return String::from(text); }
+    let mut units = 0;
+    let head: String = text.chars().take_while(|ch| { units += ch.len_utf16(); units <= RESULT_LENGTH }).collect();
+    format!("{}\n\n[... {} more characters truncated]", head, length - RESULT_LENGTH)
+}
+
+/// Writes messages as text, so that the model doesn't take them for a conversation to go on with.
+pub fn serialize(messages: &[Value]) -> String {
+    let mut parts = Vec::new();
+    for message in messages.iter().filter_map(crate::agent::llm_message) {
+        match field(&message, "role") {
+            Some("user") => {
+                let text = text_blocks(&message, "");
+                if !text.is_empty() { parts.push(format!("[User]: {}", text)); }
+            }
+            Some("assistant") => {
+                let Some(Value::Array(blocks)) = json::get(&message, "content") else { continue; };
+                if blocks.iter().any(|block| field(block, "type") == Some("text")) {
+                    parts.push(format!("[Assistant]: {}", text_blocks(&message, "\n")));
+                }
+                let calls: Vec<String> = blocks.iter().filter(|block| field(block, "type") == Some("toolCall")).map(|call| {
+                    let arguments = match json::get(call, "arguments") {
+                        Some(Value::Object(fields)) => fields.iter().map(|(name, value)| format!("{}={}", name, json::stringify(value))).collect::<Vec<_>>().join(", "),
+                        _ => String::new(),
+                    };
+                    format!("{}({})", field(call, "name").unwrap_or(""), arguments)
+                }).collect();
+                if !calls.is_empty() { parts.push(format!("[Assistant tool calls]: {}", calls.join("; "))); }
+            }
+            Some("toolResult") => {
+                let text = text_blocks(&message, "");
+                if !text.is_empty() { parts.push(format!("[Tool result]: {}", shortened(&text))); }
+            }
+            _ => (),
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn focus(prompt: &mut String, instructions: Option<&str>) {
+    if let Some(instructions) = instructions.filter(|instructions| !instructions.is_empty()) {
+        prompt.push_str("\n\nAdditional focus: ");
+        prompt.push_str(instructions);
+    }
+}
+
+/// Asks for a summary of `messages`, or to bring the one before up to date.
+pub fn history_prompt(messages: &[Value], previous: Option<&str>, instructions: Option<&str>) -> String {
+    let mut prompt = format!("<conversation>\n{}\n</conversation>\n\n", serialize(messages));
+    match previous.filter(|summary| !summary.is_empty()) {
+        Some(summary) => prompt.push_str(&format!("<previous-summary>\n{}\n</previous-summary>\n\n{}", summary, UPDATE)),
+        None => prompt.push_str(FIRST),
+    }
+    focus(&mut prompt, instructions);
+    prompt
+}
+
+/// Asks for a summary of the start of a turn whose end is kept.
+pub fn turn_prompt(messages: &[Value], instructions: Option<&str>) -> String {
+    let mut prompt = format!("# Conversation\n{}\n\n# Instructions\n{}", serialize(messages), TURN);
+    focus(&mut prompt, instructions);
+    prompt
+}
+
+/// Asks for a summary of a branch, for which `instructions` may take the place of Pi's.
+pub fn branch_prompt(messages: &[Value], instructions: Option<&str>, replace: bool) -> String {
+    let mut prompt = format!("<conversation>\n{}\n</conversation>\n\n", serialize(messages));
+    match instructions.filter(|instructions| replace && !instructions.is_empty()) {
+        Some(instructions) => prompt.push_str(instructions),
+        None => {
+            prompt.push_str(BRANCH);
+            focus(&mut prompt, instructions);
+        }
+    }
+    prompt
+}
+
+/// The branch summary to store for what the model answered.
+pub fn branch_summary(answer: &str, files: &Files) -> String {
+    let mut summary = format!("{}{}", BRANCH_PREAMBLE, answer);
+    files.append(&mut summary);
+    summary
+}
+
+/// The newest messages of a branch that fit into `budget` tokens, and the files that they are about.
+pub fn branch_messages(entries: &[&Value], budget: u64) -> (Vec<Value>, Files) {
+    let mut files = Files::default();
+    for entry in entries.iter().filter(|entry| field(entry, "type") == Some("branch_summary")) { files.summary(entry); }
+    let mut messages = Vec::new();
+    let mut total = 0u64;
+    for (entry, message) in crate::session_file::branch_summary_messages(entries).into_iter().rev() {
+        files.message(&message);
+        let tokens = estimate(&message);
+        if budget > 0 && total.saturating_add(tokens) > budget {
+            if matches!(field(entry, "type"), Some("compaction" | "branch_summary")) && (total as f64) < budget as f64 * 0.9 { messages.push(message); }
+            break;
+        }
+        messages.push(message);
+        total = total.saturating_add(tokens);
+    }
+    messages.reverse();
+    (messages, files)
+}

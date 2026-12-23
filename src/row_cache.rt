@@ -1,0 +1,85 @@
+#![dialect(Rust)]
+
+//! Remembers what was drawn for the parts of a conversation, so that a key does not lay out all of it again.
+
+use crate::json::Value;
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+/// A number for everything that decides how a part looks.
+pub struct Fingerprint(u64);
+
+impl Fingerprint {
+    pub fn new() -> Self { Self(0xcbf29ce484222325) }
+
+    pub fn number(&mut self, value: u64) {
+        let mixed = (self.0 ^ value).wrapping_mul(0x9e3779b97f4a7c15);
+        self.0 = mixed ^ (mixed >> 29);
+    }
+
+    pub fn text(&mut self, text: &str) {
+        self.number(text.len() as u64);
+        let chunks = text.as_bytes().chunks_exact(8);
+        let rest = chunks.remainder();
+        for chunk in chunks {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            self.number(u64::from_le_bytes(word));
+        }
+        for &byte in rest { self.number(byte as u64 + 1); }
+    }
+
+    pub fn value(&mut self, value: &Value) {
+        match value {
+            Value::Null => self.number(1),
+            Value::Bool(value) => self.number(2 + *value as u64),
+            Value::Number(value) => { self.number(4); self.text(value); }
+            Value::Text(value) => { self.number(5); self.text(value); }
+            Value::Array(values) => {
+                self.number(6);
+                self.number(values.len() as u64);
+                for value in values { self.value(value); }
+            }
+            Value::Object(fields) => {
+                self.number(7);
+                self.number(fields.len() as u64);
+                for (key, value) in fields { self.text(key); self.value(value); }
+            }
+        }
+    }
+
+    pub fn result(&mut self, value: Option<&Value>) {
+        match value { Some(value) => self.value(value), None => self.number(8) }
+    }
+
+    pub fn finish(&self) -> u64 { self.0 }
+}
+
+#[derive(Default)]
+pub struct RowCache { look: u64, turn: u64, rows: BTreeMap<u64, (u64, Vec<String>)> }
+
+impl RowCache {
+    /// Begins to draw. Everything is forgotten if `look`, which holds for all parts, is another one.
+    pub fn begin(&mut self, look: u64) {
+        if self.look != look { self.rows.clear(); }
+        self.look = look;
+        self.turn = self.turn.wrapping_add(1);
+    }
+
+    /// Adds the rows of a part to `lines` if they are known.
+    pub fn show(&mut self, part: u64, lines: &mut Vec<String>) -> bool {
+        let Some((turn, rows)) = self.rows.get_mut(&part) else { return false; };
+        *turn = self.turn;
+        lines.extend_from_slice(rows);
+        true
+    }
+
+    pub fn keep(&mut self, part: u64, rows: &[String]) { self.rows.insert(part, (self.turn, rows.to_vec())); }
+
+    /// Forgets the parts that were not shown since `begin`.
+    pub fn end(&mut self) {
+        let turn = self.turn;
+        self.rows.retain(|_, (shown, _)| *shown == turn);
+    }
+}

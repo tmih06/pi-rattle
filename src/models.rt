@@ -1,0 +1,664 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::storage;
+use std::path::PathBuf;
+use std::string::String;
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::vec::Vec;
+
+pub struct Registry {
+    models: Vec<Model>,
+    base: Vec<Model>,
+    extensions: Vec<(String, Value)>,
+    effective_extensions: Vec<(String, Value)>,
+    configured: Vec<(String, Value)>,
+    models_path: Option<PathBuf>,
+    faux_provider: String,
+    faux_auth: bool,
+    auth_path: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct Model {
+    provider: String,
+    id: String,
+    fields: Value,
+}
+
+impl Registry {
+    pub fn faux(config: &Value) -> Result<Self, &'static str> {
+        let provider = json::get(config, "provider").and_then(json::text).unwrap_or("faux");
+        let mut registry = Self {
+            models: Vec::new(),
+            base: Vec::new(),
+            extensions: Vec::new(),
+            effective_extensions: Vec::new(),
+            configured: Vec::new(),
+            models_path: field(config, "modelsPath").map(PathBuf::from),
+            faux_provider: String::from(provider),
+            faux_auth: !matches!(json::get(config, "withConfiguredAuth"), Some(Value::Bool(false))),
+            auth_path: field(config, "authPath").map(PathBuf::from),
+        };
+        match json::get(config, "models") {
+            None | Some(Value::Null) => registry.add_default(provider)?,
+            Some(Value::Array(definitions)) if definitions.is_empty() => registry.add_default(provider)?,
+            Some(Value::Array(definitions)) => {
+                for definition in definitions {
+                    let Some(id) = json::get(definition, "id").and_then(json::text) else {
+                        return Err("model id is required");
+                    };
+                    registry.add_faux(provider, id, id, definition)?;
+                }
+            }
+            _ => return Err("models must be an array"),
+        }
+        registry.base = registry.models.clone();
+        registry.reload_models()?;
+        Ok(registry)
+    }
+
+    pub fn list(&self) -> Value {
+        Value::Array(self.models.iter().map(|model| model.fields.clone()).collect())
+    }
+
+    pub fn first(&self) -> &Value {
+        self.models.iter().find(|model| is_chat(&model.fields)).map(|model| &model.fields).unwrap_or(&self.base[0].fields)
+    }
+
+    pub fn get(&self, provider: &str, id: &str) -> Option<&Value> {
+        self.models.iter().find(|model| model.provider.as_str() == provider && model.id.as_str() == id && is_chat(&model.fields))
+            .map(|model| &model.fields)
+    }
+
+    pub fn resolve(&self, reference: &Value) -> Option<&Value> {
+        self.get(field(reference, "provider")?, field(reference, "id")?)
+    }
+
+    pub fn register_virtual(&mut self, definition: &Value) -> Result<(), &'static str> {
+        let provider = field(definition, "provider").ok_or("expected virtual provider ID")?;
+        let id = field(definition, "id").ok_or("expected virtual model ID")?;
+        let name = field(definition, "name").ok_or("expected virtual model name")?;
+        if self.get(provider, id).is_some() { return Err("duplicate virtual model"); }
+        let supported = |level: &str| match json::get(definition, "thinkingLevels") {
+            Some(Value::Array(levels)) => levels.iter().any(|value| json::text(value) == Some(level)),
+            _ => level == "off",
+        };
+        let levels = THINKING_LEVELS.iter().map(|level| {
+            (String::from(*level), if supported(level) { text(level) } else { Value::Null })
+        }).collect();
+        let fields = object([
+            ("provider", text(provider)), ("id", text(id)), ("name", text(name)), ("api", text("pi-virtual")),
+            ("baseUrl", text("")), ("thinkingLevelMap", Value::Object(levels)),
+            ("reasoning", Value::Bool(THINKING_LEVELS.iter().any(|level| *level != "off" && supported(level)))),
+            ("input", json::get(definition, "input").cloned().unwrap_or(Value::Array(vec![text("text"), text("image")]))),
+            ("contextWindow", json::get(definition, "contextWindow").cloned().unwrap_or(number("0"))),
+            ("maxTokens", json::get(definition, "maxTokens").cloned().unwrap_or(number("0"))),
+            ("cost", object([("input", number("0")), ("output", number("0")), ("cacheRead", number("0")), ("cacheWrite", number("0"))])),
+        ]);
+        self.models.push(Model { provider: String::from(provider), id: String::from(id), fields });
+        Ok(())
+    }
+
+    pub fn auth(&self, provider: &str) -> Value {
+        self.resolve_auth(provider, &Value::Null).unwrap_or(Value::Null)
+    }
+
+    pub fn auth_callback(&self, provider: &str) -> Option<&Value> {
+        self.extension(provider).filter(|config| matches!(json::get(config, "authCallback"), Some(Value::Number(_))))
+    }
+
+    pub fn stream_callback(&self, provider: &str) -> Option<&Value> {
+        self.extension(provider).and_then(|config| json::get(config, "streamCallback"))
+    }
+
+    /// The provider's `models.classify` or `models.generateImages` implementation for `api`.
+    fn model_callback(&self, provider: &str, method: &str, api: &str) -> Option<&Value> {
+        let kind = if method == "models.classify" { "classifierCallbacks" } else { "imagesCallbacks" };
+        self.extension(provider).and_then(|config| json::get(config, kind)).and_then(|callbacks| json::get(callbacks, api))
+    }
+
+    /// Models of every type for scripts, and those whose provider has credentials.
+    pub fn typed_catalog(&self) -> Value {
+        object([("models", self.list()), ("available", Value::Array(self.configured_models().into_iter().cloned().collect()))])
+    }
+
+    fn configured_models(&self) -> Vec<&Value> {
+        let credentials = self.auth_path.as_ref().and_then(|path| storage::read(path, true).ok())
+            .map(Value::Object).unwrap_or(Value::Null);
+        self.models.iter().filter(|model| {
+            let provider = model.provider.as_str();
+            let oauth = self.extension(provider).and_then(|config| json::get(config, "oauthAuth"));
+            field(&model.fields, "api") == Some("pi-virtual")
+                || self.auth_callback(provider).is_some()
+                || matches!(oauth, Some(Value::Number(_))) &&
+                    json::get(&credentials, provider).is_some_and(|credential| field(credential, "type") == Some("oauth"))
+                || !matches!(self.auth(provider), Value::Null)
+        }).map(|model| &model.fields).collect()
+    }
+
+    pub fn auth_status(&self, provider: &str) -> Result<Value, &'static str> {
+        let config = self.extension(provider);
+        let stored = match self.auth_path.as_ref() {
+            Some(path) => json::get(&Value::Object(storage::read(path, true)?), provider).cloned().unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        let (configured, source) = match field(&stored, "type") {
+            Some("api_key") => (field(&stored, "key")
+                .and_then(|key| crate::credentials::resolve_stored_key(key, json::get(&stored, "env")))
+                .is_some_and(|key| !key.is_empty()), Some("stored")),
+            Some("oauth") => (matches!(config.and_then(|config| json::get(config, "oauthAuth")), Some(Value::Number(_))), Some("stored")),
+            _ if provider == self.faux_provider.as_str() && self.faux_auth => (true, Some("runtime")),
+            _ => match config.and_then(|config| field(config, "apiKey")) {
+                Some(key) if crate::credentials::resolve_key(key).is_some_and(|key| !key.is_empty()) => {
+                    let has_override = self.extensions.iter().find(|entry| entry.0.as_str() == provider)
+                        .and_then(|entry| field(&entry.1, "apiKey")).is_some();
+                    (true, Some(if has_override { "fallback" } else { "models_json_key" }))
+                }
+                _ => (false, None),
+            },
+        };
+        let mut fields = vec![(String::from("configured"), Value::Bool(configured))];
+        if let Some(source) = source { fields.push((String::from("source"), text(source))); }
+        Ok(Value::Object(fields))
+    }
+
+    pub fn credential(&self, provider: &str) -> Result<Value, &'static str> {
+        let Some(path) = self.auth_path.as_ref() else { return Ok(Value::Null); };
+        let stored = Value::Object(storage::read(path, true)?);
+        let mut credential = json::get(&stored, provider).cloned().unwrap_or(Value::Null);
+        if field(&credential, "type") == Some("api_key") {
+            let resolved = field(&credential, "key")
+                .and_then(|key| crate::credentials::resolve_stored_key(key, json::get(&credential, "env")));
+            if let Value::Object(fields) = &mut credential {
+                if let Some(value) = resolved {
+                    json::set_entry(fields, String::from("key"), Value::Text(value));
+                } else { fields.retain(|(name, _)| name.as_str() != "key"); }
+            }
+        }
+        Ok(credential)
+    }
+
+    pub fn credential_list(&self) -> Result<Value, &'static str> {
+        let Some(path) = self.auth_path.as_ref() else { return Ok(Value::Array(Vec::new())); };
+        Ok(Value::Array(storage::read(path, true)?.into_iter().filter_map(|(name, credential)| {
+            Some(object([("providerId", Value::Text(name)), ("type", text(field(&credential, "type")?))]))
+        }).collect()))
+    }
+
+    pub fn edit_credential<F: FnOnce(Value) -> Result<Value, &'static str> + Drop>(
+        &self, provider: &str, delete: bool, edit: F,
+    ) -> Result<Value, &'static str> {
+        let path = self.auth_path.as_ref().ok_or("no credential storage")?;
+        let parent = PathBuf::from(path.as_path().parent().ok_or("missing credential directory")?);
+        let name = path.as_path().file_name().and_then(|name| name.to_str()).ok_or("invalid credential filename")?;
+        storage::locked_with_attempts(&parent, name, true, 1501, |path| {
+            let mut stored = storage::read(path, true)?;
+            if delete {
+                stored.retain(|(key, _)| key.as_str() != provider);
+                storage::replace_private(path, &Value::Object(stored))?;
+                return Ok(Value::Null);
+            }
+            let current = stored.iter().find(|(key, _)| key.as_str() == provider)
+                .map(|(_, value)| value.clone()).unwrap_or(Value::Null);
+            let next = edit(current.clone())?;
+            if matches!(next, Value::Null) { return Ok(current); }
+            if !matches!(field(&next, "type"), Some("api_key" | "oauth")) { return Err("invalid fixture credential"); }
+            json::set_entry(&mut stored, String::from(provider), next.clone());
+            storage::replace_private(path, &Value::Object(stored))?;
+            Ok(next)
+        })
+    }
+
+    pub fn oauth_auth<F: FnMut(&Value, &str, Vec<Value>) -> Result<Value, &'static str> + Drop>(
+        &self, provider: &str, request: &Value, mut call: F,
+    ) -> Result<Option<Value>, &'static str> {
+        let (Some(path), Some(config)) = (self.auth_path.as_ref(), self.extension(provider)) else { return Ok(None); };
+        if field(request, "apiKey").is_some() &&
+            (self.auth_callback(provider).is_some() || field(config, "apiKey").is_some()) { return Ok(None); }
+        if !matches!(json::get(config, "oauthAuth"), Some(Value::Number(_))) { return Ok(None); }
+        let stored = Value::Object(storage::read(path, true)?);
+        let Some(credential) = json::get(&stored, provider).filter(|value| field(value, "type") == Some("oauth")) else { return Ok(None); };
+        let explicit_window = match json::get(request, "minOAuthValidityMs") {
+            Some(Value::Number(value)) => value.as_str().parse::<u128>().ok(),
+            _ => None,
+        };
+        let window = explicit_window.unwrap_or(0).max(300_000);
+        let credential = if oauth_expiring(credential, window) {
+            let parent = PathBuf::from(path.as_path().parent().ok_or("missing credential directory")?);
+            let name = path.as_path().file_name().and_then(|name| name.to_str()).ok_or("invalid credential filename")?;
+            let updated = storage::locked_with_attempts(&parent, name, true, 1501, |path| {
+                let mut stored = storage::read(path, true)?;
+                let Some(current) = stored.iter().find(|(key, _)| key.as_str() == provider).map(|(_, value)| value)
+                    .filter(|value| field(value, "type") == Some("oauth")) else { return Ok(None); };
+                if !oauth_expiring(current, window) { return Ok(Some(current.clone())); }
+                let updated = call(config, "oauthRefresh", vec![current.clone()])?;
+                if field(&updated, "type") != Some("oauth") || field(&updated, "access").is_none() ||
+                    field(&updated, "refresh").is_none() || oauth_expiry(&updated).is_none() {
+                    return Err("invalid refreshed OAuth credential");
+                }
+                json::set_entry(&mut stored, String::from(provider), updated.clone());
+                storage::replace_private(path, &Value::Object(stored))?;
+                Ok(Some(updated))
+            })?;
+            let Some(updated) = updated else { return Ok(Some(Value::Null)); };
+            if explicit_window.is_some() && oauth_expiring(&updated, window) {
+                return Err("OAuth refresh returned a token that expires too soon");
+            }
+            updated
+        } else { credential.clone() };
+        let env = json::get(&credential, "env").cloned();
+        let Value::Object(mut auth) = call(config, "oauthAuth", vec![credential])? else {
+            return Err("invalid OAuth request auth");
+        };
+        apply_auth_headers(Some(config), request, env.as_ref(), &mut auth)?;
+        let auth = Value::Object(auth);
+        Ok(Some(object([("auth", auth), ("source", text("OAuth"))])))
+    }
+
+    pub fn stream_fixture<F: FnOnce(&str, &Value) -> Result<Value, &'static str> + Drop>(
+        &self, request: &Value, resolve: F,
+    ) -> Result<(Value, Vec<Value>), &'static str> {
+        let requested = json::get(request, "model").ok_or("expected model")?;
+        let model = if field(requested, "api").is_some() && (field(request, "method").is_some() || self.resolve(requested).is_some()) { requested }
+            else { self.resolve(requested).ok_or("unknown model")? };
+        let provider = field(model, "provider").ok_or("expected provider")?;
+        let callback = match field(request, "method") {
+            Some(method) => self.model_callback(provider, method, field(model, "api").unwrap_or(""))
+                .ok_or("no implementation registered for model API")?,
+            None => self.stream_callback(provider).ok_or("no stream implementation registered for provider")?,
+        };
+        let transcript = json::get(request, "context").cloned().ok_or("expected provider context")?;
+        let options = json::get(request, "options").unwrap_or(&Value::Null);
+        let auth_request = object([
+            ("model", model.clone()),
+            ("apiKey", json::get(options, "apiKey").cloned().unwrap_or(Value::Null)),
+            ("env", json::get(options, "env").cloned().unwrap_or(Value::Null)),
+        ]);
+        let resolution = resolve(provider, &auth_request)?;
+        let auth = json::get(&resolution, "auth").ok_or("provider is not configured")?;
+        let mut options_fields = match options {
+            Value::Object(fields) => fields.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(key) = json::get(options, "apiKey").filter(|key| json::text(key).is_some())
+            .or_else(|| json::get(auth, "apiKey")) {
+            json::set_entry(&mut options_fields, String::from("apiKey"), key.clone());
+        }
+        let mut headers = match json::get(auth, "headers") {
+            Some(Value::Object(headers)) => headers.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(Value::Object(overrides)) = json::get(options, "headers") {
+            for (name, value) in overrides {
+                headers.retain(|(old, _)| !old.eq_ignore_ascii_case(name));
+                json::set_entry(&mut headers, name.clone(), value.clone());
+            }
+        }
+        if !headers.is_empty() {
+            json::set_entry(&mut options_fields, String::from("headers"), Value::Object(headers));
+        }
+        let mut env = match json::get(&resolution, "env") {
+            Some(Value::Object(env)) => env.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(Value::Object(overrides)) = json::get(options, "env") {
+            for (name, value) in overrides {
+                json::set_entry(&mut env, name.clone(), value.clone());
+            }
+        }
+        if !env.is_empty() {
+            json::set_entry(&mut options_fields, String::from("env"), Value::Object(env));
+        }
+        Ok((object([("callback", callback.clone())]),
+            vec![model_with_auth(model, Some(auth)), transcript, Value::Object(options_fields)]))
+    }
+
+    pub fn resolve_auth(&self, provider: &str, request: &Value) -> Result<Value, &'static str> {
+        let config = self.extension(provider);
+        if config.is_none() && provider != self.faux_provider.as_str() { return Ok(Value::Null); }
+        let credential = self.fixture_credential(provider, request)?;
+        let credential_env = json::get(&credential, "env");
+        let env = credential_env.or_else(|| json::get(request, "env"));
+        let (key, source) = if let Some(key) = field(&credential, "key") {
+            let resolved = if field(request, "apiKey").is_some() { Some(String::from(key)) }
+                else { crate::credentials::resolve_stored_key(key, env) };
+            (resolved.map(Value::Text), "stored credential")
+        } else {
+            (config.and_then(|config| field(config, "apiKey"))
+                .and_then(|value| crate::credentials::resolve_key_with_env(value, env)).map(Value::Text), "configured API key")
+        };
+        let Some(key) = key.filter(|value| json::text(value).is_some_and(|key| !key.is_empty())) else { return Ok(Value::Null); };
+        let mut fields = vec![(String::from("apiKey"), key.clone())];
+        apply_auth_headers(config, request, env, &mut fields)?;
+        let mut result = vec![(String::from("auth"), Value::Object(fields)), (String::from("source"), text(source))];
+        if let Some(env) = credential_env { result.push((String::from("env"), env.clone())); }
+        Ok(Value::Object(result))
+    }
+
+    pub fn fixture_credential(&self, provider: &str, request: &Value) -> Result<Value, &'static str> {
+        let requested_env = json::get(request, "env");
+        if field(request, "apiKey").is_none() {
+            if let Some(path) = self.auth_path.as_ref() {
+                let credentials = Value::Object(storage::read(path, true)?);
+                if let Some(Value::Object(stored)) = json::get(&credentials, provider)
+                    .filter(|credential| field(credential, "type") == Some("api_key")) {
+                    let mut credential = stored.clone();
+                    if let Some(Value::Object(overrides)) = requested_env {
+                        let mut env = match credential.iter().find(|(key, _)| key.as_str() == "env") {
+                            Some((_, Value::Object(env))) => env.clone(),
+                            _ => Vec::new(),
+                        };
+                        for (name, value) in overrides {
+                            json::set_entry(&mut env, name.clone(), value.clone());
+                        }
+                        json::set_entry(&mut credential, String::from("env"), Value::Object(env));
+                    }
+                    return Ok(Value::Object(credential));
+                }
+            }
+        }
+        let key = field(request, "apiKey").or_else(|| {
+            if provider == self.faux_provider.as_str() && self.faux_auth { Some("faux-key") } else { None }
+        });
+        let Some(key) = key else { return Ok(Value::Null); };
+        let mut fields = vec![(String::from("type"), text("api_key")), (String::from("key"), text(key))];
+        if let Some(env @ Value::Object(_)) = requested_env {
+            fields.push((String::from("env"), env.clone()));
+        }
+        Ok(Value::Object(fields))
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let mut providers = Vec::new();
+        for name in std::iter::once(&self.faux_provider).chain(self.configured.iter().chain(self.extensions.iter()).map(|entry| &entry.0)) {
+            if providers.iter().any(|provider| field(provider, "id") == Some(name.as_str())) { continue; }
+            let config = self.extension(name.as_str());
+            let models = Value::Array(self.models.iter().filter(|model| model.provider.as_str() == name.as_str())
+                .map(|model| model.fields.clone()).collect());
+            let mut fields = vec![(String::from("id"), Value::Text(name.clone())),
+                (String::from("name"), text(config.and_then(|config| field(config, "name")).unwrap_or(name.as_str()))),
+                (String::from("models"), models)];
+            if let Some(url) = config.and_then(|config| field(config, "baseUrl")) {
+                fields.push((String::from("baseUrl"), text(url)));
+            }
+            providers.push(Value::Object(fields));
+        }
+        let available = self.configured_models().into_iter().filter(|model| is_chat(model)).cloned().collect();
+        object([("models", self.list()), ("available", Value::Array(available)), ("providers", Value::Array(providers))])
+    }
+
+    pub fn register_provider(&mut self, params: &Value) -> Result<Value, &'static str> {
+        let name = field(params, "provider").filter(|name| !name.trim().is_empty()).ok_or("expected provider ID")?;
+        let Some(Value::Object(config)) = json::get(params, "config") else { return Err("expected provider config"); };
+        if config.iter().any(|(name, _)| !matches!(name.as_str(), "name" | "api" | "baseUrl" | "apiKey" | "models" | "headers" | "authHeader" | "streamCallback" | "classifierCallbacks" | "imagesCallbacks" | "authCallback" | "oauthAuth" | "oauthRefresh")) {
+            return Err("unsupported provider config field");
+        }
+        self.compose(name, &Value::Object(config.clone()))?;
+        let mut effective = match self.extensions.iter().find(|entry| entry.0.as_str() == name).map(|entry| &entry.1) {
+            Some(Value::Object(fields)) => fields.clone(),
+            _ => Vec::new(),
+        };
+        for (field, value) in config {
+            json::set_entry(&mut effective, field.clone(), value.clone());
+        }
+        let effective = Value::Object(effective);
+        let config = Self::merge_config(self.configured.iter().find(|entry| entry.0.as_str() == name).map(|entry| &entry.1), &effective);
+        let models = self.compose(name, &config)?;
+        self.replace_models(name, models);
+        json::set_entry(&mut self.extensions, String::from(name), effective);
+        json::set_entry(&mut self.effective_extensions, String::from(name), config);
+        Ok(self.snapshot())
+    }
+
+    pub fn unregister_provider(&mut self, name: &str) -> Value {
+        if let Some(index) = self.extensions.iter().position(|entry| entry.0.as_str() == name) {
+            self.extensions.remove(index);
+            self.effective_extensions.retain(|entry| entry.0.as_str() != name);
+            let models = self.compose(name, self.extension(name).unwrap_or(&Value::Null)).unwrap_or_default();
+            self.replace_models(name, models);
+        }
+        self.snapshot()
+    }
+
+    fn extension(&self, provider: &str) -> Option<&Value> {
+        self.effective_extensions.iter().find(|entry| entry.0.as_str() == provider).map(|entry| &entry.1)
+            .or_else(|| self.configured.iter().find(|entry| entry.0.as_str() == provider).map(|entry| &entry.1))
+    }
+
+    fn merge_config(base: Option<&Value>, extension: &Value) -> Value {
+        let mut fields = match base {
+            Some(Value::Object(fields)) => fields.clone(),
+            _ => Vec::new(),
+        };
+        if let Value::Object(overrides) = extension {
+            for (key, value) in overrides { json::set_entry(&mut fields, key.clone(), value.clone()); }
+        }
+        Value::Object(fields)
+    }
+
+    pub fn reload_models(&mut self) -> Result<(), &'static str> {
+        let Some(path) = self.models_path.as_ref() else { return Ok(()); };
+        let config = Value::Object(storage::read(path, true)?);
+        let providers = match json::get(&config, "providers") {
+            Some(Value::Object(entries)) => entries.clone(),
+            None => Vec::new(),
+            _ => return Err("expected model providers object"),
+        };
+        let mut composed = Vec::new();
+        let mut effective_extensions = Vec::new();
+        for (name, configured) in &providers {
+            if !matches!(configured, Value::Object(_)) { return Err("expected configured provider object"); }
+            let override_config = self.extensions.iter().find(|entry| &entry.0 == name).map(|entry| &entry.1);
+            let config = override_config.map(|extension| Self::merge_config(Some(configured), extension));
+            composed.push((name.clone(), self.compose(name.as_str(), config.as_ref().unwrap_or(configured))?));
+            if let Some(config) = config { effective_extensions.push((name.clone(), config)); }
+        }
+        for (name, config) in &self.extensions {
+            if !providers.iter().any(|entry| &entry.0 == name) {
+                composed.push((name.clone(), self.compose(name.as_str(), config)?));
+                effective_extensions.push((name.clone(), config.clone()));
+            }
+        }
+        self.models.retain(|model| field(&model.fields, "api") == Some("pi-virtual"));
+        let virtual_models = std::mem::replace(&mut self.models, self.base.clone());
+        for (name, models) in composed { self.replace_models(name.as_str(), models); }
+        self.models.extend(virtual_models);
+        self.configured = providers;
+        self.effective_extensions = effective_extensions;
+        Ok(())
+    }
+
+    fn replace_models(&mut self, provider: &str, models: Vec<Model>) {
+        let matches = |model: &Model| model.provider.as_str() == provider && field(&model.fields, "api") != Some("pi-virtual");
+        let index = self.models.iter().position(matches).unwrap_or(self.models.len());
+        self.models.retain(|model| !matches(model));
+        for (offset, model) in models.into_iter().enumerate() {
+            self.models.insert(index + offset, model);
+        }
+    }
+
+    fn compose(&self, provider: &str, config: &Value) -> Result<Vec<Model>, &'static str> {
+        let defaults = self.base.iter().filter(|model| model.provider.as_str() == provider);
+        let url = field(config, "baseUrl");
+        let Some(definitions) = json::get(config, "models") else {
+            return Ok(defaults.map(|model| {
+                let mut model = model.clone();
+                if let (Some(url), Value::Object(fields)) = (url, &mut model.fields) {
+                    json::set_entry(fields, String::from("baseUrl"), text(url));
+                }
+                model
+            }).collect());
+        };
+        let Value::Array(definitions) = definitions else { return Err("models must be an array"); };
+        definitions.iter().map(|definition| {
+            let id = field(definition, "id").filter(|id| !id.is_empty()).ok_or("expected registered model ID")?;
+            let kind = field(definition, "type").unwrap_or("chat");
+            if !matches!(kind, "chat" | "image" | "classifier") { return Err("invalid registered model type"); }
+            let fallback = defaults.clone().find(|model| model.id.as_str() == id && kind == "chat").map(|model| &model.fields);
+            let api = field(definition, "api").or_else(|| if kind == "chat" { field(config, "api") } else { None })
+                .or_else(|| fallback.and_then(|model| field(model, "api"))).ok_or("registered model requires an API")?;
+            let base_url = field(definition, "baseUrl").or(url).or_else(|| fallback.and_then(|model| field(model, "baseUrl")))
+                .filter(|url| !url.is_empty()).ok_or("registered model requires a base URL")?;
+            let Value::Object(mut fields) = definition.clone() else { return Err("expected registered model object"); };
+            fields.retain(|(name, _)| name.as_str() != "headers");
+            for (name, value) in [("api", api), ("baseUrl", base_url), ("provider", provider)] {
+                json::set_entry(&mut fields, String::from(name), text(value));
+            }
+            Ok(Model { provider: String::from(provider), id: String::from(id), fields: Value::Object(fields) })
+        }).collect()
+    }
+
+    pub fn next<'a>(&'a self, current: Option<&Value>, scope: &'a [Value], backwards: bool) -> Option<(&'a Value, Option<&'a str>)> {
+        let visible: Vec<(&Value, Option<&str>)> = if scope.is_empty() {
+            self.models.iter().filter(|model| is_chat(&model.fields)).map(|model| (&model.fields, None)).collect()
+        } else {
+            scope.iter().filter_map(|item| Some((self.resolve(json::get(item, "model")?)?, field(item, "thinkingLevel")))).collect()
+        };
+        if visible.is_empty() { return None; }
+        let index = current.and_then(|model| visible.iter().position(|(candidate, _)| {
+            field(candidate, "provider") == field(model, "provider") && field(candidate, "id") == field(model, "id")
+        }));
+        match index {
+            Some(_) if visible.len() == 1 => None,
+            Some(index) if backwards => Some(visible[(index + visible.len() - 1) % visible.len()]),
+            Some(index) => Some(visible[(index + 1) % visible.len()]),
+            None if backwards => visible.last().copied(),
+            None => visible.first().copied(),
+        }
+    }
+
+    fn add_default(&mut self, provider: &str) -> Result<(), &'static str> {
+        self.add_faux(provider, "faux-1", "Faux Model", &Value::Null)
+    }
+
+    fn add_faux(&mut self, provider: &str, id: &str, name: &str, options: &Value) -> Result<(), &'static str> {
+        let mut fields = Vec::new();
+        for (key, value) in [
+            ("id", text(id)), ("name", text(name)), ("api", text("faux")), ("provider", text(provider)),
+            ("baseUrl", text("http://localhost:0")), ("reasoning", Value::Bool(false)),
+            ("input", Value::Array([text("text"), text("image")].into_iter().collect())),
+            ("contextWindow", number("128000")), ("maxTokens", number("16384")),
+            ("cost", Value::Object(["input", "output", "cacheRead", "cacheWrite"].into_iter()
+                .map(|key| (String::from(key), number("0"))).collect())),
+        ] {
+            fields.push((String::from(key), value));
+        }
+        for key in ["name", "reasoning", "input", "inputLimits", "cost", "contextWindow", "maxTokens", "rank", "label", "thinkingLevelMap"] {
+            if let Some(value) = json::get(options, key) {
+                json::set_entry(&mut fields, String::from(key), value.clone());
+            }
+        }
+        self.models.push(Model { provider: String::from(provider), id: String::from(id), fields: Value::Object(fields) });
+        Ok(())
+    }
+}
+
+pub fn model_with_auth(model: &Value, auth: Option<&Value>) -> Value {
+    let mut model = model.clone();
+    if let (Value::Object(fields), Some(url)) = (&mut model, auth.and_then(|auth| field(auth, "baseUrl"))) {
+        json::set_entry(fields, String::from("baseUrl"), text(url));
+    }
+    model
+}
+
+fn resolve_headers(value: Option<&Value>, env: Option<&Value>, headers: &mut Vec<(String, Value)>,
+                   case_insensitive: bool) -> Result<(), &'static str> {
+    if let Some(Value::Object(entries)) = value {
+        for (name, value) in entries {
+            let value = json::text(value).and_then(|value| crate::credentials::resolve_key_with_env(value, env))
+                .ok_or("could not resolve configured auth header")?;
+            if case_insensitive { headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name)); }
+            json::set_entry(headers, name.clone(), Value::Text(value));
+        }
+    }
+    Ok(())
+}
+
+fn apply_auth_headers(config: Option<&Value>, request: &Value, env: Option<&Value>, auth: &mut Vec<(String, Value)>)
+    -> Result<(), &'static str> {
+    let mut headers = match auth.iter().find(|(name, _)| name.as_str() == "headers") {
+        Some((_, Value::Object(headers))) => headers.clone(),
+        _ => Vec::new(),
+    };
+    resolve_headers(config.and_then(|config| json::get(config, "headers")), env, &mut headers, false)?;
+    if matches!(config.and_then(|config| json::get(config, "authHeader")), Some(Value::Bool(true))) {
+        let key = auth.iter().find(|(name, _)| name.as_str() == "apiKey")
+            .and_then(|(_, value)| json::text(value)).filter(|key| !key.is_empty())
+            .ok_or("authHeader requires a resolved API key")?;
+        json::set_entry(&mut headers, String::from("Authorization"), Value::Text(format!("Bearer {}", key)));
+    }
+    if let (Some(model), Some(Value::Array(models))) = (json::get(request, "model"), config.and_then(|value| json::get(value, "models"))) {
+        let definition = models.iter().rev().find(|definition| field(definition, "id") == field(model, "id")
+            && field(definition, "type").unwrap_or("chat") == field(model, "type").unwrap_or("chat"));
+        resolve_headers(definition.and_then(|value| json::get(value, "headers")), env, &mut headers, true)?;
+    }
+    if !headers.is_empty() { json::set_entry(auth, String::from("headers"), Value::Object(headers)); }
+    Ok(())
+}
+
+pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+pub fn available_thinking_levels(model: Option<&Value>, overrides: Option<&Value>) -> Vec<&'static str> {
+    THINKING_LEVELS.iter().enumerate().filter(|(index, level)| {
+        let Some(model) = model else { return true; };
+        if matches!(json::get(model, "reasoning"), Some(Value::Bool(false)) | None) { return *index == 0; }
+        let map = overrides.or_else(|| json::get(model, "thinkingLevelMap"));
+        match map.and_then(|map| json::get(map, level)) {
+            Some(Value::Null) => false,
+            Some(_) => true,
+            None => *index < 5,
+        }
+    }).map(|(_, level)| *level).collect()
+}
+
+pub fn next_thinking_level(model: Option<&Value>, overrides: Option<&Value>, current: &str) -> Option<&'static str> {
+    let model = model?;
+    if !matches!(json::get(model, "reasoning"), Some(Value::Bool(true))) { return None; }
+    let levels = available_thinking_levels(Some(model), overrides);
+    let index = levels.iter().position(|level| *level == current).map_or(0, |index| index + 1);
+    levels.get(index).or_else(|| levels.first()).copied()
+}
+
+pub fn thinking_level(model: Option<&Value>, overrides: Option<&Value>, requested: &str) -> &'static str {
+    let available = available_thinking_levels(model, overrides);
+    let requested = THINKING_LEVELS.iter().position(|level| *level == requested).unwrap_or(0);
+    let mut previous = "off";
+    for level in available {
+        if THINKING_LEVELS[requested..].contains(&level) { return level; }
+        previous = level;
+    }
+    previous
+}
+
+pub fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    json::get(value, key).and_then(json::text)
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(String::from(value))
+}
+
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(name, value)| (String::from(name), value)).collect())
+}
+
+fn is_chat(model: &Value) -> bool {
+    matches!(field(model, "type"), None | Some("chat"))
+}
+
+fn number(value: &str) -> Value {
+    Value::Number(String::from(value))
+}
+
+fn oauth_expiry(credential: &Value) -> Option<u128> {
+    match json::get(credential, "expires") {
+        Some(Value::Number(value)) => value.as_str().parse::<u128>().ok(),
+        _ => None,
+    }
+}
+
+fn oauth_expiring(credential: &Value, window: u128) -> bool {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|time| time.as_millis()).unwrap_or(0);
+    now.saturating_add(window) >= oauth_expiry(credential).unwrap_or(0)
+}

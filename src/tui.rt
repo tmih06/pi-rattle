@@ -1,0 +1,803 @@
+#![dialect(Rust)]
+
+use crate::{grapheme, terminal_image, width, wrap};
+use core::cell::RefCell;
+use std::rc::RcSlice;
+use std::string::String;
+use std::vec::Vec;
+
+const BEGIN: &str = "\x1b[?2026h\x1b[?7s\x1b[?7l";
+const END: &str = "\x1b[?7h\x1b[?7r\x1b[?2026l";
+const RESET: &str = "\x1b[0m\x1b]8;;\x07";
+const MAX_RENDER_WRITE_BYTES: usize = 1024 * 1024;
+pub const CURSOR_MARKER: &str = "\x1b_pi:c\x07";
+
+struct FrameWriter<W> {
+    write: W,
+    buffer: String,
+    started: bool,
+}
+
+impl<W: FnMut(&str) -> Result<(), &'static str>> FrameWriter<W> {
+    fn new(write: W) -> Self {
+        Self { write, buffer: String::new(), started: false }
+    }
+
+    fn append(&mut self, mut value: &str) -> Result<(), &'static str> {
+        if value.is_empty() { return Ok(()); }
+        if !self.started {
+            self.buffer.push_str(BEGIN);
+            self.started = true;
+        }
+        while !value.is_empty() {
+            let mut end = value.len().min(MAX_RENDER_WRITE_BYTES - self.buffer.len());
+            while !value.is_char_boundary(end) { end -= 1; }
+            if end == 0 {
+                (self.write)(&self.buffer)?;
+                self.buffer.clear();
+            } else {
+                self.buffer.push_str(&value[..end]);
+                value = &value[end..];
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), &'static str> {
+        if !self.started { return Ok(()); }
+        self.append(END)?;
+        (self.write)(&self.buffer)
+    }
+}
+
+pub fn composite_line(base: &str, overlay: &str, column: usize, overlay_width: usize, columns: usize) -> String {
+    if terminal_image::is_image_line(base) { return String::from(base); }
+    let column = column.min(columns);
+    let overlay_width = overlay_width.min(columns - column);
+    let after = column + overlay_width;
+    let remainder = columns - after;
+    let base = width::extract_segments(base, column, after, remainder, true);
+    let (overlay, cells) = width::slice_cells(overlay, 0, overlay_width, true);
+    let result = format!("{}{}{}{}{}{}{}{}", base.before, " ".repeat(column - base.before_width), RESET,
+        overlay, " ".repeat(overlay_width - cells), RESET, base.after, " ".repeat(remainder - base.after_width));
+    if width::visible(&result) > columns { width::slice_cells(&result, 0, columns, true).0 } else { result }
+}
+
+pub trait Component {
+    fn render(&self, width: usize, lines: &mut Vec<String>);
+
+    fn rendered_lines(&self, width: usize) -> RcSlice<String> {
+        let mut lines = Vec::new();
+        self.render(width, &mut lines);
+        RcSlice::from(lines)
+    }
+}
+
+#[derive(Default)]
+pub struct EditorViewport {
+    start: usize,
+}
+
+impl EditorViewport {
+    pub fn visible_rows(&mut self, cursor: usize, total: usize, height: usize) -> (usize, usize) {
+        let limit = (height.saturating_mul(3) / 10).max(5);
+        self.start = self.start.min(cursor).max((cursor + 1).saturating_sub(limit))
+            .min(total.saturating_sub(limit));
+        (self.start, (self.start + limit).min(total))
+    }
+}
+
+pub fn editor_border(width: usize, direction: char, hidden: usize) -> String {
+    if hidden == 0 { return "─".repeat(width); }
+    let label = format!(" {} {} more ", direction, hidden);
+    let label_width = width::visible(&label);
+    if label_width + 2 <= width {
+        let left = (width - label_width) / 2;
+        return format!("{}{}{}", "─".repeat(left), label, "─".repeat(width - left - label_width));
+    }
+    let indicator = format!("───{}", label);
+    let indicator_width = width::visible(&indicator);
+    if indicator_width <= width { return indicator + "─".repeat(width - indicator_width).as_str(); }
+    let ellipsis = &"..."[..width.min(3)];
+    width::slice_cells(&indicator, 0, width - ellipsis.len(), true).0 + ellipsis
+}
+
+pub struct Input<'a> {
+    pub prompt: &'a str,
+    pub value: &'a str,
+    pub cursor: usize,
+    pub placeholder: &'a str,
+    pub placeholder_style: Option<&'a dyn Fn(&str) -> String>,
+}
+
+impl Component for Input<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let available = columns.saturating_sub(width::visible(self.prompt));
+        if available == 0 {
+            lines.push(String::from(width::fit(self.prompt, columns)));
+            return;
+        }
+        let mut line = String::from(self.prompt);
+        let mut cursor = self.cursor.min(self.value.len());
+        while !self.value.is_char_boundary(cursor) { cursor -= 1; }
+        let placeholder = self.value.is_empty() && !self.placeholder.is_empty();
+        let mut before = "";
+        let mut after = "";
+        let mut at_cursor = " ";
+        if placeholder {
+            let shown = width::fit(self.placeholder, available);
+            if !shown.is_empty() {
+                let end = grapheme::next(shown.as_bytes(), 0);
+                at_cursor = &shown[..end];
+                after = &shown[end..];
+            }
+        } else {
+            let limit = available.saturating_sub(usize::from(cursor == self.value.len()));
+            let total = width::visible(self.value);
+            let position = width::visible(&self.value[..cursor]);
+            let half = limit / 2;
+            let start_column = if total <= limit || position < half { 0 }
+                else if position > total.saturating_sub(half) { total.saturating_sub(limit) }
+                else { position.saturating_sub(half) };
+            let mut start = 0;
+            let mut cells = 0;
+            while cells < start_column && start < cursor {
+                let end = grapheme::next(self.value.as_bytes(), start);
+                cells += width::cluster(&self.value[start..end]);
+                start = end;
+            }
+            let end = if cursor == self.value.len() { cursor } else { grapheme::next(self.value.as_bytes(), cursor) };
+            let cursor_width = if end == cursor { 1 } else { width::visible(&self.value[cursor..end]).min(available) };
+            before = &self.value[start..cursor];
+            let mut used = width::visible(before);
+            while used + cursor_width > available && start < cursor {
+                start = grapheme::next(self.value.as_bytes(), start);
+                before = &self.value[start..cursor];
+                used = width::visible(before);
+            }
+            if end > cursor && width::visible(&self.value[cursor..end]) <= available - used {
+                at_cursor = &self.value[cursor..end];
+            }
+            after = width::fit(&self.value[end..], available.saturating_sub(used + width::visible(at_cursor)));
+        }
+        line.push_str(before);
+        line.push_str("\x1b[7m");
+        if let Some(style) = self.placeholder_style.filter(|_| placeholder) {
+            line.push_str(&style(at_cursor));
+            line.push_str("\x1b[27m");
+            line.push_str(&style(after));
+        } else {
+            line.push_str(at_cursor);
+            line.push_str("\x1b[27m");
+            line.push_str(after);
+        }
+        let padding = columns.saturating_sub(width::visible(&line));
+        line.push_str(&" ".repeat(padding));
+        lines.push(line);
+    }
+}
+
+pub struct Container<'a> {
+    children: Vec<&'a dyn Component>,
+    cache: RefCell<Option<ContainerFrame>>,
+}
+
+struct ContainerFrame {
+    width: usize,
+    children: Vec<RcSlice<String>>,
+    joined: RcSlice<String>,
+}
+
+impl<'a> Container<'a> {
+    pub fn new(children: Vec<&'a dyn Component>) -> Self {
+        Self { children, cache: RefCell::new(None) }
+    }
+
+    pub fn add_child(&mut self, child: &'a dyn Component) {
+        self.children.push(child);
+        *self.cache.get_mut() = None;
+    }
+}
+
+impl Component for Container<'_> {
+    fn render(&self, width: usize, lines: &mut Vec<String>) {
+        for child in &self.children { child.render(width, lines); }
+    }
+
+    fn rendered_lines(&self, width: usize) -> RcSlice<String> {
+        let mut cache = self.cache.borrow_mut();
+        if let Some(frame) = cache.as_mut().filter(|frame| frame.width == width) {
+            let mut changed = false;
+            for (child, previous) in self.children.iter().zip(frame.children.iter_mut()) {
+                let next = child.rendered_lines(width);
+                if !RcSlice::ptr_eq(previous, &next) {
+                    changed |= previous.as_ref() != next.as_ref();
+                    *previous = next;
+                }
+            }
+            if changed { frame.joined = join_rows(&frame.children); }
+            return frame.joined.clone();
+        }
+        let children: Vec<_> = self.children.iter().map(|child| child.rendered_lines(width)).collect();
+        let joined = join_rows(&children);
+        *cache = Some(ContainerFrame { width, children, joined: joined.clone() });
+        joined
+    }
+}
+
+fn join_rows(children: &[RcSlice<String>]) -> RcSlice<String> {
+    let mut rows = Vec::new();
+    for child in children { rows.extend_from_slice(child.as_ref()); }
+    RcSlice::from(rows)
+}
+
+pub struct Spacer {
+    count: usize,
+    cache: RefCell<Option<RcSlice<String>>>,
+}
+
+impl Spacer {
+    pub fn new(count: usize) -> Self {
+        Self { count, cache: RefCell::new(None) }
+    }
+
+    pub fn set_lines(&mut self, count: usize) {
+        if count != self.count {
+            self.count = count;
+            *self.cache.get_mut() = None;
+        }
+    }
+}
+
+impl Component for Spacer {
+    fn render(&self, _width: usize, lines: &mut Vec<String>) {
+        lines.resize(lines.len() + self.count, String::new());
+    }
+
+    fn rendered_lines(&self, _width: usize) -> RcSlice<String> {
+        let mut cache = self.cache.borrow_mut();
+        cache.get_or_insert_with(|| RcSlice::from(vec![String::new(); self.count])).clone()
+    }
+}
+
+pub struct Text<'a> {
+    text: &'a str,
+    padding_x: usize,
+    padding_y: usize,
+    background: Option<&'a dyn Fn(&str) -> String>,
+    cache: RefCell<Option<(usize, RcSlice<String>)>>,
+}
+
+impl<'a> Text<'a> {
+    pub fn new(text: &'a str, padding_x: usize, padding_y: usize) -> Self {
+        Self { text, padding_x, padding_y, background: None, cache: RefCell::new(None) }
+    }
+
+    pub fn set_text(&mut self, text: &'a str) {
+        if self.text != text {
+            self.text = text;
+            self.invalidate();
+        }
+    }
+
+    pub fn set_padding_x(&mut self, padding_x: usize) {
+        self.padding_x = padding_x;
+        self.invalidate();
+    }
+
+    pub fn set_background(&mut self, background: Option<&'a dyn Fn(&str) -> String>) {
+        self.background = background;
+        self.invalidate();
+    }
+
+    pub fn invalidate(&mut self) { *self.cache.get_mut() = None; }
+
+    pub fn rendered_lines(&self, width: usize) -> RcSlice<String> {
+        if let Some((_, cached)) = self.cache.borrow().as_ref().filter(|(columns, _)| *columns == width) {
+            return cached.clone();
+        }
+        let mut lines = Vec::new();
+        if width != 0 && !self.text.trim().is_empty() {
+            let margin = self.padding_x.min(width.saturating_sub(1) / 2);
+            let normalized = self.text.replace('\t', "   ");
+            let content = wrap::wrap(&normalized, width - margin * 2);
+            padded_rows(&content, width, margin, self.padding_y, self.background, &mut lines);
+        }
+        let lines = RcSlice::from(lines);
+        *self.cache.borrow_mut() = Some((width, lines.clone()));
+        lines
+    }
+}
+
+impl Component for Text<'_> {
+    fn render(&self, width: usize, lines: &mut Vec<String>) {
+        lines.extend_from_slice(self.rendered_lines(width).as_ref());
+    }
+
+    fn rendered_lines(&self, width: usize) -> RcSlice<String> { Text::rendered_lines(self, width) }
+}
+
+pub struct TruncatedText<'a> {
+    pub text: &'a str,
+    pub padding_x: usize,
+    pub padding_y: usize,
+}
+
+impl Component for TruncatedText<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let blank = " ".repeat(columns);
+        lines.resize(lines.len() + self.padding_y, blank.clone());
+        let available = columns.saturating_sub(self.padding_x.saturating_mul(2)).max(1);
+        let first = self.text.split_once('\n').map_or(self.text, |(first, _)| first);
+        let text = width::truncate(first, available, "...", false);
+        let margin = " ".repeat(self.padding_x);
+        let trailing = columns.saturating_sub(width::visible(&text) + margin.len() * 2);
+        lines.push(format!("{}{}{}{}", margin, text, margin, " ".repeat(trailing)));
+        lines.resize(lines.len() + self.padding_y, blank);
+    }
+}
+
+const LOADER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const LOADER_INTERVAL_MS: u64 = 80;
+
+pub struct Loader<'a> {
+    pub message: &'a str,
+    pub frames: Option<&'a [&'a str]>,
+    pub interval_ms: u64,
+    pub spinner_style: &'a dyn Fn(&str) -> String,
+    pub message_style: &'a dyn Fn(&str) -> String,
+    frame: usize,
+    started_ms: Option<u64>,
+}
+
+impl<'a> Loader<'a> {
+    pub fn new(spinner_style: &'a dyn Fn(&str) -> String, message_style: &'a dyn Fn(&str) -> String) -> Self {
+        Self { message: "Loading...", frames: None, interval_ms: LOADER_INTERVAL_MS,
+            spinner_style, message_style, frame: 0, started_ms: None }
+    }
+
+    pub fn start(&mut self, now_ms: u64) {
+        self.started_ms = Some(now_ms);
+    }
+
+    pub fn stop(&mut self) { self.started_ms = None; }
+
+    pub fn set_indicator(&mut self, frames: &'a [&'a str], interval_ms: u64, now_ms: u64) {
+        self.frames = Some(frames);
+        self.interval_ms = if interval_ms == 0 { LOADER_INTERVAL_MS } else { interval_ms };
+        self.frame = 0;
+        self.start(now_ms);
+    }
+
+    pub fn tick(&mut self, now_ms: u64) -> bool {
+        let count = self.frames.unwrap_or(LOADER_FRAMES).len();
+        let Some(started) = self.started_ms.filter(|_| count > 1) else { return false; };
+        let interval = if self.interval_ms == 0 { LOADER_INTERVAL_MS } else { self.interval_ms };
+        let steps = now_ms.saturating_sub(started) / interval;
+        self.started_ms = Some(started + steps * interval);
+        let next = (self.frame + (steps % count as u64) as usize) % count;
+        let changed = self.frame != next;
+        self.frame = next;
+        changed
+    }
+}
+
+impl Component for Loader<'_> {
+    fn render(&self, width: usize, lines: &mut Vec<String>) {
+        let indicator = match self.frames {
+            Some(frames) => String::from(frames.get(self.frame).copied().unwrap_or("")),
+            None => (self.spinner_style)(LOADER_FRAMES[self.frame]),
+        };
+        let message = (self.message_style)(self.message);
+        let text = if indicator.is_empty() { message } else { format!("{} {}", indicator, message) };
+        lines.push(String::new());
+        Text::new(&text, 1, 0).render(width, lines);
+    }
+}
+
+pub struct Box<'a> {
+    children: Container<'a>,
+    padding_x: usize,
+    padding_y: usize,
+    background: Option<&'a dyn Fn(&str) -> String>,
+    cache: RefCell<Option<BoxFrame>>,
+}
+
+struct BoxFrame {
+    width: usize,
+    content: RcSlice<String>,
+    rows: RcSlice<String>,
+}
+
+impl<'a> Box<'a> {
+    pub fn new(children: Vec<&'a dyn Component>, padding_x: usize, padding_y: usize,
+        background: Option<&'a dyn Fn(&str) -> String>) -> Self {
+        Self { children: Container::new(children), padding_x, padding_y, background, cache: RefCell::new(None) }
+    }
+
+    pub fn set_background(&mut self, background: Option<&'a dyn Fn(&str) -> String>) {
+        self.background = background;
+        self.invalidate();
+    }
+
+    pub fn invalidate(&mut self) { *self.cache.get_mut() = None; }
+}
+
+impl Component for Box<'_> {
+    fn render(&self, width: usize, lines: &mut Vec<String>) {
+        if width == 0 { return; }
+        let margin = self.padding_x.min(width.saturating_sub(1) / 2);
+        let mut content = Vec::new();
+        self.children.render(width - margin * 2, &mut content);
+        if !content.is_empty() {
+            padded_rows(&content, width, margin, self.padding_y, self.background, lines);
+        }
+    }
+
+    fn rendered_lines(&self, width: usize) -> RcSlice<String> {
+        let margin = self.padding_x.min(width.saturating_sub(1) / 2);
+        let content = self.children.rendered_lines(width - margin * 2);
+        if let Some(frame) = self.cache.borrow().as_ref()
+            .filter(|frame| frame.width == width && RcSlice::ptr_eq(&frame.content, &content)) {
+            return frame.rows.clone();
+        }
+        let mut rows = Vec::new();
+        if width != 0 && !content.is_empty() {
+            padded_rows(content.as_ref(), width, margin, self.padding_y, self.background, &mut rows);
+        }
+        let rows = RcSlice::from(rows);
+        *self.cache.borrow_mut() = Some(BoxFrame { width, content, rows: rows.clone() });
+        rows
+    }
+}
+
+fn padded_rows(content: &[String], width: usize, margin: usize, vertical: usize,
+    background: Option<&dyn Fn(&str) -> String>, lines: &mut Vec<String>) {
+    let paint = |row: String| if let Some(background) = background { background(&row) } else { row };
+    let blank = paint(" ".repeat(width));
+    lines.extend(std::iter::repeat(blank.clone()).take(vertical));
+    let left = " ".repeat(margin);
+    for line in content {
+        let right = width.saturating_sub(margin + width::visible(line));
+        let row = format!("{}{}{}", left, line, " ".repeat(right));
+        lines.push(paint(row));
+    }
+    lines.extend(std::iter::repeat(blank).take(vertical));
+}
+
+#[derive(Clone, Copy)]
+pub enum OverlaySize {
+    Cells(usize),
+    Percent(f64),
+}
+
+impl OverlaySize {
+    fn resolve(self, full: usize) -> usize {
+        match self {
+            Self::Cells(cells) => cells,
+            Self::Percent(percent) => (full as f64 * percent / 100.0) as usize,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum OverlayAlign {
+    Start,
+    #[default]
+    Center,
+    End,
+}
+
+impl OverlayAlign {
+    fn resolve(self, free: usize) -> usize {
+        match self {
+            Self::Start => 0,
+            Self::Center => free / 2,
+            Self::End => free,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct OverlayOptions {
+    pub width: Option<OverlaySize>,
+    pub min_width: usize,
+    pub max_height: Option<OverlaySize>,
+    pub horizontal: OverlayAlign,
+    pub vertical: OverlayAlign,
+    pub row: Option<OverlaySize>,
+    pub column: Option<OverlaySize>,
+    pub offset_x: isize,
+    pub offset_y: isize,
+    pub margin: [isize; 4],
+}
+
+pub struct Overlay<'a> {
+    pub content: &'a dyn Component,
+    pub options: OverlayOptions,
+}
+
+fn overlay_position(position: Option<OverlaySize>, align: OverlayAlign, offset: isize,
+    margin: usize, free: usize) -> usize {
+    let start = match position {
+        Some(OverlaySize::Cells(cells)) => cells,
+        Some(percent) => margin.saturating_add(percent.resolve(free)),
+        None => margin + align.resolve(free),
+    };
+    start.saturating_add_signed(offset).clamp(margin, margin + free)
+}
+
+fn composite_overlays(lines: &mut Vec<String>, overlays: &[Overlay<'_>], width: usize, height: usize) {
+    if overlays.is_empty() || width == 0 || height == 0 { return; }
+    lines.resize(lines.len().max(height), String::new());
+    let viewport = lines.len() - height;
+    for overlay in overlays {
+        let options = &overlay.options;
+        let [top, right, bottom, left] = options.margin.map(|margin| margin.max(0) as usize);
+        let left = left.min(width - 1);
+        let top = top.min(height - 1);
+        let available_width = width.saturating_sub(left).saturating_sub(right).max(1);
+        let available_height = height.saturating_sub(top).saturating_sub(bottom).max(1);
+        let columns = options.width.map_or(available_width.min(80), |size| size.resolve(width))
+            .max(options.min_width).clamp(1, available_width);
+        let rows = options.max_height.map_or(available_height, |size| size.resolve(height).clamp(1, available_height));
+        let mut content = Vec::new();
+        overlay.content.render(columns, &mut content);
+        content.truncate(rows);
+        let row = overlay_position(options.row, options.vertical, options.offset_y, top, available_height - content.len());
+        let column = overlay_position(options.column, options.horizontal, options.offset_x, left, available_width - columns);
+        if !content.is_empty() {
+            let first = viewport + row;
+            let end = first + content.len();
+            for (index, line) in lines.iter_mut().enumerate() {
+                if terminal_image::image_extent(line).is_some_and(|image|
+                    index.saturating_sub(image.rows_up) < end &&
+                    index.saturating_add(image.rows_down) >= first &&
+                    image.start_column < column + columns && image.end_column > column
+                ) {
+                    *line = terminal_image::strip_image_sequences(line);
+                }
+            }
+        }
+        for (index, line) in content.iter().enumerate() {
+            let base = &mut lines[viewport + row + index];
+            *base = composite_line(base, line, column, columns, width);
+        }
+    }
+}
+
+pub struct Tui {
+    previous: Vec<String>,
+    width: usize,
+    height: usize,
+    cursor: Option<(usize, usize)>,
+    fullscreen: bool,
+    preserve_inline_height: bool,
+    hardware_row: usize,
+    viewport_top: usize,
+}
+
+impl Tui {
+    pub fn new(fullscreen: bool) -> Self {
+        Self { previous: Vec::new(), width: 0, height: 0, cursor: None, fullscreen,
+            preserve_inline_height: false, hardware_row: 0, viewport_top: 0 }
+    }
+
+    pub fn preserve_inline_height(mut self, enabled: bool) -> Self {
+        self.preserve_inline_height = enabled;
+        self
+    }
+
+    pub fn render(&mut self, width: usize, height: usize, document: &dyn Component, controls: &dyn Component,
+        cursor: Option<(usize, usize)>,
+        write: impl FnMut(&str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        self.render_with_overlays(width, height, document, controls, cursor, &[], write)
+    }
+
+    pub fn render_with_overlays(&mut self, width: usize, height: usize, document: &dyn Component, controls: &dyn Component,
+        cursor: Option<(usize, usize)>, overlays: &[Overlay<'_>],
+        mut write: impl FnMut(&str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let mut lines = Vec::new();
+        document.render(width, &mut lines);
+        if self.fullscreen {
+            let mut bottom = Vec::new();
+            controls.render(width, &mut bottom);
+            if !bottom.is_empty() {
+                let available = height.saturating_sub(bottom.len());
+                if lines.len() > available { lines.drain(..lines.len() - available); }
+                lines.resize(available, String::new());
+            }
+            lines.append(&mut bottom);
+        } else {
+            controls.render(width, &mut lines);
+        }
+        let content_height = lines.len();
+        composite_overlays(&mut lines, overlays, width, height);
+        let mut cursor = cursor.map(|(from_end, column)| (from_end + (lines.len() - content_height), column));
+        for (from_end, line) in lines.iter_mut().rev().enumerate() {
+            if let Some(marker) = line.find(CURSOR_MARKER) {
+                if cursor.is_none() && from_end < height {
+                    cursor = Some((from_end, width::visible(&line[..marker]) + 1));
+                }
+                *line = line.replace(CURSOR_MARKER, "");
+            }
+        }
+        if !self.fullscreen { return self.render_inline(width, height, lines, cursor, write); }
+        if lines.len() > height { lines.drain(..lines.len() - height); }
+        let resized = (width, height) != (self.width, self.height);
+        let mut out = removed_images(&self.previous, &lines);
+        if resized { out.push_str("\x1b[2J"); }
+        let count = if resized { lines.len() } else { lines.len().max(self.previous.len()) };
+        let mut kitty_rows = Vec::new();
+        for row in 0..count {
+            let next = lines.get(row);
+            let changed = resized || next != self.previous.get(row);
+            if let Some(line) = next {
+                if let Some(rows) = terminal_image::kitty_placement_rows(line) {
+                    if changed || (row + 1..row.saturating_add(rows).min(count)).any(|covered|
+                        lines.get(covered) != self.previous.get(covered)) {
+                        kitty_rows.push((row, line));
+                    }
+                    if !changed { continue; }
+                    out.push_str(format!("\x1b[{};1H", row + 1).as_str());
+                    if !resized { out.push_str("\x1b[2K"); }
+                    continue;
+                }
+            }
+            if !changed { continue; }
+            out.push_str(format!("\x1b[{};1H", row + 1).as_str());
+            if !resized { out.push_str("\x1b[2K"); }
+            if let Some(line) = next {
+                write_row(&mut out, line);
+            }
+        }
+        for (row, line) in kitty_rows {
+            out.push_str(format!("\x1b[{};1H", row + 1).as_str());
+            write_row(&mut out, line);
+        }
+        let cursor = cursor.and_then(|(from_end, column)| {
+            lines.len().checked_sub(from_end).filter(|row| *row > 0).map(|row| (row, column))
+        });
+        if cursor != self.cursor || !out.is_empty() {
+            if let Some((row, column)) = cursor {
+                out.push_str(format!("\x1b[{};{}H\x1b[?25h", row, column).as_str());
+            } else {
+                out.push_str("\x1b[?25l");
+            }
+        }
+        if !out.is_empty() {
+            let output = format!("{}{}{}", BEGIN, out, END);
+            write(output.as_str())?;
+        }
+        self.previous = lines;
+        self.width = width;
+        self.height = height;
+        self.cursor = cursor;
+        Ok(())
+    }
+
+    fn render_inline(&mut self, width: usize, height: usize, lines: Vec<String>,
+        cursor: Option<(usize, usize)>, write: impl FnMut(&str) -> Result<(), &'static str>)
+        -> Result<(), &'static str> {
+        let last_row = lines.len().saturating_sub(1);
+        let count = lines.len().max(self.previous.len());
+        let first = (0..count).find(|&row| lines.get(row) != self.previous.get(row));
+        let width_changed = self.width != 0 && self.width != width;
+        let height_changed = self.height != 0 && self.height != height;
+        let mut top = if height_changed && self.preserve_inline_height {
+            (self.viewport_top + self.height).saturating_sub(height)
+        } else { self.viewport_top };
+        let reset = width_changed || (height_changed && !self.preserve_inline_height)
+            || first.is_some_and(|row| row < top);
+        let mutable_end = (0..count).rev().find(|&row| lines.get(row) != self.previous.get(row)).unwrap_or(0);
+        let mut row = self.hardware_row;
+        let mut out = FrameWriter::new(write);
+        out.append(&removed_images(&self.previous, &lines))?;
+        let mut movement = String::new();
+        if reset || self.previous.is_empty() {
+            if reset { out.append("\x1b[2J\x1b[H\x1b[3J")?; }
+            else if !lines.is_empty() && row != 0 {
+                move_rows(&mut movement, row, 0);
+                out.append(&movement)?;
+                out.append("\r")?;
+                movement.clear();
+            }
+            for (index, line) in lines.iter().enumerate() {
+                if index > 0 { out.append("\r\n")?; }
+                emit_row(line, |value| out.append(value))?;
+            }
+            if reset || !lines.is_empty() { row = last_row; }
+            top = lines.len().saturating_sub(height);
+        } else if let Some(first) = first {
+            let append = first == self.previous.len();
+            let target = if append { first - 1 } else { first };
+            move_rows(&mut movement, row, target);
+            out.append(&movement)?;
+            movement.clear();
+            out.append(if append { "\r\n" } else { "\r" })?;
+            for index in first..=mutable_end {
+                if index != first {
+                    out.append(if index < lines.len() { "\r\n" } else { "\x1b[1B\r" })?;
+                }
+                out.append("\x1b[2K")?;
+                if let Some(line) = lines.get(index) {
+                    emit_row(line, |value| out.append(value))?;
+                }
+            }
+            row = mutable_end;
+            top = top.max(lines.len().saturating_sub(height));
+        }
+        let cursor = cursor.and_then(|(from_end, column)| {
+            last_row.checked_sub(from_end).filter(|row| *row >= top).map(|row| (row, column))
+        });
+        if out.started || cursor != self.cursor {
+            if let Some((target, column)) = cursor {
+                move_rows(&mut movement, row, target);
+                out.append(&movement)?;
+                row = target;
+                out.append(&format!("\x1b[{}G\x1b[?25h", column))?;
+            } else { out.append("\x1b[?25l")?; }
+        }
+        out.finish()?;
+        self.previous = lines;
+        self.width = width;
+        self.height = height;
+        self.hardware_row = row;
+        self.viewport_top = top;
+        self.cursor = cursor;
+        Ok(())
+    }
+
+    /// Forgets what the screen shows, so that the next frame draws all of it on a cleared one.
+    pub fn redraw(&mut self) {
+        self.previous.clear();
+        self.width = usize::MAX;
+        self.hardware_row = 0;
+        self.viewport_top = 0;
+        self.cursor = None;
+    }
+
+    pub fn finish_inline(&self) -> String {
+        if self.fullscreen || self.previous.is_empty() { return String::new(); }
+        // The cursor that the prompt draws goes away with it.
+        let mut out = String::from(if self.cursor.is_some() { " " } else { "" });
+        move_rows(&mut out, self.hardware_row, self.previous.len() - 1);
+        out.push_str("\r\n\x1b[?25h");
+        out
+    }
+}
+
+fn write_row(out: &mut String, line: &str) {
+    let _: Result<(), ()> = emit_row(line, |value| { out.push_str(value); Ok(()) });
+}
+
+fn emit_row<E>(mut line: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+    while let Some(marker) = line.strip_prefix("\x1b]133;") {
+        let Some(marker) = marker.strip_prefix(['A', 'B', 'C']) else { break; };
+        let Some(rest) = marker.strip_prefix('\x07').or_else(|| marker.strip_prefix("\x1b\\")) else { break; };
+        line = rest;
+    }
+    if terminal_image::is_image_line(line) {
+        emit(line)
+    } else {
+        emit(width::normalize_terminal_output(line).as_ref())?;
+        emit(RESET)
+    }
+}
+
+fn removed_images(previous: &[String], next: &[String]) -> String {
+    let mut out = String::new();
+    for (row, line) in previous.iter().enumerate() {
+        if next.get(row) != Some(line) {
+            if let Some(id) = terminal_image::kitty_placement_id(line) {
+                out.push_str(&terminal_image::delete_kitty_image(id));
+            }
+        }
+    }
+    out
+}
+
+fn move_rows(out: &mut String, from: usize, to: usize) {
+    if from < to { out.push_str(format!("\x1b[{}B", to - from).as_str()); }
+    if from > to { out.push_str(format!("\x1b[{}A", from - to).as_str()); }
+}

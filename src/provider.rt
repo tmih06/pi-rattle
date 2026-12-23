@@ -1,0 +1,439 @@
+#![dialect(Rust)]
+
+// One request to a model API: written for the API the model speaks, sent, and read back as Pi's assistant message.
+
+use crate::http;
+use crate::json::{self, Value};
+use crate::reply::{Reply, Step};
+use crate::sse::Event;
+use crate::wire::{self, count, field, text};
+use crate::{provider_anthropic as anthropic, provider_chat as chat, provider_google as google, provider_pi as pi, provider_responses as responses};
+use std::cell::RefCell;
+use std::env;
+use std::string::String;
+use std::string::ToString;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+pub const APIS: [&str; 5] = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai", "pi-messages"];
+
+/// How a request is made. The JSON object uses the names of Pi's SimpleStreamOptions.
+pub struct Options<'a>(pub &'a Value);
+
+impl<'a> Options<'a> {
+    pub fn get(&self, key: &str) -> Option<&'a Value> {
+        json::get(self.0, key).filter(|value| !matches!(value, Value::Null))
+    }
+
+    pub fn text(&self, key: &str) -> Option<&'a str> { field(self.0, key) }
+
+    pub fn number(&self, key: &str) -> Option<u64> { count(self.get(key)) }
+
+    pub fn key(&self) -> &'a str { self.text("apiKey").unwrap_or("") }
+
+    pub fn cache(&self) -> &'a str {
+        self.text("cacheRetention").unwrap_or_else(|| {
+            if env::var("PI_CACHE_RETENTION").is_ok_and(|value| value == "long") { "long" } else { "short" }
+        })
+    }
+
+    /// The session that caching and routing may use.
+    pub fn cached_session(&self) -> Option<&'a str> { if self.cache() == "none" { None } else { self.text("sessionId") } }
+
+    /// The requested thinking level the model has, or None without thinking.
+    pub fn effort(&self, model: &Value) -> Option<&'static str> {
+        Some(wire::clamp_level(model, self.text("reasoning")?)).filter(|level| *level != "off")
+    }
+
+    /// The output limit the caller asked for, or the model's own, fitted into the context window.
+    pub fn output_limit(&self, model: &Value, messages: &[Value]) -> u64 {
+        wire::fit_output(model, messages, self.number("maxTokens").unwrap_or_else(|| wire::model_max_tokens(model)))
+    }
+}
+
+pub struct Request {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<(String, Value)>,
+}
+
+impl Request {
+    pub fn new(model: &Value, path: &str) -> Self {
+        let mut request = Self::unattributed(model, path);
+        request.header("User-Agent", &user_agent("pi-coding-agent"));
+        for (name, value) in attribution(model) { request.header(name, value); }
+        request
+    }
+
+    /// A request that does not say which app it comes from, as those that scripts make.
+    pub fn unattributed(model: &Value, path: &str) -> Self {
+        // Some addresses hold placeholders in braces, which a URL may not.
+        let url = format!("{}{}", base_url(model), path).replace('{', "%7B").replace('}', "%7D").replace(' ', "%20");
+        let mut request = Self { url, headers: Vec::new(), body: Vec::new() };
+        request.header("Content-Type", "application/json");
+        request.header("Accept", "application/json");
+        request.header("User-Agent", &user_agent("pi-ai"));
+        request
+    }
+
+    pub fn header(&mut self, name: &str, value: &str) {
+        self.headers.retain(|(known, _)| !known.eq_ignore_ascii_case(name));
+        self.headers.push((String::from(name), String::from(value)));
+    }
+
+    pub fn set(&mut self, key: &str, value: Value) { json::set_entry(&mut self.body, String::from(key), value); }
+
+    /// Adds configured headers last, so they replace the defaults; null removes one.
+    pub fn configure(&mut self, configured: Option<&Value>) {
+        let Some(Value::Object(configured)) = configured else { return; };
+        for (name, value) in configured {
+            match json::text(value) {
+                Some(value) => self.header(name, value),
+                None => self.headers.retain(|(known, _)| !known.eq_ignore_ascii_case(name)),
+            }
+        }
+    }
+
+    pub fn header_lines(&self) -> Result<String, String> {
+        let mut lines = String::new();
+        for (name, value) in &self.headers {
+            let token = |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&byte);
+            if name.is_empty() || !name.bytes().all(token) || value.bytes().any(|byte| (byte < 32 && byte != b'\t') || byte == 127) {
+                return Err(format!("Invalid value for the {} header", name));
+            }
+            if value.is_empty() { continue; }
+            lines.push_str(name);
+            lines.push_str(": ");
+            lines.push_str(value);
+            lines.push('\n');
+        }
+        Ok(lines)
+    }
+}
+
+pub fn user_agent(client: &str) -> String {
+    format!("pi/{} (linux; rattle; {}) {}", crate::cli::VERSION, if env::consts::ARCH == "aarch64" { "arm64" } else { "x64" }, client)
+}
+
+pub fn base_url(model: &Value) -> &str { field(model, "baseUrl").unwrap_or("").trim_end_matches('/') }
+
+fn host(model: &Value) -> &str {
+    let url = base_url(model);
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(|ch| matches!(ch, '/' | ':' | '?')).next().unwrap_or("")
+}
+
+pub fn is_opencode(model: &Value) -> bool {
+    matches!(field(model, "provider"), Some("opencode" | "opencode-go")) || host(model) == "opencode.ai"
+}
+
+fn attribution(model: &Value) -> Vec<(&'static str, &'static str)> {
+    if wire::is_openrouter(model) {
+        vec![("HTTP-Referer", "https://pi.dev"), ("X-OpenRouter-Title", "pi"), ("X-OpenRouter-Categories", "cli-agent")]
+    } else if field(model, "provider") == Some("nvidia") || host(model) == "integrate.api.nvidia.com" {
+        vec![("X-BILLING-INVOKE-ORIGIN", "Pi")]
+    } else if is_opencode(model) { vec![("x-opencode-client", "pi")] } else { Vec::new() }
+}
+
+enum Reader {
+    Chat(chat::Reader),
+    Responses(responses::Reader),
+    Anthropic(anthropic::Reader),
+    Google(google::Reader),
+    Pi(pi::Reader),
+}
+
+impl Reader {
+    /// Reads one stream event; false when the reply is complete.
+    fn event(&mut self, event: &Event, model: &Value, reply: &mut Reply) -> Result<bool, String> {
+        match self {
+            Self::Chat(reader) => reader.event(event, model, reply),
+            Self::Responses(reader) => reader.event(event, model, reply),
+            Self::Anthropic(reader) => reader.event(event, model, reply),
+            Self::Google(reader) => reader.event(event, model, reply),
+            Self::Pi(reader) => reader.event(event, reply),
+        }
+    }
+
+    fn end(self, reply: &mut Reply) -> Result<(), String> {
+        match self {
+            Self::Chat(reader) => reader.end(reply),
+            Self::Responses(reader) => reader.end(reply),
+            Self::Anthropic(reader) => reader.end(reply),
+            Self::Google(reader) => reader.end(reply),
+            Self::Pi(reader) => reader.end(),
+        }
+    }
+}
+
+fn build(model: &Value, messages: &[Value], options: &Options<'_>, reply: &mut Reply) -> Result<(Request, Reader), String> {
+    let (mut request, reader) = match field(model, "api").unwrap_or("") {
+        "openai-completions" => chat::request(model, messages, options).map(|(request, reader)| (request, Reader::Chat(reader)))?,
+        "openai-responses" => responses::request(model, messages, options, reply)
+            .map(|(request, reader)| (request, Reader::Responses(reader)))?,
+        "anthropic-messages" => anthropic::request(model, messages, options, reply)
+            .map(|(request, reader)| (request, Reader::Anthropic(reader)))?,
+        "google-generative-ai" => google::request(model, messages, options)
+            .map(|(request, reader)| (request, Reader::Google(reader)))?,
+        "pi-messages" => pi::request(model, messages, options).map(|(request, reader)| (request, Reader::Pi(reader)))?,
+        api => return Err(format!("No API provider registered for api: {}", api)),
+    };
+    if let (true, Some(session)) = (is_opencode(model), options.text("sessionId")) { request.header("x-opencode-session", session); }
+    request.configure(json::get(model, "headers"));
+    request.configure(options.get("headers"));
+    Ok((request, reader))
+}
+
+/// The request alone, for tests and diagnostics.
+pub fn request_body(model: &Value, messages: &[Value], options: &Value) -> Result<Value, String> {
+    build(model, messages, &Options(options), &mut Reply::new()).map(|(request, _)| Value::Object(request.body))
+}
+
+/// Follows a reply while it arrives.
+pub trait Listener {
+    /// Sees a request before it goes out and may change its headers and body.
+    fn request(&mut self, request: &mut Request) -> Result<(), String>;
+    /// The status and the headers of an answer arrived.
+    fn answered(&mut self, status: i32, headers: &[(String, String)]);
+    /// The model has begun to answer.
+    fn started(&mut self, reply: &Reply);
+    fn step(&mut self, step: Step, reply: &Reply);
+    fn keep_going(&mut self) -> bool;
+}
+
+/// Waits for the finished message and nothing else.
+pub struct Silent;
+
+impl Listener for Silent {
+    fn request(&mut self, _: &mut Request) -> Result<(), String> { Ok(()) }
+    fn answered(&mut self, _: i32, _: &[(String, String)]) {}
+    fn started(&mut self, _: &Reply) {}
+    fn step(&mut self, _: Step, _: &Reply) {}
+    fn keep_going(&mut self) -> bool { true }
+}
+
+enum Failure {
+    Stopped,
+    Message(String),
+    Status(http::Response),
+}
+
+fn announce(reply: &mut Reply, listener: &mut dyn Listener) {
+    for step in std::mem::take(&mut reply.steps) { listener.step(step, reply); }
+}
+
+fn send(request: &Request, reader: &mut Reader, model: &Value, reply: &mut Reply, idle: u64, listener: &mut dyn Listener)
+    -> Result<(), Failure> {
+    let lines = request.header_lines().map_err(Failure::Message)?;
+    let body = json::stringify(&Value::Object(request.body.clone()));
+    let mut error = None;
+    let mut stopped = false;
+    let mut started = false;
+    let listener = RefCell::new(listener);
+    // Anthropic's first event names the reply, so it counts only from then on.
+    let named = matches!(reader, Reader::Anthropic(_));
+    let result = http::stream(&request.url, &lines, &body, idle, &mut |status, headers| listener.borrow_mut().answered(status, headers), &mut |event| {
+        let mut listener = listener.borrow_mut();
+        if !started && !named { listener.started(reply); }
+        let result = reader.event(&event, model, reply);
+        if !started && named { listener.started(reply); }
+        started = true;
+        announce(reply, &mut **listener);
+        match result {
+            Ok(more) => more,
+            Err(message) => { error = Some(message); false }
+        }
+    }, &mut || {
+        stopped = stopped || !listener.borrow_mut().keep_going();
+        !stopped
+    });
+    if stopped { return Err(Failure::Stopped); }
+    if let Some(error) = error { return Err(Failure::Message(error)); }
+    match result {
+        Ok(response) if (200..300).contains(&response.status) => Ok(()),
+        Ok(response) => Err(Failure::Status(response)),
+        Err(code) => Err(Failure::Message(connection_error(code, host(model)))),
+    }
+}
+
+/// What `fetch` says about a request that got no answer.
+pub fn fetch_error(code: i32, model: &Value) -> String {
+    let url = base_url(model);
+    let place = url.split_once("://").map_or(url, |(_, rest)| rest).split('/').next().unwrap_or("");
+    let error = connection_error(code, if code == 7 { place } else { host(model) });
+    error.strip_prefix("Connection error.").map_or(error.clone(), |cause| format!("fetch failed{}", cause))
+}
+
+fn connection_error(code: i32, host: &str) -> String {
+    let cause = match code {
+        6 => format!("getaddrinfo ENOTFOUND {}", host),
+        7 => format!("connect ECONNREFUSED {}", host),
+        28 => return String::from("Request timed out."),
+        18 | 52 | 55 | 56 => return String::from("terminated: other side closed"),
+        35 | 51 | 58 | 59 | 60 | 77 | 83 | 90 | 91 => format!("the TLS connection to {} could not be verified (curl {})", host, code),
+        code => format!("fetch failed (curl {})", code),
+    };
+    format!("Connection error.: {}", cause)
+}
+
+/// How long to wait before another attempt, or None when the failure should be reported.
+pub fn retry_delay(response: &http::Response, attempt: u32, limit: u64, error: &str) -> Result<Option<u64>, String> {
+    let header = |name: &str| response.headers.iter().find(|(key, _)| key.as_str() == name).map(|(_, value)| value.as_str());
+    let retry = match header("x-should-retry") {
+        Some("true") => true,
+        Some("false") => false,
+        _ => matches!(response.status, 408 | 409 | 429) || response.status >= 500,
+    };
+    if !retry { return Ok(None); }
+    let asked = header("retry-after-ms").and_then(|value| value.parse::<f64>().ok())
+        .or_else(|| header("retry-after").and_then(|value| value.parse::<f64>().ok()).map(|seconds| seconds * 1000.0));
+    let Some(delay) = asked.map(|delay| delay.max(0.0) as u64) else { return Ok(Some((500 << attempt.min(4)).min(8000))); };
+    if limit > 0 && delay > limit {
+        return Err(format!("Server requested {}s retry delay (max: {}s). {}", delay.div_ceil(1000), limit.div_ceil(1000), error));
+    }
+    Ok(Some(delay))
+}
+
+fn wait(duration: u64, listener: &mut dyn Listener) -> bool {
+    let started = Instant::now();
+    let duration = Duration::from_millis(duration);
+    while started.elapsed() < duration {
+        if !listener.keep_going() { return false; }
+        std::thread::sleep(Duration::from_millis(10).min(duration.saturating_sub(started.elapsed())));
+    }
+    true
+}
+
+/// Asks the model for one reply. Failures come back as a message whose stop reason is "error" or "aborted".
+pub fn complete(model: &Value, messages: &[Value], options: &Value, listener: &mut dyn Listener) -> Value {
+    let options = Options(options);
+    let mut reply = Reply::new();
+    // Pi's own protocol gives a reply that was cut off no content, and its requests go out once.
+    let own = field(model, "api") == Some("pi-messages");
+    let broken = |mut reply: Reply, stop: &'static str, error: String| {
+        if own { reply.blocks.clear(); }
+        reply.message(model, Some((stop, error)))
+    };
+    let failed = |reply: Reply, error: String| broken(reply, "error", error);
+    let stopped = |reply: Reply| broken(reply, "aborted", String::from(if own { "This operation was aborted" } else { "Request was aborted" }));
+    let retries = if own { 0 } else { options.number("maxRetries").unwrap_or(0) as u32 };
+    let limit = options.number("maxRetryDelayMs").unwrap_or(60000);
+    let mut attempt = 0;
+    let mut relaxed = Value::Null;
+    loop {
+        let current = if matches!(relaxed, Value::Null) { Options(options.0) } else { Options(&relaxed) };
+        let (mut request, mut reader) = match build(model, messages, &current, &mut reply) {
+            Ok(built) => built,
+            Err(error) => return failed(reply, error),
+        };
+        if let Err(error) = listener.request(&mut request) { return failed(reply, error); }
+        let response = match send(&request, &mut reader, model, &mut reply, options.number("timeoutMs").unwrap_or(300000), listener) {
+            Ok(()) => {
+                let result = reader.end(&mut reply);
+                announce(&mut reply, listener);
+                if let Err(error) = result { return failed(reply, error); }
+                let error = (reply.stop == Some("error")).then(|| ("error", reply.error.take().unwrap_or_else(|| String::from("An unknown error occurred"))));
+                return reply.message(model, error);
+            }
+            Err(Failure::Stopped) => return stopped(reply),
+            Err(Failure::Message(error)) => return failed(reply, error),
+            Err(Failure::Status(response)) => response,
+        };
+        let error = if own { pi::status_error(model, &response, &mut reply) } else { status_error(model, &response) };
+        if matches!(relaxed, Value::Null) && anthropic::rejects_strict_tools(model, &request, response.status, &error) {
+            // Strict tools were only a preference, so the same request goes out again without them.
+            relaxed = options.0.clone();
+            if let Value::Object(fields) = &mut relaxed {
+                json::set_entry(fields, String::from("relaxedTools"), Value::Bool(true));
+            }
+            reply.note("anthropic_strict_tools_fallback", Some(&error),
+                wire::object([("reason", text("strict_tool_limits_exceeded"))]));
+            continue;
+        }
+        let delay = if attempt == retries { None } else {
+            match retry_delay(&response, attempt, limit, &error) {
+                Ok(delay) => delay,
+                Err(error) => return failed(reply, error),
+            }
+        };
+        let Some(delay) = delay else { return failed(reply, error); };
+        attempt += 1;
+        if !wait(delay, listener) { return stopped(reply); }
+    }
+}
+
+/// An HTTP error the way Pi words it for each API.
+fn status_error(model: &Value, response: &http::Response) -> String {
+    let status = response.status;
+    let body = String::from_utf8_lossy(&response.body).to_string();
+    let parsed = json::parse(&body).ok();
+    let nothing = || format!("{} status code (no body)", status);
+    let api = field(model, "api").unwrap_or("");
+    match api {
+        "anthropic-messages" => return if let Some(parsed) = parsed { format!("{} {}", status, json::stringify(&parsed)) }
+            else if body.is_empty() { nothing() } else { format!("{} {}", status, body) },
+        "google-generative-ai" => {
+            let json_body = response.headers.iter().any(|(name, value)| name == "content-type" && value.contains("application/json"));
+            if json_body && body.is_empty() { return String::from("Unexpected end of JSON input"); }
+            let value = match parsed { Some(parsed) if json_body => parsed, _ => wire::object([("error", wire::object([
+                ("message", Value::Text(body)), ("code", Value::Number(status.to_string())), ("status", text(reason(status)))]))]) };
+            return json::stringify(&value);
+        }
+        _ => (),
+    }
+    let detail = parsed.as_ref().and_then(|parsed| json::get(parsed, "error"));
+    let explained = matches!(detail, Some(Value::Object(fields)) if !fields.is_empty());
+    let worded = detail.is_some_and(|detail| json::get(detail, "message").is_some());
+    let message = match (&parsed, detail) {
+        (_, Some(detail)) if explained => {
+            let whole = json::stringify(detail);
+            let short = wire::clip(&whole, 4000);
+            if !worded { format!("{} {}", status, whole) } else if short.len() == whole.len() { whole.clone() } else {
+                format!("{}... [truncated {} chars]", short, wire::units(&whole) - 4000)
+            }
+        }
+        (_, Some(Value::Text(detail))) => format!("{} {}", status, json::stringify(&Value::Text(detail.clone()))),
+        (Some(parsed), _) => format!("{} {}", status, json::stringify(parsed)),
+        (None, _) => if body.is_empty() { nothing() } else { format!("{} {}", status, body) },
+    };
+    if api == "openai-responses" {
+        let provider = field(model, "provider").unwrap_or("");
+        let error = format!("{} API error ({}): {}", if provider == "openai" { "OpenAI" } else { provider }, status, message);
+        return responses::explain_limit(error);
+    }
+    let raw = detail.and_then(|detail| json::get(detail, "metadata")).and_then(|metadata| field(metadata, "raw"));
+    let mut error = if worded { format!("{}: {}", status, message) } else { message };
+    if let Some(raw) = raw.filter(|raw| !raw.is_empty() && !error.contains(raw)) {
+        error.push('\n');
+        error.push_str(raw);
+    }
+    error
+}
+
+fn reason(status: i32) -> &'static str {
+    match status {
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 408 => "Request Timeout",
+        429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable",
+        504 => "Gateway Timeout", _ => "",
+    }
+}
+
+/// The JSON of a stream event.
+pub fn payload(event: &Event) -> Result<Value, String> {
+    json::parse(&event.data).map_err(|_| String::from("Error reading response: malformed server-sent event JSON."))
+}
+
+/// An error an OpenAI-compatible API reports inside its stream.
+pub fn stream_error(event: &Event, payload: &Value) -> Option<String> {
+    let error = match json::get(payload, "error").filter(|error| !matches!(error, Value::Null)) {
+        Some(error) => error,
+        None if event.event.as_deref() == Some("error") => payload,
+        None => return None,
+    };
+    let message = match json::get(error, "message") {
+        Some(Value::Text(message)) if !message.is_empty() => message.clone(),
+        _ => json::text(error).map(String::from).unwrap_or_else(|| json::stringify(error)),
+    };
+    let raw = json::get(error, "metadata").and_then(|metadata| field(metadata, "raw"));
+    Some(match raw { Some(raw) if !message.contains(raw) => format!("{}\n{}", message, raw), _ => message })
+}

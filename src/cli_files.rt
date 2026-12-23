@@ -1,0 +1,77 @@
+#![dialect(Rust)]
+
+use crate::json::Value;
+use std::{env, fs};
+use std::string::String;
+use std::vec::Vec;
+
+pub fn load(files: &[&str], resize: bool, prompt: &mut String) -> Result<Vec<Value>, String> {
+    let cwd = env::current_dir().map_err(|_| String::from("Could not read working directory"))?;
+    let mut images = Vec::new();
+    for &file in files {
+        let path = if file == "~" {
+            env::home_dir().unwrap_or_else(|| cwd.join(file))
+        } else if let Some(relative) = file.strip_prefix("~/") {
+            env::home_dir().map_or_else(|| cwd.join(file), |home| home.join(relative))
+        } else { cwd.join(file) };
+        let name = crate::tools::normalize_absolute_find_root(path.as_path().to_str().ok_or("File path is not valid UTF-8")?);
+        let bytes = fs::read(name.as_str()).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!("File not found: {}", name)
+            } else { format!("Could not read file {}: {}", name, error) }
+        })?;
+        if bytes.is_empty() { continue; }
+        prompt.push_str(format!("<file name=\"{}\">", name).as_str());
+        if let Some(mime) = image_mime(&bytes[..bytes.len().min(4100)]) {
+            match crate::image::prepare(&bytes, mime, crate::image::limits(resize, None).as_ref()) {
+                Ok(prepared) => {
+                    images.push(Value::Object(vec![
+                        (String::from("type"), Value::Text(String::from("image"))),
+                        (String::from("mimeType"), Value::Text(prepared.mime)),
+                        (String::from("data"), Value::Text(prepared.data)),
+                    ]));
+                    prompt.push_str(&prepared.hints.join("\n"));
+                }
+                Err(message) => prompt.push_str(message),
+            }
+        } else {
+            let content = String::from_utf8_lossy(&bytes);
+            prompt.push('\n');
+            prompt.push_str(content.strip_prefix('\u{feff}').unwrap_or(&content));
+            prompt.push('\n');
+        }
+        prompt.push_str("</file>\n");
+    }
+    Ok(images)
+}
+
+pub(crate) fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\xff\xd8\xff") && bytes.get(3) != Some(&0xf7) { return Some("image/jpeg"); }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return Some("image/gif"); }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { return Some("image/webp"); }
+    if bytes.starts_with(b"BM") && is_bmp(bytes) { return Some("image/bmp"); }
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR") { return None; }
+    let mut offset = 8;
+    while offset + 8 <= bytes.len() {
+        let chunk = &bytes[offset + 4..offset + 8];
+        if chunk == b"acTL" { return None; }
+        if chunk == b"IDAT" { break; }
+        let len = u32::from_be_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]);
+        offset += 12 + len as usize;
+    }
+    Some("image/png")
+}
+
+fn is_bmp(bytes: &[u8]) -> bool {
+    let short = |at: usize| bytes.get(at..at + 2).map_or(0, |part| u32::from(part[0]) | u32::from(part[1]) << 8);
+    let long = |at: usize| u64::from(short(at)) | u64::from(short(at + 2)) << 16;
+    if bytes.len() < 26 { return false; }
+    let (size, start, header) = (long(2), long(10), long(14));
+    if (size != 0 && (size < 26 || start >= size)) || start < 14 + header { return false; }
+    let (planes, depth) = match header {
+        12 => (short(22), short(24)),
+        40..=124 if bytes.len() >= 30 => (short(26), short(28)),
+        _ => return false,
+    };
+    planes == 1 && matches!(depth, 1 | 4 | 8 | 16 | 24 | 32)
+}

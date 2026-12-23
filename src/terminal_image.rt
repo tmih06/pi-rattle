@@ -1,0 +1,378 @@
+#![dialect(Rust)]
+
+use crate::{tui::Component, width};
+use std::string::String;
+use std::vec::Vec;
+
+const KITTY: &str = "\x1b_G";
+const ITERM2: &str = "\x1b]1337;File=";
+const ST: &str = "\x1b\\";
+
+pub fn hyperlink(text: &str, url: &str) -> String {
+    if url.encode_utf16().count() > 8192 || url.chars().any(char::is_control) { return String::from(text); }
+    format!("\x1b]8;;{}{}{}\x1b]8;;{}", url, ST, text, ST)
+}
+
+/// The address of the file with this absolute path.
+pub fn file_url(path: &str) -> String {
+    let mut url = String::from("file://");
+    for byte in path.bytes() {
+        if byte.is_ascii_graphic() && !b"\"#%<>?[\\]^`{|}~".contains(&byte) { url.push(byte as char); }
+        else { url.push_str(&format!("%{:02X}", byte)); }
+    }
+    url
+}
+
+pub fn file_hyperlink(text: &str, filename: &str) -> String { hyperlink(text, &file_url(filename)) }
+
+pub fn image_fallback(mime_type: &str, dimensions: Option<(u32, u32)>, filename: Option<&str>,
+    home: Option<&str>, hyperlinks: bool) -> String {
+    let mut label = String::from("[Image: ");
+    if let Some(filename) = filename.filter(|filename| !filename.is_empty()) {
+        let display = home.filter(|home| !home.is_empty()).and_then(|home| filename.strip_prefix(home))
+            .filter(|suffix| suffix.is_empty() || suffix.starts_with('/') || suffix.starts_with('\\'))
+            .map_or_else(|| String::from(filename), |suffix| format!("~{}", suffix));
+        let display: String = display.chars().filter(|ch| !ch.is_control()).collect();
+        if hyperlinks && filename.starts_with('/') {
+            label.push_str(&file_hyperlink(&display, filename));
+        } else { label.push_str(&display); }
+        label.push(' ');
+    }
+    label.push_str(&format!("[{}]", mime_type));
+    if let Some((width, height)) = dimensions { label.push_str(&format!(" {}x{}", width, height)); }
+    label.push(']');
+    label
+}
+
+pub fn is_image_line(line: &str) -> bool {
+    line.contains(KITTY) || line.contains(ITERM2)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ImageExtent {
+    pub rows_up: usize,
+    pub rows_down: usize,
+    pub start_column: usize,
+    pub end_column: usize,
+}
+
+fn kitty_control<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let (_, command) = line.split_once(KITTY)?;
+    let (controls, _) = command.split_once(';')?;
+    controls.split(',').find_map(|control| control.strip_prefix(name))
+}
+
+fn cursor_up(prefix: &str) -> Option<(usize, usize)> {
+    let at = prefix.rfind("\x1b[")?;
+    let value = prefix[at + 2..].strip_suffix('A')?;
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+    Some((at, value.parse().ok()?))
+}
+
+pub fn image_extent(line: &str) -> Option<ImageExtent> {
+    if let Some((prefix, _)) = line.split_once(KITTY) {
+        let start_column = width::visible(prefix);
+        let columns = kitty_control(line, "c=").and_then(|value| value.parse().ok()).unwrap_or(usize::MAX);
+        return Some(ImageExtent { rows_up: 0, rows_down: kitty_placement_rows(line).unwrap_or(1) - 1,
+            start_column, end_column: start_column.saturating_add(columns) });
+    }
+    let (prefix, command) = line.split_once(ITERM2)?;
+    let (end, rows_up) = cursor_up(prefix).unwrap_or((prefix.len(), 0));
+    let start_column = width::visible(&prefix[..end]);
+    let columns = command.split_once(':').and_then(|(controls, _)| {
+        controls.split(';').find_map(|control| control.strip_prefix("width=")?.parse().ok())
+    }).unwrap_or(usize::MAX);
+    Some(ImageExtent { rows_up, rows_down: 0, start_column, end_column: start_column.saturating_add(columns) })
+}
+
+pub fn strip_image_sequences(mut line: &str) -> String {
+    let mut result = String::new();
+    loop {
+        let (prefix, terminator) = match (line.find(KITTY), line.find(ITERM2)) {
+            (Some(kitty), iterm) if iterm.is_none_or(|iterm| kitty < iterm) => (KITTY, ST),
+            (_, Some(_)) => (ITERM2, "\x07"),
+            _ => break,
+        };
+        let (before, command) = line.split_once(prefix).unwrap();
+        let Some((_, after)) = command.split_once(terminator) else { break; };
+        let end = if prefix == ITERM2 { cursor_up(before).map_or(before.len(), |(at, _)| at) } else { before.len() };
+        result.push_str(&before[..end]);
+        line = after;
+    }
+    result.push_str(line);
+    result
+}
+
+pub fn kitty_placement_id(line: &str) -> Option<u32> {
+    kitty_control(line, "i=")?.parse::<u32>().ok().filter(|&id| id > 0)
+}
+
+pub fn encode_kitty(data: &str, columns: usize, rows: usize, id: Option<u32>, move_cursor: bool) -> String {
+    let mut sequence = format!("{}a=T,f=100,q=2", KITTY);
+    if !move_cursor { sequence.push_str(",C=1"); }
+    if columns != 0 { sequence.push_str(&format!(",c={}", columns)); }
+    if rows != 0 { sequence.push_str(&format!(",r={}", rows)); }
+    if let Some(id) = id.filter(|&id| id != 0) { sequence.push_str(&format!(",i={}", id)); }
+    let mut rest = data;
+    let mut continuation = false;
+    loop {
+        let mut split = rest.len().min(4096);
+        while !rest.is_char_boundary(split) { split -= 1; }
+        let more = split < rest.len();
+        if continuation {
+            sequence.push_str(KITTY);
+            sequence.push_str(if more { "m=1" } else { "m=0" });
+        } else if more {
+            sequence.push_str(",m=1");
+        }
+        sequence.push(';');
+        sequence.push_str(&rest[..split]);
+        sequence.push_str(ST);
+        if !more { break; }
+        rest = &rest[split..];
+        continuation = true;
+    }
+    sequence
+}
+
+pub fn kitty_placement_rows(line: &str) -> Option<usize> {
+    kitty_control(line, "r=")?.parse::<usize>().ok().filter(|&rows| rows > 0)
+}
+
+pub fn delete_kitty_image(id: u32) -> String {
+    format!("{}a=d,d=I,i={},q=2{}", KITTY, id, ST)
+}
+
+pub fn delete_kitty_all(retain_data: bool) -> &'static str {
+    if retain_data { "\x1b_Ga=d,d=a,q=2\x1b\\" } else { "\x1b_Ga=d,d=A,q=2\x1b\\" }
+}
+
+pub fn encode_iterm2(data: &str, width: Option<&str>, height: Option<&str>,
+    encoded_name: Option<&str>, preserve_aspect_ratio: bool, inline: bool) -> String {
+    let len = data.trim_end_matches('=').len();
+    let size = len / 4 * 3 + len % 4 * 3 / 4;
+    let mut sequence = format!("{}inline={};size={}", ITERM2, usize::from(inline), size);
+    if let Some(width) = width { sequence.push_str(&format!(";width={}", width)); }
+    if let Some(height) = height { sequence.push_str(&format!(";height={}", height)); }
+    if let Some(name) = encoded_name.filter(|name| !name.is_empty()) {
+        sequence.push_str(&format!(";name={}", name));
+    }
+    if !preserve_aspect_ratio { sequence.push_str(";preserveAspectRatio=0"); }
+    sequence.push(':');
+    sequence.push_str(data);
+    sequence.push('\x07');
+    sequence
+}
+
+#[derive(Clone, Copy)]
+pub enum ImageProtocol {
+    Kitty { id: Option<u32> },
+    ITerm2,
+}
+
+pub struct TerminalCapabilities {
+    pub images: Option<ImageProtocol>,
+    pub true_color: bool,
+    pub hyperlinks: bool,
+}
+
+pub fn detect_capabilities(get: impl Fn(&str) -> Option<String>, probe_tmux: impl Fn() -> bool) -> TerminalCapabilities {
+    let lower = |name: &str| get(name).unwrap_or_default().to_ascii_lowercase();
+    let has = |name: &str| get(name).is_some_and(|value| !value.is_empty());
+    let term = lower("TERM");
+    let program = lower("TERM_PROGRAM");
+    let direct = term.ends_with("-direct");
+    let color_hint = direct || matches!(lower("COLORTERM").as_str(), "truecolor" | "24bit");
+    let link_override = boolean_override(get("PI_HYPERLINKS").as_deref());
+    let kitty = Some(ImageProtocol::Kitty { id: None });
+    let (images, true_color, hyperlinks) = if has("TMUX") || term.starts_with("tmux") {
+        (None, color_hint, link_override.unwrap_or_else(probe_tmux))
+    } else if term.starts_with("screen") {
+        (None, direct, false)
+    } else if program == "herdr" {
+        (kitty, color_hint, true)
+    } else if program == "rex" || (program == "orca" && get("ORCA_IMAGE_PROTOCOL").as_deref() == Some("kitty"))
+        || matches!(program.as_str(), "kitty" | "ghostty" | "wezterm" | "warpterminal") || term.contains("ghostty")
+        || ["KITTY_WINDOW_ID", "GHOSTTY_RESOURCES_DIR", "WEZTERM_PANE", "WARP_SESSION_ID", "WARP_TERMINAL_SESSION_UUID"]
+            .iter().any(|name| has(name)) {
+        (kitty, true, true)
+    } else if has("ITERM_SESSION_ID") || program == "iterm.app" {
+        (Some(ImageProtocol::ITerm2), true, true)
+    } else if matches!(program.as_str(), "alacritty" | "vscode" | "zed") || term.starts_with("alacritty")
+        || has("ALACRITTY_WINDOW_ID") || has("WT_SESSION") {
+        (None, true, true)
+    } else if lower("TERMINAL_EMULATOR") == "jetbrains-jediterm" {
+        (None, true, false)
+    } else {
+        (None, color_hint, false)
+    };
+    TerminalCapabilities {
+        images: match lower("PI_IMAGE_PROTOCOL").as_str() {
+            "kitty" => kitty,
+            "iterm2" => Some(ImageProtocol::ITerm2),
+            "none" | "0" => None,
+            _ => images,
+        },
+        true_color: boolean_override(get("PI_TRUE_COLOR").as_deref()).unwrap_or(true_color),
+        hyperlinks: link_override.unwrap_or(hyperlinks),
+    }
+}
+
+fn boolean_override(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+pub fn image_dimensions(data: &str, mime_type: &str) -> Option<(u32, u32)> {
+    let limit = match mime_type {
+        "image/png" => 24,
+        "image/gif" => 10,
+        "image/webp" => 30,
+        "image/jpeg" => usize::MAX,
+        _ => return None,
+    };
+    let mut bytes = Vec::new();
+    let mut bits = 0u32;
+    let mut count = 0;
+    for ch in data.bytes() {
+        let value = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+            if bytes.len() == limit { break; }
+        }
+    }
+    let le = |i: usize| u32::from(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
+    let be = |i: usize| u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+    match mime_type {
+        "image/png" if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG") => Some((
+            u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+        )),
+        "image/gif" if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) => {
+            Some((le(6), le(8)))
+        }
+        "image/jpeg" if bytes.starts_with(b"\xff\xd8") => {
+            let mut offset = 2;
+            while bytes.len().saturating_sub(offset) >= 10 {
+                if bytes[offset] != 0xff {
+                    offset += 1;
+                    continue;
+                }
+                if matches!(bytes[offset + 1], 0xc0..=0xc2) { return Some((be(offset + 7), be(offset + 5))); }
+                let length = be(offset + 2) as usize;
+                if length < 2 { return None; }
+                offset += 2 + length;
+            }
+            None
+        }
+        "image/webp" if bytes.len() >= 30 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" => {
+            match &bytes[12..16] {
+                b"VP8 " => Some((le(26) & 0x3fff, le(28) & 0x3fff)),
+                b"VP8L" => {
+                    let packed = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                    Some(((packed & 0x3fff) + 1, ((packed >> 14) & 0x3fff) + 1))
+                }
+                b"VP8X" => Some((1 + le(24) + (u32::from(bytes[26]) << 16),
+                    1 + le(27) + (u32::from(bytes[29]) << 16))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+pub struct Image<'a> {
+    pub data: &'a str,
+    pub mime_type: &'a str,
+    pub dimensions: Option<(u32, u32)>,
+    pub cell_dimensions: (u32, u32),
+    pub protocol: Option<ImageProtocol>,
+    pub max_width: usize,
+    pub max_height: Option<usize>,
+    pub filename: Option<&'a str>,
+    pub home: Option<&'a str>,
+    pub hyperlinks: bool,
+    pub fallback_style: Option<&'a dyn Fn(&str) -> String>,
+}
+
+pub fn cell_size_response(input: &[u8]) -> Option<(u32, u32)> {
+    let (height, width) = std::str::from_utf8(input).ok()?
+        .strip_prefix("\x1b[6;")?.strip_suffix('t')?.split_once(';')?;
+    let pixels = |text: &str| {
+        if !text.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+        text.parse::<u32>().ok().filter(|&size| size > 0)
+    };
+    Some((pixels(width)?, pixels(height)?))
+}
+
+fn least_distorted(upper: usize, ideal: f64) -> usize {
+    if upper <= 1 { return upper; }
+    let lower = upper - 1;
+    let upper_ratio = upper as f64 / ideal;
+    let lower_ratio = lower as f64 / ideal;
+    if lower_ratio.max(1.0 / lower_ratio) < upper_ratio.max(1.0 / upper_ratio) { lower } else { upper }
+}
+
+impl Image<'_> {
+    fn placement(&self, width: usize, dimensions: (u32, u32), kitty: bool) -> (usize, usize) {
+        let columns = width.saturating_sub(2).min(self.max_width).max(1);
+        let x = self.cell_dimensions.0.max(1) as f64;
+        let y = self.cell_dimensions.1.max(1) as f64;
+        let w = dimensions.0.max(1) as f64;
+        let h = dimensions.1.max(1) as f64;
+        let rows = self.max_height.unwrap_or_else(|| (columns as f64 * x / y).ceil() as usize).max(1);
+        let x_scale = columns as f64 * x / w;
+        let y_scale = rows as f64 * y / h;
+        let scale = x_scale.min(y_scale);
+        let mut columns = ((w * scale / x).ceil() as usize).clamp(1, columns);
+        let mut rows = ((h * scale / y).ceil() as usize).clamp(1, rows);
+        if kitty {
+            if x_scale <= y_scale { rows = least_distorted(rows, columns as f64 * x * h / (w * y)); }
+            else { columns = least_distorted(columns, rows as f64 * y * w / (h * x)); }
+        }
+        (columns, rows)
+    }
+}
+
+impl Component for Image<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let dimensions = self.dimensions.or_else(|| image_dimensions(self.data, self.mime_type)).unwrap_or((800, 600));
+        let valid_payload = !self.data.is_empty() &&
+            self.data.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+        if let Some(protocol) = self.protocol.filter(|_| valid_payload) {
+            match protocol {
+                ImageProtocol::Kitty { id } if self.mime_type == "image/png" => {
+                    let (width, rows) = self.placement(columns, dimensions, true);
+                    lines.push(encode_kitty(self.data, width, rows, id, false));
+                    lines.resize(lines.len() + rows - 1, String::new());
+                    return;
+                }
+                ImageProtocol::ITerm2 => {
+                    let (width, rows) = self.placement(columns, dimensions, false);
+                    let sequence = encode_iterm2(self.data, Some(&format!("{}", width)), Some("auto"), None, true, true);
+                    lines.resize(lines.len() + rows - 1, String::new());
+                    lines.push(if rows == 1 { sequence } else { format!("\x1b[{}A{}", rows - 1, sequence) });
+                    return;
+                }
+                _ => (),
+            }
+        }
+        let label = image_fallback(self.mime_type, Some(dimensions), self.filename, self.home, self.hyperlinks);
+        let label = if let Some(style) = self.fallback_style { style(&label) } else { label };
+        lines.push(width::truncate(&label, columns, "...", false));
+    }
+}

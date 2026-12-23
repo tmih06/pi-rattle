@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+//! Shell patterns as minimatch reads them with `nocase`: `*`, `?`, `[...]`, `**`, `{a,b}`, `{1..3}` and a leading `!`.
+//! The extended forms such as `@(a|b)` are read as ordinary text.
+
+use std::string::String;
+use std::vec::Vec;
+
+/// One character of a path segment, or what may stand for it.
+enum Part {
+    Char(char),
+    Any,
+    Many,
+    /// Whether the class is negated, and its ranges.
+    Class(bool, Vec<(char, char)>),
+}
+
+pub struct Glob {
+    alternatives: Vec<Vec<Vec<char>>>,
+    negated: bool,
+    comment: bool,
+}
+
+impl Glob {
+    pub fn new(pattern: &str) -> Self {
+        let rest = pattern.trim_start_matches('!');
+        let alternatives = braces(&rest.chars().collect::<Vec<_>>()).iter().map(|alternative| segments(alternative)).collect();
+        Self { alternatives, negated: (pattern.len() - rest.len()) % 2 == 1, comment: pattern.starts_with('#') }
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
+        if self.comment { return false; }
+        let path = segments(&path.chars().collect::<Vec<_>>());
+        self.alternatives.iter().any(|pattern| follow(pattern, &path)) != self.negated
+    }
+}
+
+/// Splits at slashes, where a run of slashes counts once.
+fn segments(text: &[char]) -> Vec<Vec<char>> {
+    let mut parts: Vec<Vec<char>> = vec![Vec::new()];
+    let mut slash = false;
+    for &ch in text {
+        if ch != '/' { parts.last_mut().unwrap().push(ch); }
+        else if !slash { parts.push(Vec::new()); }
+        slash = ch == '/';
+    }
+    parts
+}
+
+fn follow(pattern: &[Vec<char>], path: &[Vec<char>]) -> bool {
+    let Some((first, rest)) = pattern.split_first() else { return path.is_empty(); };
+    if first.as_slice() == ['*', '*'] {
+        if rest.is_empty() { return path.iter().all(|part| part.first() != Some(&'.')); }
+        for skipped in 0..=path.len() {
+            if follow(rest, &path[skipped..]) { return true; }
+            if path.get(skipped).is_some_and(|part| part.first() == Some(&'.')) { return false; }
+        }
+        return false;
+    }
+    let Some((part, others)) = path.split_first() else { return false; };
+    segment(first, part) && follow(rest, others)
+}
+
+fn segment(pattern: &[char], text: &[char]) -> bool {
+    let parts = parse(pattern);
+    // A wildcard at the start matches neither a hidden name nor nothing.
+    if !matches!(parts.first(), None | Some(Part::Char(_))) && matches!(text.first(), None | Some('.')) { return false; }
+    here(&parts, text)
+}
+
+fn here(parts: &[Part], text: &[char]) -> bool {
+    let Some((part, rest)) = parts.split_first() else { return text.is_empty(); };
+    if matches!(part, Part::Many) { return (0..=text.len()).any(|taken| here(rest, &text[taken..])); }
+    let Some((&ch, others)) = text.split_first() else { return false; };
+    let same = |left: char, right: char| left == right || left.to_lowercase().eq(right.to_lowercase());
+    (match part {
+        Part::Char(expected) => same(*expected, ch),
+        Part::Class(negated, ranges) => ranges.iter().any(|(low, high)| {
+            [Some(ch), ch.to_lowercase().next(), ch.to_uppercase().next()].iter().flatten().any(|ch| low <= ch && ch <= high)
+        }) != *negated,
+        _ => true,
+    }) && here(rest, others)
+}
+
+fn parse(pattern: &[char]) -> Vec<Part> {
+    let mut parts = Vec::new();
+    let mut at = 0;
+    while at < pattern.len() {
+        match pattern[at] {
+            '*' => { if !matches!(parts.last(), Some(Part::Many)) { parts.push(Part::Many); } }
+            '?' => parts.push(Part::Any),
+            '\\' if at + 1 < pattern.len() => { at += 1; parts.push(Part::Char(pattern[at])); }
+            '[' => match class(pattern, at) {
+                Some((class, end)) => { parts.push(class); at = end; }
+                None => parts.push(Part::Char('[')),
+            },
+            ch => parts.push(Part::Char(ch)),
+        }
+        at += 1;
+    }
+    parts
+}
+
+/// The class that opens at `at` and the place of its closing bracket.
+fn class(pattern: &[char], at: usize) -> Option<(Part, usize)> {
+    let mut place = at + 1;
+    let negated = matches!(pattern.get(place), Some('!' | '^'));
+    if negated { place += 1; }
+    let first = place;
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    loop {
+        let mut ch = *pattern.get(place)?;
+        if ch == ']' && place > first { return Some((Part::Class(negated, ranges), place)); }
+        if ch == '\\' { place += 1; ch = *pattern.get(place)?; }
+        if pattern.get(place + 1) == Some(&'-') && pattern.get(place + 2).is_some_and(|end| *end != ']') {
+            place += 2;
+            let mut end = pattern[place];
+            if end == '\\' { place += 1; end = *pattern.get(place)?; }
+            if ch <= end { ranges.push((ch, end)); }
+        } else { ranges.push((ch, ch)); }
+        place += 1;
+    }
+}
+
+/// Every text that the braces of `pattern` stand for.
+fn braces(pattern: &[char]) -> Vec<Vec<char>> {
+    let mut at = 0;
+    while at < pattern.len() {
+        if pattern[at] == '\\' { at += 2; continue; }
+        if pattern[at] == '{' {
+            if let Some((choices, end)) = choices(pattern, at) {
+                let tails = braces(&pattern[end + 1..]);
+                let mut all = Vec::new();
+                for choice in &choices {
+                    for tail in &tails {
+                        let mut text = pattern[..at].to_vec();
+                        text.extend_from_slice(choice);
+                        text.extend_from_slice(tail);
+                        all.push(text);
+                    }
+                }
+                return all;
+            }
+        }
+        at += 1;
+    }
+    vec![pattern.to_vec()]
+}
+
+fn choices(pattern: &[char], open: usize) -> Option<(Vec<Vec<char>>, usize)> {
+    let (mut depth, mut at, mut start) = (0, open, open + 1);
+    let mut parts: Vec<&[char]> = Vec::new();
+    loop {
+        match *pattern.get(at)? {
+            '\\' => at += 1,
+            '{' => depth += 1,
+            ',' if depth == 1 => { parts.push(&pattern[start..at]); start = at + 1; }
+            '}' => {
+                depth -= 1;
+                if depth == 0 { break; }
+            }
+            _ => (),
+        }
+        at += 1;
+    }
+    let last = &pattern[start..at];
+    if parts.is_empty() { return range(last).map(|texts| (texts, at)); }
+    parts.push(last);
+    Some((parts.iter().flat_map(|part| braces(part)).collect(), at))
+}
+
+/// The numbers or letters of `1..3` or `a..c`.
+fn range(text: &[char]) -> Option<Vec<Vec<char>>> {
+    let text: String = text.iter().collect();
+    let (from, to) = text.split_once("..")?;
+    if let (Ok(from), Ok(to)) = (from.parse::<i32>(), to.parse::<i32>()) {
+        if from.abs_diff(to) > 1000 { return None; }
+        let numbers = from.min(to)..=from.max(to);
+        let mut texts: Vec<Vec<char>> = numbers.map(|number| number.to_string().chars().collect()).collect();
+        if from > to { texts.reverse(); }
+        return Some(texts);
+    }
+    let (mut from, mut to) = (from.chars(), to.chars());
+    match (from.next(), from.next(), to.next(), to.next()) {
+        (Some(from), None, Some(to), None) if from.is_ascii_alphabetic() && to.is_ascii_alphabetic() => {
+            let mut texts: Vec<Vec<char>> = (from.min(to)..=from.max(to)).map(|ch| vec![ch]).collect();
+            if from > to { texts.reverse(); }
+            Some(texts)
+        }
+        _ => None,
+    }
+}

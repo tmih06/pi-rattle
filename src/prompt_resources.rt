@@ -1,0 +1,177 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::models::field;
+use std::fs;
+use std::string::String;
+use std::vec::Vec;
+
+pub fn split_bom(content: &str) -> (&str, &str) {
+    content.strip_prefix('\u{feff}').map_or(("", content), |text| ("\u{feff}", text))
+}
+
+pub fn split_frontmatter(content: &str) -> (Option<String>, String) {
+    let (_, content) = split_bom(content);
+    let normalized = content.replace("\r\n", "\n").as_str().replace('\r', "\n");
+    if let Some(rest) = normalized.strip_prefix("---") {
+        if let Some(end) = rest.find("\n---") {
+            return (Some(String::from(rest.get(1..end).unwrap_or(""))), String::from(rest[end + 4..].trim()));
+        }
+    }
+    (None, normalized)
+}
+
+pub fn expand(params: &Value) -> Result<Value, &'static str> {
+    let input = field(params, "text").ok_or("expected prompt text")?;
+    expand_input(input, json::get(params, "prompts").unwrap_or(&Value::Null),
+        json::get(params, "skills").unwrap_or(&Value::Null))
+}
+
+pub fn expand_input(input: &str, prompts: &Value, skills: &Value) -> Result<Value, &'static str> {
+    let mut expanded = String::from(input);
+    let mut error = Value::Null;
+    if let Some(command) = input.strip_prefix("/skill:") {
+        let (name, args) = command.split_once(' ').unwrap_or((command, ""));
+        if let Some(skill) = named(skills, name) {
+            let path = field(skill, "filePath").ok_or("expected skill path")?;
+            let base = field(skill, "baseDir").ok_or("expected skill base directory")?;
+            match fs::read_to_string(path) {
+                Ok(content) => {
+                    let (_, body) = split_frontmatter(content.as_str());
+                    expanded = format!("<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
+                        name, path, base, body.trim());
+                    if !args.trim().is_empty() {
+                        expanded.push_str("\n\n");
+                        expanded.push_str(args.trim());
+                    }
+                }
+                Err(cause) => error = Value::Object(vec![
+                    (String::from("path"), Value::Text(String::from(path))),
+                    (String::from("message"), Value::Text(format!("{}", cause))),
+                ]),
+            }
+        }
+    }
+    if let Some(command) = expanded.as_str().strip_prefix('/') {
+        let end = command.find(char::is_whitespace).unwrap_or(command.len());
+        if end != 0 {
+            if let Some(template) = named(prompts, &command[..end]).and_then(|value| field(value, "content")) {
+                expanded = substitute(template, &parse_args(command[end..].trim_start()));
+            }
+        }
+    }
+    Ok(Value::Object(vec![(String::from("text"), Value::Text(expanded)), (String::from("error"), error)]))
+}
+
+fn named<'a>(resources: &'a Value, name: &str) -> Option<&'a Value> {
+    let Value::Array(items) = resources else { return None; };
+    items.iter().find(|item| field(item, "name") == Some(name))
+}
+
+fn parse_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut token = String::new();
+    let mut started = false;
+    let mut quote = None;
+    let mut chars = input.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if let Some((mark, start)) = quote {
+            if ch == '\\' && chars.peek().map(|(_, next)| *next) == Some(mark) {
+                chars.next();
+                token.push(mark);
+            } else if ch == mark {
+                quote = None;
+            } else {
+                token.push(ch);
+            }
+            if quote.is_some() && chars.peek().is_none() {
+                quote = None;
+                token.clear();
+                token.push(mark);
+                chars = input.char_indices().peekable();
+                while chars.peek().is_some_and(|(position, _)| *position <= start) { chars.next(); }
+            }
+        } else if !started && matches!(ch, '\'' | '"') {
+            started = true;
+            quote = Some((ch, index));
+            if chars.peek().is_none() { token.push(ch); }
+        } else if ch.is_whitespace() {
+            if started {
+                args.push(std::mem::take(&mut token));
+                started = false;
+            }
+        } else {
+            started = true;
+            token.push(ch);
+        }
+    }
+    if started { args.push(token); }
+    args
+}
+
+fn digits(source: &str) -> usize {
+    source.as_bytes().iter().take_while(|byte| byte.is_ascii_digit()).count()
+}
+
+fn argument_index(index: &str) -> usize {
+    index.parse::<usize>().unwrap_or(usize::MAX)
+}
+
+fn target_length(target: &str) -> usize {
+    if target.starts_with("ARGUMENTS") { 9 }
+    else if target.starts_with('@') { 1 }
+    else { digits(target) }
+}
+
+fn target_value<'a>(target: &str, args: &'a [String], all: &'a str) -> &'a str {
+    if matches!(target, "@" | "ARGUMENTS") { all }
+    else { argument_index(target).checked_sub(1).and_then(|index| args.get(index))
+        .map(|value| value.as_str()).unwrap_or("") }
+}
+
+fn placeholder(rest: &str, args: &[String], all: &str) -> Option<(usize, String)> {
+    if let Some(braced) = rest.strip_prefix('{') {
+        let end = braced.find('}')?;
+        let body = &braced[..end];
+        let span = end + 2;
+        let len = target_length(body);
+        if len > 0 {
+            if let Some(default) = body[len..].strip_prefix(":-") {
+                let value = target_value(&body[..len], args, all);
+                return Some((span, String::from(if value.is_empty() { default } else { value })));
+            }
+        }
+        let slice = body.strip_prefix("@:")?;
+        let (start, length) = slice.split_once(':').map(|(start, length)| (start, Some(length))).unwrap_or((slice, None));
+        if start.is_empty() || digits(start) != start.len() { return None; }
+        let first = argument_index(start).saturating_sub(1).min(args.len());
+        let last = match length {
+            Some(length) if !length.is_empty() && digits(length) == length.len() =>
+                first.saturating_add(argument_index(length)).min(args.len()),
+            Some(_) => return None,
+            None => args.len(),
+        };
+        return Some((span, args[first..last].join(" ")));
+    }
+    let length = target_length(rest);
+    if length == 0 { return None; }
+    Some((length, String::from(target_value(&rest[..length], args, all))))
+}
+
+fn substitute(template: &str, args: &[String]) -> String {
+    let all = args.join(" ");
+    let mut output = String::new();
+    let mut remaining = template;
+    while let Some((before, after)) = remaining.split_once('$') {
+        output.push_str(before);
+        if let Some((length, value)) = placeholder(after, args, all.as_str()) {
+            output.push_str(value.as_str());
+            remaining = &after[length..];
+        } else {
+            output.push('$');
+            remaining = after;
+        }
+    }
+    output.push_str(remaining);
+    output
+}

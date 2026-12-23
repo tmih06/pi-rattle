@@ -1,0 +1,638 @@
+#![dialect(Rust)]
+
+//! Pi's `/tree` picker: every entry of the session with its branches, to continue from any of them.
+
+use crate::editor::{Editor, Key};
+use crate::json::{self, Value};
+use crate::picker::{input_row, text};
+use crate::theme::{self, accent, bold, dim, fg, hint, muted, Token};
+use crate::session_file::{self, Journal, TreeEntry};
+use crate::terminal::{read_range, safe_text, short_path, Press, StatusKind, Terminal};
+use crate::tui::{Component, Text};
+use crate::unicode;
+use crate::width;
+use crate::wrap;
+use std::collections::HashMap;
+use std::env;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+const FILTERS: [(&str, &str); 5] = [
+    ("default", ""), ("no-tools", " [no-tools]"), ("user-only", " [user]"), ("labeled-only", " [labeled]"), ("all", " [all]"),
+];
+const FILTER_ACTIONS: [&str; 5] = [
+    "app.tree.filter.default", "app.tree.filter.noTools", "app.tree.filter.userOnly", "app.tree.filter.labeledOnly", "app.tree.filter.all",
+];
+/// Actions, what they do, and whether that comes before the keys.
+const HELP: [(&[&str], &str, bool); 8] = [
+    (&["tui.select.up", "tui.select.down"], "move", false),
+    (&["tui.editor.cursorLeft", "tui.editor.cursorRight"], "page", false),
+    (&["app.tree.foldOrUp", "app.tree.unfoldOrDown"], "branch", false),
+    (&["app.message.copy"], "copy", false),
+    (&["app.tree.editLabel"], "label", false),
+    (&["app.tree.toggleLabelTimestamp"], "label time", false),
+    (&FILTER_ACTIONS, "filters", true),
+    (&["app.tree.filter.cycleForward", "app.tree.filter.cycleBackward"], "cycle", true),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    User,
+    ToolResult,
+    Other,
+    /// Settings and bookkeeping.
+    Settings,
+    /// Nothing but tool calls.
+    Silent,
+    Usage,
+}
+
+struct Node {
+    id: String,
+    kind: Kind,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    label: Option<String>,
+    labeled: u64,
+    /// What a search looks at besides the label, in lower case.
+    search: String,
+    shown: String,
+}
+
+/// Where a visible node stands. A gutter is a level and whether a line goes through it.
+#[derive(Clone, Default)]
+struct Place {
+    indent: usize,
+    connector: bool,
+    last: bool,
+    gutters: Vec<(usize, bool)>,
+    top: bool,
+}
+
+struct Tree {
+    nodes: Vec<Node>,
+    /// All nodes from top to bottom, the branch in use first.
+    order: Vec<usize>,
+    active: Vec<bool>,
+    leaf: Option<usize>,
+    filter: usize,
+    query: Editor,
+    folded: Vec<bool>,
+    times: bool,
+    visible: Vec<usize>,
+    /// By node, for the visible ones.
+    places: Vec<Place>,
+    above: Vec<Option<usize>>,
+    below: Vec<Vec<usize>>,
+    many_roots: bool,
+    selected: usize,
+    last: Option<usize>,
+    height: usize,
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> { json::get(value, key).and_then(json::text) }
+
+/// The first `count` UTF-16 units.
+fn first_units(text: &str, count: usize) -> &str {
+    let mut left = count;
+    for (index, ch) in text.char_indices() {
+        if ch.len_utf16() > left { return &text[..index]; }
+        left -= ch.len_utf16();
+    }
+    text
+}
+
+fn one_line(text: &str) -> String {
+    let text = safe_text(&text.replace(['\n', '\t'], " "));
+    String::from(text.trim_matches(unicode::is_space))
+}
+
+fn full_content(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::Text(content)) => content.clone(),
+        Some(Value::Array(blocks)) => blocks.iter().filter(|block| field(block, "type") == Some("text"))
+            .filter_map(|block| field(block, "text")).collect(),
+        _ => String::new(),
+    }
+}
+
+fn content(content: Option<&Value>) -> String { String::from(first_units(&full_content(content), 200)) }
+
+fn tool_call(name: &str, args: &Value) -> String {
+    let argument = |key: &str| match json::get(args, key) {
+        Some(Value::Text(value)) => value.clone(),
+        None | Some(Value::Null | Value::Bool(false)) => String::new(),
+        Some(value) => json::stringify(value),
+    };
+    let home = env::var("HOME").ok();
+    let short = |path: String| short_path(&path, home.as_deref().filter(|home| !home.is_empty()));
+    let file = || {
+        let path = argument("path");
+        short(if path.is_empty() { argument("file_path") } else { path })
+    };
+    let directory = || {
+        let path = argument("path");
+        short(if path.is_empty() { String::from(".") } else { path })
+    };
+    match name {
+        "read" => format!("[read: {}{}]", file(), read_range(args)),
+        "write" | "edit" => format!("[{}: {}]", name, file()),
+        "bash" => {
+            let command = argument("command");
+            let shown = one_line(&command);
+            format!("[bash: {}{}]", first_units(&shown, 50), if crate::wire::units(&command) > 50 { "..." } else { "" })
+        }
+        "grep" => format!("[grep: /{}/ in {}]", argument("pattern"), directory()),
+        "find" => format!("[find: {} in {}]", argument("pattern"), directory()),
+        "ls" => format!("[ls: {}]", directory()),
+        _ => {
+            let args = json::stringify(args);
+            format!("[{}: {}{}]", name, first_units(&args, 40), if crate::wire::units(&args) > 40 { "..." } else { "" })
+        }
+    }
+}
+
+/// What a row shows for a message.
+fn message_row(message: &Value, calls: &HashMap<&str, (&str, &Value)>) -> String {
+    match field(message, "role").unwrap_or("") {
+        "user" => accent("user: ") + &one_line(&content(json::get(message, "content"))),
+        "assistant" => {
+            let reply = one_line(&content(json::get(message, "content")));
+            let error = field(message, "errorMessage").filter(|error| !error.is_empty());
+            theme::success("assistant: ") + &match error {
+                _ if !reply.is_empty() => reply,
+                _ if field(message, "stopReason") == Some("aborted") => muted("(aborted)"),
+                Some(error) => theme::error(first_units(&one_line(error), 80)),
+                None => muted("(no content)"),
+            }
+        }
+        "toolResult" => muted(&match field(message, "toolCallId").and_then(|id| calls.get(id)) {
+            Some((name, args)) => safe_text(&tool_call(name, args)),
+            None => format!("[{}]", safe_text(field(message, "toolName").unwrap_or("tool"))),
+        }),
+        "bashExecution" => dim(&format!("[bash]: {}", one_line(field(message, "command").unwrap_or("")))),
+        role => dim(&format!("[{}]", safe_text(role))),
+    }
+}
+
+/// What a row shows for an entry, and what a search finds it by.
+fn describe(entry: &Value, calls: &HashMap<&str, (&str, &Value)>) -> (String, String) {
+    let value = |key: &str| safe_text(field(entry, key).unwrap_or(""));
+    match field(entry, "type").unwrap_or("") {
+        "message" => {
+            let message = json::get(entry, "message").unwrap_or(&Value::Null);
+            let mut search = format!("{} {}", field(message, "role").unwrap_or(""), content(json::get(message, "content")));
+            if let Some(command) = field(message, "command") { search.push_str(&format!(" {}", command)); }
+            (message_row(message, calls), search)
+        }
+        "custom_message" => {
+            let body = full_content(json::get(entry, "content"));
+            (fg(Token::CustomMessageLabel, &format!("[{}]: ", value("customType"))) + &one_line(&body),
+                format!("{} {}", value("customType"), content(json::get(entry, "content"))))
+        }
+        "compaction" => {
+            let tokens = json::get(entry, "tokensBefore").map(json::stringify).and_then(|count| count.parse::<f64>().ok()).unwrap_or(0.0);
+            (fg(Token::BorderAccent, &format!("[compaction: {}k tokens]", (tokens / 1000.0 + 0.5).floor())), String::from("compaction"))
+        }
+        "branch_summary" => {
+            let summary = field(entry, "summary").unwrap_or("");
+            (theme::warning("[branch summary]: ") + &one_line(summary), format!("branch summary {}", summary))
+        }
+        "model_change" => (dim(&format!("[model: {}]", value("modelId"))), format!("model {}", value("modelId"))),
+        "thinking_level_change" =>
+            (dim(&format!("[thinking: {}]", value("thinkingLevel"))), format!("thinking {}", value("thinkingLevel"))),
+        "custom" => (dim(&format!("[custom: {}]", value("customType"))), format!("custom {}", value("customType"))),
+        "context_edit" => {
+            let omitted = matches!(json::get(entry, "replacement"), Some(Value::Null));
+            let verb = if omitted { "omit" } else { "replace" };
+            (dim(&format!("[context {}: {}]", verb, value("targetId"))), format!("context edit {} {}", verb, value("targetId")))
+        }
+        "label" => (dim(&format!("[label: {}]", field(entry, "label").map_or_else(|| String::from("(cleared)"), safe_text))),
+            format!("label {}", value("label"))),
+        "session_info" => {
+            let name = value("name");
+            let shown = if name.is_empty() { String::from("\x1b[3mempty\x1b[23m") } else { name.clone() };
+            (dim(&format!("[title: {}]", shown)), format!("title {}", name))
+        }
+        _ => (String::new(), String::new()),
+    }
+}
+
+fn kind(entry: &Value) -> Kind {
+    let message = json::get(entry, "message").unwrap_or(&Value::Null);
+    match (field(entry, "type").unwrap_or(""), field(message, "role").unwrap_or("")) {
+        ("usage", _) => Kind::Usage,
+        ("label" | "context_edit" | "custom" | "model_change" | "thinking_level_change" | "session_info", _) => Kind::Settings,
+        ("message", "user") => Kind::User,
+        ("message", "toolResult") => Kind::ToolResult,
+        ("message", "assistant") => {
+            let ended = field(message, "stopReason").is_some_and(|reason| !matches!(reason, "" | "stop" | "toolUse"));
+            let says = |text: &str| !text.trim_matches(unicode::is_space).is_empty();
+            let reply = match json::get(message, "content") {
+                Some(Value::Text(reply)) => says(reply),
+                Some(Value::Array(blocks)) => blocks.iter()
+                    .any(|block| field(block, "type") == Some("text") && field(block, "text").is_some_and(says)),
+                _ => false,
+            };
+            if ended || reply { Kind::Other } else { Kind::Silent }
+        }
+        _ => Kind::Other,
+    }
+}
+
+/// The text that copying an entry gives.
+fn copy_text(entry: &Value) -> Option<String> {
+    let copied = match field(entry, "type")? {
+        "message" => {
+            let message = json::get(entry, "message")?;
+            if field(message, "role") == Some("bashExecution") { String::from(field(message, "command")?) } else {
+                let body = full_content(json::get(message, "content"));
+                if body.is_empty() && field(message, "role") == Some("assistant") {
+                    String::from(field(message, "errorMessage")?)
+                } else { body }
+            }
+        }
+        "custom_message" => full_content(json::get(entry, "content")),
+        "compaction" | "branch_summary" => String::from(field(entry, "summary")?),
+        _ => return None,
+    };
+    (!copied.trim_matches(unicode::is_space).is_empty()).then_some(copied)
+}
+
+/// Visits the nodes below `roots` from top to bottom, telling where each one stands.
+fn lay_out(roots: &[usize], children: &dyn Fn(usize) -> Vec<usize>, visit: &mut dyn FnMut(usize, Place)) {
+    let many = roots.len() > 1;
+    let mut stack: Vec<(usize, bool, Place)> = roots.iter().enumerate().rev().map(|(index, &root)| {
+        (root, many, Place { indent: usize::from(many), connector: many, last: index + 1 == roots.len(), gutters: Vec::new(), top: many })
+    }).collect();
+    while let Some((node, branched, place)) = stack.pop() {
+        let below = children(node);
+        let branches = below.len() > 1;
+        // The first generation after a branch is indented too, and a chain stays where it is.
+        let indent = place.indent + usize::from(branches || (branched && place.indent > 0));
+        let mut gutters = place.gutters.clone();
+        if place.connector && !place.top {
+            let shown = if many { place.indent.saturating_sub(1) } else { place.indent };
+            gutters.push((shown.saturating_sub(1), !place.last));
+        }
+        for (index, &child) in below.iter().enumerate().rev() {
+            stack.push((child, branches,
+                Place { indent, connector: branches, last: index + 1 == below.len(), gutters: gutters.clone(), top: false }));
+        }
+        visit(node, place);
+    }
+}
+
+impl Tree {
+    fn new(entries: &[TreeEntry<'_>], leaf: Option<&str>, filter: &str, height: usize) -> Self {
+        let id = |index: usize| field(entries[index].entry, "id").unwrap_or("");
+        let leaf = leaf.and_then(|leaf| (0..entries.len()).find(|&index| id(index) == leaf));
+        let mut active = vec![false; entries.len()];
+        let mut at = leaf;
+        while let Some(index) = at {
+            active[index] = true;
+            at = entries[index].parent;
+        }
+        let in_use_first = |mut nodes: Vec<usize>| {
+            nodes.sort_by_key(|&index| !active[index]);
+            nodes
+        };
+        let roots = in_use_first((0..entries.len()).filter(|&index| entries[index].parent.is_none()).collect());
+        let mut order = Vec::new();
+        lay_out(&roots, &|index| in_use_first(entries[index].children.clone()), &mut |index, _| order.push(index));
+        let mut calls: HashMap<&str, (&str, &Value)> = HashMap::new();
+        for &index in &order {
+            let Some(Value::Array(blocks)) = json::get(entries[index].entry, "message").filter(|message| field(message, "role") == Some("assistant"))
+                .and_then(|message| json::get(message, "content")) else { continue; };
+            for block in blocks.iter().filter(|block| field(block, "type") == Some("toolCall")) {
+                if let (Some(id), Some(name)) = (field(block, "id"), field(block, "name")) {
+                    calls.insert(id, (name, json::get(block, "arguments").unwrap_or(&Value::Null)));
+                }
+            }
+        }
+        let nodes: Vec<Node> = entries.iter().enumerate().map(|(index, entry)| {
+            let (shown, search) = describe(entry.entry, &calls);
+            Node { id: String::from(id(index)), kind: kind(entry.entry), parent: entry.parent, children: entry.children.clone(),
+                label: entry.label.map(String::from), labeled: entry.labeled.and_then(session_file::parse_timestamp).unwrap_or(0),
+                search: search.to_lowercase(), shown }
+        }).collect();
+        let count = nodes.len();
+        Self { nodes, order, active, leaf, filter: FILTERS.iter().position(|(name, _)| *name == filter).unwrap_or(0),
+            query: Editor::new(), folded: vec![false; count], times: false, visible: Vec::new(), places: vec![Place::default(); count],
+            above: vec![None; count], below: vec![Vec::new(); count], many_roots: false, selected: 0, last: None, height }
+    }
+
+    fn current(&self) -> Option<usize> { self.visible.get(self.selected).copied() }
+
+    fn shows(&self, index: usize, tokens: &[String]) -> bool {
+        let node = &self.nodes[index];
+        if node.kind == Kind::Usage || (node.kind == Kind::Silent && self.leaf != Some(index)) { return false; }
+        let passes = match FILTERS[self.filter].0 {
+            "user-only" => node.kind == Kind::User,
+            "no-tools" => !matches!(node.kind, Kind::Settings | Kind::ToolResult),
+            "labeled-only" => node.label.is_some(),
+            "all" => true,
+            _ => node.kind != Kind::Settings,
+        };
+        let label = node.label.as_deref().unwrap_or("").to_lowercase();
+        passes && tokens.iter().all(|token| label.contains(token.as_str()) || node.search.contains(token.as_str()))
+    }
+
+    /// The row of the nearest visible entry above `index`, or the last row.
+    fn nearest(&self, index: Option<usize>) -> usize {
+        let mut at = index;
+        while let Some(index) = at {
+            if let Some(row) = self.visible.iter().position(|&visible| visible == index) { return row; }
+            at = self.nodes[index].parent;
+        }
+        self.visible.len().saturating_sub(1)
+    }
+
+    fn update(&mut self) {
+        self.last = self.current().or(self.last);
+        let tokens: Vec<String> = text(&self.query).to_lowercase().split_whitespace().map(String::from).collect();
+        let mut hidden = vec![false; self.nodes.len()];
+        let mut visible = Vec::new();
+        let mut shown = vec![false; self.nodes.len()];
+        for &index in &self.order {
+            hidden[index] = self.nodes[index].parent.is_some_and(|parent| self.folded[parent] || hidden[parent]);
+            if !hidden[index] && self.shows(index, &tokens) {
+                shown[index] = true;
+                visible.push(index);
+            }
+        }
+        let mut roots = Vec::new();
+        for below in &mut self.below { below.clear(); }
+        for &index in &visible {
+            let mut above = self.nodes[index].parent;
+            while let Some(parent) = above.filter(|&parent| !shown[parent]) { above = self.nodes[parent].parent; }
+            self.above[index] = above;
+            match above { Some(parent) => self.below[parent].push(index), None => roots.push(index) }
+        }
+        self.many_roots = roots.len() > 1;
+        let below = &self.below;
+        let places = &mut self.places;
+        lay_out(&roots, &|index| below[index].clone(), &mut |index, place| places[index] = place);
+        self.visible = visible;
+        self.selected = if self.last.is_some() { self.nearest(self.last) }
+            else { self.selected.min(self.visible.len().saturating_sub(1)) };
+        self.last = self.current().or(self.last);
+    }
+
+    /// A different filter or query opens every fold.
+    fn refresh(&mut self) {
+        self.folded = vec![false; self.nodes.len()];
+        self.update();
+    }
+
+    fn foldable(&self, index: usize) -> bool {
+        !self.below[index].is_empty() && self.above[index].is_none_or(|parent| self.below[parent].len() > 1)
+    }
+
+    fn row_of(&self, index: usize) -> usize { self.visible.iter().position(|&visible| visible == index).unwrap_or(self.selected) }
+
+    /// The row where the next branch above or below starts.
+    fn branch(&self, up: bool) -> usize {
+        let Some(mut at) = self.current() else { return self.selected; };
+        loop {
+            if up {
+                let Some(parent) = self.above[at] else { return self.row_of(at); };
+                if self.below[parent].len() > 1 && self.row_of(at) < self.selected { return self.row_of(at); }
+                at = parent;
+            } else {
+                match self.below[at].as_slice() {
+                    [] => return self.row_of(at),
+                    [child] => at = *child,
+                    [first, ..] => return self.row_of(*first),
+                }
+            }
+        }
+    }
+
+    fn row(&self, row: usize, now: [i32; 5]) -> (String, usize) {
+        let index = self.visible[row];
+        let node = &self.nodes[index];
+        let place = &self.places[index];
+        let indent = if self.many_roots { place.indent.saturating_sub(1) } else { place.indent };
+        let connector = place.connector && !place.top;
+        let mut prefix = String::new();
+        for level in 0..indent {
+            if let Some((_, line)) = place.gutters.iter().find(|(gutter, _)| *gutter == level) {
+                prefix.push_str(if *line { "│  " } else { "   " });
+            } else if connector && level + 1 == indent {
+                prefix.push(if place.last { '└' } else { '├' });
+                prefix.push(if self.folded[index] { '⊞' } else if self.foldable(index) { '⊟' } else { '─' });
+                prefix.push(' ');
+            } else { prefix.push_str("   "); }
+        }
+        let mut body = if prefix.is_empty() { String::new() } else { dim(&prefix) };
+        if self.folded[index] && !connector { body.push_str(&accent("⊞ ")); }
+        if self.active[index] { body.push_str(&accent("• ")); }
+        let anchor = width::visible(&body);
+        if let Some(label) = node.label.as_ref() {
+            body.push_str(&theme::warning(&format!("[{}] ", safe_text(label))));
+            if self.times { body.push_str(&muted(&format!("{} ", label_time(session_file::local_time(node.labeled), now)))); }
+        }
+        if row != self.selected { return (body + &node.shown, anchor); }
+        body.push_str(&bold(&node.shown));
+        (theme::bg(Token::SelectedBg, &body), anchor)
+    }
+
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let status = |position: usize| {
+            let filter = FILTERS[self.filter].1;
+            let times = if self.times { " [+label time]" } else { "" };
+            width::truncate(&muted(&format!("  ({}/{}){}{}", position, self.visible.len(), filter, times)), columns, "...", false)
+        };
+        if self.visible.is_empty() {
+            lines.push(width::truncate(&muted("  No entries found"), columns, "...", false));
+            lines.push(status(0));
+            return;
+        }
+        let start = self.selected.saturating_sub(self.height / 2).min(self.visible.len().saturating_sub(self.height));
+        let end = (start + self.height).min(self.visible.len());
+        let now = session_file::local_time(session_file::now());
+        let rows: Vec<(String, usize)> = (start..end).map(|row| self.row(row, now)).collect();
+        // Deep rows move to the left so that enough of the selected one can be read.
+        let room = columns.saturating_sub(2);
+        let widest = rows.iter().map(|(body, _)| width::visible(body)).max().unwrap_or(0);
+        let anchor = rows[self.selected - start].1;
+        let scroll = if anchor > room.saturating_sub((room / 3).clamp(4, 20)) {
+            widest.saturating_sub(room).min(anchor.saturating_sub((room / 4).clamp(2, 12)))
+        } else { 0 };
+        for (row, (body, _)) in rows.into_iter().enumerate() {
+            let mut line = if start + row == self.selected { theme::bg(Token::SelectedBg, &accent("› ")) } else { String::from("  ") };
+            if scroll > 0 {
+                line.push_str(&width::slice_cells(&body, scroll, room, true).0);
+                line.push_str("\x1b[0m");
+            } else { line.push_str(&body); }
+            lines.push(width::truncate(&line, columns, "", false));
+        }
+        lines.push(status(self.selected + 1));
+    }
+
+    /// Handles a key. Returns whether the picker closes, with the entry it closes for.
+    fn press(&mut self, terminal: &Terminal, press: Press) -> Option<Option<usize>> {
+        let pressed = |action: &str| terminal.pressed(action);
+        let last = self.visible.len().saturating_sub(1);
+        if pressed("tui.select.up") {
+            self.selected = if self.selected == 0 { last } else { self.selected - 1 };
+        } else if pressed("tui.select.down") {
+            self.selected = if self.selected >= last { 0 } else { self.selected + 1 };
+        } else if pressed("app.tree.foldOrUp") {
+            match self.current().filter(|&index| self.foldable(index) && !self.folded[index]) {
+                Some(index) => {
+                    self.folded[index] = true;
+                    self.update();
+                }
+                None => self.selected = self.branch(true),
+            }
+        } else if pressed("app.tree.unfoldOrDown") {
+            match self.current().filter(|&index| self.folded[index]) {
+                Some(index) => {
+                    self.folded[index] = false;
+                    self.update();
+                }
+                None => self.selected = self.branch(false),
+            }
+        } else if pressed("tui.editor.cursorLeft") || pressed("tui.select.pageUp") {
+            self.selected = self.selected.saturating_sub(self.height);
+        } else if pressed("tui.editor.cursorRight") || pressed("tui.select.pageDown") {
+            self.selected = (self.selected + self.height).min(last);
+        } else if pressed("tui.select.confirm") {
+            return self.current().map(Some);
+        } else if pressed("tui.select.cancel") {
+            if self.query.bytes.is_empty() { return Some(None); }
+            self.query = Editor::new();
+            self.refresh();
+        } else if let Some(filter) = FILTER_ACTIONS.iter().position(|action| pressed(action)) {
+            self.filter = if self.filter == filter { 0 } else { filter };
+            self.refresh();
+        } else if pressed("app.tree.filter.cycleBackward") {
+            self.filter = (self.filter + FILTERS.len() - 1) % FILTERS.len();
+            self.refresh();
+        } else if pressed("app.tree.filter.cycleForward") {
+            self.filter = (self.filter + 1) % FILTERS.len();
+            self.refresh();
+        } else if pressed("tui.editor.deleteCharBackward") {
+            if !self.query.bytes.is_empty() {
+                self.query.edit(Key::Backspace);
+                self.refresh();
+            }
+        } else if pressed("app.tree.toggleLabelTimestamp") {
+            self.times = !self.times;
+        } else if matches!(press, Press::Text(_) | Press::Byte(_)) {
+            press.edit(&mut self.query);
+            self.refresh();
+        }
+        None
+    }
+}
+
+fn label_time([year, month, day, hour, minute]: [i32; 5], now: [i32; 5]) -> String {
+    let time = format!("{:02}:{:02}", hour, minute);
+    if [year, month, day] == now[..3] { return time; }
+    if year == now[0] { return format!("{}/{} {}", month, day, time); }
+    format!("{:02}/{}/{} {}", year % 100, month, day, time)
+}
+
+/// The keys of some actions, written once where they have a modifier in common.
+fn help_keys(terminal: &Terminal, actions: &[&str]) -> String {
+    let keys: Vec<&str> = actions.iter().filter_map(|action| terminal.bindings().keys(action).first().map(String::as_str)).collect();
+    let split = |key: &str| key.rfind('+').map_or(0, |at| at + 1);
+    let Some(first) = keys.first() else { return String::new(); };
+    let prefix = &first[..split(first)];
+    let joined = if keys.len() > 1 && !prefix.is_empty() && keys.iter().all(|key| &key[..split(key)] == prefix) {
+        format!("{}{}", prefix, keys.iter().map(|key| &key[split(key)..]).collect::<Vec<_>>().join("/"))
+    } else { keys.join("/") };
+    joined.split('/').map(|key| key.split('+').map(|part| match part {
+        "pageUp" => "pgup", "pageDown" => "pgdn", "up" => "↑", "down" => "↓", "left" => "←", "right" => "→", part => part,
+    }).collect::<Vec<_>>().join("+")).collect::<Vec<_>>().join("/")
+}
+
+struct Rows<'a> {
+    tree: &'a Tree,
+    help: &'a [String],
+    label: Option<&'a Editor>,
+    hint: String,
+}
+
+impl Component for Rows<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let border = theme::border(columns);
+        lines.extend([String::new(), border.clone()]);
+        Text::new(&bold("  Session Tree"), 1, 0).render(columns, lines);
+        let mut line = String::new();
+        let mut help = |line: &str| lines.extend(wrap::wrap(line.trim_end(), columns).iter().map(|line| muted(line)));
+        for item in self.help {
+            let indented = format!("  {}", item);
+            let first = if width::visible(&indented) <= columns { indented } else { item.clone() };
+            if line.is_empty() { line = first; continue; }
+            let longer = format!("{} · {}", line, item);
+            if width::visible(&longer) <= columns { line = longer; continue; }
+            help(&line);
+            line = first;
+        }
+        help(&line);
+        let query = text(&self.tree.query);
+        let search = format!("  {} {}", muted("Type to search:"), if query.is_empty() { String::new() } else { accent(&query) });
+        if self.label.is_some() { lines.push(width::truncate(&search, columns, "...", false)); }
+        else { lines.push(width::truncate(&search, columns.saturating_sub(1), "...", false) + "\x1b[7m \x1b[27m"); }
+        lines.extend([border.clone(), String::new()]);
+        if let Some(label) = self.label {
+            lines.push(width::truncate(&format!("  {}", muted("Label (empty to remove):")), columns, "...", false));
+            let mut input = Vec::new();
+            input_row(label, columns.saturating_sub(2), &mut input);
+            lines.extend(input.iter().map(|line| width::truncate(&format!("  {}", line), columns, "...", false)));
+            lines.push(width::truncate(&format!("  {}", self.hint), columns, "...", false));
+        } else { self.tree.render(columns, lines); }
+        lines.extend([String::new(), border]);
+    }
+}
+
+/// Asks for an entry of the session, starting at `initial` or where the session stands.
+pub fn select(terminal: &mut Terminal, journal: &mut Journal, filter: &str, initial: Option<&str>) -> Result<Option<String>, &'static str> {
+    let leaf = journal.leaf_id();
+    let height = (terminal.rows() / 2).max(5);
+    let mut tree = Tree::new(&journal.tree_entries(), json::text(&leaf), filter, height);
+    tree.update();
+    let start = initial.and_then(|id| tree.nodes.iter().position(|node| node.id == id)).or(tree.leaf);
+    tree.selected = tree.nearest(start);
+    tree.last = tree.current();
+    let help: Vec<String> = HELP.iter().map(|(actions, label, first)| {
+        let keys = help_keys(terminal, actions);
+        if keys.is_empty() { String::from(*label) } else if *first { format!("{} {}", label, keys) } else { format!("{} {}", keys, label) }
+    }).collect();
+    let hint = format!("{}  {}", hint(&terminal.bindings().display("tui.select.confirm"), "save"),
+        hint(&terminal.bindings().display("tui.select.cancel"), "cancel"));
+    let mut label: Option<(usize, Editor)> = None;
+    loop {
+        let press = terminal.press_any(&Rows { tree: &tree, help: &help, label: label.as_ref().map(|(_, editor)| editor), hint: hint.clone() })?;
+        if matches!(press, Press::Closed) { return Ok(None); }
+        if let Some((index, editor)) = label.as_mut() {
+            if terminal.pressed("tui.select.confirm") {
+                let value = text(editor);
+                let value = Some(value.trim_matches(unicode::is_space)).filter(|value| !value.is_empty());
+                let node = &mut tree.nodes[*index];
+                journal.append_label(session_file::new_id()?.trim(), &node.id, value)?;
+                node.label = value.map(String::from);
+                node.labeled = session_file::now();
+                label = None;
+            } else if terminal.pressed("tui.select.cancel") { label = None; } else { press.edit(editor); }
+        } else if terminal.pressed("app.message.copy") {
+            let copied = tree.current().and_then(|index| journal.entry(&tree.nodes[index].id)).and_then(copy_text);
+            match copied {
+                Some(copied) => terminal.copy(&copied, "Copied selected message to clipboard")?,
+                None => terminal.status(String::from("Selected entry has no text to copy"), StatusKind::Error)?,
+            }
+        } else if terminal.pressed("app.tree.editLabel") {
+            label = tree.current().map(|index| {
+                let mut editor = Editor::new();
+                editor.set_value(tree.nodes[index].label.as_deref().unwrap_or(""));
+                (index, editor)
+            });
+        } else if let Some(choice) = tree.press(terminal, press) {
+            return Ok(choice.map(|index| tree.nodes[index].id.clone()));
+        }
+    }
+}

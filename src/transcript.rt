@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+
+use crate::{json::{self, Value}, models::field, session_file};
+use std::string::String;
+use std::vec::Vec;
+
+enum Row {
+    Text(String),
+    Thinking(String),
+    Tool { id: String, name: String, output: Vec<String>, pending: bool },
+}
+
+#[derive(Default)]
+pub struct Transcript {
+    rows: Vec<Row>,
+    hide_thinking: bool,
+}
+
+impl Transcript {
+    pub fn load(&mut self, entries: &[Value]) {
+        self.rows.clear();
+        for entry in entries {
+            let Value::Array(messages) = session_file::entry_messages(entry) else { continue; };
+            for message in &messages {
+                let content = json::get(message, "content").unwrap_or(&Value::Null);
+                match field(message, "role") {
+                    Some("assistant") => {
+                        let Value::Array(blocks) = content else { continue; };
+                        for block in blocks {
+                            match field(block, "type") {
+                                Some("text") => self.rows.push(Row::Text(String::from(field(block, "text").unwrap_or("")))),
+                                Some("thinking") => self.rows.push(Row::Thinking(String::from(field(block, "thinking").unwrap_or("")))),
+                                Some("toolCall") => {
+                                    let (Some(id), Some(name)) = (field(block, "id"), field(block, "name")) else { continue; };
+                                    self.tool(id, name);
+                                    let error = match field(message, "stopReason") {
+                                        Some("aborted") => Some("Operation aborted"),
+                                        Some("error") => Some(field(message, "errorMessage").unwrap_or("Error")),
+                                        _ => None,
+                                    };
+                                    if let Some(error) = error { self.result(id, vec![String::from(error)], false); }
+                                }
+                                _ => (),
+                            }
+                        }
+                    }
+                    Some("toolResult") => if let Some(id) = field(message, "toolCallId") {
+                        self.result(id, text_blocks(content), false);
+                    },
+                    Some("bashExecution") => self.rows.push(Row::Text(String::from(field(message, "output").unwrap_or("")))),
+                    _ => for line in text_blocks(content) { self.rows.push(Row::Text(line)); },
+                }
+            }
+        }
+    }
+
+    fn tool(&mut self, id: &str, name: &str) {
+        if self.pending(id).is_none() {
+            self.rows.push(Row::Tool { id: String::from(id), name: String::from(name), output: Vec::new(), pending: true });
+        }
+    }
+
+    fn pending(&self, id: &str) -> Option<usize> {
+        self.rows.iter().rposition(|row| matches!(row, Row::Tool { id: key, pending: true, .. } if key.as_str() == id))
+    }
+
+    fn result(&mut self, id: &str, content: Vec<String>, partial: bool) {
+        let Some(index) = self.pending(id) else { return; };
+        if let Row::Tool { output, pending, .. } = &mut self.rows[index] {
+            *output = content;
+            *pending = partial;
+        }
+    }
+
+    pub fn event(&mut self, event: &Value) {
+        let Some(id) = field(event, "toolCallId") else { return; };
+        match field(event, "type") {
+            Some("tool_execution_start") => self.tool(id, field(event, "toolName").unwrap_or("")),
+            Some(kind @ ("tool_execution_end" | "tool_execution_update")) => {
+                let partial = kind == "tool_execution_update";
+                let key = if partial { "partialResult" } else { "result" };
+                if let Some(content) = json::get(event, key).and_then(|result| json::get(result, "content")) {
+                    self.result(id, text_blocks(content), partial);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    pub fn toggle_thinking(&mut self) -> bool {
+        self.hide_thinking = !self.hide_thinking;
+        self.hide_thinking
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let mut pending = Vec::new();
+        let mut lines = Vec::new();
+        for row in &self.rows {
+            match row {
+                Row::Text(text) => lines.push(Value::Text(text.clone())),
+                Row::Thinking(text) if !self.hide_thinking => lines.push(Value::Text(text.clone())),
+                Row::Tool { id, name, output, pending: running } => {
+                    lines.push(Value::Text(name.clone()));
+                    lines.extend(output.iter().cloned().map(Value::Text));
+                    if *running { pending.push(Value::Text(id.clone())); }
+                }
+                _ => (),
+            }
+        }
+        Value::Object(vec![(String::from("lines"), Value::Array(lines)),
+            (String::from("pending"), Value::Array(pending))])
+    }
+}
+
+fn text_blocks(content: &Value) -> Vec<String> {
+    match content {
+        Value::Text(text) => vec![text.clone()],
+        Value::Array(blocks) => blocks.iter().filter(|block| field(block, "type") == Some("text"))
+            .filter_map(|block| field(block, "text")).map(String::from).collect(),
+        _ => Vec::new(),
+    }
+}

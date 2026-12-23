@@ -1,0 +1,351 @@
+#![dialect(Rust)]
+
+// The formats of JSON Schema 2020-12, as packages/schema/src/formats checks them. Those checks, the patterns in
+// schema_formats.json and the conversions in schema_coerce.rt come from TypeBox, see typebox-license.txt.
+
+use crate::json::{self, Value};
+use crate::regex::{is_valid_with, matches_with};
+use crate::unicode;
+use crate::wire::{field, units};
+use std::string::String;
+use std::vec::Vec;
+
+/// Whether `text` has the format `name`. Unknown formats accept everything.
+pub fn accepts(name: &str, text: &str) -> bool {
+    match name {
+        "date" => is_date(text),
+        "time" => is_time(text),
+        "date-time" => text.split_once(['T', 't']).is_some_and(|(date, time)| is_date(date) && is_time(time)),
+        "hostname" => is_hostname(text),
+        "idn-hostname" => is_idn_hostname(text),
+        "idn-email" => matches_named(name, &unicode::composed(text)),
+        "regex" => is_valid_with(text, "u"),
+        "url" => is_url(text),
+        "iri" => !text.contains(|ch: char| ch <= ' ' || "<>^`{|}\\".contains(ch)) && has_whole_escapes(text) && is_url(&without_future_address(text)),
+        "iri-reference" => is_iri_reference(text),
+        "duration" | "email" | "ipv4" | "ipv6" | "json-pointer" | "json-pointer-uri-fragment" | "relative-json-pointer" | "uri"
+            | "uri-reference" | "uri-template" | "uuid" => matches_named(name, text),
+        _ => true,
+    }
+}
+
+fn matches_named(name: &str, text: &str) -> bool {
+    let Ok(patterns) = json::parse(include_str!("schema_formats.json")) else { return false; };
+    let Some(format) = json::get(&patterns, name) else { return false; };
+    matches_with(field(format, "pattern").unwrap_or(""), field(format, "flags").unwrap_or(""), text)
+}
+
+/// The numbers in `text`, which has to look like `shape`, where 0 stands for a digit.
+fn digits(text: &str, shape: &str) -> Option<Vec<u32>> {
+    if text.len() != shape.len() { return None; }
+    let mut numbers = Vec::new();
+    let mut after_digit = false;
+    for (byte, wanted) in text.bytes().zip(shape.bytes()) {
+        if wanted != b'0' {
+            if byte != wanted { return None; }
+            after_digit = false;
+            continue;
+        }
+        if !byte.is_ascii_digit() { return None; }
+        if !after_digit { numbers.push(0); }
+        after_digit = true;
+        if let Some(number) = numbers.last_mut() { *number = *number * 10 + u32::from(byte - b'0'); }
+    }
+    Some(numbers)
+}
+
+fn is_date(text: &str) -> bool {
+    let Some(numbers) = digits(text, "0000-00-00") else { return false; };
+    let (year, month, day) = (numbers[0], numbers[1], numbers[2]);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month { 2 => if leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, 1..=12 => 31, _ => return false };
+    day >= 1 && day <= days
+}
+
+fn is_time(text: &str) -> bool {
+    let Some(clock) = text.get(..8).and_then(|clock| digits(clock, "00:00:00")) else { return false; };
+    let mut zone = &text[8..];
+    if let Some(fraction) = zone.strip_prefix('.') {
+        let rest = fraction.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        if rest.len() == fraction.len() { return false; }
+        zone = rest;
+    }
+    let offset = match zone {
+        "Z" | "z" => 0,
+        _ => {
+            let Some(sign) = zone.chars().next().filter(|sign| matches!(sign, '+' | '-')) else { return false; };
+            let Some(offset) = digits(&zone[1..], "00:00").filter(|offset| offset[0] <= 23 && offset[1] <= 59) else { return false; };
+            let minutes = (offset[0] * 60 + offset[1]) as i32;
+            if sign == '-' { -minutes } else { minutes }
+        }
+    };
+    let (hour, minute, second) = (clock[0], clock[1], clock[2]);
+    // A leap second is the last one of a day in UTC.
+    hour <= 23 && minute <= 59 && (second < 60 || (second == 60 && ((hour * 60 + minute) as i32 - offset).rem_euclid(1440) == 1439))
+}
+
+// URLs, as the WHATWG URL parser accepts them.
+
+fn has_whole_escapes(text: &str) -> bool {
+    text.split('%').skip(1).all(|rest| rest.as_bytes().get(..2).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)))
+}
+
+/// `text` with an address of a future IP version replaced by one that every parser knows.
+fn without_future_address(text: &str) -> String {
+    let Some((before, rest)) = text.split_once('[') else { return String::from(text); };
+    let Some((address, after)) = rest.split_once(']') else { return String::from(text); };
+    let future = address.strip_prefix(['v', 'V']).and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(version, name)| !version.is_empty() && !name.is_empty() && version.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if future { format!("{}[::1]{}", before, after) } else { String::from(text) }
+}
+
+fn is_iri_reference(text: &str) -> bool {
+    if text.contains(|ch: char| ch <= ' ' || ch == '\u{7f}' || ch == '\\') || !has_whole_escapes(text) { return false; }
+    let name = text.trim_start_matches(|ch: char| ch.is_ascii_alphanumeric() || "+-.".contains(ch));
+    let has_name = text.starts_with(|ch: char| ch.is_ascii_alphabetic());
+    if has_name && name.starts_with("//") { return false; }
+    if has_name && name.starts_with(':') { return is_url(text); }
+    text.strip_prefix("//").is_none_or(|rest| is_authority(rest.split(['/', '?', '#']).next().unwrap_or(""), true))
+}
+
+pub fn is_url(text: &str) -> bool {
+    let text: String = text.trim_matches(|ch: char| ch <= ' ').chars().filter(|ch| !matches!(ch, '\t' | '\n' | '\r')).collect();
+    let Some((scheme, rest)) = text.split_once(':') else { return false; };
+    if !scheme.starts_with(|ch: char| ch.is_ascii_alphabetic()) || !scheme.chars().all(|ch| ch.is_ascii_alphanumeric() || "+-.".contains(ch)) {
+        return false;
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" | "ws" | "wss" | "ftp" =>
+            is_authority(rest.trim_start_matches(['/', '\\']).split(['/', '\\', '?', '#']).next().unwrap_or(""), true),
+        "file" => match rest.strip_prefix("//").map(|rest| rest.split(['/', '\\', '?', '#']).next().unwrap_or("")) {
+            Some(host) if !host.is_empty() => is_host(host, true),
+            _ => true,
+        },
+        _ => rest.strip_prefix("//").is_none_or(|rest| {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            authority.is_empty() || is_authority(authority, false)
+        }),
+    }
+}
+
+fn is_authority(authority: &str, special: bool) -> bool {
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let (host, port) = match host.rfind(':') {
+        Some(at) if !host[at..].contains(']') => (&host[..at], &host[at + 1..]),
+        _ => (host, ""),
+    };
+    let port = port.trim_start_matches('0');
+    port.bytes().all(|byte| byte.is_ascii_digit()) && (port.is_empty() || port.parse::<u16>().is_ok()) && is_host(host, special)
+}
+
+fn is_host(host: &str, special: bool) -> bool {
+    if let Some(address) = host.strip_prefix('[') {
+        return address.strip_suffix(']').is_some_and(|address| matches_named("ipv6", address));
+    }
+    if host.is_empty() { return false; }
+    if !special { return !host.contains(|ch: char| "\0 \n\r\t#/<>?@[\\]^|".contains(ch)); }
+    let mut bytes = Vec::new();
+    let mut rest = host.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        let escape = after.get(..2).and_then(|digits| std::str::from_utf8(digits).ok()).and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match escape.filter(|_| byte == b'%') {
+            Some(byte) => { bytes.push(byte); rest = &after[2..]; }
+            None => { bytes.push(byte); rest = after; }
+        }
+    }
+    let host = unicode::compatible(&String::from_utf8_lossy(&bytes)).to_lowercase();
+    if host.contains(|ch: char| ch <= ' ' || "\u{7f}\u{fffd}#%/:<>?@[\\]^|".contains(ch)) { return false; }
+    // A host that ends in a number is an IPv4 address, whose parts may be left out or written in octal or hexadecimal.
+    let labels: Vec<&str> = host.strip_suffix('.').unwrap_or(&host).split('.').collect();
+    let numeric = |label: &str| match label.strip_prefix("0x") {
+        Some(digits) => u64::from_str_radix(if digits.is_empty() { "0" } else { digits }, 16).ok(),
+        None if label.len() > 1 && label.starts_with('0') => u64::from_str_radix(label, 8).ok(),
+        None => label.parse::<u64>().ok(),
+    };
+    let last = labels[labels.len() - 1];
+    if last.is_empty() || !(last.bytes().all(|byte| byte.is_ascii_digit()) || (last.starts_with("0x") && numeric(last).is_some())) { return true; }
+    let numbers: Vec<u64> = labels.iter().filter_map(|label| if label.is_empty() { None } else { numeric(label) }).collect();
+    numbers.len() == labels.len() && labels.len() <= 4 && numbers[..numbers.len() - 1].iter().all(|number| *number <= 255)
+        && numbers[numbers.len() - 1] < 256u64.pow(5 - labels.len() as u32)
+}
+
+// Host names: RFC 5890 to 5893.
+
+fn is_ace(label: &str) -> bool { label.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--")) }
+
+fn is_hostname(text: &str) -> bool {
+    !text.is_empty() && units(text) <= 253 && !text.ends_with('.') && text.split('.').all(|label|
+        !label.is_empty() && units(label) <= 63 && (is_encoded_label(label) ||
+            (!label.starts_with('-') && !label.ends_with('-') && label.get(2..4) != Some("--") &&
+                label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))))
+}
+
+fn is_idn_hostname(text: &str) -> bool {
+    if text.is_empty() || text.contains(' ') { return false; }
+    let half_width: String = text.chars().map(|ch| match ch {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
+        ch => ch,
+    }).collect();
+    let name: String = unicode::composed(&half_width).chars().filter(|ch| !matches!(ch, '\u{ad}' | '\u{34f}' | '\u{180b}'..='\u{180d}'
+        | '\u{200b}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'))
+        .map(|ch| if matches!(ch, '\u{3002}' | '\u{ff0e}' | '\u{ff61}') { '.' } else { ch }).collect();
+    if units(&name) > 253 { return false; }
+    let labels: Vec<&str> = name.split('.').collect();
+    let mixed = labels.iter().any(|label| if is_ace(label) { decode(&label[4..].to_ascii_lowercase()).is_some_and(|label| is_right_to_left(&label)) }
+        else { is_right_to_left(label) });
+    labels.iter().all(|label| !label.is_empty() && units(label) <= 63 && (is_encoded_label(label) || is_unicode_label(label)) &&
+        (!mixed || keeps_direction(label)))
+}
+
+fn is_encoded_label(label: &str) -> bool {
+    if !is_ace(label) { return false; }
+    let body = label[4..].to_lowercase();
+    body.rfind('-') != Some(0) && decode(&body).is_some_and(|label| !label.is_ascii() && is_unicode_label(&label))
+}
+
+fn class(pattern: &str, ch: char) -> bool {
+    let mut text = String::new();
+    text.push(ch);
+    matches_with(pattern, "u", &text)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Direction { Left, Hebrew, Arabic, Digit, ArabicDigit, Neutral }
+
+fn direction(ch: char) -> Direction {
+    match ch {
+        '0'..='9' | '\u{6f0}'..='\u{6f9}' => Direction::Digit,
+        '\u{660}'..='\u{669}' => Direction::ArabicDigit,
+        _ if class("\\p{Mn}", ch) => Direction::Neutral,
+        _ if class("\\p{Script=Hebrew}", ch) => Direction::Hebrew,
+        _ if class("[\\p{Script=Arabic}\\p{Script=Syriac}\\p{Script=Thaana}\\p{Script=Mandaic}]", ch) => Direction::Arabic,
+        _ if class("\\p{L}", ch) => Direction::Left,
+        _ => Direction::Neutral,
+    }
+}
+
+fn is_right_to_left(label: &str) -> bool {
+    !label.is_ascii() && label.chars().any(|ch| matches!(direction(ch), Direction::Hebrew | Direction::Arabic | Direction::ArabicDigit))
+}
+
+fn keeps_direction(label: &str) -> bool {
+    let directions: Vec<Direction> = label.chars().map(direction).collect();
+    let right = match directions.first() {
+        None => return true,
+        Some(Direction::Left) => false,
+        Some(Direction::Hebrew | Direction::Arabic) => true,
+        Some(_) => return false,
+    };
+    if directions.iter().any(|direction| match direction {
+        Direction::Left => right,
+        Direction::Hebrew | Direction::Arabic | Direction::ArabicDigit => !right,
+        _ => false,
+    }) { return false; }
+    !(right && directions.contains(&Direction::Digit) && directions.contains(&Direction::ArabicDigit))
+}
+
+fn is_unicode_label(label: &str) -> bool {
+    const VIRAMA: &str = "[\\u{94d}\\u{9cd}\\u{a4d}\\u{acd}\\u{b4d}\\u{bcd}\\u{c4d}\\u{ccd}\\u{d3b}\\u{d3c}\\u{d4d}\\u{dca}\\u{1b44}\\u{1baa}\\u{1bab}\\u{a9c0}\\u{11046}\\u{1107f}\\u{110b9}\\u{11133}\\u{11134}\\u{111c0}\\u{11235}\\u{1134d}\\u{11442}\\u{114c2}\\u{115bf}\\u{1163f}\\u{116b6}\\u{11c3f}\\u{11d44}\\u{11d45}]";
+    const PERMITTED: &str = "[\\p{L}\\-+.,:/\\p{Nd}\\p{Mn}\\p{Mc}\\u{b7}\\u{375}\\u{5f3}\\u{5f4}\\u{200c}\\u{200d}\\u{30fb}\\u{df}\\u{3c2}\\u{6fd}\\u{6fe}\\u{f0b}\\u{3007}]";
+    if !label.is_ascii() && encoded_length(label) + 4 > 63 { return false; }
+    if is_right_to_left(label) && !keeps_direction(label) { return false; }
+    let chars: Vec<char> = label.chars().collect();
+    let (Some(first), Some('\0'..='\u{10ffff}')) = (chars.first(), chars.last()) else { return false; };
+    if *first == '-' || chars.last() == Some(&'-') || (chars.get(2) == Some(&'-') && chars.get(3) == Some(&'-')) { return false; }
+    if class("[\\p{Mn}\\p{Mc}\\p{Me}]", *first) { return false; }
+    let mut japanese = false;
+    for (index, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_alphanumeric() { continue; }
+        if matches!(ch, '\u{640}' | '\u{7fa}' | '\u{302e}' | '\u{302f}' | '\u{3031}'..='\u{3035}' | '\u{303b}') || !class(PERMITTED, ch) { return false; }
+        japanese |= class("[\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Han}]", ch);
+        let before = index.checked_sub(1).map(|index| chars[index]);
+        let after = chars.get(index + 1).copied();
+        // Characters that are only allowed beside certain others.
+        let allowed = match ch {
+            '\u{b7}' => before == Some('l') && after == Some('l'),
+            '\u{375}' => after.is_some_and(|ch| class("\\p{Script=Greek}", ch)),
+            '\u{5f3}' | '\u{5f4}' => before.is_some_and(|ch| class("\\p{Script=Hebrew}", ch)),
+            '\u{200c}' => before.is_some_and(|ch| !ch.is_ascii()),
+            '\u{200d}' => before.is_some_and(|ch| class(VIRAMA, ch)),
+            _ => true,
+        };
+        if !allowed { return false; }
+    }
+    japanese || !chars.contains(&'\u{30fb}')
+}
+
+// Punycode, RFC 3492.
+
+fn adapt(delta: u64, points: u64, first: bool) -> u64 {
+    let mut delta = if first { delta / 700 } else { delta / 2 };
+    delta += delta / points;
+    let mut steps = 0;
+    while delta > 455 {
+        delta /= 35;
+        steps += 36;
+    }
+    steps + 36 * delta / (delta + 38)
+}
+
+fn threshold(step: u64, bias: u64) -> u64 { step.saturating_sub(bias).clamp(1, 26) }
+
+fn decode(text: &str) -> Option<String> {
+    let mut output: Vec<char> = Vec::new();
+    let split = text.rfind('-');
+    if let Some(at) = split {
+        if !text[..at].is_ascii() { return None; }
+        output.extend(text[..at].chars());
+    }
+    let mut input = text[split.map_or(0, |at| at + 1)..].bytes();
+    let (mut point, mut index, mut bias) = (128u64, 0u64, 72);
+    while let Some(mut byte) = input.next() {
+        let start = index;
+        let (mut weight, mut step) = (1u64, 36);
+        loop {
+            let digit = match byte { b'a'..=b'z' => byte - b'a', b'0'..=b'9' => byte - b'0' + 26, _ => return None };
+            index = index.checked_add(u64::from(digit).checked_mul(weight)?)?;
+            let threshold = threshold(step, bias);
+            if u64::from(digit) < threshold { break; }
+            weight = weight.checked_mul(36 - threshold)?;
+            step += 36;
+            byte = input.next()?;
+        }
+        let length = output.len() as u64 + 1;
+        bias = adapt(index - start, length, start == 0);
+        point = point.checked_add(index / length)?;
+        index %= length;
+        output.insert(index as usize, char::from_u32(u32::try_from(point).ok()?)?);
+        index += 1;
+    }
+    Some(output.into_iter().collect())
+}
+
+fn encoded_length(label: &str) -> usize {
+    let points: Vec<u64> = label.chars().map(|ch| u64::from(ch as u32)).collect();
+    let basic = points.iter().filter(|point| **point < 128).count();
+    let mut length = if basic > 0 { basic + 1 } else { 0 };
+    let (mut current, mut delta, mut bias, mut handled) = (128, 0, 72, basic as u64);
+    while (handled as usize) < points.len() {
+        let next = points.iter().copied().filter(|point| *point >= current).min().unwrap_or(current);
+        delta += (next - current) * (handled + 1);
+        current = next;
+        for &point in &points {
+            if point < current { delta += 1; }
+            if point != current { continue; }
+            let (mut rest, mut step) = (delta, 36);
+            loop {
+                length += 1;
+                let threshold = threshold(step, bias);
+                if rest < threshold { break; }
+                rest = (rest - threshold) / (36 - threshold);
+                step += 36;
+            }
+            bias = adapt(delta, handled + 1, handled as usize == basic);
+            delta = 0;
+            handled += 1;
+        }
+        delta += 1;
+        current += 1;
+    }
+    length
+}

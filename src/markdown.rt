@@ -1,0 +1,438 @@
+#![dialect(Rust)]
+
+// Markdown as terminal rows, after Pi's own component and in the colors of the theme.
+
+use crate::highlight::{self, decorate, Style};
+use crate::markdown_lexer::{self as lexer, Cell, Item, Kind, Token};
+use crate::terminal_image;
+use crate::theme::{bg, fg, start, Token as Color};
+use crate::tui::Component;
+use crate::{latex, tool_paths, width, wrap};
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+/// How text looks that has no style of its own.
+#[derive(Clone, Copy)]
+pub enum TextStyle {
+    Plain,
+    Colored(Color),
+    Thinking,
+}
+
+/// What the settings and the terminal decide for all Markdown.
+pub struct Options {
+    /// Whether the terminal opens links.
+    pub hyperlinks: bool,
+    pub show_link_urls: bool,
+    /// What each line of code starts with.
+    pub code_indent: String,
+    /// Whether a link can name a file, seen from the working directory.
+    pub file_links: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options { hyperlinks: false, show_link_urls: false, code_indent: String::from("  "), file_links: false }
+    }
+}
+
+pub struct Markdown<'a> {
+    pub text: &'a str,
+    pub padding_x: usize,
+    pub padding_y: usize,
+    pub style: TextStyle,
+    /// The panel that it is drawn on.
+    pub panel: Option<Color>,
+    /// Whether escapes and the marks of lists stay as they were written.
+    pub as_written: bool,
+    pub options: &'a Options,
+}
+
+#[derive(Clone, Copy)]
+enum Context {
+    Base(TextStyle),
+    Heading(usize),
+    Quote,
+}
+
+impl Context {
+    fn apply(self, text: &str) -> String {
+        match self {
+            Context::Base(TextStyle::Plain) | Context::Quote => String::from(text),
+            Context::Base(TextStyle::Colored(token)) => fg(token, text),
+            Context::Base(TextStyle::Thinking) => decorate(&fg(Color::ThinkingText, text), Style::Italic),
+            Context::Heading(1) => fg(Color::MdHeading, &decorate(&decorate(text, Style::Underline), Style::Bold)),
+            Context::Heading(_) => fg(Color::MdHeading, &decorate(text, Style::Bold)),
+        }
+    }
+
+    fn apply_lines(self, text: &str) -> String { text.split('\n').map(|line| self.apply(line)).collect::<Vec<_>>().join("\n") }
+
+    /// What turns the style on again after another one ended.
+    fn prefix(self) -> String {
+        match self {
+            Context::Base(TextStyle::Plain) => String::new(),
+            Context::Base(TextStyle::Colored(token)) => start(token),
+            Context::Base(TextStyle::Thinking) => format!("\x1b[3m{}", start(Color::ThinkingText)),
+            Context::Heading(1) => format!("{}\x1b[1m\x1b[4m", start(Color::MdHeading)),
+            Context::Heading(_) => format!("{}\x1b[1m", start(Color::MdHeading)),
+            Context::Quote => format!("{}\x1b[3m", start(Color::MdQuote)),
+        }
+    }
+}
+
+fn trim(text: &str) -> &str { text.trim_matches(|character: char| character != '\u{85}' && (character.is_whitespace() || character == '\u{feff}')) }
+
+fn without_comments(html: &str) -> String {
+    let mut kept = String::new();
+    let mut rest = html;
+    while let Some((before, comment)) = rest.split_once("<!--") {
+        kept.push_str(before);
+        rest = comment.split_once("-->").map_or("", |(_, after)| after);
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// Takes off the start of a closing fence, so that a block does not shrink when the rest of it comes.
+fn trim_partial_fence(tokens: &mut Vec<Token>) {
+    let Some(token) = tokens.last_mut() else { return; };
+    match &mut token.kind {
+        Kind::List { items, .. } => if let Some(item) = items.last_mut() { trim_partial_fence(&mut item.tokens); },
+        Kind::Quote => trim_partial_fence(&mut token.tokens),
+        Kind::Code { .. } => {
+            let Some(mark) = token.raw.first().copied().filter(|mark| matches!(*mark, 96 | 126)) else { return; };
+            let fence = token.raw.iter().take_while(|unit| **unit == mark).count();
+            let last = lexer::lines(&token.raw).last().map_or(0, |line| if line.iter().all(|unit| *unit == mark) { line.len() } else { 0 });
+            if fence < 3 || last == 0 || last >= fence { return; }
+            token.text.truncate(token.text.len().saturating_sub(last));
+            if token.text.last() == Some(&10) { token.text.pop(); }
+        }
+        _ => (),
+    }
+}
+
+/// Takes out blocks that are only comments, with the blank line that would be too many.
+fn remove_comments(tokens: &mut Vec<Token>) {
+    let is_space = |token: Option<&Token>| token.is_some_and(|token| matches!(token.kind, Kind::Space));
+    let mut index = tokens.len();
+    while index > 0 {
+        index -= 1;
+        let token = &mut tokens[index];
+        match &mut token.kind {
+            Kind::List { items, .. } => for item in items { remove_comments(&mut item.tokens); },
+            Kind::Quote => remove_comments(&mut token.tokens),
+            Kind::Html if trim(&without_comments(&lexer::narrow(&token.raw))).is_empty() => {
+                tokens.remove(index);
+                if is_space(tokens.get(index)) && (index == 0 || is_space(tokens.get(index - 1))) { tokens.remove(index); }
+                else if index > 0 && index == tokens.len() && is_space(tokens.get(index - 1)) {
+                    index -= 1;
+                    tokens.remove(index);
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+impl<'a> Markdown<'a> {
+    pub fn new(text: &'a str, padding_x: usize, padding_y: usize, options: &'a Options) -> Self {
+        Self { text, padding_x, padding_y, style: TextStyle::Plain, panel: None, as_written: false, options }
+    }
+
+    /// The address that a link opens, if there is one.
+    fn address(&self, href: &str) -> Option<String> {
+        let scheme = href.split_once(':').map_or("", |(scheme, _)| scheme);
+        if ["http", "https", "mailto", "file"].iter().any(|known| scheme.eq_ignore_ascii_case(known)) { return Some(String::from(href)); }
+        if !self.options.file_links { return None; }
+        // A line number can follow the name of a file.
+        let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        let mut path = href;
+        if let Some((file, line)) = href.rsplit_once("#L") {
+            let (first, last) = line.split_once('-').map_or((line, None), |(first, last)| (first, Some(last)));
+            if digits(first) && last.is_none_or(|last| digits(last.strip_prefix('L').unwrap_or(last))) { path = file; }
+        }
+        for _ in 0..2 {
+            if path.len() != href.len() && href[path.len()..].starts_with('#') { break; }
+            if let Some((file, _)) = path.rsplit_once(':').filter(|(_, line)| digits(line)) { path = file; } else { break; }
+        }
+        if path.is_empty() { return None; }
+        let path = tool_paths::place(path).ok()?;
+        if PathBuf::from(path.as_str()).exists() { Some(terminal_image::file_url(&path)) } else { None }
+    }
+
+    fn block(&self, token: &Token, columns: usize, next: Option<&Token>, context: Context) -> Vec<String> {
+        let mut rows = Vec::new();
+        let mut gap = next.is_some_and(|next| !matches!(next.kind, Kind::Space));
+        match &token.kind {
+            Kind::Heading(level) => {
+                let heading = Context::Heading(*level);
+                let mut row = if *level >= 3 { heading.apply(&format!("{} ", "#".repeat(*level))) } else { String::new() };
+                row.push_str(&self.spans(&token.tokens, heading));
+                rows.push(row);
+            }
+            Kind::Paragraph => {
+                rows.push(self.spans(&token.tokens, context));
+                gap &= !next.is_some_and(|next| matches!(next.kind, Kind::List { .. }));
+            }
+            Kind::FormulaBlock(pending) => {
+                let raw = lexer::narrow(&token.raw);
+                // One that is too wide cannot be wrapped.
+                let shown = if *pending { None } else { latex::render(&lexer::narrow(&token.text), true) }
+                    .filter(|shown| shown.split('\n').all(|row| width::visible(row) <= columns));
+                rows.extend(shown.as_ref().map_or(trim(&raw), |shown| shown.as_str()).split('\n').map(|row| context.apply(row)));
+            }
+            Kind::Code { language } => {
+                rows.push(fg(Color::MdCodeBlockBorder, &format!("```{}", language)));
+                for row in highlight::highlight(&lexer::narrow(&token.text), language) {
+                    rows.push(format!("{}{}", self.options.code_indent, row));
+                }
+                rows.push(fg(Color::MdCodeBlockBorder, "```"));
+            }
+            Kind::List { start, loose, items } => {
+                self.list(*start, *loose, items, 0, columns, context, &mut rows);
+                gap = false;
+            }
+            Kind::Table { header, rows: body } => self.table(token, header, body, columns, context, &mut rows),
+            Kind::Quote if columns < 3 => {
+                self.blocks(&token.tokens, columns, context, &mut rows);
+                gap = false;
+            }
+            Kind::Quote => {
+                let mut quoted = Vec::new();
+                self.blocks(&token.tokens, columns - 2, Context::Quote, &mut quoted);
+                while quoted.last().is_some_and(|row| row.is_empty()) { quoted.pop(); }
+                for row in quoted {
+                    let row = fg(Color::MdQuote, &decorate(&row, Style::Italic));
+                    rows.extend(wrap::wrap(&row, columns - 2).into_iter().map(|row| format!("{}{}", fg(Color::MdQuoteBorder, "│ "), row)));
+                }
+            }
+            Kind::Rule => rows.push(fg(Color::MdHr, &"─".repeat(columns.min(80)))),
+            Kind::Html => {
+                rows.push(context.apply(trim(&without_comments(&lexer::narrow(&token.raw)))));
+                gap = false;
+            }
+            Kind::Space => {
+                rows.push(String::new());
+                gap = false;
+            }
+            Kind::Definition => gap = false,
+            _ => {
+                rows.push(self.spans(std::slice::from_ref(token), context));
+                gap = false;
+            }
+        }
+        if gap { rows.push(String::new()); }
+        rows
+    }
+
+    fn blocks(&self, tokens: &[Token], columns: usize, context: Context, rows: &mut Vec<String>) {
+        for (index, token) in tokens.iter().enumerate() { rows.extend(self.block(token, columns, tokens.get(index + 1), context)); }
+    }
+
+    fn spans(&self, tokens: &[Token], context: Context) -> String {
+        let prefix = context.prefix();
+        let mut shown = String::new();
+        // A comment goes with one of the spaces around it.
+        let mut drop_space = false;
+        for (index, token) in tokens.iter().enumerate() {
+            let dropping = std::mem::take(&mut drop_space);
+            let text = lexer::narrow(&token.text);
+            match &token.kind {
+                Kind::Formula(pending) => {
+                    let formula = if *pending { None } else { latex::render(&text, false) };
+                    shown.push_str(&context.apply_lines(&formula.unwrap_or_else(|| lexer::narrow(&token.raw))));
+                }
+                Kind::Escape if self.as_written => shown.push_str(&context.apply_lines(&lexer::narrow(&token.raw))),
+                Kind::Text if !token.tokens.is_empty() => shown.push_str(&self.spans(&token.tokens, context)),
+                Kind::Text if dropping => shown.push_str(&context.apply_lines(text.trim_start_matches([' ', '\t']))),
+                Kind::Paragraph => shown.push_str(&self.spans(&token.tokens, context)),
+                Kind::Strong | Kind::Emphasis | Kind::Strike => {
+                    let style = match token.kind { Kind::Strong => Style::Bold, Kind::Emphasis => Style::Italic, _ => Style::Strike };
+                    shown.push_str(&decorate(&self.spans(&token.tokens, context), style));
+                    shown.push_str(&prefix);
+                }
+                Kind::CodeSpan => {
+                    shown.push_str(&fg(Color::MdCode, &text));
+                    shown.push_str(&prefix);
+                }
+                Kind::Link(href) => {
+                    let label = self.spans(&token.tokens, context);
+                    let address = self.address(href);
+                    let clickable = address.is_some() && self.options.hyperlinks;
+                    match address {
+                        Some(address) => {
+                            let label = fg(Color::MdLink, &decorate(&label, Style::Underline));
+                            shown.push_str(&if clickable { terminal_image::hyperlink(&label, &address) } else { label });
+                        }
+                        None => shown.push_str(&label),
+                    }
+                    if (!clickable || self.options.show_link_urls) && text != *href && href.strip_prefix("mailto:") != Some(text.as_str()) {
+                        shown.push_str(&fg(Color::MdLinkUrl, &format!(" ({})", href)));
+                    }
+                    shown.push_str(&prefix);
+                }
+                Kind::Break => shown.push('\n'),
+                Kind::Html => {
+                    let raw = lexer::narrow(&token.raw);
+                    if raw.starts_with("<!--") {
+                        drop_space = index == 0 || matches!(tokens[index - 1].raw.last(), Some(&(32 | 9)));
+                    } else { shown.push_str(&context.apply_lines(&raw)); }
+                }
+                _ => shown.push_str(&context.apply_lines(&text)),
+            }
+        }
+        while !prefix.is_empty() && shown.ends_with(&prefix) { shown.truncate(shown.len() - prefix.len()); }
+        shown
+    }
+
+    fn list(&self, start: Option<u64>, loose: bool, items: &[Item], depth: usize, columns: usize, context: Context, rows: &mut Vec<String>) {
+        let indent = "    ".repeat(depth);
+        for (index, item) in items.iter().enumerate() {
+            let mut marker = start.map_or(String::from("- "), |start| format!("{}. ", start + index as u64));
+            if self.as_written {
+                let raw = lexer::narrow(&item.raw);
+                let raw = raw.trim_start_matches(' ');
+                let digits = raw.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+                // A number needs something after it, but another mark does not.
+                if start.is_none() || raw[digits + 1..].starts_with([' ', '\t']) { marker = format!("{} ", &raw[..digits + 1]); }
+            }
+            if item.task { marker.push_str(if item.checked { "[x] " } else { "[ ] " }); }
+            let taken = indent.len() + width::visible(&marker);
+            let first = format!("{}{}{}", indent, fg(Color::MdListBullet, &marker), if let Context::Quote = context { context.prefix() } else { String::new() });
+            let item_columns = columns.saturating_sub(taken).max(1);
+            let mut started = false;
+            for token in &item.tokens {
+                if let Kind::List { start, loose, items } = &token.kind {
+                    self.list(*start, *loose, items, depth + 1, columns, context, rows);
+                    started = true;
+                    continue;
+                }
+                for row in self.block(token, item_columns, None, context) {
+                    for row in wrap::wrap(&row, item_columns) {
+                        rows.push(if started { format!("{}{}", " ".repeat(taken), row) } else { format!("{}{}", first, row) });
+                        started = true;
+                    }
+                }
+            }
+            if !started { rows.push(first); }
+            if loose && index + 1 < items.len() { rows.push(String::new()); }
+        }
+    }
+
+    fn table(&self, token: &Token, header: &[Cell], body: &[Vec<Cell>], available: usize, context: Context, rows: &mut Vec<String>) {
+        let count = header.len();
+        if available < 4 * count + 1 {
+            rows.extend(wrap::wrap(&lexer::narrow(&token.raw), available));
+            return;
+        }
+        let budget = available - 3 * count - 1;
+        let shown = |cells: &[Cell]| -> Vec<String> { cells.iter().map(|cell| self.spans(&cell.tokens, context)).collect() };
+        let header = shown(header);
+        let body: Vec<Vec<String>> = body.iter().map(|row| shown(row)).collect();
+        let mut natural = vec![0; count];
+        let mut words = vec![1; count];
+        for row in std::iter::once(&header).chain(&body) {
+            for (column, cell) in row.iter().enumerate() {
+                natural[column] = natural[column].max(width::visible(cell));
+                let longest = cell.split(char::is_whitespace).map(width::visible).max().unwrap_or(0);
+                words[column] = words[column].max(longest.min(30));
+            }
+        }
+        let widths = column_widths(&natural, &words, budget);
+        let border = |start: &str, middle: &str, end: &str| {
+            let cells: Vec<_> = widths.iter().map(|width| "─".repeat(*width)).collect();
+            format!("{}{}{}", start, cells.join(middle), end)
+        };
+        let prefix = if let Context::Quote = context { context.prefix() } else { String::new() };
+        let push_row = |cells: &[String], bold: bool, rows: &mut Vec<String>| {
+            let cells: Vec<Vec<String>> = cells.iter().zip(&widths).map(|(cell, width)| wrap::wrap(cell, (*width).max(1))).collect();
+            for line in 0..cells.iter().map(|cell| cell.len()).max().unwrap_or(0) {
+                let parts: Vec<String> = cells.iter().zip(&widths).map(|(cell, width)| {
+                    let mut part = String::new();
+                    if let Some(text) = cell.get(line) {
+                        part.push_str(text);
+                        // Every style ends here, or the borders would have it too.
+                        if line + 1 < cell.len() { part.push_str("\x1b[22;23;24;25;27;28;29;39m"); }
+                        part.push_str(&prefix);
+                    }
+                    part.push_str(&" ".repeat(width.saturating_sub(width::visible(&part))));
+                    if bold { decorate(&part, Style::Bold) } else { part }
+                }).collect();
+                rows.push(format!("│ {} │", parts.join(" │ ")));
+            }
+        };
+        let separator = border("├─", "─┼─", "─┤");
+        rows.push(border("┌─", "─┬─", "─┐"));
+        push_row(&header, true, rows);
+        rows.push(separator.clone());
+        for (index, row) in body.iter().enumerate() {
+            if index > 0 { rows.push(separator.clone()); }
+            push_row(row, false, rows);
+        }
+        rows.push(border("└─", "─┴─", "─┘"));
+    }
+}
+
+/// Shares out columns by weight, and returns how many are left over.
+fn share(widths: &mut [usize], weights: &[usize], spare: usize) -> usize {
+    let total: usize = weights.iter().sum();
+    let mut left = spare;
+    for (width, weight) in widths.iter_mut().zip(weights) {
+        let share = if total == 0 { 0 } else { (*weight as f64 / total as f64 * spare as f64) as usize };
+        *width += share;
+        left = left.saturating_sub(share);
+    }
+    left
+}
+
+fn column_widths(natural: &[usize], words: &[usize], budget: usize) -> Vec<usize> {
+    let mut widths = words.to_vec();
+    if words.iter().sum::<usize>() > budget {
+        let weights: Vec<usize> = words.iter().map(|word| word - 1).collect();
+        widths.fill(1);
+        let left = share(&mut widths, &weights, budget - words.len());
+        for width in widths.iter_mut().take(left) { *width += 1; }
+    }
+    if natural.iter().sum::<usize>() <= budget {
+        return natural.iter().zip(&widths).map(|(natural, minimum)| *natural.max(minimum)).collect();
+    }
+    let weights: Vec<usize> = natural.iter().zip(&widths).map(|(natural, minimum)| natural.saturating_sub(*minimum)).collect();
+    let spare = budget.saturating_sub(widths.iter().sum::<usize>());
+    let mut left = share(&mut widths, &weights, spare);
+    while left > 0 {
+        let before = left;
+        for (width, natural) in widths.iter_mut().zip(natural) {
+            if left > 0 && *width < *natural {
+                *width += 1;
+                left -= 1;
+            }
+        }
+        if left == before { break; }
+    }
+    widths
+}
+
+impl Component for Markdown<'_> {
+    fn render(&self, width: usize, output: &mut Vec<String>) {
+        let columns = width.saturating_sub(self.padding_x.saturating_mul(2)).max(1);
+        let source: String = self.text.chars().filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control()).collect();
+        if trim(&source).is_empty() { return; }
+        let mut tokens = lexer::lex(&source.replace('\t', "   "));
+        trim_partial_fence(&mut tokens);
+        remove_comments(&mut tokens);
+        let mut rows = Vec::new();
+        self.blocks(&tokens, columns, Context::Base(self.style), &mut rows);
+        let margin = " ".repeat(self.padding_x);
+        let on_panel = |row: String| self.panel.map_or_else(|| row.clone(), |panel| bg(panel, &row));
+        let blank = on_panel(" ".repeat(width));
+        output.resize(output.len() + self.padding_y, blank.clone());
+        for row in rows.iter().flat_map(|row| wrap::wrap(row, columns)) {
+            let row = format!("{}{}{}", margin, row, margin);
+            let padding = " ".repeat(width.saturating_sub(width::visible(&row)));
+            output.push(on_panel(row + &padding));
+        }
+        output.resize(output.len() + self.padding_y, blank);
+    }
+}

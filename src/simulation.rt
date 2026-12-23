@@ -1,0 +1,1487 @@
+#![dialect(Rust)]
+
+mod agent;
+mod bash_output;
+mod cli;
+mod cli_files;
+mod base64;
+mod codemode;
+mod codemode_discovery;
+mod codemode_models;
+mod codemode_section;
+mod color;
+mod context_files;
+mod credentials;
+mod export_html;
+mod faux;
+mod fuzzy;
+mod glob;
+mod grapheme;
+mod grapheme_data;
+mod http;
+mod image;
+mod json;
+mod json_errors;
+mod login_dialog;
+mod highlight;
+mod latex;
+mod markdown;
+mod markdown_lexer;
+mod mcp;
+mod mcp_config;
+mod nested_calls;
+mod model_catalog;
+mod model_resolver;
+mod model_selector;
+mod models;
+mod oauth;
+mod radius;
+mod pattern;
+mod process;
+mod prompt_resources;
+mod provider;
+mod provider_anthropic;
+mod provider_chat;
+mod provider_google;
+mod provider_media;
+mod provider_pi;
+mod provider_responses;
+mod provider_errors;
+mod session_file;
+mod settings;
+mod skill_resources;
+mod reply;
+mod sse;
+mod storage;
+mod summaries;
+mod system_prompt;
+mod system_theme;
+mod terminal_colors;
+mod terminal_image;
+mod tui;
+mod tool_arguments;
+mod edits;
+mod regex;
+mod remote_catalog;
+mod schema;
+mod schema_coerce;
+mod schema_formats;
+mod schema_references;
+mod search;
+mod text_diff;
+mod theme;
+mod tool_output;
+mod tool_paths;
+mod truncation;
+mod unicode;
+mod webp;
+mod tools;
+mod transcript;
+mod trust;
+mod width;
+mod wire;
+mod wrap;
+
+use json::Value;
+use models::field;
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::path::PathBuf;
+use std::string::String;
+use std::string::ToString;
+use std::vec::Vec;
+
+fn main() -> u8 {
+    let mut registry = None;
+    let mut selected_model = None;
+    let mut model_selector = None;
+    let mut model_order = None;
+    let mut model_scope = Vec::new();
+    let mut model_select_hooks = Vec::new();
+    let mut model_settings = Value::Object(Vec::new());
+    let mut project_trusted = true;
+    let mut memory_settings: Option<settings::Memory> = None;
+    let mut thinking_level = "off";
+    let mut configured_auth = true;
+    let mut greeted = false;
+    let mut login = None;
+    let mut transcript = transcript::Transcript::default();
+    let mut sse_decoder = sse::Decoder::new();
+    let mut faux = faux::Provider::new();
+    let mut session = agent::Session::new();
+    let mut journal: Option<session_file::Journal> = None;
+    let mut navigation = false;
+    let mut bash_runs = BTreeMap::new();
+    let mut deferred = VecDeque::new();
+    let mut line = String::new();
+    loop {
+        let value = match deferred.pop_front() {
+            Some(value) => value,
+            None => {
+                line.clear();
+                match io::stdin().read_line(&mut line) {
+                    Ok(0) => return 0,
+                    Err(_) => return 1,
+                    Ok(_) => (),
+                }
+                match json::parse_record(line.as_str()) {
+                    Ok(value) => value,
+                    Err(_) => return 2,
+                }
+            }
+        };
+        if json::get(&value, "callback").is_some() { continue; }
+        let Value::Object(request) = value else { return 2; };
+        let mut id = None;
+        let mut method = None;
+        let mut params = Value::Null;
+        for (key, value) in request {
+            match (key.as_str(), value) {
+                ("id", Value::Number(value)) => id = Some(value),
+                ("method", Value::Text(value)) => method = Some(value),
+                ("params", value) => params = value,
+                _ => (),
+            }
+        }
+        let (Some(id), Some(method)) = (id, method) else { return 2; };
+        let method = method.as_str();
+        let tool_error;
+        let result = match method {
+            "hello" if !greeted && matches!(&params, Value::Number(version) if version.as_str() == "1") => {
+                greeted = true;
+                Ok(Value::Number(String::from("1")))
+            }
+            "hello" => Err(("PROTOCOL", "expected protocol version 1")),
+            _ if !greeted => Err(("PROTOCOL", "hello must be the first request")),
+            "init" if registry.is_none() && matches!(&params, Value::Object(_)) => models::Registry::faux(&params)
+                .map(|models| {
+                    configured_auth = !matches!(json::get(&params, "withConfiguredAuth"), Some(Value::Bool(false)));
+                    let configured = json::get(&params, "settings");
+                    if let Some(Value::Object(fields)) = configured { model_settings = Value::Object(fields.clone()); }
+                    selected_model = Some(models.first().clone());
+                    registry = Some(models);
+                    session.configure(&params);
+                    Value::Null
+                })
+                .map_err(|message| ("PARAMS", message)),
+            "close" => Ok(Value::Null),
+            "transcript.load" => match params {
+                Value::Array(entries) => { transcript.load(&entries); Ok(transcript.snapshot()) }
+                _ => Err(("PARAMS", "expected transcript entries")),
+            },
+            "transcript.event" => { transcript.event(&params); Ok(transcript.snapshot()) }
+            "transcript.toggleThinking" => Ok(Value::Bool(transcript.toggle_thinking())),
+            "transcript.snapshot" => Ok(transcript.snapshot()),
+            "login.open" => match json::text(&params) {
+                Some(provider) => {
+                    login = Some(login_dialog::LoginDialog::new(provider));
+                    Ok(Value::Null)
+                }
+                None => Err(("PARAMS", "expected provider name")),
+            },
+            method if method.starts_with("login.") => login.as_mut().ok_or(("PROTOCOL", "login dialog is not open"))
+                .and_then(|dialog| login_request(dialog, method, &params).map_err(|message| ("LOGIN", message))),
+            "cli.parse" => parse_cli(&params).map_err(|message| ("PARAMS", message)),
+            "events.toJson" => agent::json_event(&params).map_err(|message| ("PARAMS", message)),
+            "messages.toLlm" => match params {
+                Value::Array(messages) => Ok(Value::Array(messages.iter().filter_map(agent::llm_message).collect())),
+                _ => Err(("PARAMS", "expected messages")),
+            },
+            "extensions.loadInline" => load_inline_extensions(&params, &mut deferred).map_err(|message| ("EXTENSION", message)),
+            "prompt.expand" => prompt_resources::expand(&params).map_err(|message| ("PARAMS", message)),
+            "errors.classify" => match field(&params, "message") {
+                Some(message) => Ok(Value::Object(vec![
+                    (String::from("overflow"), Value::Bool(provider_errors::context_overflow(message, field(&params, "provider")))),
+                    (String::from("transient"), Value::Bool(provider_errors::transient(message)))])),
+                None => Err(("PARAMS", "expected error message")),
+            },
+            "text.splitBom" => json::text(&params).map(|content| {
+                let (bom, content) = prompt_resources::split_bom(content);
+                Value::Object(vec![(String::from("bom"), simulation_text(bom)), (String::from("text"), simulation_text(content))])
+            }).ok_or(("PARAMS", "expected text")),
+            "resources.parseFrontmatter" => json::text(&params).ok_or("expected text")
+                .and_then(skill_resources::parse_frontmatter).map_err(|message| ("PARAMS", message)),
+            "resources.discoverSkills" | "resources.reload" | "session.reload" => (|| {
+                let agent = PathBuf::from(field(&params, "agentDir").ok_or(("PARAMS", "expected agent directory"))?);
+                let cwd = PathBuf::from(field(&params, "cwd").ok_or(("PARAMS", "expected working directory"))?);
+                let (settings, project) = match memory_settings.as_mut() {
+                    Some(memory) => (memory.reload(), Value::Object(Vec::new())),
+                    None => {
+                        let (global, project) = settings::resource_settings(&agent, &cwd, project_trusted);
+                        (Value::Object(vec![(String::from("globalSettings"), global)]), project)
+                    }
+                };
+                let global = json::get(&settings, "globalSettings").unwrap_or(&Value::Null);
+                if method == "resources.discoverSkills" {
+                    return skill_resources::discover(&params, project_trusted, global, &project)
+                        .map_err(|message| ("PARAMS", message));
+                }
+                let prompts = skill_resources::discover_prompts(&params, project_trusted, global, &project)
+                    .map_err(|message| ("PARAMS", message))?;
+                let skills = skill_resources::discover(&params, project_trusted, global, &project)
+                    .map_err(|message| ("PARAMS", message))?;
+                let context = if is_true(&params, "noContextFiles") { Value::Array(Vec::new()) } else {
+                    context_files::snapshot(&agent, &cwd)
+                };
+                if method == "session.reload" {
+                    model_settings = global.clone();
+                    session.apply_settings(global);
+                }
+                Ok(Value::Object(vec![(String::from("settings"), settings),
+                    (String::from("skills"), skills), (String::from("agentsFiles"), context), (String::from("prompts"), prompts)]))
+            })(),
+            "resources.resolvePackages" => skill_resources::resolve_packages(&params).map_err(|message| ("PARAMS", message)),
+            "settings.providerRetry" => provider_retry(&params).map_err(|message| ("PARAMS", message)),
+            "settings.disk.load" | "settings.disk.update" => disk_settings(method, &params)
+                .map_err(|message| ("SETTINGS", message)),
+            "settings.memory.init" => match params {
+                Value::Object(initial) => {
+                    memory_settings = Some(settings::Memory::new(initial));
+                    Ok(Value::Null)
+                }
+                _ => Err(("PARAMS", "expected settings object")),
+            },
+            "settings.memory.theme" => match (memory_settings.as_mut(), json::text(&params)) {
+                (Some(settings), Some(theme)) => {
+                    settings.set_theme(theme);
+                    Ok(Value::Null)
+                }
+                _ => Err(("PARAMS", "expected initialized settings and theme")),
+            },
+            "settings.memory.flush" => memory_settings.as_mut().map(|settings| {
+                settings.flush();
+                Value::Null
+            }).ok_or(("PARAMS", "expected initialized settings")),
+            "settings.memory.reload" => memory_settings.as_mut().map(settings::Memory::reload)
+                .ok_or(("PARAMS", "expected initialized settings")),
+            "session.entryMessages" => Ok(session_file::entry_messages(&params)),
+            _ if registry.is_none() => Err(("PROTOCOL", "session is not initialized")),
+            "models.list" => Ok(registry.as_ref().unwrap().list()),
+            "models.openScopedOrder" => match (json::get(&params, "all"), json::get(&params, "enabled")) {
+                (Some(Value::Array(all)), Some(Value::Array(enabled))) => {
+                    model_order = Some(model_selector::ScopedModelOrder::new(all, Some(enabled.clone())));
+                    Ok(Value::Null)
+                }
+                (Some(Value::Array(all)), Some(Value::Null)) => {
+                    model_order = Some(model_selector::ScopedModelOrder::new(all, None));
+                    Ok(Value::Null)
+                }
+                _ => Err(("PARAMS", "expected scoped model lists")),
+            },
+            "models.scopedOrderInput" => match (model_order.as_mut(), json::text(&params)) {
+                (Some(order), Some(key)) => Ok(order.input(key).unwrap_or(Value::Null)),
+                _ => Err(("PARAMS", "expected an open scoped model order and input")),
+            },
+            "models.openSelector" => {
+                let current = json::get(&params, "current");
+                let default = json::get(&params, "default");
+                let scope = match json::get(&params, "scope") { Some(Value::Array(scope)) => scope.as_slice(), _ => &[] };
+                model_selector = Some(model_selector::ModelSelector::open(registry.as_mut().unwrap(), current, default, scope));
+                Ok(Value::Null)
+            }
+            "models.selectorInput" => match (model_selector.as_mut(), json::text(&params)) {
+                (Some(selector), Some(key)) => { selector.input(key); Ok(Value::Null) }
+                _ => Err(("PARAMS", "expected an open model selector and input")),
+            },
+            "models.renderSelector" => match (model_selector.as_ref(), &params) {
+                (Some(selector), Value::Number(width)) => width.as_str().parse::<usize>()
+                    .map(|width| selector.render(width)).map_err(|_| ("PARAMS", "invalid width")),
+                _ => Err(("PARAMS", "expected an open model selector and width")),
+            },
+            "models.snapshot" => Ok(registry.as_ref().unwrap().snapshot()),
+            "models.reload" => {
+                let registry = registry.as_mut().unwrap();
+                registry.reload_models().map(|_| registry.snapshot()).map_err(|message| ("PROVIDER", message))
+            }
+            "credentials.list" => registry.as_ref().unwrap().credential_list().map_err(|message| ("AUTH", message)),
+            "credentials.read" | "credentials.modify" | "credentials.delete" => (|| {
+                let provider = field(&params, "provider").ok_or("expected provider ID")?;
+                let registry = registry.as_ref().unwrap();
+                if method == "credentials.read" { return registry.credential(provider); }
+                registry.edit_credential(provider, method == "credentials.delete", |current| {
+                    fixture_callback(&params, "callback", vec![current], &mut deferred)
+                })
+            })().map_err(|message| ("AUTH", message)),
+            "models.registerProvider" => registry.as_mut().unwrap().register_provider(&params).map_err(|message| ("PROVIDER", message)),
+            "models.unregisterProvider" => json::text(&params).map(|name| registry.as_mut().unwrap().unregister_provider(name))
+                .ok_or(("PARAMS", "expected provider ID")),
+            "models.getAuth" => match field(&params, "provider") {
+                Some(provider) => resolve_model_auth(registry.as_ref().unwrap(), provider, &params, &mut deferred).map_err(|message| ("AUTH", message)),
+                None => Err(("PARAMS", "expected provider ID")),
+            },
+            "models.getProviderAuthStatus" => match json::text(&params) {
+                Some(provider) => registry.as_ref().unwrap().auth_status(provider).map_err(|message| ("AUTH", message)),
+                None => Err(("PARAMS", "expected provider ID")),
+            },
+            "models.streamFixture" => stream_fixture(registry.as_ref().unwrap(), &params, &mut deferred)
+                .map_err(|message| ("PROVIDER", message)),
+            "models.registerVirtual" => registry.as_mut().unwrap().register_virtual(&params)
+                .map(|_| Value::Null).map_err(|message| ("PARAMS", message)),
+            "models.get" => {
+                let provider = json::get(&params, "provider").and_then(json::text).unwrap_or("faux");
+                let id = json::get(&params, "id").and_then(json::text).unwrap_or("");
+                Ok(registry.as_ref().unwrap().get(provider, id).cloned().unwrap_or(Value::Null))
+            }
+            "faux.setResponses" | "faux.appendResponses" => faux.enqueue(params, method == "faux.setResponses")
+                .map(|_| Value::Null).map_err(|message| ("PARAMS", message)),
+            "faux.next" => faux.next().map_err(|message| ("FAUX", message)),
+            "faux.pending" => Ok(Value::Number(faux.pending().to_string())),
+            "faux.calls" => Ok(Value::Number(faux.calls().to_string())),
+            "session.abort" | "session.abortRetry" | "session.abortCompaction" => Ok(Value::Null),
+            "session.waitForIdle" => Ok(Value::Null),
+            "session.resolveCommand" => Ok(agent::resolve_command(&params)),
+            "session.prepareUserMessage" => agent::prepare_user_message(&params).map_err(|message| ("PARAMS", message)),
+            "session.inputStep" => agent::input_step(&params, false).map_err(|message| ("PARAMS", message)),
+            "extension.setCompactionHooks" => {
+                session.set_compaction_hooks(params);
+                Ok(Value::Null)
+            }
+            "extension.setMessageEndHook" => {
+                session.set_message_end_hook(params);
+                Ok(Value::Null)
+            }
+            "extension.setMessageStartHook" => {
+                session.set_message_start_hook(params);
+                Ok(Value::Null)
+            }
+            "extension.setBeforeStartHook" => {
+                session.set_before_start_hook(params);
+                Ok(Value::Null)
+            }
+            "extension.setModelSelectHooks" => match params {
+                Value::Array(ids) if ids.iter().all(|id| matches!(id, Value::Number(_))) => {
+                    model_select_hooks = ids;
+                    Ok(Value::Null)
+                }
+                _ => Err(("PARAMS", "expected model-select callback IDs")),
+            },
+            "session.applySettings" => {
+                session.apply_settings(&params);
+                Ok(session.compaction_snapshot())
+            }
+            "settings.getCompaction" => Ok(session.compaction_snapshot()),
+            "session.checkCompaction" => {
+                let message = json::get(&params, "message").unwrap_or(&Value::Null);
+                let model = if selected_model.as_ref().and_then(|model| field(model, "api")) == Some("pi-virtual") {
+                    field(message, "provider").zip(field(message, "model"))
+                        .and_then(|(provider, id)| registry.as_ref().unwrap().get(provider, id))
+                        .or(selected_model.as_ref())
+                } else { selected_model.as_ref() };
+                let cutoff = journal.as_ref().map(session_file::Journal::last_compaction_time).unwrap_or(0);
+                session.check_compaction(&params, model, cutoff).map_err(|message| ("SESSION", message))
+            }
+            "session.setToolLoadout" => session.set_tool_loadout(&params).map_err(|message| ("PARAMS", message)),
+            "session.setActiveMcpTools" => session.set_active_mcp_tools(&params).map_err(|message| ("PARAMS", message)),
+            "session.refreshMcpTools" => session.refresh_mcp_tools().map_err(|message| ("MCP", message)),
+            "session.restoreMcpToolLoads" => session.restore_mcp_tool_loads(
+                matches!(json::get(&params, "branch"), Some(Value::Bool(true)))).map_err(|message| ("MCP", message)),
+            "session.setSteeringMode" | "session.setFollowUpMode" => session.queue_mode(method, &params)
+                .map_err(|message| ("PARAMS", message)),
+            "settings.getQueueModes" => Ok(session.queue_modes()),
+            "settings.getImageAutoResize" => Ok(Value::Bool(settings::image_auto_resize(&model_settings))),
+            "settings.getShellCommandPrefix" => Ok(settings::shell_command_prefix(&model_settings)
+                .map(simulation_text).unwrap_or(Value::Null)),
+            "settings.getShellPath" => settings::shell_path(&model_settings)
+                .map(|path| path.map(Value::Text).unwrap_or(Value::Null)).map_err(|message| ("SETTINGS", message)),
+            "settings.getThinkingBudgets" => Ok(json::get(&model_settings, "thinkingBudgets").cloned().unwrap_or(Value::Null)),
+            "settings.getProviderRetrySettings" => match &model_settings {
+                Value::Object(fields) => Ok(settings::provider_retry(fields.clone(), Vec::new())),
+                _ => unreachable!(),
+            },
+            "settings.getTransport" => Ok(json::get(&model_settings, "transport")
+                .filter(|value| !matches!(value, Value::Null)).cloned().unwrap_or_else(|| simulation_text("auto"))),
+            "settings.setTransport" => match json::text(&params) {
+                Some("auto" | "sse" | "websocket" | "websocket-cached") => {
+                    set_field(&mut model_settings, "transport", params.clone());
+                    Ok(params)
+                }
+                _ => Err(("PARAMS", "invalid transport")),
+            },
+            "settings.getProjectTrusted" => Ok(Value::Bool(project_trusted)),
+            "settings.setProjectTrusted" => match params {
+                Value::Bool(trusted) => {
+                    project_trusted = trusted;
+                    Ok(Value::Bool(trusted))
+                }
+                _ => Err(("PARAMS", "expected project trust boolean")),
+            },
+            "session.setScopedModels" => match params {
+                Value::Array(scope) => { model_scope = scope; Ok(Value::Null) }
+                _ => Err(("PARAMS", "expected model scope")),
+            },
+            "session.setAgentModel" => {
+                if matches!(params, Value::Null) {
+                    selected_model = None;
+                    Ok(Value::Null)
+                } else if let Some(model) = registry.as_ref().unwrap().resolve(&params) {
+                    selected_model = Some(model.clone());
+                    Ok(Value::Null)
+                } else { Err(("SESSION", "unknown model")) }
+            }
+            "session.getModelState" => Ok(model_state(selected_model.as_ref(), thinking_level, &model_settings)),
+            "settings.getAllModelThinkingLevels" => Ok(Value::Object(model_thinking_levels(&model_settings))),
+            "session.setModelThinkingLevel" | "settings.removeModelThinkingLevel" => {
+                match (field(&params, "provider"), field(&params, "id"), field(&params, "level")) {
+                    (Some(provider), Some(id), level) if level.is_some() || method == "settings.removeModelThinkingLevel" => {
+                        let key = format!("{}/{}", provider, id);
+                        let mut levels = model_thinking_levels(&model_settings);
+                        if method == "settings.removeModelThinkingLevel" {
+                            levels.retain(|(name, _)| name != &key);
+                        } else if let Some(level) = level {
+                            json::set_entry(&mut levels, key, simulation_text(level));
+                        }
+                        if levels.is_empty() {
+                            if let Value::Object(fields) = &mut model_settings {
+                                fields.retain(|(name, _)| name != "modelThinkingLevels");
+                            }
+                        } else {
+                            set_field(&mut model_settings, "modelThinkingLevels", Value::Object(levels.clone()));
+                        }
+                        Ok(Value::Object(levels))
+                    }
+                    _ => Err(("PARAMS", "expected provider, model ID and thinking level")),
+                }
+            }
+            "session.getAvailableThinkingLevels" => Ok(Value::Array(
+                models::available_thinking_levels(selected_model.as_ref(), json::get(&params, "thinkingLevelMap"))
+                    .into_iter().map(simulation_text).collect())),
+            "session.setThinkingLevel" | "session.cycleThinkingLevel" => {
+                let overrides = json::get(&params, "thinkingLevelMap");
+                let model = selected_model.as_ref();
+                let requested = if method == "session.cycleThinkingLevel" {
+                    models::next_thinking_level(model, overrides, thinking_level)
+                } else { Some(field(&params, "level").unwrap_or("off")) };
+                if let Some(level) = requested {
+                    let next = models::thinking_level(model, overrides, level);
+                    record_thinking(journal.as_mut(), &mut thinking_level, next).map(|_| {
+                        if is_true(&params, "persist") { set_field(&mut model_settings, "defaultThinkingLevel", simulation_text(level)); }
+                        let mut state = model_state(model, thinking_level, &model_settings);
+                        set_field(&mut state, "session", journal.as_ref().map(session_file::Journal::state).unwrap_or(Value::Null));
+                        state
+                    }).map_err(|message| ("SESSION", message))
+                } else { Ok(Value::Null) }
+            }
+            "session.setModel" => {
+                let registry = registry.as_ref().unwrap();
+                match registry.resolve(&params) {
+                    None => Err(("SESSION", "unknown model")),
+                    Some(model) => {
+                        let provider = field(model, "provider").unwrap_or("");
+                        let auth = if field(model, "api") == Some("pi-virtual") { Ok(Value::Bool(true)) } else {
+                            let auth_request = Value::Object(vec![(String::from("model"), model.clone())]);
+                            resolve_model_auth(registry, provider, &auth_request, &mut deferred)
+                        };
+                        match auth {
+                            Err(message) => Err(("AUTH", message)),
+                            Ok(Value::Null) => {
+                                tool_error = format!("No API key for {}/{}", provider, field(model, "id").unwrap_or(""));
+                                Err(("AUTH", tool_error.as_str()))
+                            }
+                            Ok(_) => change_model(journal.as_mut(), model, None, &params, &mut model_settings, &mut thinking_level)
+                                .map(|state| {
+                                    if is_true(&params, "persist") {
+                                        extend_model_scope(&mut model_scope, model, &mut model_settings);
+                                    }
+                                    let previous = selected_model.replace(model.clone());
+                                    model_change_reply(state, model, previous, thinking_level, &model_settings, "set", false, &model_select_hooks)
+                                }).map_err(|message| ("SESSION", message)),
+                        }
+                    }
+                }
+            }
+            "session.cycleModel" => {
+                let scope = model_scope.as_slice();
+                let candidate = if configured_auth {
+                    registry.as_ref().unwrap().next(selected_model.as_ref(), scope, field(&params, "direction") == Some("backward"))
+                } else { None };
+                match candidate {
+                    Some((model, preferred)) => change_model(journal.as_mut(), model, preferred, &params, &mut model_settings, &mut thinking_level)
+                        .map(|state| {
+                            let previous = selected_model.replace(model.clone());
+                            model_change_reply(state, model, previous, thinking_level, &model_settings, "cycle", !scope.is_empty(), &model_select_hooks)
+                        }).map_err(|message| ("SESSION", message)),
+                    None => Ok(Value::Null),
+                }
+            }
+            "session.open" => json::get(&params, "path").and_then(json::text).ok_or("expected session file path")
+                .and_then(session_file::Journal::open)
+                .and_then(|mut opened| {
+                    if let Some(leaf) = json::get(&params, "leafId") { opened.branch(json::text(leaf))?; }
+                    session.restore(opened.messages());
+                    selected_model = journal_model(&opened, registry.as_ref().unwrap());
+                    thinking_level = models::thinking_level(selected_model.as_ref(), None, opened.thinking_level().unwrap_or("off"));
+                    let state = opened.state();
+                    journal = Some(opened);
+                    Ok(state)
+                }).map_err(|message| ("SESSION", message)),
+            "session.fork" => fork_session(&params, journal.as_ref())
+                .map(|forked| {
+                    session.restore(forked.messages());
+                    selected_model = journal_model(&forked, registry.as_ref().unwrap());
+                    thinking_level = models::thinking_level(selected_model.as_ref(), None, forked.thinking_level().unwrap_or("off"));
+                    let state = forked.state();
+                    journal = Some(forked);
+                    state
+                }).map_err(|message| ("SESSION", message)),
+            "session.state" => journal.as_ref().map(session_file::Journal::state)
+                .ok_or(("SESSION", "no open session file")),
+            "session.getSessionStats" => journal.as_ref().map(|journal| {
+                journal.stats(journal.id(), journal.path().to_str(), selected_model.as_ref().unwrap_or(&Value::Null))
+            }).ok_or(("SESSION", "no open session file")),
+            "session.exportToHtml" => (|| {
+                let journal = journal.as_ref().ok_or("no open session file")?;
+                let cwd = std::env::current_dir().map_err(|_| "Could not read working directory")?;
+                let args = cli::Args::parse(&[])?;
+                export_html::write(journal, &args, &cwd, &cwd, &cwd, false, &model_settings, field(&params, "path")).map(Value::Text)
+            })().map_err(|message| ("SESSION", message)),
+            "session.buildSessionProjection" => journal.as_ref().map(session_file::Journal::projection)
+                .ok_or(("SESSION", "no open session file")),
+            "session.beginPromptPreflight" if navigation => Err(("BUSY", agent::PROMPT_COMPACTION_BUSY)),
+            "session.beginPromptPreflight" | "session.endPromptPreflight" => {
+                agent::update_prompt_preflights(&mut session.prompt_preflights, method == "session.beginPromptPreflight");
+                Ok(Value::Null)
+            }
+            "session.endTreeNavigation" => {
+                navigation = false;
+                Ok(Value::Null)
+            }
+            "session.checkReload" if navigation => Err(("BUSY", "Wait for compaction to finish before reloading.")),
+            "session.checkReload" => Ok(Value::Null),
+            "session.getContextUsage" => journal.as_ref()
+                .map(|journal| journal.context_usage(selected_model.as_ref(), registry.as_ref()))
+                .ok_or(("SESSION", "no open session file")),
+            "session.discover" => field(&params, "directory").map(session_file::discover)
+                .ok_or(("PARAMS", "expected sessions directory")),
+            "session.moveLeaf" => (|| {
+                let journal = journal.as_mut().ok_or("no open session file")?;
+                let id = field(&params, "entryId").ok_or("expected session entry ID")?;
+                journal.branch(Some(id))?;
+                Ok(journal.state())
+            })().map_err(|message| ("SESSION", message)),
+            "session.appendMessage" => append_session_message(&params, journal.as_mut())
+                .map_err(|message| ("SESSION", message)),
+            "session.appendThinkingLevelChange" => (|| {
+                let journal = journal.as_mut().ok_or("no open session file")?;
+                let id = field(&params, "entryId").filter(|id| !id.is_empty()).ok_or("expected session entry ID")?;
+                let level = field(&params, "thinkingLevel").filter(|level| models::THINKING_LEVELS.contains(level))
+                    .ok_or("expected thinking level")?;
+                journal.append_thinking_level_with_id(level, String::from(id))?;
+                Ok(journal.state())
+            })().map_err(|message| ("SESSION", message)),
+            "session.appendContextEdit" | "session.appendCompaction" => append_session_metadata(method, &params, journal.as_mut())
+                .map_err(|message| ("SESSION", message)),
+            "session.appendCustomMessageEntry" => (|| {
+                let journal = journal.as_mut().ok_or("no open session file")?;
+                let id = field(&params, "entryId").ok_or("expected session entry ID")?;
+                journal.append_custom_message(id, &params)?;
+                Ok(journal.state())
+            })().map_err(|message| ("SESSION", message)),
+            "session.appendUsage" => (|| {
+                let journal = journal.as_mut().ok_or("no open session file")?;
+                journal.append_usage(field(&params, "entryId").ok_or("expected session entry ID")?, &params)?;
+                Ok(journal.state())
+            })().map_err(|message| ("SESSION", message)),
+            "session.appendInfo" | "session.setSessionName" => (|| {
+                let journal = journal.as_mut().ok_or("no open session file")?;
+                let id = field(&params, "entryId").ok_or("expected session entry ID")?;
+                let name = field(&params, "name").ok_or("expected session name")?;
+                journal.append_info(id, name)?;
+                let state = journal.state();
+                if method == "session.setSessionName" {
+                    let name = journal.leaf_entry().and_then(|entry| field(entry, "name")).filter(|name| !name.is_empty());
+                    let event = Value::Object(vec![
+                        (String::from("type"), simulation_text("session_info_changed")),
+                        (String::from("name"), name.map(simulation_text).unwrap_or(Value::Null)),
+                        (String::from("session"), state.clone()),
+                    ]);
+                    let frame = Value::Object(vec![(String::from("kind"), simulation_text("event")),
+                        (String::from("event"), event)]);
+                    io::write_all(1, json::stringify_record(&frame).as_bytes()).map_err(|_| "could not publish session name")?;
+                }
+                Ok(state)
+            })().map_err(|message| ("SESSION", message)),
+            "session.appendLabel" => (|| {
+                let journal = journal.as_mut().ok_or("no open session file")?;
+                let id = field(&params, "entryId").ok_or("expected session entry ID")?;
+                let target = field(&params, "targetId").ok_or("expected label target")?;
+                journal.append_label(id, target, field(&params, "label"))?;
+                Ok(journal.state())
+            })().map_err(|message| ("SESSION", message)),
+            "session.prepareTreeNavigation" if session.prompt_preflights != 0 => Err(("BUSY", agent::TREE_PROMPT_BUSY)),
+            "session.prepareTreeNavigation" if navigation => Err(("BUSY", agent::TREE_BUSY)),
+            "session.prepareTreeNavigation" => (|| {
+                let journal = journal.as_ref().ok_or("no open session file")?;
+                let id = field(&params, "targetId").ok_or("expected target session entry ID")?;
+                let preparation = journal.prepare_tree_navigation(id).ok_or("session entry not found")?;
+                navigation = !is_true(&preparation, "noOp");
+                Ok(preparation)
+            })().map_err(|message| ("SESSION", message)),
+            "session.summarizeBranch" => match selected_model.as_ref() {
+                Some(model) => {
+                    let registry = registry.as_ref().unwrap();
+                    let custom = matches!(json::get(&params, "callback"), Some(Value::Number(_)));
+                    let provider = field(model, "provider").unwrap_or("");
+                    if !custom && registry.stream_callback(provider).is_some() {
+                        let mut stream = |request: &Value, deferred: &mut VecDeque<Value>| stream_fixture(registry, request, deferred);
+                        session.summarize_branch(&params, model, &mut faux, &mut deferred, None, Some(&mut stream))
+                            .map_err(|message| ("SESSION", message))
+                    } else {
+                        summarize_faux_branch(&mut session, &params, model, &mut faux, &mut deferred, registry, custom, configured_auth)
+                    }
+                }
+                _ => Err(("AUTH", "No API key found")),
+            },
+            "session.replaceMessages" => match params {
+                Value::Array(messages) => {
+                    session.restore(messages);
+                    Ok(Value::Null)
+                }
+                _ => Err(("PARAMS", "expected session messages")),
+            },
+            "session.refreshContext" => journal.as_ref().map(|journal| {
+                let messages = journal.messages();
+                let last = agent::Session::last_assistant_text(&messages);
+                session.restore(messages);
+                let mut state = journal.state();
+                if let Value::Object(fields) = &mut state {
+                    fields.push((String::from("lastAssistantText"), last));
+                }
+                state
+            }).ok_or(("SESSION", "no open session file")),
+            "session.executeBash" => match execute_bash(&params, &model_settings, journal.as_mut(), &mut session) {
+                Ok(snapshot) => Ok(snapshot),
+                Err(error) => {
+                    tool_error = error;
+                    Err(("SESSION", tool_error.as_str()))
+                }
+            },
+            "session.recordBashResult" => session.record_bash_result(&params, journal.as_mut())
+                .map_err(|message| ("SESSION", message)),
+            "session.beginCustomBash" | "session.customBashChunk" | "session.finishCustomBash" |
+            "session.abortCustomBash" | "session.isCustomBashRunning" =>
+                session_custom_bash(method, &params, &mut bash_runs, journal.as_mut(), &mut session)
+                    .map_err(|message| ("SESSION", message)),
+            "session.queueAgentMessage" => session.queue_message(&params).map_err(|message| ("PARAMS", message)),
+            "session.addCustom" => session.add_custom(&params, journal.as_mut())
+                .map_err(|message| ("SESSION", message)),
+            "session.summarize" | "session.autoCompact" => {
+                let reason = if method == "session.summarize" { "manual" }
+                    else if field(&params, "reason") == Some("overflow") { "overflow" } else { "threshold" };
+                match (journal.as_mut(), selected_model.as_ref()) {
+                    (_, None) if method == "session.autoCompact" => Ok(Value::Null),
+                    (_, None) => Err(("SESSION", "No model selected")),
+                    (Some(journal), Some(model)) => {
+                        let provider = field(model, "provider").unwrap_or("");
+                        let custom = matches!(json::get(&params, "callback"), Some(Value::Number(_)));
+                        let registry = registry.as_ref().unwrap();
+                        // A caller-supplied resolver runs inside the compaction, where it can be cancelled.
+                        let delegated = matches!(json::get(&params, "authCallback"), Some(Value::Number(_)));
+                        let resolved = if delegated { Ok(Value::Null) }
+                            else { resolve_model_auth(registry, provider, &Value::Null, &mut deferred) };
+                        match resolved {
+                            Err(message) => Err(("AUTH", message)),
+                            Ok(resolution) => {
+                                let mut auth = json::get(&resolution, "auth").cloned().filter(|auth| json::get(auth, "headers").is_some() ||
+                                    json::get(auth, "apiKey").and_then(json::text).is_some_and(|key| !key.is_empty()));
+                                if let (Some(Value::Object(fields)), Some(env)) = (&mut auth, json::get(&resolution, "env")) {
+                                    json::set_entry(fields, String::from("env"), env.clone());
+                                }
+                                if auth.is_none() && !custom && !delegated && !configured_auth {
+                                    Err(("AUTH", "No API key found"))
+                                } else {
+                                    let request_model = models::model_with_auth(model, auth.as_ref());
+                                    if field(model, "api") == Some("pi-virtual") { session.set_routing_models(registry.list()); }
+                                    let mut stream = |params: &Value, deferred: &mut VecDeque<Value>| stream_fixture(registry, params, deferred);
+                                    match session.summarize(journal, &request_model, &mut faux, &mut deferred,
+                                        json::get(&params, "instructions").and_then(json::text), reason,
+                                        method == "session.autoCompact" && is_true(&params, "willRetry"), &params, auth.as_ref(), &mut stream) {
+                                        Ok(value) => Ok(value),
+                                        Err(error) => {
+                                            tool_error = error;
+                                            Err(("SESSION", tool_error.as_str()))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (None, _) => Err(("SESSION", "no open session file")),
+                }
+            }
+            "session.branch" | "session.compact" => edit_session(method, &params, journal.as_mut(), &mut session)
+                .map_err(|message| ("SESSION", message)),
+            "session.prompt" if navigation => Err(("BUSY", agent::PROMPT_COMPACTION_BUSY)),
+            "session.prompt" if !configured_auth => Err(("AUTH", "No API key found")),
+            "session.prompt" => {
+                match selected_model.as_ref() {
+                    Some(model) => {
+                        let registry = registry.as_ref().unwrap();
+                        if field(model, "api") == Some("pi-virtual") { session.set_routing_models(registry.list()); }
+                        let mut stream = |params: &Value, deferred: &mut VecDeque<Value>| stream_fixture(registry, params, deferred);
+                        session.prompt(&params, &mut faux, model, thinking_level, &mut deferred, journal.as_mut(), &mut stream)
+                            .map_err(|message| ("SESSION", message))
+                    }
+                    None => Err(("SESSION", "No model selected.")),
+                }
+            }
+            "sse.push" => decode_sse_chunk(&mut sse_decoder, params).map_err(|message| ("PARAMS", message)),
+            "sse.end" => Ok(sse_events(sse_decoder.end())),
+            "http.postSse" => post_sse(&params),
+            "mcp.tools" => match std::env::current_dir() {
+                Ok(cwd) => match mcp::tools(&params, &cwd, None) {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        tool_error = error;
+                        Err(("MCP", tool_error.as_str()))
+                    }
+                },
+                Err(_) => Err(("MCP", "Could not read working directory")),
+            },
+            "session.configureMcpTools" => (|| {
+                let cwd = std::env::current_dir().map_err(|_| "Could not read working directory")?;
+                let Some(Value::Object(servers)) = json::get(&params, "servers") else { return Err("Expected MCP servers"); };
+                let mut tools = mcp::DirectTools::discover_servers(servers.clone(), &cwd, None, field(&params, "allowed"),
+                    field(&params, "excluded").unwrap_or(""),
+                    matches!(json::get(&params, "background"), Some(Value::Bool(true))));
+                if let Some(Value::Number(ms)) = json::get(&params, "startupWaitMs") {
+                    tools.set_startup_wait(ms.parse().map_err(|_| "Expected nonnegative MCP startup wait in milliseconds")?);
+                }
+                tools.disable_auto_codemode = matches!(json::get(&params, "autoEnableCodemode"), Some(Value::Bool(false)));
+                let allow_search = !matches!(json::get(&params, "allowSearch"), Some(Value::Bool(false))) &&
+                    field(&params, "allowed").is_none_or(|allowed| allowed.split(',').any(|item|
+                        mcp::tool_name_matches("tool_search", item.trim()))) &&
+                    !field(&params, "excluded").unwrap_or("").split(',').any(|item|
+                        mcp::tool_name_matches("tool_search", item.trim()));
+                session.configure_mcp_tools(tools, allow_search)
+            })().map_err(|message| ("MCP", message)),
+            "provider.complete" => {
+                let part = |key: &str| json::get(&params, key).cloned().unwrap_or(Value::Null);
+                match part("messages") {
+                    Value::Array(messages) => Ok(provider::complete(&part("model"), &messages, &part("options"), &mut provider::Silent)),
+                    _ => Err(("PARAMS", "expected messages")),
+                }
+            }
+            "tools.declaration" => json::text(&params).and_then(|name| {
+                let Value::Object(mut tool) = tools::declaration(name)? else { return None; };
+                if name == "codemode" {
+                    tool.insert(0, (String::from("description"), Value::Text(codemode::description())));
+                }
+                tool.insert(0, (String::from("name"), simulation_text(name)));
+                Some(Value::Object(tool))
+            }).ok_or(("PARAMS", "expected built-in tool name")),
+            "json.describe" => Ok(json::text(&params).and_then(json_errors::describe).map_or(Value::Null, Value::Text)),
+            // What a theme file, or the system theme for a terminal, comes down to, for comparisons with Pi.
+            "theme.describe" => {
+                let rgb = |value: &Value| match value {
+                    Value::Array(parts) if parts.len() == 3 => {
+                        let part = |index: usize| wire::number(parts.get(index)).unwrap_or(0.0) as u8;
+                        Some((part(0), part(1), part(2)))
+                    }
+                    _ => None,
+                };
+                let mut colors = terminal_colors::Colors { foreground: json::get(&params, "foreground").and_then(rgb), background: json::get(&params, "background").and_then(rgb), palette: None };
+                if let Some(Value::Array(palette)) = json::get(&params, "palette") {
+                    let mut known = [(0u8, 0u8, 0u8); 16];
+                    for (index, color) in palette.iter().take(16).enumerate() { known[index] = rgb(color).unwrap_or((0, 0, 0)); }
+                    colors.palette = Some(known);
+                }
+                let scheme = crate::models::field(&params, "scheme").map(|scheme| scheme == "light");
+                Ok(match theme::describe(crate::models::field(&params, "content"), &colors, is_true(&params, "gray"), scheme, is_true(&params, "trueColor")) {
+                    Ok(theme) => theme,
+                    Err(message) => wire::object([("error", Value::Text(message))]),
+                })
+            }
+            // Prepares an image for a model, for comparisons with Pi's own way.
+            "image.prepare" => {
+                let limits = image::limits(is_true(&params, "resize"), Some(&params));
+                let bytes = base64::decode_loosely(crate::models::field(&params, "data").unwrap_or(""));
+                Ok(match image::prepare(&bytes, crate::models::field(&params, "mimeType").unwrap_or(""), limits.as_ref()) {
+                    Ok(prepared) => wire::object([("ok", Value::Bool(true)), ("data", Value::Text(prepared.data)), ("mimeType", Value::Text(prepared.mime)),
+                        ("hints", Value::Array(prepared.hints.into_iter().map(Value::Text).collect()))]),
+                    Err(message) => wire::object([("ok", Value::Bool(false)), ("message", wire::text(message))]),
+                })
+            }
+            // What packages/codemode says about tools, for comparisons with it.
+            "codemode.discover" => {
+                let none = Value::Null;
+                let args = json::get(&params, "args").unwrap_or(&none);
+                let list = |key| match json::get(&params, key) { Some(Value::Array(items)) => items.clone(), _ => Vec::new() };
+                let (tools, namespaces) = (list("tools"), list("namespaces"));
+                let catalog = codemode_discovery::Catalog::new(&tools, &namespaces);
+                let args = match args { Value::Array(args) => args.as_slice(), _ => &[] };
+                let answered = match crate::models::field(&params, "global").unwrap_or("") {
+                    "api" => Ok(Value::Text(catalog.api(args))),
+                    "searchTools" => catalog.search_tools(args),
+                    "describeTool" => catalog.describe_tool(args).map(|value| value.unwrap_or(Value::Null)),
+                    "describeNamespace" => catalog.describe_namespace(args).map(|value| value.unwrap_or(Value::Null)),
+                    "output" => Ok(tools.first().and_then(|tool| codemode_discovery::describe_output(
+                        crate::models::field(tool, "name").unwrap_or(""), json::get(tool, "outputSchema")?)).map_or(Value::Null, Value::Text)),
+                    named => Ok(Value::Array(catalog.named(named, args).into_iter().map(|name| Value::Text(String::from(name))).collect())),
+                };
+                let (key, value) = match answered { Ok(value) => ("answer", value), Err(message) => ("error", Value::Text(message)) };
+                Ok(Value::Object(vec![(String::from(key), value)]))
+            }
+            // Checks and conversions of packages/schema, for Pi's tests of it.
+            "schema.accepts" | "schema.problems" | "schema.coerce" | "schema.convert" => {
+                let none = Value::Null;
+                let options = json::get(&params, "options").unwrap_or(&none);
+                let set = |key: &str| matches!(json::get(options, key), Some(Value::Bool(true)));
+                let documents: Vec<(String, Value)> = json::get(options, "documents").map(schema::entries).unwrap_or_default().into_iter()
+                    .map(|(uri, node)| (String::from(uri), node.clone())).collect();
+                let options = schema::Options {
+                    draft7: set("draft7"),
+                    formats: set("formats"),
+                    reject_unresolved: set("rejectUnresolved"),
+                    documents: &documents,
+                };
+                let value = json::get(&params, "value").unwrap_or(&none);
+                match schema::Schema::new(json::get(&params, "schema").unwrap_or(&none), options) {
+                    Ok(schema) => Ok(match method {
+                        "schema.accepts" => Value::Bool(schema.accepts(value)),
+                        "schema.coerce" => schema_coerce::coerce(&schema, value),
+                        "schema.convert" => schema_coerce::convert(&schema, value),
+                        _ => Value::Array(schema.problems(value).iter().map(|problem| wire::object([
+                            ("path", wire::text(&problem.path)), ("keyword", wire::text(&problem.keyword)), ("message", wire::text(&problem.message)),
+                        ])).collect()),
+                    }),
+                    Err(error) => {
+                        tool_error = error;
+                        Err(("SCHEMA", tool_error.as_str()))
+                    }
+                }
+            }
+            "tool.run" => {
+                let name = json::get(&params, "name").and_then(json::text).unwrap_or("");
+                let args = json::get(&params, "arguments").unwrap_or(&Value::Null);
+                match tools::run(name, args, crate::image::limits(settings::image_auto_resize(&model_settings), None).as_ref()) {
+                    Some(Ok(result)) => Ok(result),
+                    Some(Err(error)) => {
+                        tool_error = format!("tool execution failed: {}", error);
+                        Err(("TOOL", tool_error.as_str()))
+                    }
+                    None => Err(("TOOL", "tool not found")),
+                }
+            }
+            "find.relativize" => {
+                let path = json::get(&params, "path").and_then(json::text);
+                let root = json::get(&params, "root").and_then(json::text);
+                match (path, root) {
+                    (Some(path), Some(root)) if is_true(&params, "windows") =>
+                        Ok(Value::Text(tools::relativize_windows_find_path(path, root))),
+                    (Some(path), Some(root)) if root.starts_with('/') => Ok(Value::Text(tools::relativize_find_path(path, root))),
+                    _ => Err(("TOOL", "expected find path and absolute root")),
+                }
+            }
+            "find.customResult" => {
+                custom_find(&params, &mut deferred).map_err(|message| ("TOOL", message))
+            }
+            "bash.custom" => custom_bash(&params).map_err(|message| ("TOOL", message)),
+            "models.resolve" => resolve_models(&params).map_err(|message| ("MODELS", message)),
+            "markdown.render" => Ok(render_markdown(&params)),
+            _ => Err(("UNSUPPORTED", method)),
+        };
+        let mut reply = Vec::new();
+        reply.push((String::from("id"), Value::Number(id)));
+        match result {
+            Ok(value) => reply.push((String::from("result"), value)),
+            Err((code, message)) => {
+                let mut fields = Vec::new();
+                fields.push((String::from("code"), Value::Text(String::from(code))));
+                fields.push((String::from("message"), Value::Text(String::from(message))));
+                reply.push((String::from("error"), Value::Object(fields)));
+            }
+        }
+        if io::write_all(1, json::stringify_record(&Value::Object(reply)).as_bytes()).is_err() {
+            return 1;
+        }
+        if method == "close" && greeted { return 0; }
+    }
+}
+
+fn journal_model(journal: &session_file::Journal, registry: &models::Registry) -> Option<Value> {
+    Some(journal.model().and_then(|(provider, id)| registry.get(provider, id)).unwrap_or_else(|| registry.first()).clone())
+}
+
+fn simulation_text(value: &str) -> Value { Value::Text(String::from(value)) }
+
+/// The rows of Markdown, or of a formula or source code in it.
+/// Answers for the built-in models, models.json and stored keys that `params` holds.
+fn resolve_models(params: &Value) -> Result<Value, &'static str> {
+    let text = |value: &str| Value::Text(String::from(value));
+    let optional = |value: Option<&str>| value.map_or(Value::Null, text);
+    let named = |fields: Vec<(&str, Value)>| Value::Object(fields.into_iter().map(|(name, value)| (String::from(name), value)).collect());
+    let empty = Value::Object(Vec::new());
+    let catalog = model_catalog::Catalog::new(json::get(params, "config").unwrap_or(&empty),
+        json::get(params, "credentials").cloned().unwrap_or(Value::Null));
+    if is_true(params, "all") {
+        return Ok(named(vec![("models", Value::Array(catalog.models().to_vec())),
+            ("errors", Value::Array(catalog.errors.iter().map(|error| text(error)).collect()))]));
+    }
+    // A test names the models that count, since not every provider of Pi can be used.
+    let everything: Vec<&Value> = catalog.models().iter().collect();
+    let available = catalog.available();
+    let Some(Value::Array(queries)) = json::get(params, "queries") else { return Err("expected queries"); };
+    let mut answers = Vec::new();
+    for query in queries {
+        answers.push(if let Some(reference) = field(query, "exact") {
+            model_resolver::exact(reference, &everything).map_or(Value::Null, |model| text(&model_resolver::reference(model)))
+        } else if let Some(Value::Array(patterns)) = json::get(query, "scope") {
+            let patterns: Vec<&str> = patterns.iter().filter_map(json::text).collect();
+            let (scoped, warnings) = model_resolver::scope(&patterns, &everything);
+            named(vec![
+                ("models", Value::Array(scoped.iter().map(|scoped| {
+                    Value::Array(vec![text(&model_resolver::reference(&scoped.model)), optional(scoped.thinking)])
+                }).collect())),
+                ("warnings", Value::Array(warnings.iter().map(|(warning, _)| text(warning)).collect())),
+            ])
+        } else if let Some(model) = field(query, "model") {
+            match model_resolver::command_line(field(query, "provider"), model, field(query, "thinking"), is_true(query, "inline"), &catalog) {
+                Ok(chosen) => named(vec![("model", chosen.model), ("thinking", optional(chosen.thinking)),
+                    ("warning", optional(chosen.warning.as_deref()))]),
+                Err(error) => named(vec![("error", text(&error))]),
+            }
+        } else if let Some(provider) = field(query, "auth") {
+            Value::Bool(catalog.has_key(provider))
+        } else { catalog.first_choice(&available).map_or(Value::Null, |model| text(&model_resolver::reference(model))) });
+    }
+    Ok(Value::Array(answers))
+}
+
+fn render_markdown(params: &Value) -> Value {
+    let text = field(params, "text").unwrap_or("");
+    let rows = |rows: Vec<String>| Value::Array(rows.into_iter().map(Value::Text).collect());
+    if let Some(language) = field(params, "language") { return rows(highlight::highlight(text, language)); }
+    if let Some(display) = json::get(params, "display") {
+        return latex::render(text, matches!(display, Value::Bool(true))).map_or(Value::Null, Value::Text);
+    }
+    let count = |name: &str| match json::get(params, name) { Some(Value::Number(count)) => count.parse().unwrap_or(0), _ => 0 };
+    let options = markdown::Options { hyperlinks: is_true(params, "hyperlinks"), show_link_urls: is_true(params, "showLinkUrls"),
+        ..markdown::Options::default() };
+    let style = match field(params, "style") {
+        Some("muted") => markdown::TextStyle::Colored(theme::Token::ThinkingText),
+        Some("thinking") => markdown::TextStyle::Thinking,
+        _ => markdown::TextStyle::Plain,
+    };
+    let mut lines = Vec::new();
+    tui::Component::render(&markdown::Markdown { style, as_written: is_true(params, "asWritten"),
+        ..markdown::Markdown::new(text, count("paddingX"), count("paddingY"), &options) }, count("width"), &mut lines);
+    rows(lines)
+}
+
+fn login_request(dialog: &mut login_dialog::LoginDialog, method: &str, params: &Value) -> Result<Value, &'static str> {
+    match method {
+        "login.showAuth" => dialog.show_auth(field(params, "url").ok_or("expected URL")?, field(params, "instructions")),
+        "login.showDetails" => {
+            let Value::Array(lines) = params else { return Err("expected detail lines"); };
+            dialog.show_details(lines);
+        }
+        "login.showInfo" => {
+            let links = match json::get(params, "links") { Some(Value::Array(links)) => links.as_slice(), _ => &[] };
+            dialog.show_info(field(params, "message").ok_or("expected message")?, links);
+        }
+        "login.showPrompt" | "login.showManualInput" => dialog.show_prompt(
+            field(params, "message").ok_or("expected message")?, field(params, "placeholder"), method == "login.showManualInput"),
+        "login.handleInput" => return dialog.input(json::text(params).ok_or("expected input")?)
+            .map(|value| value.map(Value::Text).unwrap_or(Value::Null)),
+        "login.render" => {
+            let Value::Number(width) = params else { return Err("expected render width"); };
+            return Ok(dialog.render(width.as_str().parse::<usize>().map_err(|_| "invalid render width")?));
+        }
+        _ => return Err("unknown login method"),
+    }
+    Ok(Value::Null)
+}
+
+fn custom_bash(params: &Value) -> Result<Value, &'static str> {
+    let started = std::time::Instant::now();
+    let Some(callback @ Value::Number(expected)) = json::get(params, "callback") else {
+        return Err("expected bash callback");
+    };
+    let args = json::get(params, "arguments").ok_or("expected bash arguments")?;
+    let command = field(args, "command").ok_or("expected bash command")?;
+    let cwd = std::env::current_dir().map_err(|_| "could not read working directory")?;
+    let request = Value::Object(vec![
+        (String::from("kind"), simulation_text("bash_fixture")),
+        (String::from("callback"), callback.clone()),
+        (String::from("args"), Value::Array(vec![simulation_text(command),
+            simulation_text(cwd.to_str().ok_or("invalid working directory")?),
+            json::get(args, "timeout").cloned().unwrap_or(Value::Null)])),
+    ]);
+    io::write_all(1, json::stringify_record(&request).as_bytes()).map_err(|_| "could not request bash callback")?;
+    let mut output = crate::tool_output::Collector::default();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if io::stdin().read_line(&mut line).map_err(|_| "could not read bash callback")? == 0 {
+            return Err("missing bash callback result");
+        }
+        let reply = json::parse_record(line.as_str()).map_err(|_| "invalid bash callback result")?;
+        if !matches!(json::get(&reply, "callback"), Some(Value::Number(actual)) if actual == expected) {
+            return Err("unexpected bash callback result");
+        }
+        if let Some(Value::Array(chunk)) = json::get(&reply, "chunk") {
+            let mut bytes = Vec::new();
+            for byte in chunk {
+                let Value::Number(byte) = byte else { return Err("invalid bash output byte"); };
+                bytes.push(byte.as_str().parse::<u8>().map_err(|_| "invalid bash output byte")?);
+            }
+            output.push(&bytes);
+            continue;
+        }
+        let Some(Value::Number(code)) = json::get(&reply, "result").and_then(|value| json::get(value, "exitCode"))
+            else { return Err("Command terminated without an exit code"); };
+        let code = code.as_str().parse::<i32>().map_err(|_| "invalid bash exit code")?;
+        output.finish();
+        return Ok(tools::bash_result(code, output, started.elapsed().as_millis() as u64));
+    }
+}
+
+fn custom_find(params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+    let arguments = json::get(params, "arguments").ok_or("expected find arguments")?;
+    let requested = field(arguments, "path").filter(|path| !path.is_empty()).unwrap_or(".");
+    let cwd = std::env::current_dir().map_err(|_| "could not read working directory")?;
+    let path = cwd.join(requested);
+    let root = tools::normalize_absolute_find_root(path.to_str().ok_or("invalid find root")?);
+    let pattern = field(arguments, "pattern").ok_or("expected find pattern")?;
+    let limit = match json::get(arguments, "limit") {
+        Some(Value::Number(value)) => value.as_str().parse::<f64>().ok()
+            .map(|value| value as usize).unwrap_or(1000).max(1),
+        _ => 1000,
+    };
+    if !matches!(fixture_callback(params, "exists", vec![simulation_text(root.as_str())], deferred)?, Value::Bool(true)) {
+        return Err("find path not found");
+    }
+    let options = Value::Object(vec![
+        (String::from("ignore"), Value::Array(vec![simulation_text("**/node_modules/**"), simulation_text("**/.git/**")])),
+        (String::from("limit"), Value::Number(limit.saturating_add(1).to_string())),
+    ]);
+    let matches = fixture_callback(params, "glob", vec![simulation_text(pattern), simulation_text(root.as_str()), options], deferred)?;
+    search::custom_find_result(root.as_str(), &matches, limit)
+}
+
+fn summarize_faux_branch(session: &mut agent::Session, params: &Value, model: &Value, faux: &mut faux::Provider,
+                        deferred: &mut VecDeque<Value>, registry: &models::Registry, custom: bool,
+                        configured_auth: bool) -> Result<Value, (&'static str, &'static str)> {
+    let provider = field(model, "provider").unwrap_or("");
+    let resolved = resolve_model_auth(registry, provider, &Value::Null, deferred);
+    let resolution = match resolved {
+        Err(message) if !custom => return Err(("AUTH", message)),
+        result => result.unwrap_or(Value::Null),
+    };
+    let mut auth = json::get(&resolution, "auth").cloned();
+    if let (Some(Value::Object(fields)), Some(env)) = (&mut auth, json::get(&resolution, "env")) {
+        json::set_entry(fields, String::from("env"), env.clone());
+    }
+    if auth.is_none() && !custom && !configured_auth { return Err(("AUTH", "No API key found")); }
+    let request_model = models::model_with_auth(model, auth.as_ref());
+    session.summarize_branch(params, &request_model, faux, deferred, auth.as_ref(), None)
+        .map_err(|message| ("SESSION", message))
+}
+
+fn stream_fixture(registry: &models::Registry, params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+    if let Some(request) = json::get(params, "resolveAuth") {
+        return resolve_model_auth(registry, field(request, "provider").ok_or("expected provider ID")?, request, deferred);
+    }
+    if json::get(params, "modelCatalog").is_some() { return Ok(registry.typed_catalog()); }
+    if let Some(request) = json::get(params, "prepareModel") {
+        let (callback, args) = registry.stream_fixture(request, |provider, request| resolve_model_auth(registry, provider, request, deferred))?;
+        let Value::Object(mut frame) = callback else { return Err("expected model callback"); };
+        frame.push((String::from("args"), Value::Array(args)));
+        return Ok(Value::Object(frame));
+    }
+    registry.stream_fixture(params, |provider, request| resolve_model_auth(registry, provider, request, deferred))
+        .and_then(|(callback, args)| fixture_callback(&callback, "callback", args, deferred))
+}
+
+fn resolve_model_auth(registry: &models::Registry, provider: &str, params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+    if let Some(auth) = registry.oauth_auth(provider, params, |config, key, args| fixture_callback(config, key, args, deferred))? {
+        return Ok(auth);
+    }
+    if let Some(callback) = registry.auth_callback(provider) {
+        let credential = registry.fixture_credential(provider, params)?;
+        let env = json::get(params, "env").cloned().unwrap_or(Value::Null);
+        fixture_callback(callback, "authCallback", vec![credential, env], deferred)
+    } else { registry.resolve_auth(provider, params) }
+}
+
+fn fixture_callback(params: &Value, key: &str, args: Vec<Value>, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+    let Some(callback @ Value::Number(expected)) = json::get(params, key) else { return Err("expected fixture callback"); };
+    let request = Value::Object(vec![
+        (String::from("kind"), simulation_text("callback")),
+        (String::from("callback"), callback.clone()),
+        (String::from("args"), Value::Array(args)),
+    ]);
+    io::write_all(1, json::stringify_record(&request).as_bytes()).map_err(|_| "could not request fixture callback")?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if io::stdin().read_line(&mut line).map_err(|_| "could not read fixture callback result")? == 0 {
+            return Err("missing fixture callback result");
+        }
+        let reply = json::parse_record(line.as_str()).map_err(|_| "invalid fixture callback result")?;
+        if matches!(json::get(&reply, "callback"), Some(Value::Number(actual)) if actual == expected) {
+            return json::get(&reply, "result").cloned().ok_or("fixture callback failed");
+        }
+        if json::get(&reply, "method").is_some() { deferred.push_back(reply); }
+        else { return Err("unexpected fixture callback result"); }
+    }
+}
+
+fn load_inline_extensions(params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+    let Value::Array(factories) = params else { return Err("expected inline extension factories"); };
+    let mut extensions = Vec::new();
+    let mut errors = Vec::new();
+    for (index, factory) in factories.iter().enumerate() {
+        let name = field(factory, "name").map(String::from).unwrap_or_else(|| (index + 1).to_string());
+        let path = Value::Text(format!("<inline:{}>", name));
+        if fixture_callback(factory, "callback", Vec::new(), deferred).is_ok() {
+            extensions.push(Value::Object(vec![
+                (String::from("path"), path),
+                (String::from("hidden"), Value::Bool(is_true(factory, "hidden"))),
+            ]));
+        } else {
+            errors.push(Value::Object(vec![
+                (String::from("path"), path),
+                (String::from("error"), simulation_text("failed to load extension")),
+            ]));
+        }
+    }
+    Ok(Value::Object(vec![
+        (String::from("extensions"), Value::Array(extensions)),
+        (String::from("errors"), Value::Array(errors)),
+    ]))
+}
+
+fn provider_retry(params: &Value) -> Result<Value, &'static str> {
+    fn parse(params: &Value, key: &str) -> Result<storage::Object, &'static str> {
+        let raw = field(params, key).ok_or("expected settings JSON")?;
+        match json::parse(raw) {
+            Ok(Value::Object(settings)) => Ok(settings),
+            _ => Err("expected settings object"),
+        }
+    }
+    Ok(settings::provider_retry(parse(params, "global")?, parse(params, "project")?))
+}
+
+fn disk_settings(method: &str, params: &Value) -> Result<Value, &'static str> {
+    let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
+    let cwd = PathBuf::from(field(params, "cwd").ok_or("expected working directory")?);
+    if method == "settings.disk.update" {
+        let Value::Object(fields) = json::get(params, "updates").ok_or("expected settings updates")? else {
+            return Err("expected settings updates");
+        };
+        settings::update(&agent, &cwd, settings::Scope::Global, fields.iter().map(|(name, value)|
+            settings::Update::Field(name.clone(), value.clone())).collect())?;
+    }
+    Ok(Value::Object(settings::load(&agent, &cwd, Some(true)).values))
+}
+
+fn parse_cli(params: &Value) -> Result<Value, &'static str> {
+    let Value::Array(arguments) = params else { return Err("expected argument array"); };
+    let mut argv = Vec::new();
+    for argument in arguments {
+        argv.push(String::from(json::text(argument).ok_or("expected string argument")?));
+    }
+    let parsed = cli::Args::parse(&argv)?;
+    let flags = parsed.flags.iter().map(|(key, value)| Value::Array(vec![
+        simulation_text(key), value.map(simulation_text).unwrap_or(Value::Null),
+    ])).collect();
+    let unknown = parsed.unknown.iter().map(|(key, value)| Value::Array(vec![
+        simulation_text(key), value.map(simulation_text).unwrap_or(Value::Null),
+    ])).collect();
+    let diagnostics = parsed.diagnostics.iter().map(|diagnostic| Value::Object(vec![
+        (String::from("warning"), Value::Bool(diagnostic.warning)),
+        (String::from("message"), Value::Text(diagnostic.message.clone())),
+    ])).collect();
+    Ok(Value::Object(vec![
+        (String::from("flags"), Value::Array(flags)),
+        (String::from("unknownFlags"), Value::Array(unknown)),
+        (String::from("messages"), Value::Array(parsed.messages.iter().map(|value| simulation_text(value)).collect())),
+        (String::from("fileArgs"), Value::Array(parsed.files.iter().map(|value| simulation_text(value)).collect())),
+        (String::from("diagnostics"), Value::Array(diagnostics)),
+    ]))
+}
+
+fn set_field(value: &mut Value, key: &str, field: Value) {
+    if let Value::Object(fields) = value { json::set_entry(fields, String::from(key), field); }
+}
+
+fn is_true(value: &Value, key: &str) -> bool {
+    matches!(json::get(value, key), Some(Value::Bool(true)))
+}
+
+fn model_state(model: Option<&Value>, thinking_level: &str, settings: &Value) -> Value {
+    Value::Object(vec![(String::from("model"), model.cloned().unwrap_or(Value::Null)),
+        (String::from("thinkingLevel"), simulation_text(thinking_level)),
+        (String::from("settings"), settings.clone())])
+}
+
+fn model_thinking_levels(settings: &Value) -> Vec<(String, Value)> {
+    match json::get(settings, "modelThinkingLevels") {
+        Some(Value::Object(entries)) => entries.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn extend_model_scope(scope: &mut Vec<Value>, model: &Value, settings: &mut Value) {
+    if scope.is_empty() { return; }
+    let (Some(provider), Some(id)) = (field(model, "provider"), field(model, "id")) else { return; };
+    if scope.iter().filter_map(|entry| json::get(entry, "model")).any(|candidate|
+        field(candidate, "provider") == Some(provider) && field(candidate, "id") == Some(id)) { return; }
+    scope.push(Value::Object(vec![(String::from("model"), Value::Object(vec![
+        (String::from("provider"), simulation_text(provider)), (String::from("id"), simulation_text(id)),
+    ]))]));
+    if let Some(Value::Array(patterns)) = json::get(settings, "enabledModels") {
+        let reference = format!("{}/{}", provider, id);
+        if !patterns.is_empty() && !patterns.iter().filter_map(json::text).any(|pattern|
+            pattern.to_lowercase() == reference.as_str().to_lowercase()) {
+            let mut updated = patterns.clone();
+            updated.push(Value::Text(reference));
+            set_field(settings, "enabledModels", Value::Array(updated));
+        }
+    }
+}
+
+fn model_change_reply(session: Value, model: &Value, previous: Option<Value>, thinking_level: &str,
+                      settings: &Value, source: &str, is_scoped: bool, hooks: &[Value]) -> Value {
+    let changed = !previous.as_ref().is_some_and(|old| {
+        field(old, "id") == field(model, "id") && field(old, "provider") == field(model, "provider")
+            && (field(old, "api") == Some("pi-virtual")) == (field(model, "api") == Some("pi-virtual"))
+    });
+    let notifications = if changed && !hooks.is_empty() {
+        let mut event = vec![
+            (String::from("type"), simulation_text("model_select")),
+            (String::from("model"), model.clone()),
+            (String::from("source"), simulation_text(source)),
+        ];
+        if let Some(previous) = previous { event.push((String::from("previousModel"), previous)); }
+        Value::Object(vec![
+            (String::from("callbacks"), Value::Array(hooks.to_vec())),
+            (String::from("event"), Value::Object(event)),
+        ])
+    } else { Value::Null };
+    Value::Object(vec![
+        (String::from("session"), session),
+        (String::from("model"), model.clone()),
+        (String::from("thinkingLevel"), simulation_text(thinking_level)),
+        (String::from("settings"), settings.clone()),
+        (String::from("isScoped"), Value::Bool(is_scoped)),
+        (String::from("notifications"), notifications),
+    ])
+}
+
+fn record_thinking(journal: Option<&mut session_file::Journal>, thinking_level: &mut &'static str, next: &'static str) -> Result<(), &'static str> {
+    if *thinking_level != next {
+        if let Some(journal) = journal { journal.append_thinking_level(next)?; }
+        *thinking_level = next;
+    }
+    Ok(())
+}
+
+fn change_model(journal: Option<&mut session_file::Journal>, model: &Value, preferred: Option<&str>, options: &Value,
+                settings: &mut Value, thinking_level: &mut &'static str) -> Result<Value, &'static str> {
+    let provider = field(model, "provider").ok_or("expected model provider")?;
+    let id = field(model, "id").ok_or("expected model ID")?;
+    let key = format!("{}/{}", provider, id);
+    let preference = preferred.or_else(|| json::get(settings, "modelThinkingLevels").and_then(|levels| field(levels, key.as_str())))
+        .or_else(|| field(settings, "defaultThinkingLevel")).unwrap_or(*thinking_level);
+    let next = models::thinking_level(Some(model), json::get(options, "thinkingLevelMap"), preference);
+    let state = if let Some(journal) = journal {
+        journal.append_model(provider, id)?;
+        record_thinking(Some(journal), thinking_level, next)?;
+        journal.state()
+    } else {
+        record_thinking(None, thinking_level, next)?;
+        Value::Null
+    };
+    if is_true(options, "persist") {
+        set_field(settings, "defaultProvider", simulation_text(provider));
+        set_field(settings, "defaultModel", simulation_text(id));
+    }
+    Ok(state)
+}
+
+fn fork_session(params: &Value, journal: Option<&session_file::Journal>) -> Result<session_file::Journal, &'static str> {
+    let journal = journal.ok_or("no open session file")?;
+    let target = json::get(params, "entryId").and_then(json::text).ok_or("expected session entry ID")?;
+    let path = json::get(params, "path").and_then(json::text).ok_or("expected session file path")?;
+    journal.fork(target, path)
+}
+
+fn append_session_message(params: &Value, journal: Option<&mut session_file::Journal>) -> Result<Value, &'static str> {
+    let journal = journal.ok_or("no open session file")?;
+    let id = json::get(params, "entryId").and_then(json::text).ok_or("expected session entry ID")?;
+    let message = json::get(params, "message").ok_or("expected session message")?;
+    match json::get(message, "role").and_then(json::text) {
+        Some("system" | "user" | "assistant" | "toolResult" | "custom" | "bashExecution") => (),
+        _ => return Err("unsupported session message role"),
+    }
+    journal.append_message(id, message)?;
+    Ok(journal.state())
+}
+
+fn append_session_metadata(method: &str, params: &Value, journal: Option<&mut session_file::Journal>) -> Result<Value, &'static str> {
+    let journal = journal.ok_or("no open session file")?;
+    let id = field(params, "entryId").ok_or("expected session entry ID")?;
+    if method == "session.appendContextEdit" {
+        let target = field(params, "targetId").ok_or("expected context edit target")?;
+        let replacement = json::get(params, "replacement").ok_or("expected context edit replacement")?;
+        journal.append_context_edit(id, target, replacement)?;
+    } else {
+        let summary = field(params, "summary").ok_or("expected compaction summary")?;
+        let first_kept = match json::get(params, "firstKeptEntryId") {
+            Some(Value::Null) => None,
+            Some(id @ Value::Text(_)) => Some(id.clone()),
+            _ => return Err("expected compaction boundary"),
+        };
+        let Some(Value::Number(tokens)) = json::get(params, "tokensBefore") else { return Err("expected token count"); };
+        let tokens = tokens.parse::<u64>().map_err(|_| "expected token count")?;
+        journal.append_compaction(summary, first_kept, tokens, json::get(params, "details"), json::get(params, "usage"),
+            is_true(params, "fromHook"), Some(id))?;
+    }
+    Ok(journal.state())
+}
+
+fn execute_bash(params: &Value, settings: &Value, journal: Option<&mut session_file::Journal>, session: &mut agent::Session) -> Result<Value, String> {
+    let command = json::get(params, "command").and_then(json::text).ok_or("expected bash command")?;
+    let stream = is_true(params, "stream");
+    let token = json::get(params, "streamToken").cloned().unwrap_or(Value::Null);
+    let mut on_chunk = |delta: &str| { let _ = emit_bash_delta(&token, delta); };
+    let callback: Option<&mut dyn FnMut(&str)> = if stream { Some(&mut on_chunk) } else { None };
+    let result = tools::run_session_bash(command, settings, callback, None)?;
+    record_bash(session, journal, command, result, is_true(params, "excludeFromContext")).map_err(String::from)
+}
+
+fn emit_bash_delta(token: &Value, delta: &str) -> Result<(), &'static str> {
+    if delta.is_empty() { return Ok(()); }
+    let event = Value::Object(vec![(String::from("type"), simulation_text("bash_output")),
+        (String::from("streamToken"), token.clone()), (String::from("delta"), simulation_text(delta))]);
+    let frame = Value::Object(vec![(String::from("kind"), simulation_text("event")),
+        (String::from("event"), event)]);
+    io::write_all(1, json::stringify_record(&frame).as_bytes()).map_err(|_| "could not emit Bash output")
+}
+
+#[derive(Drop)]
+struct CustomBash {
+    command: String,
+    exclude: bool,
+    output: tools::BashOutput,
+    cancelled: bool,
+}
+
+fn session_custom_bash(method: &str, params: &Value, runs: &mut BTreeMap<usize, CustomBash>,
+                       journal: Option<&mut session_file::Journal>, session: &mut agent::Session) -> Result<Value, &'static str> {
+    if method == "session.abortCustomBash" {
+        let mut tokens = Vec::new();
+        for (token, run) in runs.iter_mut() {
+            if !run.cancelled { tokens.push(Value::Number(token.to_string())); }
+            run.cancelled = true;
+        }
+        return Ok(Value::Array(tokens));
+    }
+    if method == "session.isCustomBashRunning" { return Ok(Value::Bool(!runs.is_empty())); }
+    let Some(token @ Value::Number(key)) = json::get(params, "streamToken") else { return Err("expected Bash stream token"); };
+    let key = key.as_str().parse::<usize>().map_err(|_| "invalid Bash stream token")?;
+    if method == "session.beginCustomBash" {
+        let command = field(params, "command").ok_or("expected bash command")?;
+        if runs.contains_key(&key) { return Err("duplicate Bash stream token"); }
+        runs.insert(key, CustomBash { command: String::from(command), exclude: is_true(params, "excludeFromContext"),
+            output: tools::BashOutput::default(), cancelled: false });
+        return Ok(Value::Null);
+    }
+    if method == "session.customBashChunk" {
+        let run = runs.get_mut(&key).ok_or("unknown Bash stream token")?;
+        let Some(Value::Array(chunk)) = json::get(params, "chunk") else { return Err("expected Bash output bytes"); };
+        let mut bytes = Vec::new();
+        for byte in chunk {
+            let Value::Number(byte) = byte else { return Err("invalid Bash output byte"); };
+            bytes.push(byte.as_str().parse::<u8>().map_err(|_| "invalid Bash output byte")?);
+        }
+        let delta = run.output.push(&bytes);
+        emit_bash_delta(token, delta.as_str())?;
+        return Ok(Value::Null);
+    }
+    let mut run = runs.remove(&key).ok_or("unknown Bash stream token")?;
+    if is_true(params, "failed") && !run.cancelled { return Ok(Value::Null); }
+    let code = match json::get(params, "exitCode") {
+        Some(Value::Number(code)) => Some(code.as_str().parse::<i32>().map_err(|_| "invalid Bash exit code")?),
+        _ => None,
+    };
+    let delta = run.output.finish();
+    emit_bash_delta(token, delta.as_str())?;
+    let result = run.output.result(code, run.cancelled);
+    record_bash(session, journal, run.command.as_str(), result, run.exclude)
+}
+
+fn record_bash(session: &mut agent::Session, journal: Option<&mut session_file::Journal>, command: &str,
+               result: Value, exclude: bool) -> Result<Value, &'static str> {
+    let recorded = session.record_bash_result(&Value::Object(vec![
+        (String::from("command"), simulation_text(command)),
+        (String::from("result"), result.clone()),
+        (String::from("excludeFromContext"), Value::Bool(exclude)),
+    ]), journal)?;
+    Ok(Value::Object(vec![(String::from("result"), result),
+        (String::from("messages"), session.snapshot()),
+        (String::from("session"), json::get(&recorded, "session").cloned().unwrap_or(Value::Null))]))
+}
+
+fn edit_session(method: &str, params: &Value, journal: Option<&mut session_file::Journal>, session: &mut agent::Session) -> Result<Value, &'static str> {
+    let journal = journal.ok_or("no open session file")?;
+    if method == "session.branch" {
+        let target = match json::get(params, "entryId") {
+            Some(Value::Null) => None,
+            Some(Value::Text(id)) => Some(id.as_str()),
+            _ => return Err("expected session entry ID"),
+        };
+        let from_id = json::get(&journal.state(), "leafId").and_then(json::text).map(simulation_text)
+            .unwrap_or_else(|| simulation_text("root"));
+        journal.branch(target)?;
+        if let Some(summary) = json::get(params, "summary") { journal.append_branch_summary(from_id, summary)?; }
+    } else {
+        let summary = json::get(params, "summary").and_then(json::text).ok_or("expected compaction summary")?;
+        let quantity = |key| match json::get(params, key) {
+            None => Ok(0),
+            Some(Value::Number(value)) => value.as_str().parse::<u64>().map_err(|_| "expected unsigned compaction quantity"),
+            _ => Err("expected unsigned compaction quantity"),
+        };
+        journal.compact(summary, quantity("keep")? as usize, quantity("tokensBefore")?)?;
+    }
+    session.restore(journal.messages());
+    Ok(journal.state())
+}
+
+fn post_sse(params: &Value) -> Result<Value, (&'static str, &'static str)> {
+    let Some(url) = json::get(params, "url").and_then(json::text) else { return Err(("PARAMS", "expected URL")); };
+    let headers = json::get(params, "headers").and_then(json::text).unwrap_or("");
+    let body = json::get(params, "body").and_then(json::text).unwrap_or("");
+    let mut events = Vec::new();
+    let status = http::stream(url, headers, body, 120000, &mut |_, _| (), &mut |event| { events.push(event); true }, &mut || true)
+        .map_err(|_| ("HTTP", "transfer failed"))?.status;
+    let mut fields = Vec::new();
+    fields.push((String::from("status"), Value::Number(status.to_string())));
+    fields.push((String::from("events"), sse_events(events)));
+    Ok(Value::Object(fields))
+}
+
+fn decode_sse_chunk(decoder: &mut sse::Decoder, chunk: Value) -> Result<Value, &'static str> {
+    let Value::Array(values) = chunk else { return Err("expected an array of bytes"); };
+    let mut bytes = Vec::new();
+    for value in values {
+        let Value::Number(value) = value else { return Err("expected an array of bytes"); };
+        let byte = value.as_str().parse::<u8>().map_err(|_| "expected an array of bytes")?;
+        bytes.push(byte);
+    }
+    Ok(sse_events(decoder.push(bytes.as_slice())))
+}
+
+fn sse_events(events: Vec<sse::Event>) -> Value {
+    let mut values = Vec::new();
+    for event in events {
+        let mut fields = Vec::new();
+        fields.push((String::from("event"), event.event.map(Value::Text).unwrap_or(Value::Null)));
+        fields.push((String::from("data"), Value::Text(event.data)));
+        fields.push((String::from("raw"), Value::Array(event.raw.into_iter().map(Value::Text).collect())));
+        values.push(Value::Object(fields));
+    }
+    Value::Array(values)
+}

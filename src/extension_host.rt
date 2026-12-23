@@ -1,0 +1,1077 @@
+#![dialect(Rust)]
+
+// What extensions reach of the running program: its session, tools, models and the person in front of it.
+
+use crate::agent::Requests;
+use crate::extensions::{Extensions, Host};
+use crate::json::{self, Value};
+use crate::model_catalog::Catalog;
+use crate::print::{PrintTransport, render_interactive_message, rpc_response, write_json};
+use crate::nested_calls::NestedRecords;
+use crate::provider::{Listener, Request};
+use crate::reply::{Reply, Step};
+use crate::session_file::{self, Journal};
+use crate::terminal::{StatusKind, Terminal};
+use crate::wire::{count, entry, field, integer, is_true, list, object, text};
+use crate::{codemode_section, models, provider, storage, system_prompt, tools};
+use std::collections::VecDeque;
+use std::env;
+use std::path::PathBuf;
+use std::string::String;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+/// A prompt that an extension sent while nothing ran.
+pub struct Sent {
+    pub text: String,
+    pub images: Vec<Value>,
+    /// The message of its own kind that it sent instead of a prompt.
+    pub custom: Option<Value>,
+}
+
+/// What extensions see of the session, and what they changed or asked for since the program last looked.
+pub struct Extended {
+    pub view: Journal,
+    /// The entries in `view` that the session does not hold yet.
+    added: Vec<String>,
+    requests: Requests,
+    next_turn: Vec<Value>,
+    pub sent: VecDeque<Sent>,
+    pub running: bool,
+    turn: u64,
+    /// The tool calls that run, with the arguments that the model gave.
+    pub calls: Vec<(String, Value)>,
+    /// The messages that wait at the end of a turn.
+    pending: Vec<Value>,
+    /// Ends what an extension waits for.
+    stopped: bool,
+    pub leaving: bool,
+    pub compactions: VecDeque<(String, Option<String>)>,
+    /// Events that came of a call, for after it.
+    events: VecDeque<Value>,
+    pub tools_changed: bool,
+    pub commands_changed: bool,
+    pub model_changed: bool,
+    pub level_changed: bool,
+    pub renamed: bool,
+    /// The tools that an extension chose, instead of those the program starts with.
+    pub chosen: Option<Vec<String>>,
+    /// Tools of the restored loadout that are not there yet, such as those of MCP servers that still connect.
+    pub awaited: Vec<String>,
+    /// The loadout that a session or a reload brought back.
+    pub restored: Vec<String>,
+    /// The tools that the settings and flags start with.
+    pub usual: Vec<String>,
+    /// Whether the tools that reach MCP tools are wanted if they are needed.
+    pub discover: bool,
+    /// What the prompt says about MCP servers and the tools that scripts can call, as of the start of the last run.
+    pub sections: Vec<(&'static str, Value)>,
+    /// All tools that were known when they were chosen, if they are active without being chosen.
+    pub known: Vec<String>,
+    /// The options that the system prompt is made of, and whether the agent has yet to hear of a change.
+    pub prompt: Value,
+    prompt_changed: bool,
+    /// What `setStatus` shows in the footer.
+    pub statuses: Vec<(String, String)>,
+    pub scoped: Vec<Value>,
+    /// Tools whose declarations requests leave out because a tool of an extension wants that, and whether one can.
+    pub hidden: Vec<String>,
+    pub adjusted: bool,
+    /// The calls that running tools made.
+    pub nested: NestedRecords,
+    /// How many calls into the extensions are under way.
+    depth: usize,
+}
+
+impl Extended {
+    pub fn new() -> Result<Self, &'static str> {
+        Ok(Self { view: Journal::in_memory("")?, added: Vec::new(), requests: Requests::default(), next_turn: Vec::new(), sent: VecDeque::new(),
+            running: false, turn: 0, calls: Vec::new(), pending: Vec::new(), stopped: false, leaving: false, compactions: VecDeque::new(), events: VecDeque::new(), tools_changed: false,
+            commands_changed: false, model_changed: false, level_changed: false, renamed: false, chosen: None, awaited: Vec::new(), restored: Vec::new(), usual: Vec::new(), discover: false, sections: Vec::new(), known: Vec::new(),
+            prompt: Value::Null, prompt_changed: false, statuses: Vec::new(), scoped: Vec::new(), hidden: Vec::new(), adjusted: false, nested: NestedRecords::default(), depth: 0 })
+    }
+
+    /// Forgets what belonged to a session that was replaced.
+    pub fn renew(&mut self) {
+        self.requests = Requests::default();
+        self.next_turn.clear();
+        self.sent.clear();
+        self.compactions.clear();
+        self.statuses.clear();
+        self.chosen = None;
+        self.awaited.clear();
+        self.restored.clear();
+        self.known.clear();
+        self.sections.clear();
+    }
+
+    /// The session as the handlers of `turn_end` and `agent_before_settle` see it.
+    fn boundary(&self, projection: &Value, turn_end: bool) -> Value {
+        let messages = list(projection, "messages");
+        let shown: Vec<Value> = messages.iter().filter_map(crate::agent::llm_message).collect();
+        let role = |message: &Value| field(message, "role").map(String::from);
+        let last = shown.last().and_then(role);
+        let answered = last.as_deref() == Some("assistant");
+        let custom = self.pending.iter().any(|message| field(message, "role") == Some("custom"));
+        let queued = self.pending.iter().any(|message| field(message, "role") != Some("custom"));
+        let open = !answered && shown.iter().any(|message| field(message, "role") != Some("system"));
+        object([("contextEntries", json::get(projection, "entries").cloned().unwrap_or(Value::Null)), ("contextMessages", Value::Array(messages.to_vec())),
+            ("llmMessages", Value::Array(shown)), ("pendingMessages", Value::Array(self.pending.clone())),
+            ("canContinue", Value::Bool(open || custom || (queued && (turn_end || answered))))])
+    }
+
+    /// The arguments that the model gave for a call. Extensions can have changed those that it runs with.
+    pub fn asked(&self, id: &str, args: &Value) -> Value {
+        self.calls.iter().find(|(call, _)| call == id).map_or(args, |(_, asked)| asked).clone()
+    }
+
+    fn add(&mut self, kind: &str, fields: Vec<(String, Value)>) -> Result<Value, &'static str> {
+        let id = session_file::new_id()?;
+        let id = id.trim();
+        let id = String::from(&id[id.len().saturating_sub(8)..]);
+        let mut fields = fields;
+        fields.push(entry("type", text(kind)));
+        fields.push(entry("id", text(&id)));
+        self.view.adopt(&Value::Object(fields))?;
+        self.added.push(id);
+        Ok(self.view.leaf_entry().cloned().unwrap_or(Value::Null))
+    }
+
+    /// Takes over what was added to a copy of the session.
+    pub fn keep(&mut self, journal: &Journal) -> Result<(), &'static str> {
+        for entry in journal.entries() {
+            let Some(id) = field(entry, "id").filter(|id| self.view.entry(id).is_none()) else { continue; };
+            self.view.adopt(entry)?;
+            self.added.push(String::from(id));
+        }
+        Ok(())
+    }
+
+    /// How many calls into the extensions are under way.
+    pub fn depth(&self) -> usize { self.depth }
+}
+
+/// Lets an extension's request to a model end when the user stops it.
+struct Waiting<'a>(&'a mut dyn FnMut() -> bool);
+
+impl Listener for Waiting<'_> {
+    fn request(&mut self, _: &mut Request) -> Result<(), String> { Ok(()) }
+    fn answered(&mut self, _: i32, _: &[(String, String)]) {}
+    fn started(&mut self, _: &Reply) {}
+    fn step(&mut self, _: Step, _: &Reply) {}
+    fn keep_going(&mut self) -> bool { !(self.0)() }
+}
+
+pub type Queues<'a> = (&'a mut VecDeque<Value>, &'a mut VecDeque<Value>);
+
+pub struct Reach<'a, 'b> {
+    pub transport: &'a mut PrintTransport<'b>,
+    pub terminal: Option<&'a mut Terminal>,
+    queues: Queues<'a>,
+    /// Whether the terminal takes input while an extension works, although no run does.
+    listening: bool,
+}
+
+fn set(params: &mut Value, name: &str, value: Value) {
+    if let Value::Object(fields) = params { json::set_entry(fields, String::from(name), value); }
+}
+
+impl<'b> PrintTransport<'b> {
+    /// Calls the extensions with everything that they may reach. `terminal` is for calls between runs.
+    pub fn call(&mut self, method: &str, args: &Value, terminal: Option<&mut Terminal>, queues: Option<Queues<'_>>) -> Result<Value, String> {
+        self.with_reach(terminal, queues, |extensions, reach| extensions.call(method, args, reach))
+    }
+
+    pub fn with_reach<T>(&mut self, terminal: Option<&mut Terminal>, queues: Option<Queues<'_>>,
+                         run: impl FnOnce(&Extensions, &mut dyn Host) -> T) -> T {
+        self.reach_with(self.extensions.clone(), terminal, queues, run)
+    }
+
+    /// The same for the extensions of a session that was replaced while one of their commands runs.
+    pub fn reach_with<T>(&mut self, extensions: Extensions, terminal: Option<&mut Terminal>, queues: Option<Queues<'_>>,
+                         run: impl FnOnce(&Extensions, &mut dyn Host) -> T) -> T {
+        let mut screen = if terminal.is_none() { self.screen.take() } else { None };
+        let own_screen = screen.is_some();
+        let mut waiting = if queues.is_none() { std::mem::take(&mut self.waiting) } else { Default::default() };
+        let own_queues = queues.is_none();
+        let result = {
+            let terminal = match terminal { Some(terminal) => Some(terminal), None => screen.as_mut() };
+            let queues = queues.unwrap_or((&mut waiting.0, &mut waiting.1));
+            self.extended.depth += 1;
+            let mut reach = Reach { transport: self, terminal, queues, listening: false };
+            let result = run(&extensions, &mut reach);
+            // Extensions that are at work hear of it afterwards.
+            while let Some(event) = if reach.transport.extended.depth > 1 { None } else { reach.transport.extended.events.pop_front() } {
+                if let Err(error) = extensions.event(&event, &mut reach) { reach.fail("<runtime>", field(&event, "type").unwrap_or(""), &error, None); }
+            }
+            reach.draw(&extensions);
+            reach.transport.extended.depth -= 1;
+            if reach.listening {
+                if let Some(terminal) = reach.terminal.as_mut() { terminal.end_run(); }
+            }
+            result
+        };
+        if own_screen { self.screen = screen; }
+        if own_queues { self.waiting = waiting; }
+        if !self.extended.running { self.extended.stopped = false; }
+        result
+    }
+
+    /// When an idle program has something to do: a timer of an extension, or news of a server that connects.
+    pub fn next_due(&self) -> Option<Instant> {
+        let news = self.mcp_tools.is_settling().then(|| Instant::now() + Duration::from_millis(50));
+        self.extensions.due().into_iter().chain(news).min()
+    }
+
+    /// Runs the timers of extensions that are due, and draws what they show.
+    pub fn wake_extensions(&mut self, terminal: Option<&mut Terminal>, queues: Option<Queues<'_>>) {
+        if self.extended.depth > 0 { return; }
+        let due = self.extensions.due().is_some_and(|due| due <= Instant::now());
+        if !due && !terminal.as_ref().is_some_and(|terminal| terminal.wakes()) { return; }
+        let _ = self.with_reach(terminal, queues, |extensions, host| if due { extensions.call("tick", &Value::Null, host) } else { Ok(Value::Null) });
+    }
+
+    /// Runs what an extension does for a key.
+    pub fn press_shortcut(&mut self, key: &str, terminal: Option<&mut Terminal>, queues: Option<Queues<'_>>) {
+        if self.extended.depth > 0 { return; }
+        let _ = self.call("shortcut", &object([("key", text(key))]), terminal, queues);
+    }
+
+    /// Hands an event to the extensions if one listens.
+    pub fn notify(&mut self, event: &Value, terminal: Option<&mut Terminal>, queues: Option<Queues<'_>>) -> Value {
+        if !self.extensions.handles(field(event, "type").unwrap_or("")) { return Value::Null; }
+        self.with_reach(terminal, queues, |extensions, host| match extensions.event(event, host) {
+            Ok(reply) => reply,
+            Err(error) => {
+                let _ = host.request("error", &object([("extensionPath", text("<runtime>")), ("event", json::get(event, "type").cloned().unwrap_or(Value::Null)),
+                    ("error", Value::Text(error))]));
+                Value::Null
+            }
+        })
+    }
+
+    /// Lets extensions change the headers and the body of a request to a model.
+    pub fn change_request(&mut self, request: &mut Request, (steer, follow_up): Queues<'_>) -> Result<(), String> {
+        if self.extensions.handles("before_provider_headers") {
+            let headers = request.headers.iter().map(|(name, value)| (name.clone(), text(value))).collect();
+            let event = object([("type", text("before_provider_headers")), ("headers", Value::Object(headers))]);
+            if let Some(Value::Object(headers)) = json::get(&self.notify(&event, None, Some((&mut *steer, &mut *follow_up))), "headers") {
+                request.headers = headers.iter().filter_map(|(name, value)| Some((name.clone(), String::from(json::text(value)?)))).collect();
+            }
+        }
+        if self.extensions.handles("before_provider_request") {
+            let event = object([("type", text("before_provider_request")), ("payload", Value::Object(request.body.clone()))]);
+            match json::get(&self.notify(&event, None, Some((steer, follow_up))), "payload") {
+                Some(Value::Object(body)) => request.body = body.clone(),
+                _ => return Err(String::from("before_provider_request handlers must return an object")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells the extensions about the running agent before anyone else hears of it.
+    pub fn forward(&mut self, event: &Value) {
+        let kind = field(event, "type").unwrap_or("");
+        match kind {
+            "agent_start" => {
+                self.set_running(true);
+                self.extended.turn = 0;
+            }
+            "agent_end" => self.extended.nested.clear(),
+            "agent_settled" => self.set_running(false),
+            _ => (),
+        }
+        let turn = self.extended.turn;
+        if kind == "turn_end" { self.extended.turn += 1; }
+        if !matches!(kind, "agent_start" | "agent_end" | "turn_start" | "message_start" | "tool_execution_start" | "tool_execution_end" | "agent_settled")
+            || !self.extensions.handles(kind) { return; }
+        let event = match kind {
+            "agent_end" => object([("type", text(kind)), ("messages", json::get(event, "messages").cloned().unwrap_or(Value::Null))]),
+            "turn_start" => object([("type", text(kind)), ("turnIndex", integer(turn)), ("timestamp", integer(session_file::now()))]),
+            _ => event.clone(),
+        };
+        self.notify(&event, None, None);
+    }
+
+    pub fn set_running(&mut self, running: bool) {
+        if self.extensions.is_empty() || self.extended.running == running { return; }
+        self.extended.running = running;
+        self.extended.stopped = false;
+        let _ = self.extensions.clone().call("run", &object([("active", Value::Bool(running))]), &mut Quiet);
+    }
+
+    pub fn ask_extensions(&mut self, mut event: Value, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+        let kind = String::from(field(&event, "type").unwrap_or(""));
+        if is_true(json::get(&event, "invalidContinuation")) {
+            let error = object([("extensionPath", text("<runtime>")), ("event", text(&kind)),
+                ("error", Value::Text(format!("{} requested continuation without runnable model context", kind)))]);
+            let _ = self.with_reach(None, None, |_, host| host.request("error", &error));
+            return Ok(Value::Null);
+        }
+        self.extended.pending = list(&event, "pendingMessages").to_vec();
+        if let Value::Object(fields) = &mut event { fields.retain(|(key, _)| !matches!(key.as_str(), "session" | "pendingMessages")); }
+        match kind.as_str() {
+            "before_agent_start" => set(&mut event, "options", self.extended.prompt.clone()),
+            "tool_result" => {
+                let Value::Object(fields) = &mut event else { return Ok(Value::Null); };
+                let index = fields.iter().position(|(key, _)| key == "result");
+                if let Some((_, Value::Object(result))) = index.map(|index| fields.remove(index)) {
+                    for (key, value) in result {
+                        if matches!(key.as_str(), "content" | "details" | "structuredContent" | "usage") { json::set_entry(fields, key, value); }
+                    }
+                }
+            }
+            _ => (),
+        }
+        let changed = kind == "before_agent_start" && std::mem::take(&mut self.extended.prompt_changed);
+        if kind == "before_agent_start" { self.set_running(true); }
+        let mut reply = self.notify(&event, None, Some((steer, follow_up)));
+        if kind == "before_agent_start" {
+            if let Some(options) = json::get(&reply, "options").cloned() {
+                if let Some(forced) = json::get(&options, "forceSystemPrompt") { set(&mut reply, "systemPrompt", forced.clone()); }
+                let chosen: Vec<String> = list(&options, "selectedTools").iter().filter_map(json::text).map(String::from).collect();
+                if list(&self.extended.prompt, "selectedTools").iter().filter_map(json::text).ne(chosen.iter().map(String::as_str)) {
+                    self.choose_tools(chosen)?;
+                }
+                match system_prompt::sections(&options) {
+                    Ok(sections) => set(&mut reply, "sections", sections),
+                    Err(error) => {
+                        let error = object([("extensionPath", text("<runtime>")), ("event", text(&kind)), ("error", Value::Text(error))]);
+                        let _ = self.with_reach(None, None, |_, host| host.request("error", &error));
+                    }
+                }
+            } else { self.extended.prompt_changed |= changed; }
+        }
+        Ok(reply)
+    }
+
+    /// Makes these the tools that the model may call.
+    pub fn choose_tools(&mut self, names: Vec<String>) -> Result<(), &'static str> {
+        let before = std::mem::replace(&mut self.extended.chosen, Some(names)).unwrap_or_default();
+        self.select_tools()?;
+        // A loadout that leaves out a restored tool replaces the restored one.
+        let active = self.extended.chosen.as_deref().unwrap_or(&[]);
+        if before.iter().any(|name| !active.contains(name) && self.extended.restored.contains(name)) { self.extended.awaited.clear(); }
+        Ok(())
+    }
+
+    /// Takes in what MCP servers did meanwhile. Returns whether tools changed.
+    pub fn refresh_mcp(&mut self) -> bool { self.refresh_mcp_on(None) }
+
+    pub fn refresh_mcp_on(&mut self, terminal: Option<&mut Terminal>) -> bool {
+        let changed = self.mcp_tools.refresh_changed_tools();
+        self.extended.tools_changed |= changed;
+        self.extended.discover |= changed;
+        if let Some(report) = self.mcp_tools.take_report() { self.tell_user_on(terminal, &report, "warning"); }
+        changed
+    }
+
+    /// Connects the MCP servers that extensions registered while the session runs, and closes those that they took back.
+    fn follow_mcp_servers(&mut self, registered: Vec<crate::mcp_config::Entry>) {
+        if !self.extensions.builtin("mcp") { return; }
+        self.mcp_tools.follow_registered(registered);
+        self.extended.tools_changed = true;
+        self.extended.discover = true;
+    }
+
+    /// Runs `/mcp` with the arguments after it.
+    pub fn mcp_command(&mut self, terminal: Option<&mut Terminal>, args: &str) -> Result<(), String> {
+        self.with_reach(terminal, None, |_, host| host.request("mcp.command", &object([("args", text(args))]))).map(|_| ())
+    }
+
+    pub fn tell_user(&mut self, message: &str, kind: &str) { self.tell_user_on(None, message, kind); }
+
+    fn tell_user_on(&mut self, terminal: Option<&mut Terminal>, message: &str, kind: &str) {
+        let notice = object([("message", text(message)), ("type", text(kind))]);
+        let _ = self.with_reach(terminal, None, |_, host| host.request("ui.notify", &notice));
+    }
+
+    /// Gives servers with declared tools time to connect before the first prompt.
+    pub fn ready_tools(&mut self) -> Result<(), &'static str> {
+        self.refresh_mcp();
+        if self.extended.tools_changed { self.select_tools()?; }
+        let told = self.describe_codemode();
+        let listed = if told { self.mcp_tools.indirect_servers() } else { Vec::new() };
+        let late = self.mcp_tools.wait_for_direct_servers();
+        self.refresh_mcp();
+        self.extended.discover = true;
+        if let Some(section) = self.mcp_tools.servers_section(&listed) { self.extended.sections.push(("mcp_servers", section)); }
+        self.select_tools()?;
+        self.extended.prompt_changed = true;
+        if late { self.tell_user("MCP servers are still connecting; their tools become available once connected.", "info"); }
+        Ok(())
+    }
+
+    pub fn take_requests_now(&mut self) -> Requests { std::mem::take(&mut self.extended.requests) }
+
+    pub fn take_next_turn_now(&mut self) -> Vec<Value> { std::mem::take(&mut self.extended.next_turn) }
+
+    pub fn share(&mut self, journal: &mut Journal) -> Result<bool, &'static str> {
+        if self.extensions.is_empty() && !self.is_interactive() { return Ok(false); }
+        let added = std::mem::take(&mut self.extended.added);
+        let mut messages = false;
+        for id in &added {
+            let Some(entry) = self.extended.view.entry(id) else { continue; };
+            messages |= field(entry, "type") == Some("custom_message");
+            journal.adopt(entry)?;
+        }
+        self.extended.view.follow(journal, added.is_empty())?;
+        Ok(messages)
+    }
+
+    /// The sections of the system prompt if the tools or the model changed since the last call.
+    pub fn new_sections(&mut self) -> Option<Value> {
+        self.refresh_mcp();
+        if self.extended.tools_changed && self.select_tools().is_err() { return None; }
+        if !std::mem::take(&mut self.extended.prompt_changed) { return None; }
+        self.sections().ok()
+    }
+
+    pub fn sections(&self) -> Result<Value, &'static str> {
+        system_prompt::sections(&self.extended.prompt).map_err(|_| "Invalid system prompt section name")
+    }
+
+    /// The tools as `prepareLoadout` and `directCallError` see them.
+    fn loadout(&self) -> Vec<(String, Value)> {
+        let mut registered: Vec<Value> = self.all_tools.iter().filter_map(json::text)
+            .filter(|name| matches!(*name, "codemode" | "tool_search") && self.builtin_tools.iter().any(|tool| json::text(tool) == Some(*name)))
+            .filter_map(|name| {
+                let mut tool = tools::declaration(name)?;
+                set(&mut tool, "name", text(name));
+                set(&mut tool, "exposure", text("model-only"));
+                Some(tool)
+            }).collect();
+        registered.extend(self.registry());
+        let callable = registered.iter().filter(|tool| codemode_section::callable(tool, &self.active_tools))
+            .filter_map(|tool| json::get(tool, "name").cloned()).collect();
+        vec![entry("declared", Value::Array(self.active_tools.clone())), entry("callable", Value::Array(callable)), entry("registered", Value::Array(registered))]
+    }
+
+    /// Lets the active tools of extensions change what the model sees of the tools.
+    pub fn adjust_loadout(&mut self, declared: &[(String, Value)]) {
+        self.extended.hidden.clear();
+        let active = |name: &str| self.active_tools.iter().any(|tool| json::text(tool) == Some(name));
+        self.extended.adjusted = declared.iter().any(|(name, tool)| is_true(json::get(tool, "adjusts")) && active(name));
+        if !self.extended.adjusted { return; }
+        let Ok(changes) = self.call("loadout", &Value::Object(self.loadout()), None, None) else { return; };
+        for tool in &mut self.tools {
+            let description = json::get(&changes, "descriptions").and_then(|changes| json::get(changes, field(tool, "name")?)).cloned();
+            if let Some(description) = description { set(tool, "description", description); }
+        }
+        self.extended.hidden = list(&changes, "hidden").iter().filter_map(json::text).map(String::from).collect();
+    }
+
+    /// What an active tool says about a call of a tool that is not there.
+    pub fn answer_missing(&mut self, name: &str) -> Option<String> {
+        let active = |name: &str| self.active_tools.iter().any(|tool| json::text(tool) == Some(name));
+        if active("codemode") && !active(name) && self.builtin_tools.iter().any(|tool| json::text(tool) == Some("codemode")) &&
+            self.registry().iter().any(|tool| field(tool, "name") == Some(name) && codemode_section::callable(tool, &self.active_tools)) {
+            return Some(format!("Tool {} is not available as a direct tool call: call it from a codemode script, as `await tools.{}(args)`",
+                name, crate::codemode::identifier(name)));
+        }
+        if !self.extensions.tools().iter().any(|(_, tool)| is_true(json::get(tool, "guides"))) { return None; }
+        let mut args = self.loadout();
+        args.push(entry("name", text(name)));
+        json::text(&self.call("missing", &Value::Object(args), None, None).ok()?).map(String::from)
+    }
+
+    /// Notes that the prompt is made of other options now.
+    pub fn set_prompt(&mut self, options: Value) {
+        self.extended.prompt_changed = self.extended.running;
+        self.extended.prompt = options;
+    }
+
+    pub fn catalog(&self) -> Result<Catalog, &'static str> { crate::print::current_catalog(self.args, self.agent_dir, &self.params) }
+
+    /// The limits for images that the model gets now.
+    pub fn image_limits_now(&self) -> Option<crate::image::Limits> {
+        crate::image::limits(crate::settings::image_auto_resize(&self.settings), self.plain_model())
+    }
+
+    fn plain_model(&self) -> Option<&Value> { json::get(&self.params, "plain") }
+
+    fn level(&self) -> &str { field(&self.params, "thinkingLevel").unwrap_or("off") }
+}
+
+/// The text of a result.
+pub fn output_text(result: &Value) -> String {
+    list(result, "content").iter().filter(|block| field(block, "type") == Some("text")).filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n")
+}
+
+/// For calls that ask for nothing.
+struct Quiet;
+
+impl Host for Quiet {
+    fn request(&mut self, _: &str, _: &Value) -> Result<Value, String> { Ok(Value::Null) }
+}
+
+fn custom_message(message: &Value) -> Value {
+    let mut fields = vec![entry("role", text("custom"))];
+    for key in ["customType", "content", "display", "details"] {
+        if let Some(value) = json::get(message, key) { fields.push(entry(key, value.clone())); }
+    }
+    fields.push(entry("timestamp", integer(session_file::now())));
+    Value::Object(fields)
+}
+
+/// The text of a message that an extension sends for the user, and its images.
+fn user_content(content: Option<&Value>) -> (String, Vec<Value>) {
+    match content {
+        Some(Value::Text(content)) => (content.clone(), Vec::new()),
+        Some(Value::Array(blocks)) => {
+            let texts: Vec<&str> = blocks.iter().filter(|block| field(block, "type") == Some("text")).filter_map(|block| field(block, "text")).collect();
+            (texts.join("\n"), blocks.iter().filter(|block| field(block, "type") != Some("text")).cloned().collect())
+        }
+        _ => (String::new(), Vec::new()),
+    }
+}
+
+impl Reach<'_, '_> {
+    /// Brings what the extensions show up to date.
+    fn draw(&mut self, extensions: &Extensions) {
+        if self.transport.extended.depth > 1 { return; }
+        let Some(terminal) = self.terminal.as_mut() else { return; };
+        if extensions.view_changed() || self.transport.extended.tools_changed {
+            let renderers = extensions.call("renderers", &Value::Null, self).unwrap_or(Value::Null);
+            let shortcuts = match extensions.call("shortcuts", &Value::Null, self) { Ok(Value::Array(shortcuts)) => shortcuts, _ => Vec::new() };
+            if let Some(terminal) = self.terminal.as_mut() {
+                let shortcuts = shortcuts.iter().filter_map(|shortcut| field(shortcut, "shortcut")).map(crate::keys::normalize)
+                    .filter(|key| !terminal.reserves(key)).collect();
+                terminal.know_extensions(&renderers, shortcuts);
+            }
+        }
+        let requests = self.terminal.as_mut().map(|terminal| terminal.extension_requests()).unwrap_or_default();
+        for request in requests {
+            let rows = match extensions.call(request.method, &request.args, self) {
+                Ok(Value::Array(rows)) => Some(rows.iter().filter_map(json::text).map(|row| row.replace("\x1b_pi:c\x07", "")).collect()),
+                _ => None,
+            };
+            if let Some(terminal) = self.terminal.as_mut() { terminal.show_extension(&request, rows); }
+        }
+        let due = extensions.due();
+        if let Some(terminal) = self.terminal.as_mut() { terminal.view.due = due; }
+    }
+
+    fn fail(&mut self, path: &str, event: &str, error: &str, stack: Option<&str>) {
+        if self.transport.rpc.is_some() {
+            let _ = write_json(&object([("type", text("extension_error")), ("extensionPath", text(path)), ("event", text(event)), ("error", text(error))]));
+        } else if let Some(terminal) = self.terminal.as_mut() {
+            let mut lines = vec![format!("Extension \"{}\" error: {}", path, error)];
+            lines.extend(stack.unwrap_or("").lines().skip(1).map(|line| format!("  {}", line.trim())));
+            let _ = terminal.status(lines.join("\n"), StatusKind::Error);
+        } else {
+            crate::write(2, &format!("Extension error ({}): {}\n", path, error));
+        }
+    }
+
+    fn announce(&self, event: Value) -> Result<(), String> {
+        if self.transport.json_output { write_json(&event)?; }
+        Ok(())
+    }
+
+    fn append(&mut self, kind: &str, fields: Vec<(String, Value)>) -> Result<Value, String> {
+        let entry = self.transport.extended.add(kind, fields)?;
+        self.announce(object([("type", text("entry_appended")), ("entry", entry.clone())]))?;
+        Ok(entry)
+    }
+
+    fn send_message(&mut self, args: &Value) -> Result<(), String> {
+        let message = custom_message(json::get(args, "message").unwrap_or(&Value::Null));
+        let options = json::get(args, "options").unwrap_or(&Value::Null);
+        let deliver = field(options, "deliverAs");
+        let trigger = json::get(options, "triggerTurn");
+        let extended = &mut self.transport.extended;
+        if deliver == Some("nextTurn") {
+            extended.next_turn.push(message);
+        } else if extended.running && !matches!(trigger, Some(Value::Bool(false))) {
+            if deliver == Some("followUp") { extended.requests.follow_up.push(message); } else { extended.requests.steer.push(message); }
+        } else if is_true(trigger) {
+            extended.sent.push_back(Sent { text: String::new(), images: Vec::new(), custom: Some(message) });
+        } else {
+            let Value::Object(mut fields) = message.clone() else { return Ok(()); };
+            fields.retain(|(key, _)| !matches!(key.as_str(), "role" | "timestamp"));
+            if extended.running {
+                fields.push(entry("type", text("custom_message")));
+                extended.requests.passive.push(Value::Object(fields));
+                return Ok(());
+            }
+            extended.add("custom_message", fields)?;
+            for kind in ["message_start", "message_end"] { self.announce(object([("type", text(kind)), ("message", message.clone())]))?; }
+            if let Some(terminal) = self.terminal.as_mut() { render_interactive_message(terminal, message, false)?; }
+        }
+        Ok(())
+    }
+
+    fn send_user_message(&mut self, args: &Value) -> Result<(), String> {
+        let (prompt, images) = user_content(json::get(args, "content"));
+        let deliver = json::get(args, "options").and_then(|options| field(options, "deliverAs"));
+        let extended = &mut self.transport.extended;
+        if !extended.running {
+            extended.sent.push_back(Sent { text: prompt, images, custom: None });
+            return Ok(());
+        }
+        let message = crate::agent::user_message(&prompt, Some(&object([("textBlock", Value::Bool(true)), ("images", Value::Array(images))])));
+        match deliver {
+            Some("followUp") => extended.requests.follow_up.push(message),
+            Some("steer") => extended.requests.steer.push(message),
+            _ => self.fail("<runtime>", "send_user_message",
+                "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.", None),
+        }
+        Ok(())
+    }
+
+    fn set_model(&mut self, wanted: &Value, level: Option<&str>, source: &str) -> Result<bool, String> {
+        let catalog = self.transport.catalog()?;
+        let (provider, id) = (field(wanted, "provider").unwrap_or(""), field(wanted, "id").unwrap_or(""));
+        if !catalog.has_key(provider) { return Ok(false); }
+        let model = catalog.model(provider, id).cloned().unwrap_or_else(|| wanted.clone());
+        let previous = self.transport.plain_model().cloned();
+        let settings = &self.transport.settings;
+        let level = level.or_else(|| crate::print::model_thinking(settings, &model)).or_else(|| field(settings, "defaultThinkingLevel")).unwrap_or(self.transport.level());
+        let level = String::from(models::thinking_level(Some(&model), None, level));
+        let session = String::from(field(&self.transport.params, "sessionId").unwrap_or(""));
+        let mut params = crate::print::model_params(&catalog, &model, "", &session)?;
+        for key in ["sessionFile", "thinkingLevel"] {
+            if let Some(value) = json::get(&self.transport.params, key) { set(&mut params, key, value.clone()); }
+        }
+        self.transport.params = params;
+        self.transport.extended.add("model_change", vec![entry("provider", text(provider)), entry("modelId", text(id))])?;
+        self.transport.extended.model_changed = true;
+        self.transport.name_model(&model);
+        self.set_level(&level)?;
+        if !crate::model_selector::same_model(&model, previous.as_ref()) {
+            let mut event = vec![entry("type", text("model_select")), entry("model", model)];
+            if let Some(previous) = previous { event.push(entry("previousModel", previous)); }
+            event.push(entry("source", text(source)));
+            self.transport.extended.events.push_back(Value::Object(event));
+        }
+        Ok(true)
+    }
+
+    fn set_level(&mut self, wanted: &str) -> Result<(), String> {
+        let level = models::thinking_level(self.transport.plain_model(), None, wanted);
+        let previous = String::from(self.transport.level());
+        if level == previous { return Ok(()); }
+        set(&mut self.transport.params, "thinkingLevel", text(level));
+        self.transport.extended.add("thinking_level_change", vec![entry("thinkingLevel", text(level))])?;
+        self.transport.extended.level_changed = true;
+        self.announce(object([("type", text("thinking_level_changed")), ("level", text(level))]))?;
+        self.transport.extended.events.push_back(object([("type", text("thinking_level_select")), ("level", text(level)), ("previousLevel", Value::Text(previous))]));
+        Ok(())
+    }
+
+    fn all_tools(&self) -> Value {
+        let own = self.transport.extensions.tools();
+        Value::Array(self.transport.all_tools.iter().filter_map(json::text).map(|name| {
+            let mut fields = vec![entry("name", text(name))];
+            let declared = own.iter().find(|(key, _)| key == name).map(|(_, tool)| tool.clone());
+            let builtin = declared.is_none();
+            let mcp = self.transport.mcp_tools.definitions.iter().find(|tool| tool.name == name);
+            if let Some(tool) = mcp.filter(|_| builtin) {
+                fields.push(entry("description", text(&tool.description)));
+                fields.push(entry("parameters", tool.schema.clone()));
+                return Value::Object(fields);
+            }
+            let declared = declared.or_else(|| tools::declaration(name)).unwrap_or(Value::Null);
+            let (description, parameters) = match tools::definition(name).filter(|_| builtin) {
+                Some((description, parameters)) => (Value::Text(description), parameters),
+                None => (json::get(&declared, "description").cloned().unwrap_or(Value::Null), json::get(&declared, "parameters").cloned().unwrap_or(Value::Null)),
+            };
+            fields.push(entry("description", description));
+            fields.push(entry("parameters", parameters));
+            if let Some(rules) = json::get(&declared, "promptGuidelines") { fields.push(entry("promptGuidelines", rules.clone())); }
+            fields.push(entry("exposure", text("direct")));
+            fields.push(entry("sourceInfo", object([("path", Value::Text(format!("<builtin:{}>", name))), ("source", text("builtin")),
+                ("scope", text("temporary")), ("origin", text("top-level"))])));
+            Value::Object(fields)
+        }).collect())
+    }
+
+    fn complete(&mut self, args: &Value) -> Result<Value, String> {
+        let model = json::get(args, "model").unwrap_or(&Value::Null);
+        let context = json::get(args, "context").unwrap_or(&Value::Null);
+        let catalog = self.transport.catalog()?;
+        let auth = catalog.auth(field(model, "provider").unwrap_or(""))?;
+        let requested = match &auth { Some(auth) => catalog.requested(model, auth)?, None => model.clone() };
+        let mut messages = Vec::new();
+        let tools = list(context, "tools");
+        if field(context, "systemPrompt").is_some() || !tools.is_empty() {
+            let mut system = vec![entry("role", text("system")), entry("content", text(field(context, "systemPrompt").unwrap_or("")))];
+            if !tools.is_empty() { system.push(entry("toolsAdded", Value::Array(tools.to_vec()))); }
+            messages.push(Value::Object(system));
+        }
+        messages.extend(list(context, "messages").iter().filter_map(crate::agent::llm_message));
+        let mut options = json::get(args, "options").cloned().unwrap_or_else(|| object([]));
+        if let (Some(auth), None) = (&auth, json::get(&options, "apiKey")) { set(&mut options, "apiKey", text(&auth.key)); }
+        Ok(provider::complete(&requested, &messages, &options, &mut Waiting(&mut || self.interrupted())))
+    }
+
+    /// Asks the program that runs this one, and waits for its answer.
+    fn ask_client(&mut self, method: &str, args: &Value) -> Result<Value, String> {
+        let id = session_file::new_id()?;
+        let id = String::from(id.trim());
+        let mut request = vec![entry("type", text("extension_ui_request")), entry("id", text(&id)), entry("method", text(method))];
+        if let Value::Object(fields) = args { request.extend(fields.iter().cloned()); }
+        write_json(&Value::Object(request))?;
+        let started = Instant::now();
+        let timeout = count(json::get(args, "timeout"));
+        loop {
+            let ended = self.interrupted();
+            let rpc = self.transport.rpc.as_mut().ok_or("No client to ask")?;
+            if let Some(index) = rpc.answers.iter().position(|answer| field(answer, "id") == Some(id.as_str())) { return Ok(rpc.answers.remove(index)); }
+            if ended || rpc.closed || timeout.is_some_and(|limit| started.elapsed().as_millis() >= limit as u128) {
+                return Ok(object([("cancelled", Value::Bool(true))]));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn tell_client(&self, method: &str, fields: Vec<(String, Value)>) -> Result<Value, String> {
+        let id = session_file::new_id()?;
+        let mut request = vec![entry("type", text("extension_ui_request")), entry("id", text(id.trim())), entry("method", text(method))];
+        request.extend(fields.into_iter().filter(|(_, value)| !matches!(value, Value::Null)));
+        write_json(&Value::Object(request))?;
+        Ok(Value::Null)
+    }
+
+    fn dialog(&mut self, kind: &str, args: &Value) -> Result<Value, String> {
+        if self.transport.rpc.is_some() {
+            let reply = self.ask_client(kind, args)?;
+            if is_true(json::get(&reply, "cancelled")) { return Ok(Value::Null); }
+            return Ok(json::get(&reply, if kind == "confirm" { "confirmed" } else { "value" }).cloned().unwrap_or(Value::Null));
+        }
+        let title = String::from(field(args, "title").unwrap_or(""));
+        let Some(terminal) = self.terminal.as_mut() else { return Ok(Value::Null); };
+        Ok(match kind {
+            "select" => {
+                let options: Vec<String> = list(args, "options").iter().filter_map(json::text).map(String::from).collect();
+                crate::picker::choose(terminal, &title, &options)?.map_or(Value::Null, |index| text(&options[index]))
+            }
+            "confirm" => {
+                let question = format!("{}\n{}", title, field(args, "message").unwrap_or(""));
+                Value::Bool(crate::picker::choose(terminal, &question, &[String::from("Yes"), String::from("No")])? == Some(0))
+            }
+            _ => terminal.ask(&title, field(args, "prefill").unwrap_or(""))?.map_or(Value::Null, Value::Text),
+        })
+    }
+
+    fn ui(&mut self, method: &str, args: &Value) -> Result<Value, String> {
+        let part = |key: &str| json::get(args, key).cloned().unwrap_or(Value::Null);
+        if matches!(method, "select" | "confirm" | "input" | "editor") { return self.dialog(method, args); }
+        if self.transport.rpc.is_some() {
+            return match method {
+                "notify" => self.tell_client("notify", vec![entry("message", part("message")), entry("notifyType", part("type"))]),
+                "status" => self.tell_client("setStatus", vec![entry("statusKey", part("key")), entry("statusText", part("text"))]),
+                "widget" => self.tell_client("setWidget", vec![entry("widgetKey", part("key")), entry("widgetLines", part("lines")), entry("widgetPlacement", part("placement"))]),
+                "title" => self.tell_client("setTitle", vec![entry("title", part("title"))]),
+                "setEditor" | "paste" => self.tell_client("set_editor_text", vec![entry("text", part("text"))]),
+                _ => Ok(Value::Null),
+            };
+        }
+        if method == "statuses" {
+            return Ok(Value::Object(self.transport.extended.statuses.iter().map(|(key, status)| entry(key, text(status))).collect()));
+        }
+        let Some(terminal) = self.terminal.as_mut() else { return Ok(Value::Null); };
+        match method {
+            "notify" => {
+                let message = String::from(field(args, "message").unwrap_or(""));
+                terminal.status(message, match field(args, "type") { Some("error") => StatusKind::Error, Some("warning") => StatusKind::Warning, _ => StatusKind::Replace })?;
+            }
+            "status" => {
+                let key = field(args, "key").unwrap_or("");
+                let statuses = &mut self.transport.extended.statuses;
+                match (field(args, "text"), statuses.iter_mut().find(|(name, _)| name == key)) {
+                    (Some(status), Some(known)) => known.1 = String::from(status),
+                    (Some(status), None) => statuses.push((String::from(key), String::from(status))),
+                    (None, _) => statuses.retain(|(name, _)| name != key),
+                }
+                let mut sorted: Vec<&(String, String)> = statuses.iter().collect();
+                sorted.sort();
+                terminal.set_statuses(sorted.iter().map(|(_, status)| status.as_str()).collect::<Vec<_>>().join(" "));
+            }
+            "title" => terminal.write(&format!("\x1b]0;{}\x07", crate::terminal::safe_text(field(args, "title").unwrap_or(""))))?,
+            "setEditor" => terminal.set_draft(String::from(field(args, "text").unwrap_or(""))),
+            "paste" => {
+                let draft = terminal.draft() + field(args, "text").unwrap_or("");
+                terminal.set_draft(draft);
+            }
+            "editorText" => return Ok(Value::Text(terminal.draft())),
+            "component" => terminal.view.place(args),
+            "render" => terminal.view.want(field(args, "id")),
+            "working" => terminal.view.working(args),
+            "thinkingLabel" => {
+                terminal.view.thinking_label = field(args, "label").map(String::from);
+                terminal.redraw_transcript();
+            }
+            "themes" => return Ok(Value::Array(crate::theme::available().into_iter().map(|(name, path)| {
+                let mut theme = vec![entry("name", text(&name))];
+                if let Some(path) = path.as_ref().and_then(|path| path.to_str()) { theme.push(entry("path", text(path))); }
+                Value::Object(theme)
+            }).collect())),
+            "theme" => {
+                if let Some(made) = json::get(args, "made") { terminal.show_theme(crate::theme::made(made)?)?; }
+                let Some(name) = field(args, "name") else { return Ok(object([("success", Value::Bool(true))])); };
+                if let Err(error) = terminal.name_theme(name) { return Ok(object([("success", Value::Bool(false)), ("error", text(&error))])); }
+                if field(&self.transport.settings, "theme") != Some(name) {
+                    let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+                    crate::settings::update(self.transport.agent_dir, &cwd, crate::settings::Scope::Global, vec![crate::settings::Update::Field(String::from("theme"), text(name))])?;
+                }
+                return Ok(object([("success", Value::Bool(true))]));
+            }
+            "expanded" => return Ok(Value::Bool(terminal.are_tools_expanded())),
+            "setExpanded" => terminal.expand_tools(is_true(json::get(args, "expanded"))),
+            "custom" if is_true(json::get(args, "closed")) => terminal.redraw_transcript(),
+            "custom" => {
+                let rows = list(args, "lines").iter().filter_map(json::text).map(|row| row.replace("\x1b_pi:c\x07", "")).collect();
+                let wait = Duration::from_millis(count(json::get(args, "wait")).unwrap_or(100).min(100));
+                let Some(keys) = terminal.custom(rows, wait)? else { return Ok(Value::Null); };
+                return Ok(object([("input", Value::Array(keys.into_iter().map(Value::Text).collect()))]));
+            }
+            _ => (),
+        }
+        Ok(Value::Null)
+    }
+
+    fn session(&self, part: &str) -> Value {
+        let view = &self.transport.extended.view;
+        let path = view.path().to_str().unwrap_or("");
+        match part {
+            "entries" => Value::Array(view.entries().to_vec()),
+            "leaf" => view.leaf_id(),
+            "file" => if path.is_empty() { Value::Null } else { text(path) },
+            "directory" => view.path().as_path().parent().and_then(|parent| parent.to_str()).map_or(Value::Null, text),
+            "id" => text(view.id()),
+            "name" => view.name().map_or(Value::Null, text),
+            "header" => view.header().clone(),
+            "projection" => view.projection(),
+            _ => Value::Null,
+        }
+    }
+
+    fn models(&mut self, method: &str, args: &Value) -> Result<Value, String> {
+        if method == "complete" { return self.complete(args); }
+        let catalog = self.transport.catalog()?;
+        let provider = field(args, "provider").unwrap_or("");
+        Ok(match method {
+            "all" => Value::Array(catalog.models().to_vec()),
+            "available" => Value::Array(catalog.available().into_iter().cloned().collect()),
+            "providerName" => text(catalog.provider_name(provider)),
+            "auth" => match catalog.auth(provider)? {
+                Some(auth) => {
+                    let mut reply = vec![entry("apiKey", text(&auth.key))];
+                    if let Some(headers) = auth.header_values() { reply.push(entry("headers", headers)); }
+                    Value::Object(reply)
+                }
+                None => Value::Null,
+            },
+            _ => Value::Null,
+        })
+    }
+}
+
+impl Host for Reach<'_, '_> {
+    fn request(&mut self, method: &str, args: &Value) -> Result<Value, String> {
+        if let Some(part) = method.strip_prefix("session.") { return Ok(self.session(part)); }
+        if let Some(part) = method.strip_prefix("models.") { return self.models(part, args); }
+        if let Some(part) = method.strip_prefix("ui.") { return self.ui(part, args); }
+        let part = |key: &str| json::get(args, key).cloned().unwrap_or(Value::Null);
+        Ok(match method {
+            "error" => {
+                let own = |key: &str| field(args, key).unwrap_or("");
+                self.fail(own("extensionPath"), own("event"), own("error"), field(args, "stack"));
+                Value::Null
+            }
+            "model" => self.transport.plain_model().cloned().unwrap_or(Value::Null),
+            "scopedModels" => Value::Array(self.transport.extended.scoped.clone()),
+            "thinkingLevel" => text(self.transport.level()),
+            "trusted" => Value::Bool(self.transport.trusted),
+            // Whether someone can still end what runs.
+            "listens" => Value::Bool(self.terminal.is_some() || self.transport.rpc.as_ref().is_some_and(|rpc| !rpc.closed)),
+            "abort" => {
+                if self.transport.extended.running {
+                    self.transport.extended.requests.stop = true;
+                    self.transport.extended.stopped = true;
+                }
+                Value::Null
+            }
+            "pending" => integer((self.queues.0.len() + self.queues.1.len() + self.transport.extended.requests.steer.len()
+                + self.transport.extended.requests.follow_up.len()) as u64),
+            "shutdown" => {
+                self.transport.extended.leaving = true;
+                Value::Null
+            }
+            "contextUsage" => self.transport.extended.view.context_usage(self.transport.plain_model(), None),
+            "compact" => {
+                if self.transport.extended.running {
+                    self.transport.extended.requests.stop = true;
+                    self.transport.extended.stopped = true;
+                }
+                self.transport.extended.compactions.push_back((String::from(field(args, "id").unwrap_or("")), field(args, "instructions").map(String::from)));
+                Value::Null
+            }
+            "systemPrompt" => Value::Text(system_prompt::render(&self.transport.extended.prompt)?),
+            "systemPromptOptions" => self.transport.extended.prompt.clone(),
+            "renderSystemPrompt" => Value::Text(system_prompt::render(&part("options"))?),
+            "boundary" => {
+                let projection = self.transport.extended.view.preview_boundary(list(args, "entries"))?;
+                self.transport.extended.boundary(&projection, field(args, "type") == Some("turn_end"))
+            }
+            "sendMessage" => { self.send_message(args)?; Value::Null }
+            "sendUserMessage" => { self.send_user_message(args)?; Value::Null }
+            "appendEntry" => {
+                let entry = self.append("custom", vec![entry("customType", part("customType")), entry("data", part("data"))]
+                .into_iter().filter(|(_, value)| !matches!(value, Value::Null)).collect())?;
+                if let Some(terminal) = self.terminal.as_mut() { terminal.session_entry(entry.clone()); }
+                entry
+            }
+            "appendUsage" => {
+                let fields = ["kind", "provider", "model", "usage", "note"].into_iter()
+                    .filter_map(|key| Some(entry(key, json::get(args, key)?.clone()))).collect();
+                self.append("usage", fields)?
+            }
+            "setSessionName" => {
+                let name = session_file::sanitize_name(field(args, "name").unwrap_or(""));
+                self.transport.extended.add("session_info", vec![entry("name", text(&name))])?;
+                self.transport.extended.renamed = true;
+                self.transport.name_session(&name)?;
+                let event = object([("type", text("session_info_changed")), ("name", text(&name))]);
+                self.announce(event.clone())?;
+                self.transport.extended.events.push_back(event);
+                Value::Null
+            }
+            "setLabel" => {
+                let target = field(args, "entryId").unwrap_or("");
+                if self.transport.extended.view.entry(target).is_none() { return Err(format!("Entry {} not found", target)); }
+                let mut fields = vec![entry("targetId", text(target))];
+                if let Some(label) = field(args, "label") { fields.push(entry("label", text(label))); }
+                self.transport.extended.add("label", fields)?;
+                Value::Null
+            }
+            "tools.changed" => {
+                self.transport.extended.tools_changed = true;
+                Value::Null
+            }
+            "tools.active" => {
+                self.transport.refresh_mcp();
+                if self.transport.extended.tools_changed { self.transport.select_tools()?; }
+                Value::Array(self.transport.active_tools.clone())
+            }
+            "tools.all" => {
+                self.transport.refresh_mcp();
+                if self.transport.extended.tools_changed { self.transport.select_tools()?; }
+                self.all_tools()
+            }
+            "tools.callable" => {
+                self.transport.refresh_mcp();
+                if self.transport.extended.tools_changed { self.transport.select_tools()?; }
+                Value::Array(self.transport.registry().into_iter().filter(|tool| codemode_section::callable(tool, &self.transport.active_tools)).collect())
+            }
+            "tools.validate" => {
+                let name = field(args, "name").unwrap_or("");
+                let mut given = part("args");
+                let own = is_true(json::get(args, "own"));
+                if name == "edit" && !own { crate::edits::prepare(&mut given); }
+                let own = own.then(|| self.transport.extensions.tools().into_iter().find(|(key, _)| key == name)).flatten()
+                    .map(|(_, tool)| json::get(&tool, "parameters").cloned().unwrap_or(Value::Null));
+                let parameters = own.or_else(|| self.transport.mcp_tools.parameters(name)).or_else(|| tools::definition(name).map(|(_, parameters)| parameters));
+                match parameters {
+                    Some(parameters @ (Value::Object(_) | Value::Bool(_))) => crate::schema_coerce::tool_arguments(name, &parameters, &given)?,
+                    _ => given,
+                }
+            }
+            "nested.start" => Value::Text(self.transport.extended.nested.start(field(args, "caller").unwrap_or(""), None, field(args, "name").unwrap_or(""), &part("args"))),
+            "nested.end" => {
+                let result = part("result");
+                self.transport.extended.nested.end(field(args, "id").unwrap_or(""), is_true(json::get(args, "isError")), &output_text(&result), json::get(&result, "usage"));
+                Value::Null
+            }
+            "mcp.connects" => Value::Bool(self.transport.extensions.builtin("mcp")),
+            "mcp.command" => {
+                self.run_mcp_command(field(args, "args").unwrap_or(""))?;
+                Value::Null
+            }
+            "mcp.servers" => {
+                self.transport.follow_mcp_servers(crate::extensions::named_servers(list(args, "servers")));
+                Value::Null
+            }
+            "nested.event" => {
+                self.announce(args.clone())?;
+                Value::Null
+            }
+            "tools.setActive" => {
+                self.transport.choose_tools(list(args, "names").iter().filter_map(json::text).map(String::from).collect())?;
+                Value::Null
+            }
+            "tools.run" | "tools.execute" => {
+                let name = field(args, "name").unwrap_or("");
+                let given = part("args");
+                let settings = self.transport.settings.clone();
+                let result = if name == "bash" {
+                    Some(tools::bash(&given, tools::Shell { settings: Some(&settings), session: Vec::new(), on_update: None, should_cancel: Some(&mut || self.interrupted()) }))
+                } else { tools::run(name, &given, self.transport.image_limits_now().as_ref()).or_else(|| self.transport.mcp_tools.call_nested(name, &given)) };
+                result.unwrap_or_else(|| Err(format!("Tool {} not found", name)))?
+            }
+            "tool.update" => {
+                let id = field(args, "id").unwrap_or("");
+                let asked = self.transport.extended.asked(id, &part("args"));
+                self.announce(object([("type", text("tool_execution_update")), ("toolCallId", text(id)), ("toolName", part("name")),
+                    ("args", asked), ("partialResult", part("partial"))]))?;
+                if let Some(terminal) = self.terminal.as_mut() {
+                    let mut shown = json::get(args, "partial").cloned().unwrap_or(Value::Null);
+                    set(&mut shown, "toolCallId", text(id));
+                    terminal.tool_update(shown);
+                }
+                Value::Null
+            }
+            "settings" => self.transport.settings.clone(),
+            "commands" => self.transport.command_list(),
+            "commands.changed" => {
+                self.transport.extended.commands_changed = true;
+                Value::Null
+            }
+            "setModel" => Value::Bool(self.set_model(&part("model"), None, "set")?),
+            "menu.setModel" => Value::Bool(self.set_model(&part("model"), field(args, "level"), field(args, "source").unwrap_or("set"))?),
+            "setThinkingLevel" => {
+                self.set_level(field(args, "level").unwrap_or("off"))?;
+                Value::Null
+            }
+            "provider.register" | "provider.unregister" => {
+                let mut providers = match json::get(&self.transport.params, "providers") { Some(Value::Object(providers)) => providers.clone(), _ => Vec::new() };
+                register(&mut providers, method, args);
+                set(&mut self.transport.params, "providers", Value::Object(providers));
+                Value::Null
+            }
+            "providers.count" => {
+                let catalog = self.transport.catalog()?;
+                let mut providers: Vec<&str> = catalog.available().into_iter().filter_map(|model| field(model, "provider")).collect();
+                providers.dedup();
+                integer(providers.len() as u64)
+            }
+            _ => Value::Null,
+        })
+    }
+
+    fn interrupted(&mut self) -> bool {
+        if self.transport.extended.stopped { return true; }
+        if let Some(terminal) = self.terminal.as_mut().filter(|_| !self.transport.extended.running && !self.listening) {
+            self.listening = terminal.begin_run().is_ok();
+        }
+        if let Ok((true, _)) | Err(_) = self.transport.listen_on(self.terminal.as_deref_mut(), self.queues.0, self.queues.1, false) {
+            self.transport.extended.stopped = true;
+            self.transport.extended.requests.stop = self.transport.extended.running;
+        }
+        self.transport.extended.stopped
+    }
+}
+
+/// Notes a provider that an extension adds or changes, or removes it.
+pub fn register(providers: &mut Vec<(String, Value)>, method: &str, args: &Value) {
+    let name = field(args, "name").unwrap_or("");
+    let known = providers.iter().position(|(key, _)| key == name).map(|index| providers.remove(index).1);
+    if method == "provider.unregister" { return; }
+    let mut config = known.unwrap_or_else(|| object([]));
+    if let (Value::Object(fields), Some(Value::Object(given))) = (&mut config, json::get(args, "config")) {
+        for (key, value) in given { json::set_entry(fields, key.clone(), value.clone()); }
+    }
+    providers.push((String::from(name), config));
+}

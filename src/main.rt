@@ -1,0 +1,242 @@
+#![dialect(Rust)]
+
+mod agent;
+mod auth_cli;
+mod autocomplete;
+mod base64;
+mod bash_output;
+mod changelog;
+mod cli;
+mod cli_files;
+mod clipboard;
+mod codemode;
+mod codemode_discovery;
+mod codemode_models;
+mod codemode_section;
+mod color;
+mod context_files;
+mod credentials;
+mod export_html;
+mod extension_host;
+mod extension_system;
+mod extension_view;
+mod extensions;
+mod faux;
+mod help;
+mod http;
+mod image;
+mod json;
+mod json_errors;
+mod keybindings;
+mod keys;
+mod highlight;
+mod latex;
+mod markdown;
+mod markdown_lexer;
+mod loaded_resources;
+mod login;
+mod mcp;
+mod menu;
+mod mcp_cli;
+mod mcp_command;
+mod mcp_config;
+mod nested_calls;
+mod models;
+mod model_catalog;
+mod model_resolver;
+mod model_selector;
+mod oauth;
+mod radius;
+mod brand;
+mod bug_report;
+mod session_share;
+mod fuzzy;
+mod glob;
+mod print;
+mod program_status;
+mod pattern;
+mod picker;
+mod process;
+mod prompt_resources;
+mod provider;
+mod provider_anthropic;
+mod provider_chat;
+mod provider_google;
+mod provider_media;
+mod provider_pi;
+mod provider_responses;
+mod provider_errors;
+mod session_file;
+mod session_selector;
+mod slash_completion;
+mod settings;
+mod settings_list;
+mod settings_selector;
+mod skill_resources;
+mod reply;
+mod sse;
+mod storage;
+mod summaries;
+mod system_prompt;
+mod system_theme;
+mod row_cache;
+mod terminal;
+mod terminal_colors;
+mod terminal_input;
+mod program_resume;
+mod select_list;
+mod editor;
+mod grapheme;
+mod grapheme_data;
+mod width;
+mod wire;
+mod wrap;
+mod tui;
+mod undo_stack;
+mod terminal_image;
+mod tool_arguments;
+mod edits;
+mod regex;
+mod remote_catalog;
+mod schema;
+mod scoped_models;
+mod schema_coerce;
+mod schema_formats;
+mod schema_references;
+mod search;
+mod text_diff;
+mod theme;
+mod theme_sync;
+mod tool_output;
+mod tool_paths;
+mod truncation;
+mod unicode;
+mod user_bash;
+mod webp;
+mod tools;
+mod tool_views;
+mod tree_selector;
+mod trust;
+
+use std::env;
+use std::io::{self, IsTerminal};
+use std::string::String;
+use std::vec::Vec;
+
+fn main() -> u8 {
+    let code = start();
+    radius::settle();
+    code
+}
+
+fn start() -> u8 {
+    let resume_token = program_resume::take_token();
+    process::name_agent();
+    let values = match env::try_args() {
+        Ok(values) => values.skip(1).collect::<Vec<String>>(),
+        Err(_) => return error("Command line is not valid UTF-8"),
+    };
+    if let Some((command, agent_dir)) = subcommand(&values) {
+        let agent_dir = settings::agent_directory(agent_dir);
+        if command[0] == "auth" { return auth_cli::run(&command[1..], &agent_dir); }
+        let cwd = match env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(_) => return error("The current working directory no longer exists. Change to an existing directory and try again."),
+        };
+        return mcp_cli::run(&command[1..], &agent_dir, &cwd);
+    }
+    let args = match cli::Args::parse(&values) {
+        Ok(args) => args,
+        Err(message) => return error(message),
+    };
+    let mut failed = false;
+    for diagnostic in &args.diagnostics {
+        if diagnostic.warning {
+            write(2, "Warning: ");
+            write(2, diagnostic.message.as_str());
+            write(2, "\n");
+        } else {
+            error(diagnostic.message.as_str());
+            failed = true;
+        }
+    }
+    if failed {
+        return 1;
+    }
+    if args.has("--version") {
+        return status(write(1, format!("{}\n", cli::VERSION).as_str()));
+    }
+    if let Some(input) = args.value("--export") {
+        return match export_html::from_file(&args, input) {
+            Ok(path) => status(write(1, format!("Exported to: {}\n", path).as_str())),
+            Err(message) => error(message.as_str()),
+        };
+    }
+    if let Some(message) = args.session_error() {
+        return error(message.as_str());
+    }
+    let trusted = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
+        .map(|flag| flag.0 == "--approve");
+    let cwd = match env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(_) => return error("The current working directory no longer exists. Change to an existing directory and try again."),
+    };
+    let agent_dir = settings::agent_directory(args.agent_dir);
+    if let Some(bin) = agent_dir.join("bin").as_path().to_str() { process::configure_managed_bin(bin); }
+    let settings = settings::load(&agent_dir, &cwd, trusted);
+    let interactive = args.value("--mode").is_none() && !args.has("--print")
+        && io::stdin().is_terminal() && io::stdout().is_terminal();
+    for message in settings.warnings.iter().filter(|_| !interactive || args.has("--help") || args.has("--list-models")) {
+        write(2, "Warning: ");
+        write(2, message.as_str());
+        write(2, "\n");
+    }
+    if args.has("--help") {
+        return status(write(1, help::TEXT));
+    }
+    if args.has("--list-models") {
+        return match print::list_models(&args, &agent_dir, &json::Value::Object(settings.values), settings.trusted) {
+            Ok(code) => code,
+            Err(message) => error(message),
+        };
+    }
+    let warnings = if interactive { settings.warnings } else { Vec::new() };
+    match print::run(&args, &agent_dir, json::Value::Object(settings.values), settings.trusted, interactive,
+        resume_token, warnings) {
+        Ok(code) => code,
+        Err(message) => error(message),
+    }
+}
+
+/// The command line of a program of its own within Pi, and what `--agent-dir` says. It can stand anywhere before `--`.
+fn subcommand(values: &[String]) -> Option<(Vec<String>, Option<&str>)> {
+    let mut agent_dir = None;
+    let mut rest = Vec::new();
+    let mut values = values.iter();
+    while let Some(value) = values.next() {
+        match value.as_str() {
+            "--agent-dir" => agent_dir = Some(values.next().filter(|path| !path.is_empty())?.as_str()),
+            "--" => {
+                rest.push(value.clone());
+                rest.extend(values.by_ref().cloned());
+            }
+            _ => rest.push(value.clone()),
+        }
+    }
+    rest.first().is_some_and(|name| matches!(name.as_str(), "auth" | "mcp")).then_some((rest, agent_dir))
+}
+
+fn write(fd: u32, text: &str) -> bool {
+    io::write_all(fd, text.as_bytes()).is_ok()
+}
+
+fn status(written: bool) -> u8 {
+    if written { 0 } else { 1 }
+}
+
+fn error(message: &str) -> u8 {
+    write(2, "Error: ");
+    write(2, message);
+    write(2, "\n");
+    1
+}

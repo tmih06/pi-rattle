@@ -1,0 +1,165 @@
+#![dialect(Rust)]
+
+use crate::sse::{Decoder, Event};
+use std::slice;
+use std::string::String;
+use std::vec::Vec;
+
+unsafe extern "C" {
+    fn pi_http_exchange(url: *const u8, url_len: usize, body: *const u8, body_len: usize,
+        headers: *const u8, headers_len: usize, receive: RawReceive, stream: &mut Exchange<'_>,
+        progress: RawProgress, header: RawReceive, status: &mut i32) -> i32;
+    fn pi_http_get(url: *const u8, url_len: usize, headers: *const u8, headers_len: usize,
+        receive: RawReceive, stream: &mut Exchange<'_>, progress: RawProgress,
+        header: RawReceive, status: &mut i32) -> i32;
+    fn pi_http_stream(url: *const u8, url_len: usize, body: *const u8, body_len: usize,
+        headers: *const u8, headers_len: usize, receive: RawReceive, stream: &mut Exchange<'_>,
+        progress: RawProgress, header: RawReceive, status: &mut i32, idle_ms: i64) -> i32;
+}
+
+type RawReceive = extern "C" fn(&mut Exchange<'_>, *const u8, usize, i32) -> u8;
+type RawProgress = extern "C" fn(&mut Exchange<'_>) -> u8;
+
+pub struct Response {
+    pub status: i32,
+    /// The words after the status, which HTTP/2 does not have.
+    pub reason: String,
+    pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+    pub last_event_id: Option<String>,
+    pub retry_ms: Option<u64>,
+}
+
+impl Response {
+    /// What to say about a refusal that does not explain itself.
+    pub fn problem(&self) -> String { if self.reason.is_empty() { format!("{}", self.status) } else { self.reason.clone() } }
+}
+
+struct Exchange<'a> {
+    response: Response,
+    on_event: &'a mut dyn FnMut(Event) -> bool,
+    should_continue: Option<&'a mut dyn FnMut() -> bool>,
+    decoder: Decoder,
+    header_bytes: usize,
+    body_bytes: usize,
+    /// The body is an event stream; a model's reply is one whatever its content type says.
+    streaming: bool,
+    reply: bool,
+    stopped: bool,
+    /// Hears of the status and the headers before the body arrives.
+    on_head: Option<&'a mut dyn FnMut(i32, &[(String, String)])>,
+}
+
+extern "C" fn raw_progress(exchange: &mut Exchange<'_>) -> u8 {
+    exchange.should_continue.as_mut().is_none_or(|keep_going| keep_going()) as u8
+}
+
+extern "C" fn raw_body(exchange: &mut Exchange<'_>, bytes: *const u8, size: usize, status: i32) -> u8 {
+    let events = exchange.streaming && (200..300).contains(&status);
+    if !(events && exchange.reply) {
+        if size > 16 * 1024 * 1024 - exchange.body_bytes { return 0; }
+        exchange.body_bytes += size;
+    }
+    let bytes = unsafe { slice::from_raw_parts(bytes, size) };
+    if events {
+        for event in exchange.decoder.push(bytes) {
+            if !(exchange.on_event)(event) {
+                exchange.stopped = true;
+                exchange.response.status = status;
+                return 0;
+            }
+        }
+    } else {
+        exchange.response.body.extend_from_slice(bytes);
+    }
+    1
+}
+
+extern "C" fn raw_header(exchange: &mut Exchange<'_>, bytes: *const u8, size: usize, status: i32) -> u8 {
+    if size > 64 * 1024 - exchange.header_bytes { return 0; }
+    exchange.header_bytes += size;
+    let Ok(line) = std::str::from_utf8(unsafe { slice::from_raw_parts(bytes, size) }) else { return 1; };
+    if line.starts_with("HTTP/") {
+        exchange.response.headers.clear();
+        exchange.response.reason = String::from(line.splitn(3, ' ').nth(2).unwrap_or("").trim());
+        exchange.streaming = exchange.reply;
+    }
+    if let Some((name, value)) = line.split_once(':') {
+        let name = name.to_ascii_lowercase();
+        let value = value.trim();
+        if name == "content-type" && !exchange.reply {
+            exchange.streaming = value.split(';').next()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream"));
+        }
+        exchange.response.headers.push((name, String::from(value)));
+    } else if line.trim().is_empty() && status >= 200 {
+        if let Some(on_head) = exchange.on_head.as_mut() { on_head(status, &exchange.response.headers); }
+    }
+    1
+}
+
+pub fn exchange(url: &str, headers: &str, body: &str, on_event: &mut dyn FnMut(Event) -> bool) -> Result<Response, i32> {
+    request(url, headers, Some(body), on_event, None, None, None)
+}
+
+pub fn cancellable_exchange<'a>(url: &str, headers: &str, body: &str, on_event: &'a mut dyn FnMut(Event) -> bool,
+                                should_continue: &'a mut dyn FnMut() -> bool) -> Result<Response, i32> {
+    request(url, headers, Some(body), on_event, Some(should_continue), None, None)
+}
+
+pub fn delete(url: &str, headers: &str) {
+    let _ = request(url, headers, None, &mut |_| false, None, None, None);
+}
+
+pub fn get(url: &str, headers: &str, should_continue: &mut dyn FnMut() -> bool) -> Result<Response, i32> {
+    request(url, headers, None, &mut |_| false, Some(should_continue), None, None)
+}
+
+pub fn events(url: &str, headers: &str, on_event: &mut dyn FnMut(Event) -> bool,
+              should_continue: &mut dyn FnMut() -> bool) -> Result<Response, i32> {
+    request(url, headers, None, on_event, Some(should_continue), None, None)
+}
+
+/// Sends a request to a model and passes on the events of its reply. The transfer ends when nothing arrives for `idle_ms`.
+pub fn stream(url: &str, headers: &str, body: &str, idle_ms: u64, on_head: &mut dyn FnMut(i32, &[(String, String)]),
+              on_event: &mut dyn FnMut(Event) -> bool, should_continue: &mut dyn FnMut() -> bool) -> Result<Response, i32> {
+    request(url, headers, Some(body), on_event, Some(should_continue), Some(idle_ms.clamp(1, 2147483647) as i64), Some(on_head))
+}
+
+fn request<'a>(url: &str, headers: &str, body: Option<&str>, on_event: &'a mut dyn FnMut(Event) -> bool,
+               should_continue: Option<&'a mut dyn FnMut() -> bool>, reply_idle: Option<i64>,
+               on_head: Option<&'a mut dyn FnMut(i32, &[(String, String)])>) -> Result<Response, i32> {
+    let get = body.is_none() && should_continue.is_some();
+    let mut exchange = Exchange {
+        response: Response { status: 0, reason: String::new(), body: Vec::new(), headers: Vec::new(), last_event_id: None, retry_ms: None },
+        on_event, should_continue, decoder: Decoder::new(), header_bytes: 0, body_bytes: 0, streaming: false,
+        reply: reply_idle.is_some(), stopped: false, on_head,
+    };
+    let mut status = 0;
+    let (body, len) = body.map_or((std::ptr::null(), 0), |body| (body.as_bytes().as_ptr(), body.len()));
+    let code = unsafe {
+        if get {
+            pi_http_get(url.as_bytes().as_ptr(), url.len(), headers.as_bytes().as_ptr(), headers.len(),
+                raw_body, &mut exchange, raw_progress, raw_header, &mut status)
+        } else if let Some(idle) = reply_idle {
+            pi_http_stream(url.as_bytes().as_ptr(), url.len(), body, len, headers.as_bytes().as_ptr(),
+                headers.len(), raw_body, &mut exchange, raw_progress, raw_header, &mut status, idle)
+        } else {
+            pi_http_exchange(url.as_bytes().as_ptr(), url.len(), body, len, headers.as_bytes().as_ptr(),
+                headers.len(), raw_body, &mut exchange, raw_progress, raw_header, &mut status)
+        }
+    };
+    exchange.response.status = status;
+    if exchange.stopped { return Ok(exchange.response); }
+    if code != 0 && (!get || status == 0) { return Err(code); }
+    if exchange.streaming && (200..300).contains(&status) {
+        if code == 0 {
+            for event in exchange.decoder.end() {
+                if !(exchange.on_event)(event) { break; }
+            }
+        }
+        exchange.response.last_event_id = exchange.decoder.last_event_id;
+        exchange.response.retry_ms = exchange.decoder.retry_ms;
+    }
+    Ok(exchange.response)
+}

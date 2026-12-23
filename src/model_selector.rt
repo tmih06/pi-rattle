@@ -1,0 +1,262 @@
+#![dialect(Rust)]
+
+use crate::theme::{accent, error, hint, muted, success, warning};
+use crate::json::{self, Value};
+use crate::fuzzy::{compare, FuzzyQuery};
+use crate::models::{Registry, field};
+use std::string::String;
+use std::vec::Vec;
+
+pub struct ScopedModelOrder {
+    enabled: Option<Vec<Value>>,
+    count: usize,
+    selected: usize,
+}
+
+impl ScopedModelOrder {
+    pub fn new(all: &[Value], enabled: Option<Vec<Value>>) -> Self {
+        let count = match enabled.as_ref() {
+            Some(ids) => ids.len() + all.iter().filter(|id| {
+                !ids.iter().any(|enabled| json::text(enabled) == json::text(id))
+            }).count(),
+            None => all.len(),
+        };
+        Self { enabled, count, selected: 0 }
+    }
+
+    pub fn input(&mut self, key: &str) -> Option<Value> {
+        if self.count == 0 { return None; }
+        let target = match key {
+            "\x1b[A" => {
+                self.selected = self.selected.checked_sub(1).unwrap_or(self.count - 1);
+                return None;
+            }
+            "\x1b[B" => {
+                self.selected = (self.selected + 1) % self.count;
+                return None;
+            }
+            "\x1b[1;3A" => self.selected.checked_sub(1)?,
+            "\x1b[1;3B" => self.selected + 1,
+            _ => return None,
+        };
+        let enabled = self.enabled.as_mut()?;
+        if self.selected >= enabled.len() || target >= enabled.len() { return None; }
+        enabled.swap(self.selected, target);
+        self.selected = target;
+        Some(Value::Array(enabled.clone()))
+    }
+}
+
+pub struct ModelSelector {
+    models: Vec<Value>,
+    scoped: Vec<Value>,
+    use_scope: bool,
+    query: String,
+    filtered: Vec<usize>,
+    current: Option<Value>,
+    default: Option<Value>,
+    selected: usize,
+    status: Status,
+}
+
+/// How the lists are doing that a selector shows.
+#[derive(Clone)]
+pub enum Status { Refreshing, Refreshed, Problem(String) }
+
+impl Status {
+    pub fn text(&self) -> &str {
+        match self {
+            Status::Refreshing => "Refreshing model catalogs…",
+            Status::Refreshed => "Model catalogs refreshed.",
+            Status::Problem(problem) => problem,
+        }
+    }
+}
+
+impl ModelSelector {
+    pub fn open(registry: &mut Registry, current: Option<&Value>, default: Option<&Value>, scope: &[Value]) -> Self {
+        let status = match registry.reload_models() {
+            Ok(()) => Status::Refreshed,
+            Err(error) => Status::Problem(format!("Could not refresh model catalogs: {}", error)),
+        };
+        let Value::Array(mut models) = registry.list() else { unreachable!() };
+        models.retain(|model| {
+            matches!(field(model, "type"), None | Some("chat")) &&
+                field(model, "provider").and_then(|provider| registry.auth_status(provider).ok())
+                    .is_some_and(|auth| matches!(json::get(&auth, "configured"), Some(Value::Bool(true))))
+        });
+        let scoped: Vec<_> = scope.iter().map(|model| registry.resolve(model).unwrap_or(model).clone()).collect();
+        Self::from_models(models, current, default, scoped, status)
+    }
+
+    pub fn from_models(mut models: Vec<Value>, current: Option<&Value>, default: Option<&Value>, scoped: Vec<Value>,
+        status: Status) -> Self {
+        sort(&mut models, current, default);
+        let mut selector = Self { models, use_scope: !scoped.is_empty(), scoped,
+            query: String::new(), filtered: Vec::new(), current: current.cloned(), default: default.cloned(),
+            selected: 0, status };
+        selector.reset_selection();
+        selector
+    }
+
+    /// Shows the models as a refresh left them. The selected one stays selected.
+    pub fn update(&mut self, mut models: Vec<Value>, scoped: Vec<Value>, status: Status) {
+        let selected = self.selected().cloned();
+        sort(&mut models, self.current.as_ref(), self.default.as_ref());
+        (self.models, self.scoped, self.status) = (models, scoped, status);
+        self.reset_selection();
+        if selected.is_none() { return; }
+        let index = self.filtered.iter().position(|&index| same_model(&self.active()[index], selected.as_ref()));
+        if let Some(index) = index { self.selected = index; }
+    }
+
+    fn active(&self) -> &[Value] {
+        if self.use_scope { &self.scoped } else { &self.models }
+    }
+
+    pub fn set_query(&mut self, query: &str) {
+        if self.query != query {
+            self.query = String::from(query);
+            self.filter();
+        }
+    }
+
+    pub fn selected(&self) -> Option<&Value> {
+        self.filtered.get(self.selected).map(|&index| &self.active()[index])
+    }
+
+    pub fn render_hint(&self, lines: &mut Vec<String>) {
+        let mut push = |text: &str| lines.push(String::from(text));
+        if !self.scoped.is_empty() {
+            let choice = |name: &str, on: bool| if on { accent(name) } else { muted(name) };
+            push(&format!("{}{}{}{}", muted("Scope: "), choice("all", !self.use_scope), muted(" | "), choice("scoped", self.use_scope)));
+            push(&format!("{}{}", hint("tab", "scope"), muted(" (all/scoped)")));
+        } else {
+            push(&warning("Only showing models from configured providers. Use /login to add providers."));
+        }
+    }
+
+    pub fn render_items(&self, lines: &mut Vec<String>) {
+        let mut push = |text: &str| lines.push(String::from(text));
+        let start = self.selected.saturating_sub(5).min(self.filtered.len().saturating_sub(10));
+        for (i, index) in self.filtered.iter().enumerate().skip(start).take(10) {
+            let model = &self.active()[*index];
+            let id = field(model, "id").unwrap_or("");
+            let name = field(model, "name").unwrap_or(id);
+            let name = distinct_model_name(id, name);
+            let id = if i == self.selected { accent(id) } else { String::from(id) };
+            push(&format!("{}{}{}{}{} {}{}",
+                if i == self.selected { accent("→ ") } else { String::from("  ") },
+                if same_model(model, self.current.as_ref()) { accent("✓ ") } else { String::from("  ") },
+                id, name.map_or_else(String::new, |name| muted(&format!(" ({})", name))),
+                field(model, "label").map_or_else(String::new, |label| muted(&format!(" · {}", label))),
+                muted(&format!("[{}]", field(model, "provider").unwrap_or(""))),
+                if same_model(model, self.default.as_ref()) { muted(" · default") } else { String::new() }));
+        }
+        if self.filtered.len() > 10 {
+            push(&muted(&format!("  ({}/{})", self.selected + 1, self.filtered.len())));
+        }
+        if let Status::Problem(problem) = &self.status {
+            for line in problem.split('\n') { push(&error(line)); }
+        } else if let Some(model) = self.selected() {
+            push("");
+            push(&muted(&format!("  Model Name: {}", field(model, "name").unwrap_or(""))));
+        } else {
+            push(&muted("  No matching models"));
+        }
+        match self.status {
+            Status::Refreshing => { push(""); push(&muted(&format!("  {}", self.status.text()))); }
+            Status::Refreshed => { push(""); push(&success(&format!("  {}", self.status.text()))); }
+            Status::Problem(_) => (),
+        }
+    }
+
+    fn reset_selection(&mut self) {
+        self.selected = self.active().iter().position(|model| same_model(model, self.current.as_ref())).unwrap_or(0);
+        self.filter();
+    }
+
+    fn filter(&mut self) {
+        let query = FuzzyQuery::new(&self.query);
+        let default_search = !self.query.trim().is_empty() && "default".starts_with(self.query.trim().to_lowercase().as_str());
+        let mut matches: Vec<_> = self.active().iter().enumerate().filter_map(|(i, model)| {
+            if query.is_empty() { return Some((i, false, 0.0)); }
+            let is_default = same_model(model, self.default.as_ref());
+            if is_default && default_search { return Some((i, true, 0.0)); }
+            let provider = field(model, "provider").unwrap_or("");
+            let id = field(model, "id").unwrap_or("");
+            let name = field(model, "name").unwrap_or("");
+            let label = field(model, "label").unwrap_or("");
+            let text = format!("{} {}/{} {} {} {} {}{}", provider, provider, id, provider, id, name, label,
+                if is_default { " default" } else { "" });
+            let penalty = match json::get(model, "rank") {
+                Some(Value::Number(rank)) => rank.as_str().parse::<f64>().unwrap_or(0.0) * 5.0,
+                _ => 0.0,
+            };
+            let score = query.score(&text)? + penalty;
+            Some((i, false, score))
+        }).collect();
+        matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| compare(a.2, b.2)));
+        self.filtered = matches.into_iter().map(|item| item.0).collect();
+        self.selected = if self.query.is_empty() { self.selected.min(self.filtered.len().saturating_sub(1)) } else { 0 };
+    }
+
+    pub fn input(&mut self, key: &str) {
+        let count = self.filtered.len();
+        match key {
+            "\t" if !self.scoped.is_empty() => { self.use_scope = !self.use_scope; self.reset_selection(); }
+            "\x1b[A" if count > 0 => { self.selected = if self.selected == 0 { count - 1 } else { self.selected - 1 }; }
+            "\x1b[B" if count > 0 => { self.selected = (self.selected + 1) % count; }
+            "\x1b[5~" => { self.selected = self.selected.saturating_sub(10); }
+            "\x1b[6~" => { self.selected = (self.selected + 10).min(count.saturating_sub(1)); }
+            "\x7f" | "\x08" => { if self.query.pop().is_some() { self.filter(); } }
+            _ if !key.is_empty() && key.chars().all(|character| !character.is_control()) => {
+                self.query.push_str(key);
+                self.filter();
+            }
+            _ => (),
+        }
+    }
+
+    pub fn render(&self, width: usize) -> Value {
+        let mut rows = Vec::new();
+        let start = self.selected.saturating_sub(5).min(self.filtered.len().saturating_sub(10));
+        for (i, index) in self.filtered.iter().enumerate().skip(start).take(10) {
+            let model = &self.active()[*index];
+            let id = field(model, "id").unwrap_or("");
+            let name = field(model, "name").filter(|name| *name != id);
+            let label = field(model, "label");
+            let line = format!("{}{}{}{}{} [{}]{}",
+                if i == self.selected { "→ " } else { "  " },
+                if same_model(model, self.current.as_ref()) { "✓ " } else { "  " },
+                id, name.map_or_else(String::new, |name| format!(" ({})", name)),
+                label.map_or_else(String::new, |label| format!(" · {}", label)),
+                field(model, "provider").unwrap_or(""),
+                if same_model(model, self.default.as_ref()) { " · default" } else { "" });
+            rows.push(Value::Text(line.chars().take(width).collect()));
+        }
+        rows.push(Value::Text(self.status.text().chars().take(width).collect()));
+        Value::Array(rows)
+    }
+}
+
+fn sort(models: &mut [Value], current: Option<&Value>, default: Option<&Value>) {
+    models.sort_by(|a, b| same_model(b, current).cmp(&same_model(a, current))
+        .then_with(|| same_model(b, default).cmp(&same_model(a, default)))
+        .then_with(|| field(a, "provider").cmp(&field(b, "provider"))));
+}
+
+pub fn distinct_model_name<'a>(id: &str, name: &'a str) -> Option<&'a str> {
+    let name = name.trim();
+    let id = id.to_lowercase();
+    let words: Vec<_> = id.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let compact = words.concat();
+    let covered = name.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty())
+        .all(|word| words.contains(&word) || (word.chars().count() > 1 && compact.contains(word)));
+    (!covered).then_some(name)
+}
+
+pub fn same_model(model: &Value, current: Option<&Value>) -> bool {
+    current.is_some_and(|current| field(model, "id") == field(current, "id") &&
+        field(model, "provider") == field(current, "provider"))
+}

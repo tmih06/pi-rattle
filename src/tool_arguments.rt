@@ -1,0 +1,182 @@
+#![dialect(Rust)]
+
+// Tool call arguments as models write them: sometimes malformed, and incomplete while they stream. The rules are those
+// of Pi's packages/ai/src/utils/json-parse.ts and streaming-json.ts.
+
+use crate::json::{self, Value};
+use crate::json_errors;
+use std::string::String;
+use std::vec::Vec;
+
+/// Escapes raw control characters inside strings and doubles backslashes that start no valid escape.
+pub fn repair(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.char_indices();
+    let mut inside = false;
+    while let Some((at, ch)) = chars.next() {
+        if !inside || ch == '"' {
+            if ch == '"' { inside = !inside; }
+            out.push(ch);
+        } else if ch == '\\' {
+            let rest = &source[at + 1..];
+            let hex = rest.as_bytes().get(1..5).is_some_and(|digits| digits.iter().all(|digit| digit.is_ascii_hexdigit()));
+            match rest.chars().next() {
+                Some(next) if "\"\\/bfnrt".contains(next) || (next == 'u' && hex) => {
+                    out.push('\\');
+                    out.push(next);
+                    let _ = chars.next();
+                }
+                _ => out.push_str("\\\\"),
+            }
+        } else if ch <= '\u{1f}' {
+            let quoted = json::stringify(&Value::Text(String::from(&source[at..at + 1])));
+            out.push_str(&quoted[1..quoted.len() - 1]);
+        } else { out.push(ch); }
+    }
+    out
+}
+
+pub fn parse_repaired(source: &str) -> Result<Value, json::Error> {
+    json::parse(source).or_else(|error| {
+        let repaired = repair(source);
+        if repaired == source { Err(error) } else { json::parse(&repaired) }
+    })
+}
+
+/// The arguments of a finished call, or no arguments and a description of what the model got wrong.
+pub fn finished(source: &str) -> (Value, Option<String>) {
+    let empty = Value::Object(Vec::new());
+    if source.trim().is_empty() { return (empty, None); }
+    let problem = match parse_repaired(source) {
+        Ok(value @ Value::Object(_)) => return (value, None),
+        Ok(_) => String::from("Tool arguments must be a JSON object"),
+        Err(error) => json_errors::describe(source).and_then(|problem| json_errors::describe(&repair(source)).or(Some(problem)))
+            .unwrap_or_else(|| String::from(error.message)),
+    };
+    (empty, Some(format!("{}\n\nReceived arguments:\n{}", problem, source)))
+}
+
+/// What can be read of arguments that are still arriving.
+pub fn partial(source: &str) -> Value {
+    if let Ok(value) = json::parse(source) { return value; }
+    let mut reader = Partial { source, at: 0, depth: 0 };
+    match reader.value() { Some(value @ Value::Object(_)) => value, _ => Value::Object(Vec::new()) }
+}
+
+struct Partial<'a> {
+    source: &'a str,
+    at: usize,
+    depth: usize,
+}
+
+impl Partial<'_> {
+    fn peek(&mut self) -> Option<u8> {
+        let bytes = self.source.as_bytes();
+        while bytes.get(self.at).is_some_and(|byte| byte.is_ascii_whitespace()) { self.at += 1; }
+        bytes.get(self.at).copied()
+    }
+
+    fn value(&mut self) -> Option<Value> {
+        match self.peek()? {
+            b'"' => Some(Value::Text(self.string().0)),
+            open @ (b'{' | b'[') => {
+                if self.depth == 256 { self.at = self.source.len(); return None; }
+                self.at += 1;
+                self.depth += 1;
+                let value = if open == b'{' { self.members() } else { self.elements() };
+                self.depth -= 1;
+                Some(value)
+            }
+            _ => self.scalar(),
+        }
+    }
+
+    fn members(&mut self) -> Value {
+        let mut fields = Vec::new();
+        loop {
+            match self.peek() {
+                Some(b'"') => {
+                    let (key, closed) = self.string();
+                    if !closed { break; }
+                    if self.peek() == Some(b':') { self.at += 1; }
+                    match self.peek() {
+                        None => break,
+                        Some(b',' | b'}') => continue,
+                        _ => if let Some(value) = self.value() { json::set_entry(&mut fields, key, value); },
+                    }
+                }
+                Some(b'}') => { self.at += 1; break; }
+                Some(byte) if byte.is_ascii() => self.at += 1,
+                Some(_) => self.skip_char(),
+                None => break,
+            }
+        }
+        Value::Object(fields)
+    }
+
+    fn elements(&mut self) -> Value {
+        let mut items = Vec::new();
+        loop {
+            match self.peek() {
+                Some(b']') => { self.at += 1; break; }
+                Some(b',' | b'}' | b':') => self.at += 1,
+                Some(_) => items.extend(self.value()),
+                None => break,
+            }
+        }
+        Value::Array(items)
+    }
+
+    fn skip_char(&mut self) {
+        self.at += self.source[self.at..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    fn scalar(&mut self) -> Option<Value> {
+        let rest = &self.source[self.at..];
+        let length = rest.find(|ch: char| ch.is_ascii_whitespace() || ",:]}{[\"".contains(ch)).unwrap_or(rest.len());
+        let word = &rest[..length];
+        let open = length == rest.len();
+        self.at += length;
+        for (name, value) in [("true", Value::Bool(true)), ("false", Value::Bool(false)), ("null", Value::Null)] {
+            if word == name || (open && name.starts_with(word)) { return Some(value); }
+        }
+        let number = if open { word.trim_end_matches(|ch| matches!(ch, 'e' | 'E' | '+' | '-' | '.')) } else { word };
+        json::parse(number).ok().filter(|value| matches!(value, Value::Number(_)))
+    }
+
+    /// Reads a string, and whether it was closed.
+    fn string(&mut self) -> (String, bool) {
+        let start = self.at;
+        let bytes = self.source.as_bytes();
+        self.at += 1;
+        let mut held = None;
+        while let Some(byte) = bytes.get(self.at) {
+            match byte {
+                b'"' => {
+                    self.at += 1;
+                    return (self.decode(start, self.at, false), true);
+                }
+                b'\\' => {
+                    let length = if bytes.get(self.at + 1) == Some(&b'u') { 6 } else { 2 };
+                    if self.at + length > bytes.len() { held = Some(self.at); self.at = bytes.len(); break; }
+                    self.at += 2;
+                }
+                _ => self.at += 1,
+            }
+        }
+        (self.decode(start, held.unwrap_or(bytes.len()), true), false)
+    }
+
+    fn decode(&self, start: usize, end: usize, open: bool) -> String {
+        let mut end = end;
+        loop {
+            let mut quoted = repair(&self.source[start..end]);
+            if open { quoted.push('"'); }
+            if let Ok(Value::Text(value)) = json::parse(&quoted) { return value; }
+            // The first half of a surrogate pair stays back until the second arrives.
+            let Some(at) = self.source[start..end].rfind("\\u") else { return String::new(); };
+            if !open { return String::new(); }
+            end = start + at;
+        }
+    }
+}

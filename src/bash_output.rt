@@ -1,0 +1,103 @@
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Default)]
+pub struct Decoder {
+    bytes: Vec<u8>,
+    escape: Vec<char>,
+    started: bool,
+}
+
+impl Decoder {
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        self.bytes.extend_from_slice(bytes);
+        self.decode(false)
+    }
+
+    pub fn finish(&mut self) -> String {
+        self.decode(true)
+    }
+
+    fn decode(&mut self, finished: bool) -> String {
+        let bytes = std::mem::take(&mut self.bytes);
+        let mut remaining = bytes.as_slice();
+        let mut output = String::new();
+        while !remaining.is_empty() {
+            match std::str::from_utf8(remaining) {
+                Ok(text) => {
+                    for ch in text.chars() { self.character(ch, &mut output); }
+                    break;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    if let Ok(text) = std::str::from_utf8(&remaining[..valid]) {
+                        for ch in text.chars() { self.character(ch, &mut output); }
+                    }
+                    remaining = &remaining[valid..];
+                    if let Some(length) = error.error_len() {
+                        self.character('�', &mut output);
+                        remaining = &remaining[length..];
+                    } else {
+                        if finished { self.character('�', &mut output); }
+                        else { self.bytes.extend_from_slice(remaining); }
+                        break;
+                    }
+                }
+            }
+        }
+        if finished { self.flush_escape(&mut output); }
+        output
+    }
+
+    fn character(&mut self, ch: char, output: &mut String) {
+        if !self.started {
+            self.started = true;
+            if ch == '\u{feff}' { return; }
+        }
+        if self.escape.is_empty() {
+            if matches!(ch, '\x1b' | '\u{9b}') { self.escape.push(ch); }
+            else { push_clean(output, ch); }
+            return;
+        }
+        let osc = self.escape.as_slice().starts_with(&['\x1b', ']']);
+        if osc {
+            if matches!(ch, '\x07' | '\u{9c}') || (ch == '\\' && self.escape.last() == Some(&'\x1b')) {
+                self.escape.clear();
+                return;
+            }
+        } else {
+            if self.escape.as_slice() == ['\x1b'] && ch == ']' {
+                self.escape.push(ch);
+                return;
+            }
+            if ch.is_ascii_digit() || matches!(ch, '[' | ']' | '(' | ')' | '#' | ';' | '?' | ':')
+                || (matches!(ch, '<' | '=' | '>') && matches!(self.escape.as_slice(), ['\x1b', '['] | ['\u{9b}'])) {
+                self.escape.push(ch);
+            } else {
+                if matches!(ch, 'A'..='P' | 'R'..='T' | 'Z' | 'c' | 'f'..='n' | 'q'..='u' | 'y' | '=' | '>' | '<' | '~') {
+                    self.escape.clear();
+                } else {
+                    self.flush_escape(output);
+                    self.character(ch, output);
+                }
+                return;
+            }
+            if self.escape.len() > 256 { self.flush_escape(output); }
+            return;
+        }
+        self.escape.push(ch);
+        if self.escape.len() > 256 { self.flush_escape(output); }
+    }
+
+    fn flush_escape(&mut self, output: &mut String) {
+        for ch in std::mem::take(&mut self.escape) { push_clean(output, ch); }
+    }
+}
+
+fn push_clean(output: &mut String, ch: char) {
+    if !matches!(ch, '\0'..='\x08' | '\x0b'..='\x1f' | '\u{fff9}'..='\u{fffb}') {
+        output.push(ch);
+    }
+}

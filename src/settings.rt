@@ -1,0 +1,412 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::storage::{self, Object};
+use crate::trust;
+use std::env;
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+pub struct Loaded {
+    pub values: Object,
+    pub warnings: Vec<String>,
+    pub trusted: bool,
+}
+
+pub fn agent_directory(agent_override: Option<&str>) -> PathBuf {
+    let home = env::home_dir();
+    let configured = env::var("PI_CODING_AGENT_DIR").ok();
+    let hint = agent_override.or_else(|| {
+        configured.as_ref().map(|path| path.as_str()).filter(|path| !path.is_empty())
+    });
+    let agent = match hint {
+        Some(path) => {
+            if let Some(home) = home.as_ref() {
+                if path == "~" {
+                    home.clone()
+                } else if let Some(relative) = path.strip_prefix("~/") {
+                    home.join(relative)
+                } else {
+                    PathBuf::from(path)
+                }
+            } else {
+                PathBuf::from(path)
+            }
+        }
+        None => match home {
+            Some(home) => home.join(".pi/agent"),
+            None => PathBuf::from(".pi/agent"),
+        },
+    };
+    if agent.is_absolute() {
+        agent
+    } else {
+        match env::current_dir() {
+            Ok(cwd) => cwd.join(&agent),
+            Err(_) => agent,
+        }
+    }
+}
+
+pub fn load(agent: &PathBuf, cwd: &PathBuf, override_trust: Option<bool>) -> Loaded {
+    let mut loaded = Loaded { values: Vec::new(), warnings: Vec::new(), trusted: false };
+    loaded.values = read(agent, &mut loaded.warnings);
+    let trusted = match override_trust {
+        Some(trusted) => trusted,
+        None => match trust::decision(agent, cwd) {
+            Ok(Some(trusted)) => trusted,
+            Ok(None) => !trust::has_project_resources(cwd, env::home_dir())
+                || loaded.values.iter().any(|entry| entry.0.as_str() == "defaultProjectTrust"
+                    && matches!(&entry.1, Value::Text(value) if value.as_str() == "always")),
+            Err(message) => {
+                warning(&mut loaded.warnings, "Invalid trust store ", &agent.join("trust.json"), message);
+                false
+            }
+        },
+    };
+    loaded.trusted = trusted;
+    if trusted {
+        let project = cwd.join(".pi");
+        let overrides = read(&project, &mut loaded.warnings);
+        merge(&mut loaded.values, overrides, true);
+    }
+    loaded
+}
+
+pub fn provider_retry(mut global: Object, mut project: Object) -> Value {
+    migrate(&mut global);
+    migrate(&mut project);
+    merge(&mut global, project, true);
+    let settings = Value::Object(global);
+    let provider = json::get(&settings, "retry").and_then(|retry| json::get(retry, "provider"));
+    let mut result = Vec::new();
+    for key in ["timeoutMs", "maxRetries", "maxRetryDelayMs"] {
+        if let Some(value) = provider.and_then(|provider| json::get(provider, key))
+            .filter(|value| !matches!(value, Value::Null)) {
+            put(&mut result, key, value.clone());
+        } else if key == "maxRetryDelayMs" {
+            put(&mut result, key, Value::Number(String::from("60000")));
+        }
+    }
+    Value::Object(result)
+}
+
+pub fn resource_settings(agent: &PathBuf, cwd: &PathBuf, trusted: bool) -> (Value, Value) {
+    let mut warnings = Vec::new();
+    let global = Value::Object(read(agent, &mut warnings));
+    let project = Value::Object(if trusted { read(&cwd.join(".pi"), &mut warnings) } else { Vec::new() });
+    (global, project)
+}
+
+pub fn image_auto_resize(settings: &Value) -> bool {
+    !matches!(json::get(settings, "images").and_then(|images| json::get(images, "autoResize")), Some(Value::Bool(false)))
+}
+
+pub fn shell_command_prefix(settings: &Value) -> Option<&str> {
+    json::get(settings, "shellCommandPrefix").and_then(json::text)
+}
+
+pub fn shell_path(settings: &Value) -> Result<Option<String>, &'static str> {
+    let Some(path) = json::get(settings, "shellPath").and_then(json::text) else { return Ok(None); };
+    if path == "~" || path.starts_with("~/") {
+        let mut home = env::home_dir().ok_or("could not resolve home directory")?;
+        if path != "~" {
+            for part in path[2..].split('/') {
+                match part {
+                    ".." => { home.pop(); }
+                    "" | "." => (),
+                    _ => home.push(part),
+                }
+            }
+        }
+        return home.to_str().map(|home| Some(String::from(home))).ok_or("shell path is not UTF-8");
+    }
+    let Some(url) = path.strip_prefix("file://") else { return Ok(Some(String::from(path))); };
+    let slash = url.find('/').ok_or("invalid file URL")?;
+    let host = &url[..slash];
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") { return Err("invalid file URL host"); }
+    let path = &url[slash..];
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let mut decoded = Vec::new();
+    let mut bytes = path.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let hi = bytes.next().and_then(|b| (b as char).to_digit(16)).ok_or("invalid file URL escape")?;
+            let lo = bytes.next().and_then(|b| (b as char).to_digit(16)).ok_or("invalid file URL escape")?;
+            let byte = (hi * 16 + lo) as u8;
+            if byte == b'/' { return Err("encoded slash in file URL"); }
+            decoded.push(byte);
+        } else { decoded.push(byte); }
+    }
+    String::from_utf8(decoded).map(Some).map_err(|_| "invalid UTF-8 in file URL")
+}
+
+pub struct Memory {
+    stored: Object,
+    pending: Object,
+}
+
+impl Memory {
+    pub fn new(mut initial: Object) -> Self {
+        migrate(&mut initial);
+        Self { stored: initial, pending: Vec::new() }
+    }
+
+    pub fn set_theme(&mut self, theme: &str) {
+        put(&mut self.pending, "theme", Value::Text(String::from(theme)));
+    }
+
+    pub fn flush(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        merge(&mut self.stored, pending, true);
+    }
+
+    pub fn reload(&mut self) -> Value {
+        self.flush();
+        let global = Value::Object(self.stored.clone());
+        let mut snapshot = Vec::new();
+        if let Some(level) = json::get(&global, "defaultThinkingLevel") {
+            put(&mut snapshot, "defaultThinkingLevel", level.clone());
+        }
+        if let Some(theme) = json::get(&global, "theme").and_then(json::text).filter(|name| !name.contains('/')) {
+            put(&mut snapshot, "theme", Value::Text(String::from(theme)));
+        }
+        put(&mut snapshot, "imageAutoResize", Value::Bool(image_auto_resize(&global)));
+        let enabled = json::get(&global, "compaction").and_then(|value| json::get(value, "enabled"));
+        put(&mut snapshot, "compactionEnabled", enabled.filter(|value| !matches!(value, Value::Null))
+            .cloned().unwrap_or(Value::Bool(true)));
+        put(&mut snapshot, "globalSettings", global);
+        Value::Object(snapshot)
+    }
+}
+
+pub enum Scope {
+    Global,
+    TrustedProject,
+    UntrustedProject,
+}
+
+pub enum Update {
+    Field(String, Value),
+    Nested(String, String, Value),
+    Remove(String),
+    /// Also removes the object once it is empty.
+    RemoveNested(String, String),
+}
+
+pub fn update(agent: &PathBuf, cwd: &PathBuf, scope: Scope, updates: Vec<Update>) -> Result<(), &'static str> {
+    let project;
+    let dir = match scope {
+        Scope::Global => agent,
+        Scope::TrustedProject => {
+            project = cwd.join(".pi");
+            &project
+        }
+        Scope::UntrustedProject => return Err("Project is not trusted; refusing to write project settings"),
+    };
+    if updates.is_empty() {
+        return Ok(());
+    }
+    storage::locked(dir, "settings.json", true, |path| {
+        let mut object = migrated(path)?;
+        for update in updates {
+            match update {
+                Update::Field(key, value) => json::set_entry(&mut object, key, value),
+                Update::Nested(key, child, value) => {
+                    let existing = object.iter_mut().find(|entry| entry.0 == key);
+                    if let Some(entry) = existing {
+                        if let Value::Object(fields) = &mut entry.1 {
+                            json::set_entry(fields, child, value);
+                            continue;
+                        }
+                    }
+                    let mut fields = Vec::new();
+                    fields.push((child, value));
+                    json::set_entry(&mut object, key, Value::Object(fields));
+                }
+                Update::Remove(key) => {
+                    take(&mut object, key.as_str());
+                }
+                Update::RemoveNested(key, child) => {
+                    let Some(Value::Object(mut fields)) = take(&mut object, key.as_str()) else { continue; };
+                    take(&mut fields, child.as_str());
+                    if !fields.is_empty() { json::set_entry(&mut object, key, Value::Object(fields)); }
+                }
+            }
+        }
+        let text = json::stringify_pretty(&Value::Object(object));
+        storage::replace(path, text.as_str())
+    })
+}
+
+fn migrated(path: &PathBuf) -> Result<Object, &'static str> {
+    let mut object = storage::read(path, true)?;
+    migrate(&mut object);
+    Ok(object)
+}
+
+fn read(dir: &PathBuf, warnings: &mut Vec<String>) -> Object {
+    match storage::locked(dir, "settings.json", false, migrated) {
+        Ok(object) => object,
+        Err(message) => {
+            warning(warnings, "Invalid settings file ", &dir.join("settings.json"), message);
+            Vec::new()
+        }
+    }
+}
+
+fn warning(warnings: &mut Vec<String>, prefix: &str, path: &PathBuf, message: &str) {
+    let mut warning = String::from(prefix);
+    warning.push_str(path.to_str().unwrap_or("<non-UTF-8 path>"));
+    warning.push_str(": ");
+    warning.push_str(message);
+    warnings.push(warning);
+}
+
+fn merge(base: &mut Object, overrides: Object, root: bool) {
+    for (key, value) in overrides {
+        if let Some(entry) = base.iter_mut().find(|entry| entry.0 == key) {
+            let append_tools = root && key.as_str() == "defaultTools";
+            match (&mut entry.1, value) {
+                (Value::Object(existing), Value::Object(overrides)) => merge(existing, overrides, false),
+                (Value::Array(existing), Value::Array(overrides))
+                    if append_tools && overrides.iter().all(tool_modifier) => existing.extend(overrides),
+                (slot, value) => *slot = value,
+            }
+        } else {
+            base.push((key, value));
+        }
+    }
+}
+
+fn tool_modifier(value: &Value) -> bool {
+    match value {
+        Value::Text(tool) => tool.as_str().starts_with('+') || tool.as_str().starts_with('-'),
+        _ => false,
+    }
+}
+
+fn has(object: &Object, key: &str) -> bool {
+    object.iter().any(|entry| entry.0.as_str() == key)
+}
+
+fn take(object: &mut Object, key: &str) -> Option<Value> {
+    let index = object.iter().position(|entry| entry.0.as_str() == key)?;
+    Some(object.remove(index).1)
+}
+
+fn put(object: &mut Object, key: &str, value: Value) {
+    json::set_entry(object, String::from(key), value);
+}
+
+fn migrate(object: &mut Object) {
+    if !has(object, "steeringMode") {
+        if let Some(queue) = take(object, "queueMode") {
+            put(object, "steeringMode", queue);
+        }
+    }
+    if !has(object, "transport") {
+        if let Some(value) = take(object, "websockets") {
+            match value {
+                Value::Bool(enabled) => put(object, "transport",
+                    Value::Text(String::from(if enabled { "websocket" } else { "sse" }))),
+                value => put(object, "websockets", value),
+            }
+        }
+    }
+    if let Some(Value::Bool(shown)) = take(object, "showCacheMissNotices") {
+        let mut notices = Vec::new();
+        for key in ["cacheMisses", "cacheWarming", "compactionCosts", "reasoningDrops"] {
+            put(&mut notices, key, Value::Bool(shown));
+        }
+        if let Some(Value::Object(overrides)) = take(object, "notices") {
+            merge(&mut notices, overrides, false);
+        }
+        put(object, "notices", Value::Object(notices));
+    }
+    if let Some(skills) = take(object, "skills") {
+        match skills {
+            Value::Object(mut legacy) => {
+                if !has(object, "enableSkillCommands") {
+                    if let Some(value) = take(&mut legacy, "enableSkillCommands") {
+                        put(object, "enableSkillCommands", value);
+                    }
+                }
+                if let Some(Value::Array(directories)) = take(&mut legacy, "customDirectories") {
+                    if !directories.is_empty() {
+                        put(object, "skills", Value::Array(directories));
+                    }
+                }
+            }
+            value => put(object, "skills", value),
+        }
+    }
+    for entry in object.iter_mut() {
+        if entry.0.as_str() == "retry" {
+            if let Value::Object(retry) = &mut entry.1 {
+                let delay = take(retry, "maxDelayMs");
+                if let Some(Value::Number(delay)) = delay {
+                    if !retry.iter().any(|item| item.0.as_str() == "provider" && matches!(
+                        &item.1,
+                        Value::Object(provider) if provider.iter().any(|field|
+                            field.0.as_str() == "maxRetryDelayMs" && !matches!(&field.1, Value::Null))
+                    )) {
+                        let mut provider = match take(retry, "provider") {
+                            Some(Value::Object(provider)) => provider,
+                            _ => Vec::new(),
+                        };
+                        put(&mut provider, "maxRetryDelayMs", Value::Number(delay));
+                        put(retry, "provider", Value::Object(provider));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn merges_migrated_layers() {
+    let mut global = match json::parse(r#"{"queueMode":"one-at-a-time","defaultTools":["read"],"retry":{"maxDelayMs":5,"other":true}}"#) {
+        Ok(Value::Object(object)) => object,
+        _ => panic!("invalid global fixture"),
+    };
+    let mut project = match json::parse(r#"{"defaultTools":["+bash","-read"],"retry":{"provider":{"maxAttempts":2}}}"#) {
+        Ok(Value::Object(object)) => object,
+        _ => panic!("invalid project fixture"),
+    };
+    migrate(&mut global);
+    migrate(&mut project);
+    merge(&mut global, project, true);
+    let effective = json::stringify(&Value::Object(global));
+    assert!(effective.contains(r#""defaultTools":["read","+bash","-read"]"#));
+    assert!(effective.contains(r#""provider":{"maxRetryDelayMs":5,"maxAttempts":2}"#));
+    assert!(effective.contains(r#""steeringMode":"one-at-a-time""#));
+    assert!(!effective.contains("queueMode"));
+}
+
+#[test]
+fn scoped_updates_preserve_other_fields_and_reject_invalid_files() {
+    use std::fs;
+    let root = env::temp_dir().join(std::format!("pi-settings-{}", std::process::id()).as_str());
+    let agent = root.join("agent");
+    let project = root.join("workspace");
+    fs::create_dir(&root).ok().unwrap();
+    assert!(update(&agent, &project, Scope::UntrustedProject, Vec::new()).is_err());
+    assert!(!fs::exists(&project).unwrap_or(false));
+    assert!(update(&agent, &project, Scope::Global,
+        vec![Update::Field(String::from("model"), Value::Text(String::from("global")))]).is_ok());
+    let global = agent.join("settings.json");
+    assert!(fs::write(&global, br#"{"model":"external","retry":{"enabled":true}}"#.as_slice()).is_ok());
+    assert!(update(&agent, &project, Scope::Global,
+        vec![Update::Nested(String::from("retry"), String::from("count"), Value::Number(String::from("2")))]).is_ok());
+    assert!(update(&agent, &project, Scope::TrustedProject,
+        vec![Update::Field(String::from("model"), Value::Text(String::from("local")))]).is_ok());
+    let loaded = load(&agent, &project, Some(true));
+    assert!(json::stringify(&Value::Object(loaded.values)).as_str()
+        == r#"{"model":"local","retry":{"enabled":true,"count":2}}"#);
+    assert!(fs::write(&global, b"invalid".as_slice()).is_ok());
+    assert!(update(&agent, &project, Scope::Global, vec![Update::Remove(String::from("model"))]).is_err());
+    assert!(fs::read_to_string(&global).ok().unwrap().as_str() == "invalid");
+    assert!(fs::remove_dir_all(&root).is_ok());
+}

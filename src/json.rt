@@ -1,0 +1,367 @@
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Number(String),
+    Text(String),
+    Array(Vec<Value>),
+    Object(Vec<(String, Value)>),
+}
+
+pub fn get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    let Value::Object(entries) = value else { return None; };
+    entries.iter().find(|entry| entry.0.as_str() == key).map(|entry| &entry.1)
+}
+
+pub fn text(value: &Value) -> Option<&str> {
+    match value {
+        Value::Text(value) => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+pub struct Error {
+    pub offset: usize,
+    pub message: &'static str,
+}
+
+const MAX_DEPTH: usize = 256;
+
+pub fn parse(text: &str) -> Result<Value, Error> {
+    let mut input = Input { text, at: 0 };
+    let value = input.value(0)?;
+    input.space();
+    if input.at != text.len() {
+        return Err(input.error("unexpected trailing data"));
+    }
+    Ok(value)
+}
+
+pub fn parse_record(line: &str) -> Result<Value, Error> {
+    let content = line.strip_suffix('\n').unwrap_or(line);
+    let content = content.strip_suffix('\r').unwrap_or(content);
+    if let Some(offset) = content.find('\n') {
+        return Err(Error { offset, message: "expected a single JSONL record" });
+    }
+    parse(content)
+}
+
+pub fn stringify(value: &Value) -> String {
+    let mut out = String::new();
+    encode(value, &mut out, None);
+    out
+}
+
+pub fn stringify_pretty(value: &Value) -> String {
+    let mut out = String::new();
+    encode(value, &mut out, Some(0));
+    out
+}
+
+pub fn stringify_record(value: &Value) -> String {
+    let mut out = stringify(value);
+    out.push('\n');
+    out
+}
+
+pub fn set_entry(object: &mut Vec<(String, Value)>, key: String, value: Value) {
+    for entry in object.iter_mut() {
+        if entry.0 == key {
+            entry.1 = value;
+            return;
+        }
+    }
+    object.push((key, value));
+}
+
+struct Input<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl Input<'_> {
+    fn error(&self, message: &'static str) -> Error {
+        Error { offset: self.at, message }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() == Some(byte) {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.at += 1;
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Value, Error> {
+        self.space();
+        if depth >= MAX_DEPTH {
+            return Err(self.error("nesting limit exceeded"));
+        }
+        match self.peek() {
+            Some(b'n') => self.literal("null", Value::Null),
+            Some(b't') => self.literal("true", Value::Bool(true)),
+            Some(b'f') => self.literal("false", Value::Bool(false)),
+            Some(b'"') => self.string().map(Value::Text),
+            Some(b'-' | b'0'..=b'9') => self.number().map(Value::Number),
+            Some(b'[') => self.array(depth + 1).map(Value::Array),
+            Some(b'{') => self.object(depth + 1).map(Value::Object),
+            _ => Err(self.error("expected a JSON value")),
+        }
+    }
+
+    fn literal(&mut self, spelling: &str, value: Value) -> Result<Value, Error> {
+        if self.text.as_bytes()[self.at..].starts_with(spelling.as_bytes()) {
+            self.at += spelling.len();
+            Ok(value)
+        } else {
+            Err(self.error("invalid JSON literal"))
+        }
+    }
+
+    fn digits(&mut self) -> bool {
+        let start = self.at;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.at += 1;
+        }
+        self.at > start
+    }
+
+    fn number(&mut self) -> Result<String, Error> {
+        let start = self.at;
+        self.eat(b'-');
+        if !self.eat(b'0') && !self.digits() {
+            return Err(self.error("expected integer digits"));
+        }
+        if self.eat(b'.') && !self.digits() {
+            return Err(self.error("expected fraction digits"));
+        }
+        if self.eat(b'e') || self.eat(b'E') {
+            if !self.eat(b'+') {
+                self.eat(b'-');
+            }
+            if !self.digits() {
+                return Err(self.error("expected exponent digits"));
+            }
+        }
+        Ok(String::from(&self.text[start..self.at]))
+    }
+
+    fn string(&mut self) -> Result<String, Error> {
+        self.at += 1;
+        let mut out = String::new();
+        let mut start = self.at;
+        loop {
+            match self.peek() {
+                Some(b'"') => {
+                    out.push_str(&self.text[start..self.at]);
+                    self.at += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    out.push_str(&self.text[start..self.at]);
+                    self.at += 1;
+                    out.push(self.escape()?);
+                    start = self.at;
+                }
+                Some(0..=31) => return Err(self.error("unescaped control character")),
+                Some(_) => self.at += 1,
+                None => return Err(self.error("unterminated string")),
+            }
+        }
+    }
+
+    fn escape(&mut self) -> Result<char, Error> {
+        let Some(byte) = self.peek() else {
+            return Err(self.error("unterminated escape"));
+        };
+        self.at += 1;
+        match byte {
+            b'"' => Ok('"'),
+            b'\\' => Ok('\\'),
+            b'/' => Ok('/'),
+            b'b' => Ok('\u{8}'),
+            b'f' => Ok('\u{c}'),
+            b'n' => Ok('\n'),
+            b'r' => Ok('\r'),
+            b't' => Ok('\t'),
+            b'u' => {
+                let mut scalar = self.code_unit()?;
+                if (0xd800..=0xdbff).contains(&scalar) {
+                    if !(self.eat(b'\\') && self.eat(b'u')) {
+                        return Err(self.error("expected low surrogate"));
+                    }
+                    let low = self.code_unit()?;
+                    if !(0xdc00..=0xdfff).contains(&low) {
+                        return Err(self.error("expected low surrogate"));
+                    }
+                    scalar = 0x10000 + (scalar - 0xd800) * 0x400 + (low - 0xdc00);
+                }
+                char::from_u32(scalar).ok_or_else(|| self.error("invalid Unicode scalar"))
+            }
+            _ => Err(self.error("invalid string escape")),
+        }
+    }
+
+    fn code_unit(&mut self) -> Result<u32, Error> {
+        let mut value = 0;
+        for _ in 0..4 {
+            let digit = match self.peek() {
+                Some(b @ b'0'..=b'9') => b - b'0',
+                Some(b @ b'a'..=b'f') => b - b'a' + 10,
+                Some(b @ b'A'..=b'F') => b - b'A' + 10,
+                _ => return Err(self.error("expected hexadecimal digit")),
+            };
+            self.at += 1;
+            value = value * 16 + digit as u32;
+        }
+        Ok(value)
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Vec<Value>, Error> {
+        self.at += 1;
+        self.space();
+        let mut entries = Vec::new();
+        if self.eat(b']') {
+            return Ok(entries);
+        }
+        loop {
+            entries.push(self.value(depth)?);
+            self.space();
+            if self.eat(b']') {
+                return Ok(entries);
+            }
+            if !self.eat(b',') {
+                return Err(self.error("expected ',' or ']'"));
+            }
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Vec<(String, Value)>, Error> {
+        self.at += 1;
+        self.space();
+        let mut entries = Vec::new();
+        if self.eat(b'}') {
+            return Ok(entries);
+        }
+        loop {
+            self.space();
+            if self.peek() != Some(b'"') {
+                return Err(self.error("expected an object key"));
+            }
+            let key = self.string()?;
+            self.space();
+            if !self.eat(b':') {
+                return Err(self.error("expected ':'"));
+            }
+            set_entry(&mut entries, key, self.value(depth)?);
+            self.space();
+            if self.eat(b'}') {
+                return Ok(entries);
+            }
+            if !self.eat(b',') {
+                return Err(self.error("expected ',' or '}'"));
+            }
+        }
+    }
+}
+
+fn indent(out: &mut String, level: Option<usize>) {
+    if let Some(level) = level {
+        out.push('\n');
+        for _ in 0..level {
+            out.push_str("  ");
+        }
+    }
+}
+
+fn encode(value: &Value, out: &mut String, level: Option<usize>) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(number) => out.push_str(number.as_str()),
+        Value::Text(text) => encode_string(text.as_str(), out),
+        Value::Array(values) => {
+            out.push('[');
+            let child = level.map(|level| level + 1);
+            for (i, item) in values.iter().enumerate() {
+                if i > 0 { out.push(','); }
+                indent(out, child);
+                encode(item, out, child);
+            }
+            if !values.is_empty() { indent(out, level); }
+            out.push(']');
+        }
+        Value::Object(entries) => {
+            out.push('{');
+            let child = level.map(|level| level + 1);
+            for (i, entry) in entries.iter().enumerate() {
+                if i > 0 { out.push(','); }
+                indent(out, child);
+                encode_string(entry.0.as_str(), out);
+                out.push(':');
+                if level.is_some() { out.push(' '); }
+                encode(&entry.1, out, child);
+            }
+            if !entries.is_empty() { indent(out, level); }
+            out.push('}');
+        }
+    }
+}
+
+fn encode_string(text: &str, out: &mut String) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            other if other <= '\u{1f}' => {
+                let hex = b"0123456789abcdef";
+                let code = other as usize;
+                out.push_str("\\u00");
+                out.push(hex[code / 16] as char);
+                out.push(hex[code % 16] as char);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+#[test]
+fn records_round_trip() {
+    let value = match parse_record(r#"{"n":-12.3e+4,"s":"\ud83d\ude80","a":[true,null],"n":8}"#) {
+        Ok(value) => value,
+        Err(_) => panic!("valid JSONL rejected"),
+    };
+    assert!(stringify_record(&value).as_str() == "{\"n\":8,\"s\":\"🚀\",\"a\":[true,null]}\n");
+}
+
+#[test]
+fn rejects_invalid_json() {
+    for text in ["01", "1.", "2e+", "[1,]", "{\"x\":}", "\"\\ud800\"", "true false"] {
+        assert!(parse(text).is_err());
+    }
+    assert!(parse_record("null\nfalse\n").is_err());
+}

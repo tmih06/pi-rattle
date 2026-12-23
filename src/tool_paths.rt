@@ -1,0 +1,220 @@
+#![dialect(Rust)]
+
+// Where a path that the model gives a tool may lie, following Pi's core/tools/path-utils.ts, and what Node reports
+// when it can't be used.
+
+use crate::process;
+use crate::tools::normalize_absolute_find_root;
+use crate::unicode;
+use std::{env, fs, io};
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+/// One spelling of a path, relative or absolute as given, and where it lies.
+pub struct Candidate { pub spelling: String, pub path: String }
+
+pub struct Failure { pub code: &'static str, pub message: String }
+
+fn description(error: i32) -> (&'static str, &'static str) {
+    match error {
+        1 => ("EPERM", "operation not permitted"),
+        2 => ("ENOENT", "no such file or directory"),
+        5 => ("EIO", "i/o error"),
+        6 => ("ENXIO", "no such device or address"),
+        12 => ("ENOMEM", "not enough memory"),
+        13 => ("EACCES", "permission denied"),
+        16 => ("EBUSY", "resource busy or locked"),
+        17 => ("EEXIST", "file already exists"),
+        20 => ("ENOTDIR", "not a directory"),
+        21 => ("EISDIR", "illegal operation on a directory"),
+        22 => ("EINVAL", "invalid argument"),
+        23 => ("ENFILE", "file table overflow"),
+        24 => ("EMFILE", "too many open files"),
+        26 => ("ETXTBSY", "text file is busy"),
+        27 => ("EFBIG", "file too large"),
+        28 => ("ENOSPC", "no space left on device"),
+        30 => ("EROFS", "read-only file system"),
+        36 => ("ENAMETOOLONG", "name too long"),
+        40 => ("ELOOP", "too many symbolic links encountered"),
+        _ => ("UNKNOWN", "unknown error"),
+    }
+}
+
+/// The error as Node words it: `ENOENT: no such file or directory, open '/missing'`.
+pub fn failure(error: i32, call: &str, path: Option<&str>) -> Failure {
+    let (code, reason) = description(error);
+    let mut message = format!("{}: {}, {}", code, reason, call);
+    if let Some(path) = path { message.push_str(&format!(" '{}'", path)); }
+    Failure { code, message }
+}
+
+pub fn io_failure(error: &io::Error, call: &str, path: Option<&str>) -> String {
+    match error.raw_os_error() { Some(error) => failure(error, call, path).message, None => format!("{}", error) }
+}
+
+/// The absolute path that `path` names, with `~` and `file://` URLs resolved.
+pub fn place(path: &str) -> Result<String, String> {
+    let mut path = PathBuf::from(path);
+    let text = path.as_path().to_string_lossy().into_owned();
+    let home = || env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+    if text == "~" { path = home(); }
+    else if let Some(rest) = text.strip_prefix("~/") { path = home().join(rest.trim_start_matches('/')); }
+    else if text.starts_with("file://") { path = PathBuf::from(file_url_path(&text)?); }
+    if !path.as_path().is_absolute() {
+        path = env::current_dir().map_err(|error| io_failure(&error, "uv_cwd", None))?.join(path);
+    }
+    Ok(normalize_absolute_find_root(&path.as_path().to_string_lossy()))
+}
+
+/// The host and the still encoded path of a file URL.
+fn file_url_parts(url: &str) -> (String, String) {
+    let url: String = url.trim_matches(|ch: char| ch <= ' ').chars().filter(|ch| !matches!(ch, '\t' | '\n' | '\r')).collect();
+    let rest = &url["file://".len()..];
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let rest = rest.replace('\\', "/");
+    let start = rest.find('/').unwrap_or(rest.len());
+    let host = if rest[..start].eq_ignore_ascii_case("localhost") { "" } else { &rest[..start] };
+    (String::from(host), if start == rest.len() { String::from("/") } else { String::from(&rest[start..]) })
+}
+
+fn percent_decoded(text: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        let digit = |at: usize| after.get(at).and_then(|digit| (*digit as char).to_digit(16));
+        if byte == b'%' {
+            bytes.push((digit(0)? * 16 + digit(1)?) as u8);
+            rest = &after[2..];
+        } else {
+            bytes.push(byte);
+            rest = after;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn file_url_path(url: &str) -> Result<String, String> {
+    let (host, path) = file_url_parts(url);
+    if !host.is_empty() { return Err(String::from("File URL host must be \"localhost\" or empty on linux")); }
+    if path.to_ascii_lowercase().contains("%2f") { return Err(String::from("File URL path must not include encoded / characters")); }
+    percent_decoded(&path).ok_or_else(|| String::from("URI malformed"))
+}
+
+/// Pi's spellings of `path` in the order tried, repeats included: as written; with the narrow no-break space that macOS
+/// puts before AM and PM; decomposed; with curly apostrophes; and the same with plain spaces.
+fn forms(path: &str) -> Vec<String> {
+    let plain: String = path.chars().map(|ch|
+        if matches!(ch, '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}') { ' ' } else { ch }).collect();
+    let mut forms = Vec::new();
+    for path in [path, plain.as_str()] {
+        let decomposed = unicode::decomposed(path);
+        forms.push(String::from(path));
+        forms.push(narrow_times(path));
+        forms.push(decomposed.clone());
+        forms.push(path.replace('\'', "\u{2019}"));
+        forms.push(decomposed.replace('\'', "\u{2019}"));
+    }
+    forms
+}
+
+fn narrow_times(path: &str) -> String {
+    let mut out = String::new();
+    for (at, ch) in path.char_indices() {
+        let time = path.as_bytes().get(at + 1..at + 4).is_some_and(|next|
+            matches!(next[0], b'a' | b'A' | b'p' | b'P') && matches!(next[1], b'm' | b'M') && next[2] == b'.');
+        out.push(if ch == ' ' && time { '\u{202f}' } else { ch });
+    }
+    out
+}
+
+fn url_forms(url: &str) -> Vec<String> {
+    let (host, path) = file_url_parts(url);
+    let mut names = Vec::new();
+    for name in path.split('/') {
+        let Some(name) = percent_decoded(name) else { return Vec::new(); };
+        names.push(forms(&name));
+    }
+    let mut changed = Vec::new();
+    for form in 1..names[0].len() {
+        if names.iter().all(|name| name[form] == name[0]) { continue; }
+        let mut url = format!("file://{}", host);
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 { url.push('/'); }
+            for byte in name[form].as_bytes() {
+                if byte.is_ascii_alphanumeric() || b"-_.!~*'():".contains(byte) { url.push(*byte as char); }
+                else { url.push_str(&format!("%{:02X}", byte)); }
+            }
+        }
+        changed.push(url);
+    }
+    changed
+}
+
+/// Where `path` may name an existing entry, in the order tried and without repeats. The first is the path as written.
+pub fn candidates(path: &str) -> Result<Vec<Candidate>, String> {
+    let mut spellings = Vec::new();
+    if path.starts_with("file://") {
+        spellings.push(String::from(path));
+        spellings.extend(url_forms(path));
+    } else {
+        spellings = forms(path);
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for spelling in spellings {
+        let path = place(&spelling)?;
+        if !candidates.iter().any(|candidate| candidate.path == path) { candidates.push(Candidate { spelling, path }); }
+    }
+    Ok(candidates)
+}
+
+/// What a lookup found: `Unchecked` for a path with one spelling, which nothing was asked about.
+pub enum Lookup { Unchecked, Found, Missing(Failure), Failed(Failure) }
+
+/// The first candidate that names an entry, or the path as written.
+pub fn find_existing(path: &str) -> Result<(Candidate, Lookup), String> {
+    let mut candidates = candidates(path)?;
+    if candidates.len() == 1 { return Ok((candidates.remove(0), Lookup::Unchecked)); }
+    let mut absence = None;
+    for index in 0..candidates.len() {
+        match fs::symlink_metadata(&candidates[index].path) {
+            Ok(_) => return Ok((candidates.remove(index), Lookup::Found)),
+            Err(error) => {
+                let failure = failure(error.raw_os_error().unwrap_or(0), "lstat", Some(&candidates[index].path));
+                if failure.code != "ENOENT" { return Ok((candidates.remove(index), Lookup::Failed(failure))); }
+                if absence.is_none() { absence = Some(failure); }
+            }
+        }
+    }
+    let lookup = absence.map_or(Lookup::Unchecked, Lookup::Missing);
+    Ok((candidates.remove(0), lookup))
+}
+
+/// The file that `read` or `edit` works on, and why it can't.
+pub fn find_file(path: &str, change: bool) -> Result<(Candidate, Option<Failure>), String> {
+    let (candidate, lookup) = find_existing(path)?;
+    let failure = match lookup {
+        Lookup::Missing(failure) | Lookup::Failed(failure) => Some(failure),
+        Lookup::Unchecked | Lookup::Found =>
+            process::path_access(&candidate.path, if change { process::CHANGE } else { process::READ })
+                .map(|error| failure(error, "access", Some(&candidate.path))),
+    };
+    Ok((candidate, failure))
+}
+
+/// Like `find_existing` for tools that report a missing path in their own words.
+pub fn find_entry(path: &str) -> Result<Candidate, String> {
+    let (candidate, lookup) = find_existing(path)?;
+    match lookup {
+        Lookup::Missing(_) => Err(format!("Path not found: {}", candidate.path)),
+        Lookup::Failed(failure) => Err(format!("Could not check {}: {}", candidate.path, failure.message)),
+        Lookup::Unchecked | Lookup::Found => Ok(candidate),
+    }
+}
+
+/// Pi orders changes by the file that a path really names, so a path that can't be followed fails before any change.
+pub fn check_change(path: &str) -> Result<(), String> {
+    let Err(error) = fs::canonicalize(path) else { return Ok(()); };
+    let failure = failure(error.raw_os_error().unwrap_or(0), "realpath", Some(path));
+    if matches!(failure.code, "ENOENT" | "ENOTDIR") { Ok(()) } else { Err(failure.message) }
+}

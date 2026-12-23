@@ -1,0 +1,106 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::storage::{self, Object};
+use std::fs;
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+pub fn decision(agent: &PathBuf, cwd: &PathBuf) -> Result<Option<bool>, &'static str> {
+    Ok(saved_decision(agent, cwd)?.map(|(_, decision)| decision))
+}
+
+pub fn saved_decision(agent: &PathBuf, cwd: &PathBuf) -> Result<Option<(PathBuf, bool)>, &'static str> {
+    storage::locked(agent, "trust.json", false, |path| {
+        let entries = read(path)?;
+        Ok(nearest(&entries, cwd))
+    })
+}
+
+pub fn update(agent: &PathBuf, decisions: Vec<(PathBuf, Option<bool>)>) -> Result<(), &'static str> {
+    storage::locked(agent, "trust.json", true, |path| {
+        let mut entries = read(path)?;
+        for (cwd, decision) in decisions {
+            let canonical = fs::canonicalize(&cwd).unwrap_or(cwd);
+            let key = canonical.to_str().ok_or("project path is not valid UTF-8")?;
+            if let Some(decision) = decision {
+                json::set_entry(&mut entries, String::from(key), Value::Bool(decision));
+            } else if let Some(index) = entries.iter().position(|entry| entry.0.as_str() == key) {
+                entries.remove(index);
+            }
+        }
+        let mut text = json::stringify_pretty(&Value::Object(entries));
+        text.push('\n');
+        storage::replace(path, text.as_str())
+    })
+}
+
+fn read(path: &PathBuf) -> Result<Object, &'static str> {
+    let entries = storage::read(path, false)?;
+    if entries.iter().any(|entry| !matches!(&entry.1, Value::Bool(_) | Value::Null)) {
+        return Err("trust decisions must be true, false, or null");
+    }
+    Ok(entries)
+}
+
+fn nearest(entries: &Object, cwd: &PathBuf) -> Option<(PathBuf, bool)> {
+    let canonical = fs::canonicalize(cwd);
+    let path = canonical.as_ref().unwrap_or(cwd);
+    let mut current = Some(path.as_path());
+    while let Some(dir) = current {
+        if let Some(key) = dir.to_str() {
+            for entry in entries {
+                if entry.0.as_str() == key {
+                    if let Value::Bool(decision) = &entry.1 {
+                        return Some((PathBuf::from(key), *decision));
+                    }
+                }
+            }
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+pub fn has_project_resources(cwd: &PathBuf, home: Option<PathBuf>) -> bool {
+    let canonical = fs::canonicalize(cwd);
+    let path = canonical.as_ref().unwrap_or(cwd);
+    let config = path.join(".pi");
+    for name in ["settings.json", "mcp.json", "extensions", "skills", "prompts", "themes",
+        "SYSTEM.md", "APPEND_SYSTEM.md"] {
+        if fs::exists(config.join(name)).unwrap_or(false) {
+            return true;
+        }
+    }
+    let home = home.map(|home| fs::canonicalize(&home).unwrap_or(home));
+    let mut current = Some(path.as_path());
+    while let Some(dir) = current {
+        if !home.as_ref().is_some_and(|home| home.as_path() == dir)
+            && fs::exists(dir.join(".agents/skills")).unwrap_or(false) {
+            return true;
+        }
+        current = dir.parent();
+    }
+    false
+}
+
+#[test]
+fn closest_persisted_decision_wins_until_removed() {
+    let root = std::env::temp_dir().join(std::format!("pi-trust-{}", std::process::id()).as_str());
+    let agent = root.join("agent");
+    let parent = root.join("parent");
+    let child = parent.join("child");
+    fs::create_dir(&root).ok().unwrap();
+    assert!(fs::create_dir_all(&child).is_ok());
+    assert!(update(&agent, vec![(parent.clone(), Some(true)), (child.clone(), Some(false))]).is_ok());
+    assert!(decision(&agent, &child).ok() == Some(Some(false)));
+    assert!(update(&agent, vec![(child.clone(), None)]).is_ok());
+    assert!(decision(&agent, &child).ok() == Some(Some(true)));
+    let path = agent.join("trust.json");
+    assert!(fs::write(&path, br#"{"invalid":1}"#.as_slice()).is_ok());
+    assert!(decision(&agent, &child).is_err());
+    assert!(update(&agent, vec![(child, Some(true))]).is_err());
+    assert!(fs::read_to_string(&path).ok().unwrap().as_str() == r#"{"invalid":1}"#);
+    assert!(fs::remove_dir_all(&root).is_ok());
+}

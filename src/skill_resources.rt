@@ -1,0 +1,573 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::models::field;
+use crate::storage;
+use std::{env, fs, slice, str};
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+type Fields = Vec<(String, Value)>;
+type Receive = extern "C" fn(&mut Fields, *const u8, usize, *const u8, usize, u8) -> u8;
+
+unsafe extern "C" {
+    fn pi_yaml_fields(input: *const u8, length: usize, receive: Receive, state: &mut Fields) -> u8;
+}
+
+extern "C" fn receive(fields: &mut Fields, key: *const u8, key_len: usize,
+    value: *const u8, value_len: usize, plain: u8) -> u8 {
+    let Ok(key) = str::from_utf8(unsafe { slice::from_raw_parts(key, key_len) }) else { return 0; };
+    let Ok(value) = str::from_utf8(unsafe { slice::from_raw_parts(value, value_len) }) else { return 0; };
+    if fields.iter().any(|(name, _)| name == key) { return 0; }
+    let scalar = if plain == 0 { text(value) } else {
+        match value {
+            "" | "~" | "null" | "Null" | "NULL" => Value::Null,
+            "true" | "True" | "TRUE" => Value::Bool(true),
+            "false" | "False" | "FALSE" => Value::Bool(false),
+            _ => match json::parse(value) {
+                Ok(number @ Value::Number(_)) => number,
+                _ => text(value),
+            },
+        }
+    };
+    fields.push((String::from(key), scalar));
+    1
+}
+
+fn text(value: &str) -> Value { Value::Text(String::from(value)) }
+
+fn yaml_fields(header: &str) -> Result<Value, &'static str> {
+    let mut fields = Vec::new();
+    if !header.is_empty() && unsafe { pi_yaml_fields(header.as_ptr(), header.len(), receive, &mut fields) } == 0 {
+        return Err("expected scalar YAML frontmatter");
+    }
+    Ok(Value::Object(fields))
+}
+
+pub fn parse_frontmatter(content: &str) -> Result<Value, &'static str> {
+    let (header, body) = crate::prompt_resources::split_frontmatter(content);
+    let fields = yaml_fields(header.as_ref().map(|header| header.as_str()).unwrap_or(""))?;
+    Ok(object([("frontmatter", fields), ("body", Value::Text(body))]))
+}
+
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(name, value)| (String::from(name), value)).collect())
+}
+
+fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    if let Some(Value::Array(items)) = json::get(value, key) { items.as_slice() } else { &[] }
+}
+
+fn resolve(base: &PathBuf, spelling: &str) -> PathBuf {
+    if let Some(relative) = spelling.strip_prefix("~/") {
+        if let Some(home) = env::home_dir() { return home.join(relative); }
+    }
+    let path = PathBuf::from(spelling);
+    if path.as_path().is_absolute() { path } else { base.join(path) }
+}
+
+pub fn package_root(base: &PathBuf, source: &str) -> Option<PathBuf> {
+    if let Some(specifier) = source.strip_prefix("npm:") {
+        let name = specifier.get(1..)?.find('@').map_or(specifier, |index| &specifier[..index + 1]);
+        let parts: Vec<&str> = name.split('/').collect();
+        if parts.len() != if name.starts_with('@') { 2 } else { 1 } { return None; }
+        if parts.iter().any(|part| part.is_empty() || *part == "." || *part == "..") { return None; }
+        return Some(base.join("npm").join("node_modules").join(name));
+    }
+    if source.starts_with('/') || source.starts_with('.') || source.starts_with("~/") {
+        Some(resolve(base, source))
+    } else { None }
+}
+
+/// Whether a directory is a package: its manifest lists resources, or it has a directory for some.
+pub fn is_package(root: &PathBuf) -> bool {
+    let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+    let config = json::get(&manifest, "pi").unwrap_or(&Value::Null);
+    ["extensions", "skills", "prompts", "themes"].iter().any(|name| json::get(config, name).is_some() || root.join(name).exists())
+}
+
+pub fn manifest_paths(root: &PathBuf, manifest: &Value, resource: &str) -> Vec<PathBuf> {
+    let config = json::get(manifest, "pi").unwrap_or(&Value::Null);
+    if !["skills", "prompts", "extensions", "themes"].iter().any(|field| json::get(config, field).is_some()) {
+        return vec![root.join(resource)];
+    }
+    array(config, resource).iter().filter_map(json::text)
+        .filter(|path| !path.starts_with('!') && !path.starts_with('+') && !path.starts_with('-'))
+        .map(|path| resolve(root, path)).collect()
+}
+
+pub fn resolve_packages(params: &Value) -> Result<Value, &'static str> {
+    let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
+    let settings = json::get(params, "settings").ok_or("expected package settings")?;
+    let mut skills = Vec::new();
+    let mut prompts = Vec::new();
+    for package in array(settings, "packages") {
+        let Some(source) = json::text(package).or_else(|| field(package, "source")) else { continue; };
+        let Some(root) = package_root(&agent, source) else { continue; };
+        let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+        let mut loader = Loader { skills: Vec::new(), diagnostics: Vec::new(), loaded: Vec::new() };
+        for path in manifest_paths(&root, &manifest, "skills") {
+            loader.scan(&path, true, ("user", source, "package", Some(&root)), &mut Vec::new());
+        }
+        skills.extend(loader.skills.iter().filter_map(|skill| field(skill, "filePath"))
+            .map(|path| object([("path", text(path))])));
+        for prompt in package_files(&PROMPTS, &root, &manifest, package) {
+            if !prompts.iter().any(|existing: &Value| field(existing, "path") == field(&prompt, "path")) {
+                prompts.push(prompt);
+            }
+        }
+    }
+    Ok(object([("skills", Value::Array(skills)), ("prompts", Value::Array(prompts))]))
+}
+
+fn collect_files(path: &PathBuf, extension: &str, files: &mut Vec<Value>, ancestors: &mut Vec<PathBuf>) {
+    let Ok(stat) = fs::metadata(path) else { return; };
+    let Ok(real) = fs::canonicalize(path) else { return; };
+    if stat.is_file() {
+        if let Some(file) = real.as_path().to_str().filter(|file| file.ends_with(extension)) {
+            if !files.iter().any(|known| field(known, "path") == Some(file)) {
+                files.push(object([("path", text(file))]));
+            }
+        }
+        return;
+    }
+    if !stat.is_dir() || ancestors.iter().any(|ancestor| ancestor.as_path() == real.as_path()) { return; }
+    let Ok(entries) = fs::read_dir(path) else { return; };
+    let mut children: Vec<String> = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.') && name != "node_modules").collect();
+    children.sort();
+    ancestors.push(real);
+    for child in children {
+        collect_files(&path.join(child.as_str()), extension, files, ancestors);
+    }
+    ancestors.pop();
+}
+
+pub fn prompt_pattern(pattern: &str, relative: &str, absolute: &str, exact: bool) -> bool {
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    if pattern == relative || pattern == absolute { return true; }
+    if exact { return false; }
+    [relative, absolute, relative.rsplit('/').next().unwrap_or(relative)].iter().any(|path| {
+        let parts: Vec<&str> = path.split('/').collect();
+        let mut matches = vec![false; parts.len() + 1];
+        matches[0] = true;
+        for component in pattern.split('/') {
+            let mut next = vec![false; matches.len()];
+            for index in 0..matches.len() {
+                if component == "**" {
+                    next[index] = matches[index] || (index > 0 && next[index - 1] && !parts[index - 1].starts_with('.'));
+                } else if index > 0 && matches[index - 1] {
+                    next[index] = prompt_component(component, parts[index - 1]);
+                }
+            }
+            matches = next;
+        }
+        matches[parts.len()]
+    })
+}
+
+fn prompt_component(pattern: &str, part: &str) -> bool {
+    if part.starts_with('.') && !pattern.starts_with('.') { return false; }
+    let chars: Vec<char> = part.chars().collect();
+    let mut matches = vec![false; chars.len() + 1];
+    matches[0] = true;
+    for token in pattern.chars() {
+        let mut next = vec![false; matches.len()];
+        for index in 0..matches.len() {
+            next[index] = if token == '*' {
+                matches[index] || (index > 0 && next[index - 1])
+            } else {
+                index > 0 && matches[index - 1] && (token == '?' || token == chars[index - 1])
+            };
+        }
+        matches = next;
+    }
+    matches[chars.len()]
+}
+
+pub fn prompt_enabled(file: &str, root: &PathBuf, rules: &[Value], delta: bool) -> bool {
+    let path = PathBuf::from(file);
+    let relative = path.as_path().strip_prefix(root).ok().and_then(|path| path.to_str())
+        .map(String::from).unwrap_or_else(|| String::from(file));
+    let mut has_include = false;
+    let mut included = false;
+    let mut excluded = false;
+    let mut forced_in = false;
+    let mut forced_out = false;
+    let mut enabled = false;
+    for rule in rules.iter().filter_map(json::text) {
+        let (kind, pattern) = match rule.as_bytes().first() {
+            Some(b'!' | b'+' | b'-') => (rule.as_bytes()[0], &rule[1..]),
+            _ => (b' ', rule),
+        };
+        let matched = prompt_pattern(pattern, relative.as_str(), file, kind == b'+' || kind == b'-');
+        if delta && matched { enabled = kind != b'!' && kind != b'-'; }
+        match kind {
+            b'!' => excluded |= matched,
+            b'+' => forced_in |= matched,
+            b'-' => forced_out |= matched,
+            _ => { has_include = true; included |= matched; }
+        }
+    }
+    if delta { enabled } else { !forced_out && (forced_in || ((!has_include || included) && !excluded)) }
+}
+
+/// A kind of resource that is a file of its own: its name in settings and packages, its extension, and its names in parameters.
+struct Kind { name: &'static str, extension: &'static str, off: &'static str, paths: &'static str, extended: &'static str }
+
+const PROMPTS: Kind = Kind { name: "prompts", extension: ".md", off: "noPromptTemplates", paths: "promptPaths", extended: "extensionPromptPaths" };
+const THEMES: Kind = Kind { name: "themes", extension: ".json", off: "noThemes", paths: "themePaths", extended: "extensionThemePaths" };
+
+fn package_files(kind: &Kind, root: &PathBuf, manifest: &Value, package: &Value) -> Vec<Value> {
+    let own = json::get(manifest, "pi").and_then(|config| json::get(config, kind.name));
+    let manifest_rules = array(json::get(manifest, "pi").unwrap_or(&Value::Null), kind.name);
+    let filter = json::get(package, kind.name);
+    let rules = array(package, kind.name);
+    let delta = matches!(json::get(package, "autoload"), Some(Value::Bool(false)));
+    if (filter.is_some() || delta) && rules.is_empty() { return Vec::new(); }
+    let paths = if (filter.is_some() || delta) && manifest_rules.is_empty()
+        || matches!(package, Value::Object(_)) && filter.is_none() && own.is_none() {
+        vec![root.join(kind.name)]
+    } else {
+        manifest_paths(root, manifest, kind.name)
+    };
+    let mut files = Vec::new();
+    for path in paths {
+        collect_files(&path, kind.extension, &mut files, &mut Vec::new());
+    }
+    let overrides: Vec<Value> = manifest_rules.iter().filter(|rule| json::text(rule)
+        .is_some_and(|rule| matches!(rule.as_bytes().first(), Some(b'!' | b'+' | b'-')))).cloned().collect();
+    files.retain(|found| field(found, "path").is_some_and(|file| {
+        prompt_enabled(file, root, &overrides, false) && (filter.is_none() && !delta || prompt_enabled(file, root, rules, delta))
+    }));
+    files
+}
+
+/// A file that was found and where, or what is wrong with a path that was named.
+enum Found { File { path: String, info: Value }, Problem(Value) }
+
+/// Finds the files of a kind in the order in which they win: those of the packages of this run, the project's, the user's,
+/// those of installed packages, and those that were named.
+struct Finder<'a> { kind: &'a Kind, found: Vec<Found>, real: Vec<PathBuf> }
+
+fn find_files(kind: &Kind, params: &Value, trusted: bool, global: &Value, project_settings: &Value) -> Result<Vec<Found>, &'static str> {
+    let cwd = PathBuf::from(field(params, "cwd").ok_or("expected working directory")?);
+    let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
+    let mut finder = Finder { kind, found: Vec::new(), real: Vec::new() };
+    for source in array(params, "temporaryPackages").iter().filter_map(json::text) {
+        finder.package(&resolve(&cwd, source), "temporary", source, &Value::Null);
+    }
+    if !matches!(json::get(params, kind.off), Some(Value::Bool(true))) {
+        let project = cwd.join(".pi");
+        let mut packages = Vec::new();
+        for (base, scope, config) in [(&project, "project", project_settings), (&agent, "user", global)] {
+            if scope == "project" && !trusted { continue; }
+            let paths = array(config, kind.name);
+            for path in paths.iter().filter_map(json::text).filter(|path| !matches!(path.as_bytes().first(), Some(b'!' | b'+' | b'-'))) {
+                finder.scan(&resolve(base, path), base, scope, "local", paths);
+            }
+            finder.scan(&base.join(kind.name), base, scope, "auto", paths);
+            for package in array(config, "packages") {
+                let Some(source) = json::text(package).or_else(|| field(package, "source")) else { continue; };
+                let Some(root) = package_root(base, source) else { continue; };
+                packages.push((root, scope, String::from(source), package.clone()));
+            }
+        }
+        for (root, scope, source, package) in packages {
+            if let Ok(root) = fs::canonicalize(&root) { finder.package(&root, scope, source.as_str(), &package); }
+        }
+    }
+    for path in array(params, kind.paths).iter().filter_map(json::text) {
+        let path = resolve(&cwd, path.trim());
+        let base = if fs::metadata(&path).is_ok_and(|stat| stat.is_dir()) { path.clone() }
+            else { path.as_path().parent().map(PathBuf::from).unwrap_or_else(|| cwd.clone()) };
+        finder.named(&path);
+        finder.scan(&path, &base, "temporary", "local", &[]);
+    }
+    for found in array(params, kind.extended) {
+        let (Some(path), Some(source)) = (field(found, "path"), field(found, "source")) else { continue; };
+        finder.scan(&resolve(&cwd, path.trim()), &PathBuf::from(field(found, "baseDir").unwrap_or("")), "temporary", source, &[]);
+    }
+    Ok(finder.found)
+}
+
+impl Finder<'_> {
+    /// Says what is wrong with a path that was named.
+    fn named(&mut self, path: &PathBuf) {
+        let file = path.as_path().to_str().unwrap_or("");
+        let themes = self.kind.name == "themes";
+        let problem = match fs::metadata(path) {
+            Err(_) if themes => warning("theme path does not exist", file),
+            Err(_) => object([("type", text("error")), ("message", text("Prompt template path does not exist")), ("path", text(file))]),
+            Ok(stat) if themes && !stat.is_dir() && !file.ends_with(".json") => warning("theme path is not a json file", file),
+            Ok(_) => return,
+        };
+        self.found.push(Found::Problem(problem));
+    }
+
+    fn package(&mut self, root: &PathBuf, scope: &str, source: &str, package: &Value) {
+        let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+        for file in &package_files(self.kind, root, &manifest, package) {
+            if let Some(path) = field(file, "path") { self.add(&PathBuf::from(path), root, scope, source, "package", &[]); }
+        }
+    }
+
+    fn scan(&mut self, path: &PathBuf, base: &PathBuf, scope: &str, source: &str, settings: &[Value]) {
+        let Ok(stat) = fs::metadata(path) else { return; };
+        if stat.is_file() {
+            self.add(path, base, scope, source, "top-level", settings);
+        } else if stat.is_dir() {
+            let Ok(entries) = fs::read_dir(path) else { return; };
+            let mut names: Vec<String> = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| !name.starts_with('.') && name.ends_with(self.kind.extension)).collect();
+            names.sort();
+            for name in names {
+                let child = path.join(name.as_str());
+                if fs::metadata(&child).is_ok_and(|stat| stat.is_file()) {
+                    self.add(&child, base, scope, source, "top-level", settings);
+                }
+            }
+        }
+    }
+
+    fn add(&mut self, path: &PathBuf, base: &PathBuf, scope: &str, source: &str, origin: &str, settings: &[Value]) {
+        let Some(file) = path.as_path().to_str().filter(|file| file.ends_with(self.kind.extension)) else { return; };
+        let relative = path.as_path().strip_prefix(base).ok().and_then(|path| path.to_str()).unwrap_or(file);
+        let exact = |pattern: &str| {
+            let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+            pattern == file || pattern == relative
+        };
+        if settings.iter().filter_map(json::text).any(|rule| rule.strip_prefix('-').is_some_and(|pattern| exact(pattern))) { return; }
+        let excludes = settings.iter().filter_map(json::text).filter_map(|rule| rule.strip_prefix('!'))
+            .any(|pattern| exact(pattern) || pattern == file.rsplit('/').next().unwrap_or(""));
+        if excludes && !settings.iter().filter_map(json::text).any(|rule| rule.strip_prefix('+').is_some_and(|pattern| exact(pattern))) { return; }
+        let Ok(real) = fs::canonicalize(path) else { return; };
+        if self.real.iter().any(|previous| previous.as_path() == real.as_path()) { return; }
+        self.real.push(real);
+        self.found.push(Found::File { path: String::from(file), info: object([("path", text(file)), ("source", text(source)), ("scope", text(scope)),
+            ("origin", text(origin)), ("baseDir", text(base.as_path().to_str().unwrap_or("")))]) });
+    }
+}
+
+/// Notes that a file has a name that another one took.
+fn collision(resource: &str, name: &str, message: String, winner: &Value, file: &str) -> Value {
+    object([("type", text("collision")), ("message", Value::Text(message)), ("path", text(file)),
+        ("collision", object([("resourceType", text(resource)), ("name", text(name)),
+            ("winnerPath", text(field(winner, "filePath").unwrap_or(""))), ("loserPath", text(file))]))])
+}
+
+pub fn discover_themes(params: &Value, trusted: bool, global: &Value, project_settings: &Value) -> Result<Value, &'static str> {
+    let found = find_files(&THEMES, params, trusted, global, project_settings)?;
+    let mut diagnostics = Vec::new();
+    let mut themes: Vec<Value> = Vec::new();
+    let mut collisions = Vec::new();
+    for found in found {
+        let (file, info) = match found { Found::File { path, info } => (path, info), Found::Problem(problem) => { diagnostics.push(problem); continue; } };
+        let name = match fs::read_to_string(&PathBuf::from(file.as_str())).map_err(|error| error.to_string()).and_then(|content| crate::theme::read(&file, &content, true)) {
+            Ok(theme) => theme.name,
+            Err(message) => { diagnostics.push(warning(&message, &file)); continue; }
+        };
+        match themes.iter().find(|theme| field(theme, "name") == Some(&name)) {
+            Some(winner) => collisions.push(collision("theme", &name, format!("name \"{}\" collision", name), winner, &file)),
+            None => themes.push(object([("name", text(&name)), ("filePath", text(&file)), ("sourceInfo", info)])),
+        }
+    }
+    diagnostics.extend(collisions);
+    Ok(object([("themes", Value::Array(themes)), ("diagnostics", Value::Array(diagnostics))]))
+}
+
+pub fn discover_prompts(params: &Value, trusted: bool, global: &Value, project_settings: &Value) -> Result<Value, &'static str> {
+    let found = find_files(&PROMPTS, params, trusted, global, project_settings)?;
+    let mut problems = Vec::new();
+    let mut prompts: Vec<Value> = Vec::new();
+    let mut diagnostics: Vec<Value> = Vec::new();
+    for found in found {
+        let (path, info) = match found { Found::File { path, info } => (path, info), Found::Problem(problem) => { problems.push(problem); continue; } };
+        let file = path.as_str();
+        let Some(name) = file.rsplit('/').next().and_then(|name| name.strip_suffix(".md")) else { continue; };
+        let parsed = fs::read_to_string(&PathBuf::from(file)).map_err(|_| "failed to read prompt template file")
+            .and_then(|raw| parse_frontmatter(raw.as_str()));
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                diagnostics.push(object([("type", text("warning")), ("message", text(message)), ("path", text(file))]));
+                continue;
+            }
+        };
+        if let Some(winner) = prompts.iter().find(|prompt| field(prompt, "name") == Some(name)) {
+            diagnostics.push(collision("prompt", name, format!("name \"/{}\" collision", name), winner, file));
+            continue;
+        }
+        let body = field(&parsed, "body").unwrap_or("");
+        let frontmatter = json::get(&parsed, "frontmatter").unwrap_or(&Value::Null);
+        let description = field(frontmatter, "description").filter(|value| !value.is_empty()).map(String::from)
+            .unwrap_or_else(|| {
+                let line = body.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+                let mut chars = line.chars();
+                let mut result: String = chars.by_ref().take(60).collect();
+                if chars.next().is_some() { result.push_str("..."); }
+                result
+            });
+        let mut prompt = vec![(String::from("name"), text(name)), (String::from("description"), Value::Text(description))];
+        if let Some(hint) = field(frontmatter, "argument-hint").filter(|hint| !hint.is_empty()) {
+            prompt.push((String::from("argumentHint"), text(hint)));
+        }
+        prompt.extend([(String::from("content"), text(body)), (String::from("filePath"), text(file)),
+            (String::from("sourceInfo"), info)]);
+        prompts.push(Value::Object(prompt));
+    }
+    diagnostics.extend(problems);
+    Ok(object([("prompts", Value::Array(prompts)), ("diagnostics", Value::Array(diagnostics))]))
+}
+
+pub fn discover(params: &Value, trusted: bool, user_settings: &Value, project_settings: &Value) -> Result<Value, &'static str> {
+    let cwd = PathBuf::from(field(params, "cwd").ok_or("expected working directory")?);
+    let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
+    let project = cwd.join(".pi");
+    let mut loader = Loader { skills: Vec::new(), diagnostics: Vec::new(), loaded: Vec::new() };
+    for source in array(params, "temporaryPackages").iter().filter_map(json::text) {
+        let root = resolve(&cwd, source);
+        let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+        for path in manifest_paths(&root, &manifest, "skills") {
+            loader.scan(&path, true, ("temporary", source, "package", Some(&root)), &mut Vec::new());
+        }
+    }
+    if !matches!(json::get(params, "noSkills"), Some(Value::Bool(true))) {
+        loader.discover_default(&project, &agent, trusted, user_settings, project_settings);
+    }
+    for path in array(params, "skillPaths").iter().filter_map(json::text) {
+        let path = resolve(&cwd, path.trim());
+        if !path.exists() { loader.diagnostics.push(warning("skill path does not exist", path.as_path().to_str().unwrap_or(""))); }
+        loader.scan(&path, true, ("temporary", "local", "top-level", None), &mut Vec::new());
+    }
+    for found in array(params, "extensionSkillPaths") {
+        let (Some(path), Some(source)) = (field(found, "path"), field(found, "source")) else { continue; };
+        let base = field(found, "baseDir").map(PathBuf::from);
+        loader.scan(&resolve(&cwd, path.trim()), true, ("temporary", source, "top-level", base.as_ref()), &mut Vec::new());
+    }
+    Ok(object([("skills", Value::Array(loader.skills)), ("diagnostics", Value::Array(loader.diagnostics))]))
+}
+
+fn warning(message: &str, file: &str) -> Value {
+    object([("type", text("warning")), ("message", text(message)), ("path", text(file))])
+}
+
+struct Loader {
+    skills: Vec<Value>,
+    diagnostics: Vec<Value>,
+    loaded: Vec<PathBuf>,
+}
+
+impl Loader {
+    fn discover_default(&mut self, project: &PathBuf, agent: &PathBuf, trusted: bool, user_settings: &Value, project_settings: &Value) {
+      for (base, settings, scope) in [(project, project_settings, "project"), (agent, user_settings, "user")] {
+        if scope == "project" && !trusted { continue; }
+        for entry in array(settings, "skills") {
+            if let Some(path) = json::text(entry).filter(|path| !path.starts_with('!') && !path.starts_with('+') && !path.starts_with('-')) {
+                self.scan(&resolve(base, path), true, (scope, "local", "top-level", None), &mut Vec::new());
+            }
+        }
+        self.scan(&base.join("skills"), true, (scope, "auto", "top-level", Some(base)), &mut Vec::new());
+      }
+      let mut visited = Vec::new();
+      for (base, settings, scope) in [(project, project_settings, "project"), (agent, user_settings, "user")] {
+        if scope == "project" && !trusted { continue; }
+        for package in array(settings, "packages") {
+            let Some(source) = json::text(package).or_else(|| field(package, "source")) else { continue; };
+            let Some(root) = package_root(base, source) else { continue; };
+            let Ok(real) = fs::canonicalize(&root) else { continue; };
+            if visited.iter().any(|other: &PathBuf| other.as_path() == real.as_path()) { continue; }
+            visited.push(real);
+            let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+            for path in manifest_paths(&root, &manifest, "skills") {
+                self.scan(&path, true, (scope, source, "package", Some(&root)), &mut Vec::new());
+            }
+        }
+      }
+    }
+    fn scan(&mut self, path: &PathBuf, allow_markdown: bool, source: (&str, &str, &str, Option<&PathBuf>), ancestors: &mut Vec<PathBuf>) {
+        let Ok(stat) = fs::metadata(path) else { return; };
+        if stat.is_file() {
+            if allow_markdown && path.as_path().to_str().is_some_and(|name| name.ends_with(".md")) {
+                self.load(path, source);
+            }
+            return;
+        }
+        if !stat.is_dir() { return; }
+        let Ok(real) = fs::canonicalize(path) else { return; };
+        if ancestors.iter().any(|entry| entry.as_path() == real.as_path()) { return; }
+        let skill = path.join("SKILL.md");
+        if fs::metadata(&skill).is_ok_and(|metadata| metadata.is_file()) {
+            self.load(&skill, source);
+            return;
+        }
+        let Ok(entries) = fs::read_dir(path) else { return; };
+        let mut children = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else { continue; };
+            if name.starts_with('.') || name == "node_modules" { continue; }
+            children.push(name);
+        }
+        children.sort();
+        ancestors.push(real);
+        for name in children {
+            let child = path.join(name.as_str());
+            if fs::metadata(&child).is_ok_and(|metadata| metadata.is_dir()) {
+                self.scan(&child, false, source, ancestors);
+            } else if allow_markdown && name.ends_with(".md") {
+                self.load(&child, source);
+            }
+        }
+        ancestors.pop();
+    }
+
+    fn load(&mut self, path: &PathBuf, source: (&str, &str, &str, Option<&PathBuf>)) {
+        let Some(file) = path.as_path().to_str() else { return; };
+        let Some(base) = path.as_path().parent() else { return; };
+        let Some(base_dir) = base.to_str() else { return; };
+        let Ok(content) = fs::read_to_string(path) else { return; };
+        // Any other Markdown file is only a skill if it says what it does.
+        let declared = file.ends_with("/SKILL.md");
+        let mut problems = Vec::new();
+        let parsed = match parse_frontmatter(content.as_str()) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                if declared { self.diagnostics.push(warning(message, file)); }
+                return;
+            }
+        };
+        let Some(fields) = json::get(&parsed, "frontmatter") else { return; };
+        let description = field(&fields, "description").filter(|value| !value.trim().is_empty());
+        if !declared && description.is_none() { return; }
+        let fallback = base_dir.rsplit('/').next().unwrap_or("");
+        let name = field(&fields, "name").filter(|value| !value.is_empty()).unwrap_or(fallback);
+        match description.map(|description| description.encode_utf16().count()) {
+            None => problems.push(String::from("description is required")),
+            Some(length) if length > 1024 => problems.push(format!("description exceeds 1024 characters ({})", length)),
+            _ => (),
+        }
+        let length = name.encode_utf16().count();
+        if length > 64 { problems.push(format!("name exceeds 64 characters ({})", length)); }
+        if name.is_empty() || !name.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')) {
+            problems.push(String::from("name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)"));
+        }
+        if name.starts_with('-') || name.ends_with('-') { problems.push(String::from("name must not start or end with a hyphen")); }
+        if name.contains("--") { problems.push(String::from("name must not contain consecutive hyphens")); }
+        self.diagnostics.extend(problems.iter().map(|message| warning(message, file)));
+        let Some(description) = description else { return; };
+        let Ok(real) = fs::canonicalize(path) else { return; };
+        if self.loaded.iter().any(|other| other.as_path() == real.as_path()) { return; }
+        if let Some(winner) = self.skills.iter().find(|skill| field(skill, "name") == Some(name)) {
+            self.diagnostics.push(object([("type", text("collision")), ("message", Value::Text(format!("name \"{}\" collision", name))),
+                ("path", text(file)), ("collision", object([("resourceType", text("skill")), ("name", text(name)),
+                    ("winnerPath", text(field(winner, "filePath").unwrap_or(""))), ("loserPath", text(file))]))]));
+            return;
+        }
+        self.loaded.push(real);
+        self.skills.push(object([("name", text(name)), ("description", text(description)), ("filePath", text(file)),
+            ("baseDir", text(base_dir)), ("sourceInfo", object([("path", text(file)), ("source", text(source.1)), ("scope", text(source.0)),
+                ("origin", text(source.2)), ("baseDir", text(source.3.and_then(|path| path.as_path().to_str()).unwrap_or(base_dir)))])),
+            ("disableModelInvocation", Value::Bool(matches!(json::get(&fields, "disable-model-invocation"), Some(Value::Bool(true)))))]));
+    }
+}

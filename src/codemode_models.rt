@@ -1,0 +1,224 @@
+#![dialect(Rust)]
+//! `models.*` for codemode scripts: argument checks and catalog lookups. Provider calls stay with the caller.
+
+use crate::json::{self, Value};
+use crate::models::field;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+const MODEL_TYPES: [&str; 3] = ["chat", "image", "classifier"];
+const CLASSIFIER_CONTEXT: &str = "{ state: { ... }, images?: [{ type: \"image\", data: <base64>, mimeType }], questions: { <id>: { type: \"choice\", instructions, criteria: { <label>: <meaning> } } | { type: \"score\", instructions, criteria: [<lowest level>, ..., <highest level>] } | { type: \"bool\", instructions, criteria: { true: <meaning>, false: <meaning> } } } }";
+const IMAGES_CONTEXT: &str = "{ input: [{ type: \"text\", text: <prompt> }, ...optional { type: \"image\", data: <base64>, mimeType } references] }";
+
+/// A checked `models.classify()` or `models.generateImages()` call.
+pub struct Request {
+    pub model: Value,
+    pub context: Value,
+    pub options: Vec<(String, Value)>,
+}
+
+/// Models of `catalog` with `kind`, and with `provider` when it is given.
+fn select<'a>(catalog: &'a Value, list: &str, kind: &str, provider: Option<&str>) -> Vec<&'a Value> {
+    match json::get(catalog, list) {
+        Some(Value::Array(models)) => models.iter().filter(|model| field(model, "type").unwrap_or("chat") == kind &&
+            provider.is_none_or(|provider| field(model, "provider") == Some(provider))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Catalog entry for scripts. `headers` can carry credentials.
+fn info(model: &Value) -> Value {
+    let mut model = model.clone();
+    if let Value::Object(fields) = &mut model { fields.retain(|(name, _)| name.as_str() != "headers"); }
+    model
+}
+
+fn with_article(word: &str) -> String {
+    let article = if word.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
+    format!("{} {}", article, word)
+}
+
+/// A script value in an error message: `undefined`, `a string`, `an array`, or its keys (`{ prompt }`).
+fn describe(value: Option<&Value>) -> String {
+    match value {
+        None => String::from("undefined"),
+        Some(Value::Null) => String::from("null"),
+        Some(Value::Array(items)) => String::from(if items.is_empty() { "an empty array" } else { "an array" }),
+        Some(Value::Object(fields)) if fields.is_empty() => String::from("{}"),
+        Some(Value::Object(fields)) => {
+            let keys: Vec<&str> = fields.iter().take(6).map(|(name, _)| name.as_str()).collect();
+            format!("{{ {}{} }}", keys.join(", "), if fields.len() > 6 { ", ..." } else { "" })
+        }
+        Some(Value::Text(_)) => String::from("a string"),
+        Some(Value::Number(_)) => String::from("a number"),
+        Some(Value::Bool(_)) => String::from("a boolean"),
+    }
+}
+
+fn model_type(value: Option<&Value>) -> Result<&str, String> {
+    value.and_then(json::text).filter(|kind| MODEL_TYPES.contains(kind)).ok_or_else(||
+        format!("Unknown model type {}. Use \"chat\", \"image\", or \"classifier\".",
+            value.map(json::stringify).unwrap_or_else(|| String::from("undefined"))))
+}
+
+fn provider(value: Option<&Value>) -> Result<Option<&str>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Text(provider)) => Ok(Some(provider.as_str())),
+        Some(_) => Err(String::from("provider must be a string")),
+    }
+}
+
+/// Answers the catalog methods; `None` for the methods that call a provider.
+pub fn lookup(catalog: &Value, method: &str, args: &[Value]) -> Option<Result<Option<Value>, String>> {
+    let list = |name: &str| {
+        let kind = model_type(args.first())?;
+        let provider = provider(args.get(1))?;
+        Ok(Some(Value::Array(select(catalog, name, kind, provider).into_iter().map(info).collect())))
+    };
+    match method {
+        "models.getModelsOfType" => Some(list("models")),
+        "models.getAvailableOfType" => Some(list("available")),
+        "models.getModelOfType" => Some((|| {
+            let (Some(provider), Some(id)) = (args.get(1).and_then(json::text), args.get(2).and_then(json::text)) else {
+                let given: Vec<String> = args.iter().map(|arg| describe(Some(arg))).collect();
+                return Err(format!("models.getModelOfType(type, provider, id) expects three strings, got ({}). The provider and the id are separate arguments, for example models.getModelOfType(\"classifier\", \"typesafe\", \"jev-latest\").",
+                    given.join(", ")));
+            };
+            let kind = model_type(args.first())?;
+            Ok(find(catalog, kind, provider, id).map(info))
+        })()),
+        _ => None,
+    }
+}
+
+fn find<'a>(catalog: &'a Value, kind: &str, provider: &str, id: &str) -> Option<&'a Value> {
+    select(catalog, "models", kind, Some(provider)).into_iter().find(|model| field(model, "id") == Some(id))
+}
+
+/// Resolves the script's model by provider and id only: a script-supplied URL must never receive the credentials.
+pub fn check(catalog: &Value, method: &str, args: &[Value]) -> Result<Request, String> {
+    let kind = if method == "models.classify" { "classifier" } else { "image" };
+    let hint = format!("List the {} models you can use with models.getAvailableOfType(\"{}\").", kind, kind);
+    let given = args.first();
+    let (Some(provider), Some(id)) = (given.and_then(|model| field(model, "provider")), given.and_then(|model| field(model, "id"))) else {
+        let undefined = if matches!(given, None | Some(Value::Null)) {
+            " models.getModelOfType() returns undefined for an unknown provider or id."
+        } else { "" };
+        return Err(format!("{}() expects {} model as its first argument, got {}.{} {}",
+            method, with_article(kind), describe(given), undefined, hint));
+    };
+    let Some(model) = find(catalog, kind, provider, id) else {
+        let actual = MODEL_TYPES.into_iter().find(|other| *other != kind && find(catalog, other, provider, id).is_some());
+        return Err(match actual {
+            Some(actual) => format!("\"{}/{}\" is {} model, not {} model. {}", provider, id, with_article(actual), with_article(kind), hint),
+            None => format!("Unknown {} model \"{}/{}\". {}", kind, provider, id, hint),
+        });
+    };
+    let mut options = Vec::new();
+    if kind == "classifier" {
+        check_classifier(args.get(1)).map_err(|problem| failure(method, problem, "context", CLASSIFIER_CONTEXT, "Classify"))?;
+    } else {
+        check_images(args.get(1)).map_err(|problem| failure(method, problem, "context", IMAGES_CONTEXT, "Generate images"))?;
+        options = image_options(args.get(2)).map_err(|problem|
+            failure(method, problem, "options", "{ aspectRatio?, size? }", "Generate images"))?;
+    }
+    Ok(Request { model: model.clone(), context: args.get(1).cloned().unwrap_or(Value::Null), options })
+}
+
+fn failure(method: &str, problem: String, subject: &str, shape: &str, section: &str) -> String {
+    format!("{}() {}. Expected {}: {}. See \"{}\" in {}.", method, problem, subject, shape, section, crate::codemode::docs_path("codemode.md"))
+}
+
+fn is_image(value: &Value) -> bool {
+    field(value, "type") == Some("image") && field(value, "data").is_some() && field(value, "mimeType").is_some()
+}
+
+fn check_classifier(context: Option<&Value>) -> Result<(), String> {
+    let Some(context @ Value::Object(_)) = context else {
+        return Err(format!("expects a context object as its second argument, got {}", describe(context)));
+    };
+    let state = json::get(context, "state");
+    if !matches!(state, Some(Value::Object(_))) {
+        return Err(format!("context.state must be an object, got {}", describe(state)));
+    }
+    match json::get(context, "images") {
+        None => (),
+        Some(Value::Array(images)) => {
+            if let Some((index, image)) = images.iter().enumerate().find(|(_, image)| !is_image(image)) {
+                return Err(format!("context.images[{}] must be an image block, got {}", index, describe(Some(image))));
+            }
+        }
+        images => return Err(format!("context.images must be an array, got {}", describe(images))),
+    }
+    let questions = match json::get(context, "questions") {
+        Some(Value::Object(questions)) if !questions.is_empty() => questions,
+        questions => return Err(format!("context.questions must map question IDs to questions, got {}", describe(questions))),
+    };
+    for (id, question) in questions {
+        let at = format!("context.questions.{}", id);
+        if !matches!(question, Value::Object(_)) {
+            return Err(format!("{} must be a question object, got {}", at, describe(Some(question))));
+        }
+        if field(question, "instructions").is_none() { return Err(format!("{}.instructions must be a string", at)); }
+        let criteria = json::get(question, "criteria");
+        match field(question, "type") {
+            Some("choice") => {
+                if !matches!(criteria, Some(Value::Object(labels)) if !labels.is_empty() &&
+                    labels.iter().all(|(_, meaning)| json::text(meaning).is_some())) {
+                    return Err(format!("{} is a \"choice\" question, so criteria must map each label to its meaning", at));
+                }
+            }
+            Some("score") => {
+                if !matches!(criteria, Some(Value::Array(levels)) if !levels.is_empty() &&
+                    levels.iter().all(|level| json::text(level).is_some())) {
+                    return Err(format!("{} is a \"score\" question, so criteria must list the levels as strings, lowest first", at));
+                }
+            }
+            Some("bool") => {
+                if !criteria.is_some_and(|criteria| field(criteria, "true").is_some() && field(criteria, "false").is_some()) {
+                    return Err(format!("{} is a \"bool\" question, so criteria must be {{ true: string, false: string }}", at));
+                }
+            }
+            _ => return Err(format!("{}.type must be \"choice\", \"score\", or \"bool\", got {}", at,
+                json::get(question, "type").map(json::stringify).unwrap_or_else(|| String::from("undefined")))),
+        }
+    }
+    Ok(())
+}
+
+fn check_images(context: Option<&Value>) -> Result<(), String> {
+    let Some(context @ Value::Object(_)) = context else {
+        return Err(format!("expects a context object as its second argument, got {}", describe(context)));
+    };
+    let input = match json::get(context, "input") {
+        Some(Value::Array(input)) if !input.is_empty() => input,
+        input => return Err(format!("context.input must be a non-empty array of blocks, got {}", describe(input))),
+    };
+    match input.iter().enumerate().find(|(_, block)| !is_image(block) &&
+        !(field(block, "type") == Some("text") && field(block, "text").is_some())) {
+        Some((index, block)) => Err(format!("context.input[{}] must be a text or image block, got {}", index, describe(Some(block)))),
+        None => Ok(()),
+    }
+}
+
+/// Unknown keys fail, so typos and request fields such as `apiKey` never pass silently.
+fn image_options(options: Option<&Value>) -> Result<Vec<(String, Value)>, String> {
+    let fields = match options {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Object(fields)) => fields,
+        options => return Err(format!("expects an options object as its third argument, got {}", describe(options))),
+    };
+    if let Some((name, _)) = fields.iter().find(|(name, _)| !matches!(name.as_str(), "aspectRatio" | "size")) {
+        return Err(format!("does not accept options.{}", name));
+    }
+    let mut checked = Vec::new();
+    for name in ["aspectRatio", "size"] {
+        let Some((_, value)) = fields.iter().find(|(key, _)| key.as_str() == name) else { continue; };
+        let Some(text) = json::text(value).map(str::trim).filter(|text| !text.is_empty()) else {
+            return Err(format!("options.{} must be a non-empty string, got {}", name, describe(Some(value))));
+        };
+        checked.push((String::from(name), Value::Text(text.to_string())));
+    }
+    Ok(checked)
+}

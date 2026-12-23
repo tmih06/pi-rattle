@@ -1,0 +1,199 @@
+#![dialect(Rust)]
+
+// Names of the keys that terminals report, such as `ctrl+p` or `shift+tab`, as keybindings spell them.
+
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+const SHIFT: i64 = 1;
+const LOCKS: i64 = 64 + 128;
+const SYMBOLS: &str = "`-=[]\\;',./!@#$%^&*()_+|~{}:<>?";
+const SHIFTED_SYMBOLS: &str = "~!@#$%^&*()_+|{}:<>?";
+
+// Keys without a character have negative codes.
+const UP: i64 = -1;
+const DOWN: i64 = -2;
+const RIGHT: i64 = -3;
+const LEFT: i64 = -4;
+const DELETE: i64 = -10;
+const INSERT: i64 = -11;
+const PAGE_UP: i64 = -12;
+const PAGE_DOWN: i64 = -13;
+const HOME: i64 = -14;
+const END: i64 = -15;
+const F1: i64 = -21;
+const F12: i64 = -32;
+
+fn keypad(code: i64) -> i64 {
+    match code {
+        57417 => LEFT, 57418 => RIGHT, 57419 => UP, 57420 => DOWN,
+        57421 => PAGE_UP, 57422 => PAGE_DOWN, 57423 => HOME, 57424 => END, 57425 => INSERT, 57426 => DELETE,
+        0..=1114111 => crate::terminal_input::kitty_keypad_codepoint(code as u32) as i64,
+        _ => code,
+    }
+}
+
+fn symbol(code: i64, symbols: &str) -> Option<char> {
+    u32::try_from(code).ok().and_then(char::from_u32).filter(|&ch| symbols.contains(ch))
+}
+
+/// The symbol that Shift produces, and the modifiers left once Shift is accounted for.
+fn shifted_symbol(code: Option<i64>, modifiers: i64, symbols: &str) -> Option<(i64, i64)> {
+    let code = keypad(code.filter(|_| modifiers & SHIFT != 0)?);
+    symbol(code, symbols).map(|_| (code, modifiers & !SHIFT))
+}
+
+fn name(code: i64, modifiers: i64, base: Option<i64>) -> Option<String> {
+    let mut code = keypad(code);
+    if modifiers & SHIFT != 0 && (65..=90).contains(&code) { code += 32; }
+    let known = (97..=122).contains(&code) || (48..=57).contains(&code) || symbol(code, SYMBOLS).is_some();
+    if !known { code = base.unwrap_or(code); }
+    let key = match code {
+        27 => String::from("escape"), 9 => String::from("tab"), 13 | 57414 => String::from("enter"),
+        32 => String::from("space"), 127 => String::from("backspace"),
+        DELETE => String::from("delete"), INSERT => String::from("insert"),
+        HOME => String::from("home"), END => String::from("end"),
+        PAGE_UP => String::from("pageUp"), PAGE_DOWN => String::from("pageDown"),
+        UP => String::from("up"), DOWN => String::from("down"), LEFT => String::from("left"), RIGHT => String::from("right"),
+        F12..=F1 => format!("f{}", F1 - code + 1),
+        48..=57 | 97..=122 => String::from(char::from(code as u8)),
+        _ => String::from(symbol(code, SYMBOLS)?),
+    };
+    let modifiers = modifiers & !LOCKS;
+    if modifiers & !15 != 0 { return None; }
+    let mut named = String::new();
+    for (bit, modifier) in [(1, "shift+"), (4, "ctrl+"), (2, "alt+"), (8, "super+")] {
+        if modifiers & bit != 0 { named.push_str(modifier); }
+    }
+    named.push_str(&key);
+    Some(named)
+}
+
+fn number(text: &str) -> Option<i64> {
+    if text.is_empty() || text.len() > 9 || !text.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+    text.parse().ok()
+}
+
+/// Reads `<modifiers>` or `<modifiers>:<event>`.
+fn modifiers(text: Option<&str>) -> Option<i64> {
+    let Some(text) = text else { return Some(0); };
+    let (modifiers, event) = text.split_once(':').unwrap_or((text, "1"));
+    number(event)?;
+    Some(number(modifiers)? - 1)
+}
+
+/// Reads a key that carries its modifiers, as the Kitty protocol and xterm report it.
+fn report(body: &str) -> Option<String> {
+    let kind = body.chars().last()?;
+    let fields: Vec<&str> = body[..body.len() - kind.len_utf8()].split(';').collect();
+    let modified = |code: i64| (fields.len() == 2 && fields[0] == "1").then(|| modifiers(Some(fields[1])))
+        .flatten().and_then(|modifiers| name(code, modifiers, None));
+    match kind {
+        'u' if fields.len() <= 2 => {
+            let codes: Vec<&str> = fields[0].split(':').collect();
+            if codes.len() > 3 { return None; }
+            let code = number(codes[0])?;
+            let shifted = match codes.get(1) { Some(text) if !text.is_empty() => Some(number(text)?), _ => None };
+            let base = match codes.get(2) { Some(text) => Some(number(text)?), None => None };
+            let modifiers = modifiers(fields.get(1).copied())?;
+            let (code, modifiers) = shifted_symbol(shifted, modifiers, SYMBOLS).unwrap_or((code, modifiers));
+            name(code, modifiers, base)
+        }
+        'A' => modified(UP),
+        'B' => modified(DOWN),
+        'C' => modified(RIGHT),
+        'D' => modified(LEFT),
+        'H' => modified(HOME),
+        'F' => modified(END),
+        'P' | 'Q' | 'S' => {
+            let code = F1 - match kind { 'P' => 0, 'Q' => 1, _ => 3 };
+            if fields.len() == 1 && fields[0].is_empty() { name(code, 0, None) } else { modified(code) }
+        }
+        '~' if fields.len() == 3 && fields[0] == "27" => {
+            let modifiers = number(fields[1])? - 1;
+            let code = number(fields[2])?;
+            let (code, modifiers) = shifted_symbol(Some(code), modifiers, SHIFTED_SYMBOLS).unwrap_or((code, modifiers));
+            name(code, modifiers, None)
+        }
+        '~' if fields.len() <= 2 => {
+            let code = match number(fields[0])? {
+                2 => INSERT, 3 => DELETE, 5 => PAGE_UP, 6 => PAGE_DOWN, 7 => HOME, 8 => END,
+                key @ 11..=15 => F1 - (key - 11),
+                key @ 17..=21 => F1 - (key - 12),
+                key @ 23..=24 => F1 - (key - 13),
+                _ => return None,
+            };
+            name(code, modifiers(fields.get(1).copied())?, None)
+        }
+        _ => None,
+    }
+}
+
+/// Keys as terminals without modifier reports send them.
+fn legacy(input: &str) -> Option<&'static str> {
+    Some(match input {
+        "\x1bOA" | "\x1b[A" => "up", "\x1bOB" | "\x1b[B" => "down",
+        "\x1bOC" | "\x1b[C" => "right", "\x1bOD" | "\x1b[D" => "left",
+        "\x1bOH" | "\x1b[H" => "home", "\x1bOF" | "\x1b[F" => "end",
+        "\x1b[E" | "\x1bOE" => "clear", "\x1bOe" => "ctrl+clear", "\x1b[e" => "shift+clear",
+        "\x1b[2$" => "shift+insert", "\x1b[2^" => "ctrl+insert",
+        "\x1b[3$" => "shift+delete", "\x1b[3^" => "ctrl+delete",
+        "\x1b[[5~" => "pageUp", "\x1b[[6~" => "pageDown",
+        "\x1b[a" => "shift+up", "\x1b[b" => "shift+down", "\x1b[c" => "shift+right", "\x1b[d" => "shift+left",
+        "\x1bOa" => "ctrl+up", "\x1bOb" => "ctrl+down", "\x1bOc" => "ctrl+right", "\x1bOd" => "ctrl+left",
+        "\x1b[5$" => "shift+pageUp", "\x1b[6$" => "shift+pageDown", "\x1b[7$" => "shift+home", "\x1b[8$" => "shift+end",
+        "\x1b[5^" => "ctrl+pageUp", "\x1b[6^" => "ctrl+pageDown", "\x1b[7^" => "ctrl+home", "\x1b[8^" => "ctrl+end",
+        "\x1bOP" | "\x1b[[A" => "f1", "\x1bOQ" | "\x1b[[B" => "f2", "\x1bOR" | "\x1b[[C" => "f3",
+        "\x1bOS" | "\x1b[[D" => "f4", "\x1b[[E" => "f5",
+        "\x1bb" => "alt+left", "\x1bf" => "alt+right", "\x1bp" => "alt+up", "\x1bn" => "alt+down",
+        "\x1b" => "escape", "\x1c" => "ctrl+\\", "\x1d" => "ctrl+]", "\x1f" => "ctrl+-",
+        "\x1b\x1b" => "ctrl+alt+[", "\x1b\x1c" => "ctrl+alt+\\", "\x1b\x1d" => "ctrl+alt+]", "\x1b\x1f" => "ctrl+alt+-",
+        "\t" => "tab", "\r" | "\x1bOM" => "enter", "\0" => "ctrl+space", " " => "space",
+        "\x7f" | "\x08" => "backspace", "\x1b[Z" => "shift+tab", "\x1b\x7f" | "\x1b\x08" => "alt+backspace",
+        _ => return None,
+    })
+}
+
+/// The key that `input` stands for. A terminal that speaks the Kitty protocol gives some old sequences another meaning.
+pub fn parse(input: &[u8], kitty: bool) -> Option<String> {
+    let input = std::str::from_utf8(input).ok()?;
+    if let Some(key) = input.strip_prefix("\x1b[").and_then(report) { return Some(key); }
+    if input == "\n" || input == "\x1b\r" {
+        return Some(String::from(if kitty { "shift+enter" } else if input == "\n" { "enter" } else { "alt+enter" }));
+    }
+    if let Some(key) = legacy(input) { return Some(String::from(key)); }
+    let mut chars = input.chars();
+    let first = chars.next()?;
+    let second = chars.next();
+    if chars.next().is_some() { return None; }
+    match (first, second) {
+        ('\x1b', Some(_)) if kitty => None,
+        ('\x1b', Some(' ')) => Some(String::from("alt+space")),
+        ('\x1b', Some('B')) => Some(String::from("alt+left")),
+        ('\x1b', Some('F')) => Some(String::from("alt+right")),
+        ('\x1b', Some(ch @ '\x01'..='\x1a')) => Some(format!("ctrl+alt+{}", char::from(ch as u8 + 96))),
+        ('\x1b', Some(ch)) if ch.is_ascii_lowercase() || ch.is_ascii_digit() || SYMBOLS.contains(ch) =>
+            Some(format!("alt+{}", ch)),
+        (ch @ '\x01'..='\x1a', None) => Some(format!("ctrl+{}", char::from(ch as u8 + 96))),
+        (ch @ ' '..='~', None) => Some(ch.to_string()),
+        _ => None,
+    }
+}
+
+/// Spells a configured key the way `parse` does, whatever order its modifiers have.
+pub fn normalize(key: &str) -> String {
+    let mut rest = key;
+    let mut held = [false; 4];
+    let order = ["shift", "ctrl", "alt", "super"];
+    while let Some((modifier, tail)) = rest.split_once('+') {
+        let Some(index) = order.iter().position(|name| *name == modifier).filter(|_| !tail.is_empty()) else { break; };
+        held[index] = true;
+        rest = tail;
+    }
+    let mut named = String::new();
+    for (index, modifier) in order.iter().enumerate() {
+        if held[index] { named.push_str(modifier); named.push('+'); }
+    }
+    named.push_str(match rest { "esc" => "escape", "return" => "enter", rest => rest });
+    named
+}

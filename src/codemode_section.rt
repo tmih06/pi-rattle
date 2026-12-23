@@ -1,0 +1,174 @@
+#![dialect(Rust)]
+//! How an active `codemode` tool presents the session's tools: the prompt section, descriptions, and hidden declarations.
+
+use crate::codemode::identifier;
+use crate::codemode_discovery::{describe_output, tool_sample, CONNECTING};
+use crate::json::{self, Value};
+use crate::models::field;
+use std::collections::BTreeMap;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+const NAMESPACE_LINES: usize = 4096;
+
+struct Entry<'a> { name: &'a str, text: String, cost: usize }
+
+#[derive(Default)]
+struct Namespace<'a> { description: &'a str, pending: bool, entries: Vec<Entry<'a>> }
+
+fn exposure(tool: &Value) -> &str { field(tool, "exposure").unwrap_or("direct") }
+
+fn contains(names: &[Value], name: &str) -> bool { names.iter().any(|entry| json::text(entry) == Some(name)) }
+
+/// What a script sees of a tool: its description followed by its prompt guidelines, which the system prompt only has
+/// for declared tools. Tools without an output schema resolve to their text output.
+pub fn script_declaration(tool: &Value) -> Value {
+    let mut description = String::from(field(tool, "description").unwrap_or(""));
+    if let Some(Value::Array(guidelines)) = json::get(tool, "promptGuidelines") {
+        let bullets: Vec<String> = guidelines.iter().filter_map(json::text).map(str::trim).filter(|line| !line.is_empty())
+            .map(|line| format!("- {}", line)).collect();
+        if !bullets.is_empty() { description = format!("{}\n\n{}", description.trim(), bullets.join("\n")); }
+    }
+    let mut declaration = vec![(String::from("name"), json::get(tool, "name").cloned().unwrap_or(Value::Null)),
+        (String::from("description"), Value::Text(description)),
+        (String::from("parameters"), json::get(tool, "parameters").cloned().unwrap_or(Value::Null)),
+        (String::from("outputSchema"), json::get(tool, "outputSchema").filter(|schema| !matches!(schema, Value::Null)).cloned()
+            .unwrap_or_else(|| Value::Object(vec![(String::from("type"), Value::Text(String::from("string")))])))];
+    if let Some(namespace @ Value::Object(_)) = json::get(tool, "namespace") {
+        declaration.push((String::from("namespace"), namespace.clone()));
+    }
+    Value::Object(declaration)
+}
+
+/// Whether scripts can call `tool` of the registry.
+pub fn callable(tool: &Value, active: &[Value]) -> bool {
+    match exposure(tool) {
+        "codemode" | "deferred" => true,
+        "direct" => contains(active, field(tool, "name").unwrap_or("")),
+        _ => false,
+    }
+}
+
+/// The description a declared tool has while scripts can call it, for one that does not resolve to its text.
+pub fn declared_description(tool: &Value) -> Option<String> {
+    let name = field(tool, "name")?;
+    let output = describe_output(name, json::get(tool, "outputSchema").filter(|schema| !matches!(schema, Value::Null))?)?;
+    Some(format!("{}\n\nCodemode: `tools.{}(args)` resolves to {}.", field(tool, "description").unwrap_or("").trim(), identifier(name), output))
+}
+
+/// The `codemode` prompt section. `hidden` names the direct tools that requests leave out, which it lists with their
+/// declarations whatever the `budget` in estimated tokens.
+pub fn section(tools: &[Value], pending: &[Value], hidden: &[Value], budget: usize) -> Option<String> {
+    let mut namespaces: BTreeMap<&str, Namespace<'_>> = BTreeMap::new();
+    let listed: Vec<&Value> = tools.iter().filter(|tool| matches!(exposure(tool), "codemode" | "deferred") ||
+        contains(hidden, field(tool, "name").unwrap_or(""))).collect();
+    for namespace in listed.iter().filter_map(|tool| json::get(tool, "namespace")) {
+        if let Some(name) = field(namespace, "name") {
+            namespaces.entry(name).or_default().description = field(namespace, "description").unwrap_or("");
+        }
+    }
+    for namespace in pending {
+        if let Some(name) = field(namespace, "name") {
+            let entry = namespaces.entry(name).or_default();
+            entry.pending = true;
+            if entry.description.is_empty() { entry.description = field(namespace, "description").unwrap_or(""); }
+        }
+    }
+    let mut ungrouped = Vec::new();
+    for tool in listed.into_iter().filter(|tool| exposure(tool) != "deferred") {
+        let Some(name) = field(tool, "name") else { continue; };
+        let id = identifier(name);
+        let heading = if id == name { format!("### `{}`", id) } else { format!("### `{}` (`{}`)", id, name) };
+        let text = format!("{}\n{}", heading, tool_sample(&script_declaration(tool)).trim());
+        let cost = text.encode_utf16().count().div_ceil(4);
+        let entry = Entry { name, text, cost };
+        let group = json::get(tool, "namespace").and_then(|namespace| field(namespace, "name")).and_then(|name| namespaces.get_mut(name));
+        match group {
+            Some(namespace) => namespace.entries.push(entry),
+            None => ungrouped.push(entry),
+        }
+    }
+    if ungrouped.is_empty() && namespaces.is_empty() { return None; }
+    let groups: Vec<&[Entry<'_>]> = std::iter::once(ungrouped.as_slice())
+        .chain(namespaces.values().map(|namespace| namespace.entries.as_slice())).collect();
+    let mut shown = select_declarations(&groups, hidden, budget);
+    shown.extend(hidden.iter().filter_map(json::text));
+    let mut lines = Vec::new();
+    push_declarations(&mut lines, &ungrouped, &shown);
+    let unlisted: Vec<String> = ungrouped.iter().filter(|entry| !shown.contains(&entry.name)).map(|entry| identifier(entry.name)).collect();
+    if !unlisted.is_empty() { lines.push(format!("Tools scripts can call: {}", unlisted.join(", "))); }
+    if !namespaces.is_empty() {
+        lines.push(String::from("Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:"));
+    }
+    let heads: Vec<String> = namespaces.iter().map(|(name, namespace)| if namespace.pending && namespace.entries.is_empty() {
+        format!("{} ({})", name, CONNECTING)
+    } else { String::from(*name) }).collect();
+    let used: usize = heads.iter().map(|head| head.encode_utf16().count() + 3).sum();
+    let per_line = (NAMESPACE_LINES.saturating_sub(used) / heads.len().max(1)).saturating_sub(2);
+    for (head, namespace) in heads.iter().zip(namespaces.values()) {
+        let description = namespace.description.split_whitespace().collect::<Vec<_>>().join(" ");
+        let summary = crate::mcp::truncate_summary(description.as_str(), per_line);
+        lines.push(if summary.is_empty() { format!("- {}", head) } else { format!("- {}: {}", head, summary) });
+        push_declarations(&mut lines, &namespace.entries, &shown);
+    }
+    Some(format!("<codemode>\n{}\n</codemode>", lines.join("\n")))
+}
+
+fn push_declarations(lines: &mut Vec<String>, entries: &[Entry<'_>], shown: &[&str]) {
+    for entry in entries.iter().filter(|entry| shown.contains(&entry.name)) { lines.push(format!("\n{}\n", entry.text)); }
+}
+
+/// The declarations that fit the budget: in each round every group places its cheapest remaining tool, and a group
+/// whose next tool does not fit drops out while the others continue.
+fn select_declarations<'a>(groups: &[&[Entry<'a>]], hidden: &[Value], budget: usize) -> Vec<&'a str> {
+    let mut queues: Vec<Vec<(usize, &'a str)>> = groups.iter().map(|entries| {
+        let mut queue: Vec<(usize, &'a str)> = entries.iter().filter(|entry| !contains(hidden, entry.name))
+            .map(|entry| (entry.cost, entry.name)).collect();
+        queue.sort_by(|left, right| left.0.cmp(&right.0));
+        queue.reverse();
+        queue
+    }).collect();
+    let mut shown = Vec::new();
+    let mut remaining = budget;
+    while queues.iter().any(|queue| !queue.is_empty()) {
+        for queue in &mut queues {
+            match queue.last().copied() {
+                Some((cost, name)) if cost <= remaining => {
+                    remaining -= cost;
+                    shown.push(name);
+                    queue.pop();
+                }
+                _ => queue.clear(),
+            }
+        }
+    }
+    shown
+}
+
+/// The namespaces scripts can discover: those of callable tools, and the pending ones.
+pub fn namespaces(tools: &[Value], pending: &[Value], active: &[Value]) -> Vec<Value> {
+    let mut found: Vec<(String, Vec<(String, Value)>, Vec<Value>)> = Vec::new();
+    for tool in tools.iter().filter(|tool| callable(tool, active)) {
+        let Some(Value::Object(fields)) = json::get(tool, "namespace") else { continue; };
+        let Some(name) = fields.iter().find(|(key, _)| key.as_str() == "name").and_then(|(_, name)| json::text(name)) else { continue; };
+        let index = found.iter().position(|entry| entry.0.as_str() == name).unwrap_or_else(|| {
+            found.push((name.to_string(), fields.clone(), Vec::new()));
+            found.len() - 1
+        });
+        if let Some(tool) = json::get(tool, "name") { found[index].2.push(tool.clone()); }
+    }
+    for namespace in pending {
+        let Some(name) = field(namespace, "name") else { continue; };
+        if let Some(entry) = found.iter_mut().find(|entry| entry.0.as_str() == name) {
+            entry.1.push((String::from("connecting"), Value::Bool(true)));
+        } else if let Value::Object(fields) = namespace {
+            let mut fields = fields.clone();
+            fields.push((String::from("connecting"), Value::Bool(true)));
+            found.push((name.to_string(), fields, Vec::new()));
+        }
+    }
+    found.into_iter().map(|(_, mut fields, tools)| {
+        fields.push((String::from("tools"), Value::Array(tools)));
+        Value::Object(fields)
+    }).collect()
+}

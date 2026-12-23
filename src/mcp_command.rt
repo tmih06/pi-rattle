@@ -1,0 +1,534 @@
+#![dialect(Rust)]
+
+// `/mcp`: the state of the MCP servers, signing in to them and out again, and in the terminal menus to manage them.
+
+use crate::editor::Editor;
+use crate::extension_host::Reach;
+use crate::extensions::Host;
+use crate::json::{self, Value};
+use crate::mcp::{self, SignIn, SignInPrompt, State};
+use crate::mcp_config::{self, Entry};
+use crate::picker::input_row;
+use crate::theme::{self, accent, dim, error as failed, muted};
+use crate::select_list::{Item, SelectList, Style};
+use crate::terminal_image::hyperlink;
+use crate::tui::{Component, Text};
+use crate::wire::{entry, field, is_true, object, text};
+use std::cell::{Cell, RefCell};
+use std::string::String;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+const USAGE: &str = "Usage: /mcp, /mcp login [server], /mcp logout [server], /mcp reconnect [server]";
+const NO_OAUTH: &str = "No enabled MCP server uses OAuth. Only HTTP servers without an Authorization header do.";
+const EXPOSURES: [(&str, &str); 3] = [("codemode", "called from codemode scripts, which find them with api()"),
+    ("deferred", "not declared until tool_search loads them, then called directly; no codemode needed"),
+    ("direct", "declared to the model like built-in tools")];
+
+/// The arguments of `/mcp`, if a prompt is that command.
+pub fn arguments(prompt: &str) -> Option<&str> {
+    let rest = prompt.strip_prefix("/mcp")?;
+    (rest.is_empty() || rest.starts_with(' ')).then_some(rest)
+}
+
+fn first_line(text: &str) -> &str { text.lines().next().unwrap_or("") }
+
+struct Menu {
+    title: String,
+    details: String,
+    error: String,
+    items: Vec<Item>,
+    empty: String,
+    /// The value of the item to begin at.
+    selected: String,
+    confirm: &'static str,
+    cancel: &'static str,
+}
+
+fn item(value: &str, label: &str, description: &str) -> Item {
+    Item { value: String::from(value), label: String::from(label), description: String::from(description) }
+}
+
+fn block(style: &dyn Fn(&str) -> String, content: &str, columns: usize, rows: &mut Vec<String>) {
+    let lines: Vec<String> = content.split('\n').map(crate::terminal::safe_text).collect();
+    Text::new(&style(&lines.join("\n")), 1, 0).render(columns, rows);
+}
+
+fn framed(title: &str, columns: usize, body: Vec<String>, footer: &str) -> Vec<String> {
+    let border = accent(&"─".repeat(columns));
+    let mut rows = vec![border.clone()];
+    block(&theme::title, title, columns, &mut rows);
+    rows.extend(body);
+    if !footer.is_empty() {
+        rows.push(String::new());
+        Text::new(&dim(footer), 1, 0).render(columns, &mut rows);
+    }
+    rows.push(border);
+    rows
+}
+
+impl Reach<'_, '_> {
+    pub fn run_mcp_command(&mut self, args: &str) -> Result<(), String> {
+        self.transport.refresh_mcp();
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let (action, name) = match words.as_slice() {
+            [] if self.terminal.is_some() => return self.manage(),
+            [] => {
+                if !self.settle() { return Ok(()); }
+                let status = self.status();
+                return self.notify(&status, "info");
+            }
+            [action] => (*action, None),
+            [action, name] => (*action, Some(*name)),
+            _ => return self.notify(USAGE, "warning"),
+        };
+        if !matches!(action, "login" | "logout" | "reconnect") { return self.notify(USAGE, "warning"); }
+        if !self.settle() { return Ok(()); }
+        let Some(name) = self.pick(name, action == "reconnect")? else { return Ok(()); };
+        match action {
+            "login" => self.login(&name),
+            "logout" => {
+                let removed = self.transport.mcp_tools.sign_out(&name);
+                self.notify(&format!("{} MCP server \"{}\".", if removed { "Signed out of" } else { "No stored credentials for" }, name), "info")
+            }
+            _ => match self.reconnect(&name) {
+                None => Ok(()),
+                Some(Err(problem)) => self.notify(&problem, "error"),
+                Some(Ok(())) => {
+                    let state = self.described(&name, true);
+                    self.notify(&format!("Reconnected to MCP server \"{}\" ({}).", name, state), "info")
+                }
+            },
+        }
+    }
+
+    fn notify(&mut self, message: &str, kind: &str) -> Result<(), String> {
+        self.request("ui.notify", &object([("message", text(message)), ("type", text(kind))])).map(|_| ())
+    }
+
+    fn is_over(&mut self) -> bool { self.interrupted() || self.transport.rpc.as_ref().is_some_and(|rpc| rpc.closed) }
+
+    /// Waits for the servers that still connect, and returns whether the command goes on.
+    fn settle(&mut self) -> bool {
+        while self.transport.mcp_tools.has_pending_discovery() {
+            if self.is_over() { return false; }
+            self.transport.refresh_mcp();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.transport.refresh_mcp();
+        true
+    }
+
+    /// Connects the server again, unless the command is stopped.
+    fn reconnect(&mut self, name: &str) -> Option<Result<(), String>> {
+        let mut tools = std::mem::take(&mut self.transport.mcp_tools);
+        let mut stopped = false;
+        let result = tools.reconnect(name, &mut || { stopped = self.is_over(); !stopped });
+        self.transport.mcp_tools = tools;
+        self.changed();
+        (!stopped).then_some(result)
+    }
+
+    fn changed(&mut self) {
+        self.transport.extended.tools_changed = true;
+        self.transport.extended.discover = true;
+    }
+
+    fn servers(&self) -> Vec<Entry> { self.transport.mcp_tools.servers.clone() }
+
+    fn server(&self, name: &str) -> Option<Entry> { self.transport.mcp_tools.server(name).cloned() }
+
+    fn state(&self, entry: &Entry) -> State { self.transport.mcp_tools.state(entry) }
+
+    /// The server that a command names, or the one it can only mean. Otherwise the user picks one.
+    fn pick(&mut self, name: Option<&str>, connects: bool) -> Result<Option<String>, String> {
+        let eligible = |entry: &Entry| entry.enabled() && (connects || mcp::uses_oauth(&entry.config));
+        let none = if connects { "No enabled MCP server to reconnect." } else { NO_OAUTH };
+        if let Some(name) = name {
+            let problem = match self.server(name) {
+                None => format!("No MCP server named \"{}\".", name),
+                Some(entry) if !eligible(&entry) => String::from(none),
+                Some(_) => return Ok(Some(String::from(name))),
+            };
+            self.notify(&problem, "error")?;
+            return Ok(None);
+        }
+        let candidates: Vec<Entry> = self.servers().into_iter().filter(eligible).collect();
+        if candidates.is_empty() {
+            self.notify(none, "info")?;
+            return Ok(None);
+        }
+        let preferred: Vec<&Entry> = candidates.iter().filter(|entry| match self.state(entry) {
+            State::NeedsSignIn => !connects,
+            State::Failed(_) | State::Disconnected => connects,
+            _ => false,
+        }).collect();
+        if let [only] = candidates.as_slice() { return Ok(Some(only.name.clone())); }
+        if let [only] = preferred.as_slice() { return Ok(Some(only.name.clone())); }
+        let names = candidates.iter().map(|entry| text(&entry.name)).collect();
+        let choice = self.request("ui.select", &object([("title", text("MCP server")), ("options", Value::Array(names))]))?;
+        Ok(json::text(&choice).map(String::from))
+    }
+
+    /// The state of a server in a few words, with the first line of what went wrong.
+    fn described(&self, name: &str, with_error: bool) -> String {
+        let Some(entry) = self.server(name) else { return String::new(); };
+        match self.state(&entry) {
+            State::Disabled => String::from("disabled"),
+            State::NeedsSignIn => String::from("needs sign-in"),
+            State::Failed(error) if with_error => format!("failed: {}", first_line(&error)),
+            State::Failed(_) => String::from("failed"),
+            State::Disconnected => String::from("disconnected"),
+            State::Connecting => String::from("connecting…"),
+            State::Connected => {
+                let count = self.transport.mcp_tools.offered(name).len();
+                format!("connected · {} tool{}{}", count, if count == 1 { "" } else { "s" },
+                    if self.transport.mcp_tools.has_resources(name) { " · resources" } else { "" })
+            }
+        }
+    }
+
+    fn no_servers(&self) -> String {
+        format!("No MCP servers configured. Add them to {} or .pi/mcp.json.", mcp_config::shown(&mcp_config::global_file(self.transport.agent_dir)))
+    }
+
+    fn status(&self) -> String {
+        let tools = &self.transport.mcp_tools;
+        if tools.servers.is_empty() && tools.config_errors.is_empty() && tools.overridden.is_empty() { return self.no_servers(); }
+        let mut lines: Vec<String> = tools.servers.iter().map(|entry| {
+            let (name, exposure) = (&entry.name, entry.exposure());
+            let state = match self.state(entry) {
+                State::NeedsSignIn => return format!("{}: needs sign-in, run /mcp login {} ({})", name, name, exposure),
+                State::Disabled => String::from("disabled"),
+                State::Disconnected => String::from("disconnected, reconnects on next call"),
+                State::Connecting => String::from("connecting"),
+                State::Connected => format!("connected, {} tools", tools.offered(name).len()),
+                State::Failed(error) => return format!("{}: failed ({})\n    {}", name, exposure, error.replace('\n', "\n    ")),
+            };
+            format!("{}: {} ({})", name, state, exposure)
+        }).collect();
+        lines.extend(tools.config_errors.iter().map(|error| format!("config error: {}", error)));
+        lines.extend(tools.overridden.iter().map(|line| format!("overridden: {}", line)));
+        lines.join("\n")
+    }
+
+    fn login(&mut self, name: &str) -> Result<(), String> {
+        if self.terminal.is_none() && self.transport.rpc.is_none() { return Ok(()); }
+        let Some(failure) = self.sign_in(name)? else { return Ok(()); };
+        match failure {
+            Ok(()) => {
+                let count = self.transport.mcp_tools.offered(name).len();
+                self.notify(&format!("Signed in to MCP server \"{}\" ({} tools).", name, count), "info")
+            }
+            Err(problem) => {
+                let kind = if problem == "Sign-in cancelled." { "info" } else { "error" };
+                self.notify(&problem, kind)
+            }
+        }
+    }
+
+    /// Signs in to a server and connects it again. Returns what is wrong if that fails, and nothing if the program ends.
+    fn sign_in(&mut self, name: &str) -> Result<Option<Result<(), String>>, String> {
+        let Some(entry) = self.server(name) else { return Ok(None); };
+        let challenge = self.transport.mcp_tools.challenge(name);
+        let agent = self.transport.agent_dir.clone();
+        // Nothing but the user limits the time in a session.
+        let deadline = Instant::now() + Duration::from_secs(86400);
+        let (result, over) = if self.terminal.is_some() {
+            let screen = SignInScreen { reach: RefCell::new(self), title: format!("Sign in to {}", name), url: RefCell::new(String::new()),
+                input: RefCell::new(Editor::new()), answer: RefCell::new(None), cancelled: Cell::new(false), closed: Cell::new(false),
+                note: RefCell::new(String::new()), drawn: Cell::new(None) };
+            let result = mcp::sign_in(&agent, &entry, &challenge, &SignIn { deadline, prompt: &screen });
+            (result, screen.closed.get())
+        } else {
+            let client = SignInClient { reach: RefCell::new(self), name, asked: RefCell::new(String::new()), over: Cell::new(false) };
+            let result = mcp::sign_in(&agent, &entry, &challenge, &SignIn { deadline, prompt: &client });
+            (result, client.over.get())
+        };
+        if over { return Ok(None); }
+        if let Err(problem) = result {
+            return Ok(Some(Err(if mcp::is_cancelled(problem) { String::from("Sign-in cancelled.") } else { format!("Sign-in failed: {}", problem) })));
+        }
+        Ok(self.reconnect(name).map(|result| result.map_err(|problem| format!("Signed in, but {}", problem))))
+    }
+
+    /// Shows a menu until the user picks an item or leaves. It follows the servers.
+    fn menu(&mut self, build: &dyn Fn(&Self) -> Menu) -> Result<Option<String>, String> {
+        let mut selected: Option<String> = None;
+        loop {
+            self.transport.refresh_mcp();
+            let menu = build(self);
+            let wanted = selected.take().unwrap_or_else(|| menu.selected.clone());
+            let Some(terminal) = self.terminal.as_mut() else { return Ok(None); };
+            let columns = terminal.columns();
+            let mut body = Vec::new();
+            if !menu.details.is_empty() { block(&muted, &menu.details, columns, &mut body); }
+            if !menu.error.is_empty() { block(&failed, &menu.error, columns, &mut body); }
+            body.push(String::new());
+            let count = menu.items.len();
+            let start = menu.items.iter().position(|item| item.value == wanted).unwrap_or(0);
+            let paint = |style: Style, text: &str| match style { Style::Selected => accent(text), _ => muted(text) };
+            let mut list = SelectList::new(menu.items, count.clamp(1, 12));
+            list.paint = Some(&paint);
+            list.select(start);
+            let cancel = terminal.hint("tui.select.cancel", menu.cancel);
+            let footer = if count == 0 {
+                block(&muted, &menu.empty, columns, &mut body);
+                cancel
+            } else {
+                list.render(columns, &mut body);
+                format!("{} • {}", terminal.hint("tui.select.confirm", menu.confirm), cancel)
+            };
+            let Some(keys) = terminal.custom(framed(&menu.title, columns, body, &footer), Duration::from_millis(100))? else { return Ok(None); };
+            for key in keys {
+                if terminal.is_key("tui.select.cancel", &key) { return Ok(None); }
+                let current = list.selected().map(|item| item.value.clone());
+                if terminal.is_key("tui.select.confirm", &key) {
+                    if current.is_some() { return Ok(current); }
+                    continue;
+                }
+                for (action, step) in [("tui.select.up", "\x1b[A"), ("tui.select.down", "\x1b[B"), ("tui.select.pageUp", "\x1b[5~"), ("tui.select.pageDown", "\x1b[6~")] {
+                    if terminal.is_key(action, &key) { list.navigate(step); }
+                }
+            }
+            selected = list.selected().map(|item| item.value.clone());
+        }
+    }
+
+    fn manage(&mut self) -> Result<(), String> {
+        loop {
+            let Some(name) = self.menu(&|reach| reach.servers_menu())? else { return Ok(()); };
+            let mut problem = String::new();
+            loop {
+                let shown = problem.clone();
+                let Some(action) = self.menu(&|reach| reach.server_menu(&name, &shown))? else { break; };
+                if self.server(&name).is_none() { break; }
+                problem = self.act(&name, &action)?.err().unwrap_or_default();
+                self.changed();
+            }
+        }
+    }
+
+    fn servers_menu(&self) -> Menu {
+        let tools = &self.transport.mcp_tools;
+        let mut servers = tools.servers.clone();
+        // Those that need the user come first.
+        let rank = |entry: &Entry| match self.state(entry) {
+            State::NeedsSignIn => 0,
+            State::Failed(_) => 1,
+            State::Disconnected => 2,
+            State::Connecting => 3,
+            State::Connected => 4,
+            State::Disabled => 5,
+        };
+        servers.sort_by(|left, right| (rank(left), &left.name).cmp(&(rank(right), &right.name)));
+        let items = servers.iter().map(|entry| item(&entry.name, &entry.name, &format!("{} · {} · {}", self.described(&entry.name, true), entry.exposure(),
+            if entry.changed_by.is_some() { "global, project override" } else { entry.scope }))).collect();
+        let mut notices: Vec<String> = tools.config_errors.iter().map(|error| format!("config: {}", error)).collect();
+        notices.extend(tools.overridden.iter().map(|line| format!("overridden: {}", line)));
+        Menu { title: String::from("MCP servers"), details: String::new(), error: notices.join("\n"), items, empty: self.no_servers(),
+            selected: String::new(), confirm: "manage", cancel: "close" }
+    }
+
+    fn server_menu(&self, name: &str, problem: &str) -> Menu {
+        let Some(entry) = self.server(name) else {
+            return Menu { title: String::from(name), details: String::new(), error: String::new(), items: Vec::new(),
+                empty: String::from("This server is no longer configured."), selected: String::new(), confirm: "", cancel: "back" };
+        };
+        let tools = &self.transport.mcp_tools;
+        let saved = match (entry.scope, &entry.changed_by) {
+            ("extension", _) => String::from("for this session"),
+            (_, Some(_)) => String::from("saved to the project mcp.json"),
+            (scope, None) => format!("saved to the {} mcp.json", scope),
+        };
+        // Global servers can be turned on or off for the trusted project alone.
+        let in_project = entry.scope == "global" && entry.changed_by.is_none() && tools.project.is_some();
+        let state = self.state(&entry);
+        let mut items = Vec::new();
+        let turn = |items: &mut Vec<Item>, value: &str, label: &str| {
+            items.push(item(value, label, &saved));
+            if in_project { items.push(item(&format!("{}-project", value), &format!("{} in this project", label), "saved to the project mcp.json")); }
+        };
+        if matches!(state, State::Disabled) { turn(&mut items, "enable", "Enable"); } else {
+            if matches!(state, State::NeedsSignIn) && mcp::uses_oauth(&entry.config) { items.push(item("signin", "Sign in", "opens the browser")); }
+            let connected = matches!(state, State::Connected);
+            if connected { items.push(item("tools", "Tools", &format!("{} offered", tools.offered(name).len()))); }
+            if !matches!(state, State::Connecting) { items.push(item("reconnect", "Reconnect", "")); }
+            if connected && mcp::uses_oauth(&entry.config) { items.push(item("signout", "Sign out", "deletes the stored credentials")); }
+            items.push(item("exposure", "Exposure", entry.exposure()));
+            turn(&mut items, "disable", "Disable");
+        }
+        let mut details = vec![entry.transport(), format!("{}: {}", entry.scope, entry.source)];
+        if let Some(file) = &entry.changed_by { details.push(format!("project override: {}", file)); }
+        details.push(format!("State: {}", self.described(name, false)));
+        let mut errors = Vec::new();
+        if !problem.is_empty() { errors.push(String::from(problem)); }
+        match state {
+            State::Failed(error) => errors.push(error),
+            State::Disconnected => errors.push(String::from("Connection closed")),
+            _ => (),
+        }
+        Menu { title: format!("MCP server {}", name), details: details.join("\n"), error: errors.join("\n"), selected: String::new(), items,
+            empty: String::new(), confirm: "select", cancel: "back" }
+    }
+
+    fn act(&mut self, name: &str, action: &str) -> Result<Result<(), String>, String> {
+        match action {
+            "signin" => Ok(self.sign_in(name)?.unwrap_or(Ok(()))),
+            // The menu shows how it goes on.
+            "reconnect" => { let _ = self.transport.mcp_tools.reconnect(name, &mut || false); Ok(Ok(())) }
+            "signout" => { self.transport.mcp_tools.sign_out(name); Ok(Ok(())) }
+            "tools" => { self.menu(&|reach| reach.tools_menu(name))?; Ok(Ok(())) }
+            "exposure" => {
+                let current = self.server(name).map_or(String::new(), |entry| String::from(entry.exposure()));
+                match self.menu(&|reach| reach.exposure_menu(name))? {
+                    Some(choice) if choice != current => Ok(self.transport.mcp_tools.expose(name, &choice)),
+                    _ => Ok(Ok(())),
+                }
+            }
+            _ => Ok(self.transport.mcp_tools.enable(name, action.starts_with("enable"), action.ends_with("-project"))),
+        }
+    }
+
+    fn tools_menu(&self, name: &str) -> Menu {
+        let entry = self.server(name);
+        let exposure = entry.as_ref().map_or("codemode", Entry::exposure);
+        let reached = EXPOSURES.iter().find(|(key, _)| *key == exposure).map_or("unreachable", |(_, description)| *description);
+        let config = entry.as_ref().map_or(&Value::Null, |entry| &entry.config);
+        let mut details = format!("Exposure {}: {}", exposure, reached);
+        if matches!(json::get(config, "toolExposure"), Some(Value::Object(tools)) if !tools.is_empty()) {
+            details.push_str("\nSome tools override it with toolExposure.");
+        }
+        let items = self.transport.mcp_tools.offered(name).iter().filter_map(|tool| {
+            let remote = field(tool, "name")?;
+            let description = first_line(field(tool, "description").unwrap_or(""));
+            let own = mcp::exposure(config, remote).unwrap_or("codemode");
+            Some(item(remote, remote, &if own == exposure { String::from(description) } else { format!("[{}] {}", own, description) }))
+        }).collect();
+        Menu { title: format!("Tools of {}", name), details, error: String::new(), items, empty: String::from("The server offers no tools."),
+            selected: String::new(), confirm: "back", cancel: "back" }
+    }
+
+    fn exposure_menu(&self, name: &str) -> Menu {
+        let entry = self.server(name);
+        let current = entry.as_ref().map_or("codemode", Entry::exposure);
+        let details = match &entry {
+            Some(entry) if entry.scope == "extension" => format!("Applies to this session; the server is registered by {}.", entry.source),
+            Some(entry) => format!("Saved to {}.", entry.changed_by.as_ref().unwrap_or(&entry.source)),
+            None => String::new(),
+        };
+        let items = EXPOSURES.iter().map(|(exposure, description)|
+            item(exposure, &format!("{}{}", if *exposure == current { "✓ " } else { "  " }, exposure), description)).collect();
+        Menu { title: format!("Exposure of {}", name), details, error: String::new(), items, empty: String::new(), selected: String::from(current),
+            confirm: "save", cancel: "back" }
+    }
+}
+
+/// A sign-in that the program that runs this one shows.
+struct SignInClient<'r, 'a, 'b> {
+    reach: RefCell<&'r mut Reach<'a, 'b>>,
+    name: &'r str,
+    /// The id of the question for the pasted address.
+    asked: RefCell<String>,
+    over: Cell<bool>,
+}
+
+impl SignInPrompt for SignInClient<'_, '_, '_> {
+    fn cancelled(&self) -> bool {
+        if !self.over.get() { self.over.set(self.reach.borrow_mut().is_over()); }
+        self.over.get()
+    }
+
+    fn open(&self, url: &str) {
+        let mut reach = self.reach.borrow_mut();
+        let _ = reach.notify(&format!("Sign in to MCP server \"{}\" in your browser:\n{}", self.name, url), "info");
+        mcp::open_browser(url);
+        let Ok(id) = crate::session_file::new_id() else { return; };
+        let title = format!("Waiting for sign-in to \"{}\". If the browser cannot reach this machine, paste the URL it was redirected to.", self.name);
+        let request = vec![entry("type", text("extension_ui_request")), entry("id", text(id.trim())), entry("method", text("input")),
+            entry("title", Value::Text(title)), entry("placeholder", text("http://127.0.0.1:.../callback?code=..."))];
+        let _ = crate::print::write_json(&Value::Object(request));
+        *self.asked.borrow_mut() = String::from(id.trim());
+    }
+
+    fn pasted(&self) -> Option<Option<String>> {
+        let mut reach = self.reach.borrow_mut();
+        let answers = &mut reach.transport.rpc.as_mut()?.answers;
+        let index = answers.iter().position(|answer| field(answer, "id") == Some(self.asked.borrow().as_str()))?;
+        let answer = answers.remove(index);
+        Some(if is_true(json::get(&answer, "cancelled")) { None } else { field(&answer, "value").map(String::from) })
+    }
+}
+
+/// A sign-in in the terminal, with the address to open and room for the one that the browser was sent to.
+struct SignInScreen<'r, 'a, 'b> {
+    reach: RefCell<&'r mut Reach<'a, 'b>>,
+    title: String,
+    url: RefCell<String>,
+    input: RefCell<Editor>,
+    answer: RefCell<Option<String>>,
+    cancelled: Cell<bool>,
+    closed: Cell<bool>,
+    note: RefCell<String>,
+    drawn: Cell<Option<Instant>>,
+}
+
+impl SignInScreen<'_, '_, '_> {
+    fn rows(&self, columns: usize, hint: &dyn Fn(&str, &str) -> String) -> Vec<String> {
+        let mut body = vec![String::new()];
+        let url = self.url.borrow();
+        if url.is_empty() {
+            block(&muted, "Contacting the authorization server…", columns, &mut body);
+            return framed(&self.title, columns, body, &hint("tui.select.cancel", "cancel"));
+        }
+        if self.answer.borrow().is_some() {
+            block(&muted, "Connecting…", columns, &mut body);
+            return framed(&self.title, columns, body, &hint("tui.select.cancel", "cancel"));
+        }
+        block(&muted, "Approve access in your browser. If it did not open, visit:", columns, &mut body);
+        Text::new(&accent(&hyperlink(&url, &url)), 1, 0).render(columns, &mut body);
+        let note = self.note.borrow();
+        let copy = if note.is_empty() { hint("app.message.copy", "to copy") } else { note.clone() };
+        Text::new(&format!("{} {} {}", dim(&hyperlink("Ctrl+click to open", &url)), dim("•"), copy), 1, 0).render(columns, &mut body);
+        body.push(String::new());
+        block(&muted, "If the browser runs on another machine, paste the URL it was redirected to:", columns, &mut body);
+        input_row(&self.input.borrow(), columns, &mut body);
+        framed(&self.title, columns, body, &format!("{} • {}", hint("tui.select.confirm", "submit"), hint("tui.select.cancel", "cancel")))
+    }
+
+    fn step(&self) {
+        if self.drawn.get().is_some_and(|drawn| drawn.elapsed() < Duration::from_millis(30)) { return; }
+        self.drawn.set(Some(Instant::now()));
+        let mut reach = self.reach.borrow_mut();
+        let Some(terminal) = reach.terminal.as_mut() else { return; };
+        let columns = terminal.columns();
+        let rows = self.rows(columns, &|action, text| terminal.hint(action, text));
+        let Ok(Some(keys)) = terminal.custom(rows, Duration::ZERO) else { self.closed.set(true); return; };
+        for key in keys {
+            if terminal.is_key("tui.select.cancel", &key) { self.cancelled.set(true); return; }
+            if self.url.borrow().is_empty() || self.answer.borrow().is_some() { continue; }
+            let mut input = self.input.borrow_mut();
+            if terminal.is_key("tui.select.confirm", &key) {
+                let value = crate::picker::text(&input);
+                if !value.trim().is_empty() { *self.answer.borrow_mut() = Some(String::from(value.trim())); }
+            } else if terminal.is_key("app.message.copy", &key) {
+                *self.note.borrow_mut() = String::from(match terminal.copy(&self.url.borrow(), "Copied URL to clipboard") { Ok(()) => "Copied URL to clipboard", Err(error) => error });
+            } else { crate::login::press_input(terminal, &mut input, &key); }
+        }
+    }
+}
+
+impl SignInPrompt for SignInScreen<'_, '_, '_> {
+    fn cancelled(&self) -> bool {
+        self.step();
+        self.cancelled.get() || self.closed.get()
+    }
+
+    fn open(&self, url: &str) {
+        *self.url.borrow_mut() = String::from(url);
+        self.drawn.set(None);
+        mcp::open_browser(url);
+    }
+
+    fn pasted(&self) -> Option<Option<String>> { self.answer.borrow().clone().map(Some) }
+}

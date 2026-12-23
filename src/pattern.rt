@@ -1,0 +1,255 @@
+#![dialect(Rust)]
+
+// A small backtracking matcher for the case-insensitive patterns that Pi keeps in its error tables.
+// It knows groups, alternatives, classes, `? * +` (and their lazy forms), `^ $` and lookaround.
+
+use std::string::String;
+use std::vec::Vec;
+
+enum Node {
+    Char(char),
+    Any,
+    Class(bool, Vec<(char, char)>),
+    Group(Vec<Vec<Node>>),
+    Repeat(Vec<Vec<Node>>, usize, usize, bool),
+    Look(bool, bool, Vec<Vec<Node>>),
+    Start,
+    End,
+}
+
+struct Parser {
+    source: Vec<char>,
+    at: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<char> { self.source.get(self.at).copied() }
+
+    fn take(&mut self, text: &str) -> bool {
+        let count = text.chars().count();
+        if self.at + count > self.source.len() || !text.chars().enumerate().all(|(index, c)| self.source[self.at + index] == c) {
+            return false;
+        }
+        self.at += count;
+        true
+    }
+
+    fn alternatives(&mut self) -> Vec<Vec<Node>> {
+        let mut all = Vec::new();
+        let mut sequence = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == ')' { break; }
+            if c == '|' {
+                self.at += 1;
+                all.push(std::mem::take(&mut sequence));
+                continue;
+            }
+            let node = self.atom();
+            let node = self.repeated(node);
+            sequence.push(node);
+        }
+        all.push(sequence);
+        all
+    }
+
+    fn repeated(&mut self, node: Node) -> Node {
+        let (least, most) = match self.peek() {
+            Some('?') => (0, 1),
+            Some('*') => (0, usize::MAX),
+            Some('+') => (1, usize::MAX),
+            _ => return node,
+        };
+        self.at += 1;
+        let lazy = self.take("?");
+        Node::Repeat(vec![vec![node]], least, most, lazy)
+    }
+
+    fn atom(&mut self) -> Node {
+        for (open, ahead, wanted) in [("(?!", true, false), ("(?=", true, true), ("(?<!", false, false), ("(?<=", false, true)] {
+            if self.take(open) {
+                let inner = self.alternatives();
+                self.at += 1;
+                return Node::Look(ahead, wanted, inner);
+            }
+        }
+        if self.take("(?:") || self.take("(") {
+            let inner = self.alternatives();
+            self.at += 1;
+            return Node::Group(inner);
+        }
+        let c = self.source[self.at];
+        self.at += 1;
+        match c {
+            '.' => Node::Any,
+            '^' => Node::Start,
+            '$' => Node::End,
+            '[' => self.class(),
+            '\\' => {
+                let escaped = self.source[self.at];
+                self.at += 1;
+                match shorthand(escaped) {
+                    Some((negated, ranges)) => Node::Class(negated, ranges),
+                    None => Node::Char(literal(escaped)),
+                }
+            }
+            c => Node::Char(c.to_ascii_lowercase()),
+        }
+    }
+
+    fn class(&mut self) -> Node {
+        let negated = self.take("^");
+        let mut ranges = Vec::new();
+        while let Some(c) = self.peek() {
+            self.at += 1;
+            if c == ']' { break; }
+            let mut low = c;
+            if c == '\\' {
+                let escaped = self.source[self.at];
+                self.at += 1;
+                if let Some((false, mut inner)) = shorthand(escaped) {
+                    ranges.append(&mut inner);
+                    continue;
+                }
+                low = literal(escaped);
+            }
+            let ranged = self.peek() == Some('-') && self.source.get(self.at + 1).is_some_and(|next| *next != ']');
+            let high = if ranged {
+                let high = self.source[self.at + 1];
+                self.at += 2;
+                high
+            } else { low };
+            ranges.push((low.to_ascii_lowercase(), high.to_ascii_lowercase()));
+        }
+        Node::Class(negated, ranges)
+    }
+}
+
+fn literal(c: char) -> char {
+    match c { 'n' => '\n', 't' => '\t', 'r' => '\r', c => c.to_ascii_lowercase() }
+}
+
+fn shorthand(c: char) -> Option<(bool, Vec<(char, char)>)> {
+    let ranges = match c.to_ascii_lowercase() {
+        'd' => vec![('0', '9')],
+        's' => vec![(' ', ' '), ('\t', '\r'), ('\u{a0}', '\u{a0}'), ('\u{feff}', '\u{feff}')],
+        'w' => vec![('a', 'z'), ('0', '9'), ('_', '_')],
+        _ => return None,
+    };
+    Some((c.is_ascii_uppercase(), ranges))
+}
+
+pub struct Pattern {
+    alternatives: Vec<Vec<Node>>,
+}
+
+impl Pattern {
+    pub fn new(source: &str) -> Self {
+        let mut parser = Parser { source: source.chars().collect(), at: 0 };
+        Self { alternatives: parser.alternatives() }
+    }
+
+    /// Reads a pattern that a person typed, which may be malformed.
+    pub fn checked(source: &str) -> Result<Self, &'static str> {
+        let mut depth = 0usize;
+        let mut class = false;
+        let mut operand = false;
+        let mut chars = source.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' && chars.next().is_none() { return Err("\\ at end of pattern"); }
+            if class {
+                class = c != ']';
+                continue;
+            }
+            match c {
+                '[' => class = true,
+                '(' => {
+                    depth += 1;
+                    if chars.peek() == Some(&'?') {
+                        chars.next();
+                        if chars.peek() == Some(&'<') { chars.next(); }
+                        if !matches!(chars.next(), Some(':' | '=' | '!')) { return Err("Invalid group"); }
+                    }
+                }
+                ')' => depth = depth.checked_sub(1).ok_or("Unmatched ')'")?,
+                '*' | '+' if !operand => return Err("Nothing to repeat"),
+                '?' if !operand => return Err("Nothing to repeat"),
+                _ => (),
+            }
+            operand = !matches!(c, '(' | '|' | '^' | '*' | '+') || (matches!(c, '*' | '+') && chars.peek() == Some(&'?'));
+        }
+        if class { return Err("Unterminated character class"); }
+        if depth != 0 { return Err("Unterminated group"); }
+        Ok(Self::new(source))
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        let text: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+        self.matches_folded(&text)
+    }
+
+    fn matches_folded(&self, text: &[char]) -> bool {
+        (0..text.len() + 1).any(|start| choose(&self.alternatives, text, start, &mut |_| true))
+    }
+}
+
+/// Whether any of these patterns, written as in Pi's source, occurs in the text.
+pub fn any(patterns: &[&str], text: &str) -> bool {
+    let folded: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    patterns.iter().any(|source| Pattern::new(source).matches_folded(&folded))
+}
+
+fn choose(alternatives: &[Vec<Node>], text: &[char], at: usize, next: &mut dyn FnMut(usize) -> bool) -> bool {
+    for sequence in alternatives {
+        if follow(sequence.as_slice(), text, at, next) { return true; }
+    }
+    false
+}
+
+fn single(node: &Node, c: char) -> Option<bool> {
+    match node {
+        Node::Char(wanted) => Some(*wanted == c),
+        Node::Any => Some(c != '\n' && c != '\r'),
+        Node::Class(negated, ranges) => Some(ranges.iter().any(|(low, high)| *low <= c && c <= *high) != *negated),
+        _ => None,
+    }
+}
+
+fn follow(sequence: &[Node], text: &[char], at: usize, next: &mut dyn FnMut(usize) -> bool) -> bool {
+    let Some(node) = sequence.first() else { return next(at); };
+    let rest = &sequence[1..];
+    match node {
+        Node::Start => at == 0 && follow(rest, text, at, next),
+        Node::End => at == text.len() && follow(rest, text, at, next),
+        Node::Look(ahead, wanted, inner) => {
+            let found = if *ahead { choose(inner, text, at, &mut |_| true) } else {
+                (0..at + 1).rev().any(|start| choose(inner, text, start, &mut |end| end == at))
+            };
+            found == *wanted && follow(rest, text, at, next)
+        }
+        Node::Group(inner) => choose(inner, text, at, &mut |end| follow(rest, text, end, next)),
+        Node::Repeat(inner, least, most, lazy) => repeat(inner, (*least, *most, *lazy), text, at, &mut |end| follow(rest, text, end, next)),
+        node => text.get(at).is_some_and(|c| single(node, *c) == Some(true)) && follow(rest, text, at + 1, next),
+    }
+}
+
+fn repeat(inner: &[Vec<Node>], limits: (usize, usize, bool), text: &[char], at: usize, next: &mut dyn FnMut(usize) -> bool) -> bool {
+    let (least, most, lazy) = limits;
+    if let [sequence] = inner {
+        if let [node] = sequence.as_slice() {
+            // One character at a time needs no recursion, so long error bodies can't exhaust the stack.
+            if matches!(node, Node::Char(_) | Node::Any | Node::Class(_, _)) {
+                let mut longest = 0;
+                while longest < most && text.get(at + longest).is_some_and(|c| single(node, *c) == Some(true)) { longest += 1; }
+                if longest < least { return false; }
+                return if lazy { (least..longest + 1).any(|count| next(at + count)) }
+                    else { (least..longest + 1).rev().any(|count| next(at + count)) };
+            }
+        }
+    }
+    if lazy && least == 0 && next(at) { return true; }
+    if most > 0 {
+        let limits = (least.saturating_sub(1), if most == usize::MAX { most } else { most - 1 }, lazy);
+        if choose(inner, text, at, &mut |end| (end > at || least > 0) && repeat(inner, limits, text, end, next)) { return true; }
+    }
+    !lazy && least == 0 && next(at)
+}

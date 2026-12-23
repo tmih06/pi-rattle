@@ -1,0 +1,1438 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value};
+use crate::summaries::{Files, Preparation};
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::str;
+use std::string::{String, ToString};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::vec::Vec;
+
+pub fn discover(root: &str) -> Value {
+    let mut sessions = Vec::new();
+    let Ok(projects) = fs::read_dir(root) else { return Value::Array(sessions); };
+    for project in projects {
+        let Ok(project) = project else { continue; };
+        let directory = project.path();
+        if !fs::metadata(&directory).is_ok_and(|stat| stat.is_dir()) { continue; }
+        list_directory(&directory, &mut sessions);
+    }
+    sort_sessions(&mut sessions);
+    Value::Array(sessions)
+}
+
+/// The sessions of one directory, newest first; a custom directory may hold other projects' sessions.
+pub fn list(directory: &PathBuf, cwd: Option<&str>) -> Vec<Value> {
+    let mut sessions = Vec::new();
+    list_directory(directory, &mut sessions);
+    if let Some(cwd) = cwd { sessions.retain(|info| field(info, "cwd") == Some(cwd)); }
+    sort_sessions(&mut sessions);
+    sessions
+}
+
+fn list_directory(directory: &PathBuf, sessions: &mut Vec<Value>) {
+    let Ok(files) = fs::read_dir(directory) else { return; };
+    for file in files {
+        let Ok(file) = file else { continue; };
+        let path = file.path();
+        let Some(spelling) = path.as_path().to_str() else { continue; };
+        if !spelling.ends_with(".jsonl") { continue; }
+        if let Some(info) = session_info(&path, spelling) { sessions.push(info); }
+    }
+}
+
+fn sort_sessions(sessions: &mut Vec<Value>) {
+    sessions.sort_by(|left, right| field(right, "modified").cmp(&field(left, "modified"))
+        .then_with(|| field(right, "path").cmp(&field(left, "path"))));
+}
+
+pub enum SessionMatch {
+    Local(PathBuf),
+    Global(PathBuf, String),
+}
+
+pub fn resolve_id(directory: &PathBuf, root: &PathBuf, cwd: &str, custom_dir: bool, id: &str) -> Option<SessionMatch> {
+    if let Some(path) = find_session(directory, cwd, Some(id)) { return Some(SessionMatch::Local(path)); }
+    let mut local = Vec::new();
+    list_directory(directory, &mut local);
+    sort_sessions(&mut local);
+    let prefix = |info: &&Value| field(info, "id").is_some_and(|candidate| candidate.starts_with(id));
+    if let Some(path) = local.iter().filter(|info| !custom_dir || field(info, "cwd") == Some(cwd))
+        .find(prefix).and_then(|info| field(info, "path")) {
+        return Some(SessionMatch::Local(PathBuf::from(path)));
+    }
+    let all = if custom_dir { local } else {
+        let Value::Array(sessions) = discover(root.as_path().to_str()?) else { return None; };
+        sessions
+    };
+    let found = all.iter().find(|info| field(info, "id") == Some(id)).or_else(|| all.iter().find(prefix))?;
+    Some(SessionMatch::Global(PathBuf::from(field(found, "path")?), String::from(field(found, "cwd")?)))
+}
+
+pub fn find_session(directory: &PathBuf, cwd: &str, id: Option<&str>) -> Option<PathBuf> {
+    let mut newest = None;
+    for entry in fs::read_dir(directory).ok()? {
+        let Ok(entry) = entry else { continue; };
+        let path = entry.path();
+        if !path.as_path().to_str().is_some_and(|path| path.ends_with(".jsonl")) { continue; }
+        let Ok(stat) = fs::metadata(&path) else { continue; };
+        if !stat.is_file() { continue; }
+        let Ok(modified) = stat.modified() else { continue; };
+        if newest.as_ref().is_some_and(|(previous, _)| modified <= *previous) { continue; }
+        let Ok(file) = fs::File::open(&path) else { continue; };
+        let mut line = String::new();
+        if BufReader::new(file.take(1024 * 1024)).read_line(&mut line).is_err() { continue; }
+        let Ok(header) = json::parse_record(line.as_str()) else { continue; };
+        if field(&header, "type") != Some("session") || field(&header, "cwd") != Some(cwd) { continue; }
+        let Some(header_id) = field(&header, "id") else { continue; };
+        if id.is_some_and(|id| id != header_id) { continue; }
+        newest = Some((modified, path));
+    }
+    newest.map(|(_, path)| path)
+}
+
+fn session_info(path: &PathBuf, spelling: &str) -> Option<Value> {
+    let stat = fs::metadata(path).ok()?;
+    if !stat.is_file() || stat.len() > 64 * 1024 * 1024 { return None; }
+    let input = fs::read_to_string(path).ok()?;
+    let mut records = input.as_str().lines().filter_map(|line| json::parse(line).ok());
+    let header = records.next()?;
+    if field(&header, "type") != Some("session") { return None; }
+    let id = field(&header, "id")?;
+    let mut name = None;
+    let mut activity = 0u64;
+    let mut count = 0u64;
+    let mut first = String::new();
+    let mut all = Vec::new();
+    for entry in records {
+        let kind = field(&entry, "type");
+        if kind == Some("session_info") {
+            name = field(&entry, "name").map(|name| String::from(name.trim())).filter(|name| !name.is_empty());
+        }
+        if kind != Some("message") { continue; }
+        count += 1;
+        let Some(message) = json::get(&entry, "message") else { continue; };
+        let role = field(message, "role");
+        if !matches!(role, Some("user" | "assistant")) { continue; }
+        if let Some(Value::Number(millis)) = json::get(message, "timestamp") {
+            if let Ok(millis) = millis.as_str().parse::<u64>() { activity = activity.max(millis); }
+        }
+        let content = match json::get(message, "content") {
+            Some(Value::Text(content)) => content.clone(),
+            Some(Value::Array(blocks)) => {
+                let mut content = String::new();
+                for block in blocks {
+                    if field(block, "type") != Some("text") { continue; }
+                    if let Some(part) = field(block, "text") {
+                        if !content.is_empty() { content.push(' '); }
+                        content.push_str(part);
+                    }
+                }
+                content
+            }
+            _ => continue,
+        };
+        if content.is_empty() { continue; }
+        if first.is_empty() && role == Some("user") { first = content.clone(); }
+        all.push(content);
+    }
+    let created = field(&header, "timestamp").map(text).unwrap_or(Value::Null);
+    let modified = if activity > 0 { timestamp(activity).ok() } else { None }
+        .unwrap_or_else(|| created.clone());
+    let mut info = vec![(String::from("path"), text(spelling)), (String::from("id"), text(id)),
+        (String::from("cwd"), text(field(&header, "cwd").unwrap_or(""))),
+        (String::from("created"), created), (String::from("modified"), modified),
+        (String::from("messageCount"), number(count)),
+        (String::from("firstMessage"), if first.is_empty() { text("(no messages)") } else { Value::Text(first) }),
+        (String::from("allMessagesText"), Value::Text(all.join(" ")))];
+    if let Some(name) = name { info.push((String::from("name"), Value::Text(name))); }
+    if let Some(parent) = field(&header, "parentSession") { info.push((String::from("parentSessionPath"), text(parent))); }
+    Some(Value::Object(info))
+}
+
+unsafe extern "C" {
+    fn pi_session_timestamp(millis: u64, buffer: *mut u8, capacity: usize) -> usize;
+    fn pi_session_local_time(millis: u64, fields: *mut i32) -> i32;
+}
+
+/// Year, month, day, hour and minute where the user is.
+pub fn local_time(millis: u64) -> [i32; 5] {
+    let mut fields = [0; 5];
+    unsafe { pi_session_local_time(millis, fields.as_mut_ptr()); }
+    fields
+}
+
+/// An entry in the session's tree, whose relatives are given by their index.
+pub struct TreeEntry<'a> {
+    pub entry: &'a Value,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub label: Option<&'a str>,
+    /// When the label was set.
+    pub labeled: Option<&'a str>,
+}
+
+pub struct Journal {
+    file: Option<fs::File>,
+    persistent: bool,
+    path: PathBuf,
+    header: Value,
+    entries: Vec<Value>,
+    by_id: HashMap<String, usize>,
+    leaf: Option<usize>,
+    serial: usize,
+}
+
+impl Journal {
+    pub fn header(&self) -> &Value { &self.header }
+
+    pub fn entries(&self) -> &[Value] { &self.entries }
+
+    /// The same session without its file.
+    pub fn copy(&self) -> Journal {
+        Journal { file: None, persistent: false, path: PathBuf::new(), header: self.header.clone(), entries: self.entries.clone(),
+            by_id: self.by_id.clone(), leaf: self.leaf, serial: self.serial }
+    }
+
+    pub fn in_memory(id: &str) -> Result<Journal, &'static str> {
+        let mut journal = Journal::new(None, PathBuf::new(), ephemeral_header(id)?);
+        journal.persistent = false;
+        Ok(journal)
+    }
+
+    pub fn pending(directory: &PathBuf, id: &str) -> Result<Journal, &'static str> {
+        let header = ephemeral_header(id)?;
+        let stamp = field(&header, "timestamp").ok_or("missing session timestamp")?;
+        let stamp = stamp.replace(':', "-").replace('.', "-");
+        Ok(Journal::new(None, directory.join(format!("{}_{}.jsonl", stamp, id)), header))
+    }
+
+    pub fn path(&self) -> &PathBuf { &self.path }
+
+    pub fn id(&self) -> &str { field(&self.header, "id").unwrap_or("") }
+
+    pub fn set_parent_session(&mut self, parent: &str) {
+        if let Value::Object(fields) = &mut self.header {
+            json::set_entry(fields, String::from("parentSession"), text(parent));
+        }
+    }
+
+    pub fn clone_from(source: &PathBuf, directory: &PathBuf, id: &str) -> Result<Journal, &'static str> {
+        let original = Journal::read_existing(source.clone())?;
+        let mut fork = Journal::pending(directory, id)?;
+        let Value::Object(fields) = &mut fork.header else { return Err("invalid session header"); };
+        fields.push((String::from("parentSession"), text(source.as_path().to_str().ok_or("invalid parent session path")?)));
+        fs::create_dir_all(directory).map_err(|_| "could not create session directory")?;
+        let mut options = fs::OpenOptions::new();
+        options.append(true).create_new(true).mode(0o600);
+        fork.file = Some(options.open(&fork.path).map_err(|_| "could not create session file")?);
+        let entries = original.entries.iter().collect::<Vec<_>>();
+        if let Err(error) = fork.write_initial(&entries) {
+            let _ = fs::remove_file(&fork.path);
+            return Err(error);
+        }
+        Ok(fork)
+    }
+
+    pub fn is_pending(&self) -> bool { self.file.is_none() }
+
+    pub fn name(&self) -> Option<&str> {
+        self.entries.iter().rev().find(|entry| field(entry, "type") == Some("session_info"))
+            .and_then(|entry| field(entry, "name")).map(str::trim).filter(|name| !name.is_empty())
+    }
+
+    pub fn set_name(&mut self, name: &str) -> Result<(), &'static str> {
+        self.append_entry("session_info", vec![(String::from("name"), text(name))], now())
+    }
+
+    pub fn open(path: &str) -> Result<Journal, &'static str> {
+        let path = PathBuf::from(path);
+        let mut options = fs::OpenOptions::new();
+        options.append(true).mode(0o600);
+        match fs::metadata(&path) {
+            Ok(_) => {
+                let mut journal = Journal::read_existing(path)?;
+                journal.file = Some(options.open(&journal.path).map_err(|_| "could not open session file")?);
+                Ok(journal)
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound) => Journal::create(path, None, &[]),
+            Err(_) => Err("could not inspect session file"),
+        }
+    }
+
+    pub fn open_for_rpc(path: &str) -> Result<Journal, &'static str> {
+        let path = PathBuf::from(path);
+        if matches!(fs::metadata(&path), Err(error) if matches!(error.kind(), ErrorKind::NotFound)) {
+            let id = new_id()?;
+            return Ok(Journal::new(None, path, ephemeral_header(id.trim())?));
+        }
+        Journal::open(path.as_path().to_str().ok_or("invalid session path")?)
+    }
+
+    pub fn read_existing(path: PathBuf) -> Result<Journal, &'static str> {
+        Self::read_existing_source(path).map(|(journal, _)| journal)
+    }
+
+    pub fn read_existing_source(path: PathBuf) -> Result<(Journal, String), &'static str> {
+        let stat = fs::metadata(&path).map_err(|_| "could not inspect session file")?;
+        if !stat.is_file() || stat.len() > 64 * 1024 * 1024 { return Err("invalid session file"); }
+        let input = fs::read_to_string(&path).map_err(|_| "could not read session file")?;
+        let mut lines = input.as_str().lines();
+        let header = json::parse_record(lines.next().ok_or("missing session header")?).map_err(|_| "invalid session header")?;
+        if field(&header, "type") != Some("session") || field(&header, "id").is_none()
+            || !matches!(json::get(&header, "version"), Some(Value::Number(version)) if version.as_str() == "3") {
+            return Err("expected a version 3 session file");
+        }
+        if !input.as_str().ends_with('\n') { return Err("incomplete session file"); }
+        let mut journal = Journal::new(None, path, header);
+        for line in lines {
+            let entry = json::parse_record(line).map_err(|_| "invalid session entry")?;
+            journal.index(entry)?;
+        }
+        Ok((journal, input))
+    }
+
+    pub fn import_into(&mut self, directory: &PathBuf, source: &str) -> Result<(), &'static str> {
+        let path = self.path.as_path();
+        let name = path.file_name().and_then(|part| part.to_str()).ok_or("invalid session file name")?;
+        let mut destination = directory.join(name);
+        let mut options = fs::OpenOptions::new();
+        options.append(true).mode(0o600);
+        if destination == self.path || fs::canonicalize(&destination).ok().is_some_and(|resolved|
+            fs::canonicalize(&self.path).ok().as_ref() == Some(&resolved)) {
+            self.file = Some(options.open(&self.path).map_err(|_| "could not open session file")?);
+            return Ok(());
+        }
+        fs::create_dir_all(directory).map_err(|_| "could not create session directory")?;
+        options.create_new(true);
+        let stem = path.file_stem().and_then(|part| part.to_str()).ok_or("invalid session file name")?;
+        let extension = path.extension().and_then(|part| part.to_str()).map(|ext| format!(".{}", ext)).unwrap_or_default();
+        for suffix in 1..=10_000 {
+            match options.open(&destination) {
+                Ok(mut file) => {
+                    if file.write_all(source.as_bytes()).is_err() {
+                        let _ = fs::remove_file(&destination);
+                        return Err("could not copy session file");
+                    }
+                    self.path = destination;
+                    self.file = Some(file);
+                    return Ok(());
+                }
+                Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) => {
+                    destination = directory.join(format!("{}-{}{}", stem, suffix, extension));
+                }
+                Err(_) => return Err("could not create session file"),
+            }
+        }
+        Err("could not allocate session file name")
+    }
+
+    fn new(file: Option<fs::File>, path: PathBuf, header: Value) -> Journal {
+        Journal { file, persistent: true, path, header, entries: Vec::new(), by_id: HashMap::new(), leaf: None, serial: 0 }
+    }
+
+    fn create(path: PathBuf, parent: Option<&PathBuf>, entries: &[&Value]) -> Result<Journal, &'static str> {
+        let cwd = env::current_dir().map_err(|_| "could not read working directory")?;
+        let millis = now();
+        let mut fields = vec![
+            (String::from("type"), text("session")), (String::from("version"), number(3)),
+            (String::from("id"), Value::Text(format!("{}-{}", millis, std::process::id()))),
+            (String::from("timestamp"), timestamp(millis)?),
+            (String::from("cwd"), text(cwd.as_path().to_str().ok_or("invalid working directory")?)),
+        ];
+        if let Some(parent) = parent {
+            let parent = cwd.join(parent);
+            fields.push((String::from("parentSession"), text(parent.as_path().to_str().ok_or("invalid parent session path")?)));
+        }
+        let mut options = fs::OpenOptions::new();
+        options.append(true).create_new(true).mode(0o600);
+        let file = options.open(&path).map_err(|_| "could not create session file")?;
+        let mut journal = Journal::new(Some(file), path, Value::Object(fields));
+        if let Err(error) = journal.write_initial(entries) {
+            let _ = fs::remove_file(&journal.path);
+            return Err(error);
+        }
+        Ok(journal)
+    }
+
+    fn write_initial(&mut self, entries: &[&Value]) -> Result<(), &'static str> {
+        let file = self.file.as_mut().ok_or("missing session file")?;
+        file.write_all(json::stringify_record(&self.header).as_bytes()).map_err(|_| "could not write session header")?;
+        for entry in entries {
+            self.index((*entry).clone())?;
+            self.file.as_mut().unwrap().write_all(json::stringify_record(entry).as_bytes()).map_err(|_| "could not write session entry")?;
+        }
+        Ok(())
+    }
+
+    fn index(&mut self, entry: Value) -> Result<(), &'static str> {
+        let id = field(&entry, "id").ok_or("missing session entry ID")?;
+        if self.by_id.contains_key(id) { return Err("duplicate session entry ID"); }
+        match json::get(&entry, "parentId") {
+            Some(Value::Null) => (),
+            Some(Value::Text(parent)) if self.by_id.contains_key(parent.as_str()) => (),
+            _ => return Err("invalid session parent ID"),
+        }
+        self.by_id.insert(String::from(id), self.entries.len());
+        self.leaf = Some(self.entries.len());
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub fn append(&mut self, messages: &[Value]) -> Result<(), &'static str> {
+        for message in messages {
+            let fields = vec![(String::from("message"), message.clone())];
+            self.append_entry("message", fields, now())?;
+        }
+        Ok(())
+    }
+
+    pub fn append_model(&mut self, provider: &str, id: &str) -> Result<(), &'static str> {
+        self.append_entry("model_change", vec![(String::from("provider"), text(provider)),
+            (String::from("modelId"), text(id))], now())
+    }
+
+    pub fn append_thinking_level(&mut self, level: &str) -> Result<(), &'static str> {
+        let id = self.next_id();
+        self.append_thinking_level_with_id(level, id)
+    }
+
+    pub fn append_thinking_level_with_id(&mut self, level: &str, id: String) -> Result<(), &'static str> {
+        self.write_entry("thinking_level_change", vec![(String::from("thinkingLevel"), text(level))], now(), id)
+    }
+
+    pub fn thinking_level(&self) -> Option<&str> {
+        self.branch_entries().into_iter().rev().find(|entry| field(entry, "type") == Some("thinking_level_change"))
+            .and_then(|entry| field(entry, "thinkingLevel"))
+    }
+
+    pub fn append_message(&mut self, id: &str, message: &Value) -> Result<(), &'static str> {
+        if id.is_empty() || self.by_id.contains_key(id) { return Err("invalid or duplicate session entry ID"); }
+        self.write_entry("message", vec![(String::from("message"), message.clone())], now(), String::from(id))
+    }
+
+    pub fn append_context_edit(&mut self, id: &str, target: &str, replacement: &Value) -> Result<(), &'static str> {
+        if id.is_empty() || self.by_id.contains_key(id) { return Err("invalid or duplicate session entry ID"); }
+        let branch = self.branch_entries();
+        let target_entry = branch.iter().find(|entry| field(entry, "id") == Some(target)).ok_or("context edit target not on active branch")?;
+        let role = json::get(target_entry, "message").and_then(|message| field(message, "role"));
+        if !matches!(role, Some("user" | "assistant" | "toolResult")) { return Err("entry does not contribute editable model content"); }
+        let replacement = match (replacement, json::get(replacement, "content")) {
+            (Value::Null, _) => Value::Null,
+            (_, Some(Value::Text(content))) if matches!(role, Some("assistant" | "toolResult")) =>
+                object([("content", Value::Array(vec![object([("type", text("text")), ("text", text(content.as_str()))])]))]),
+            (_, Some(Value::Text(_) | Value::Array(_))) => replacement.clone(),
+            _ => return Err("expected context edit content"),
+        };
+        self.write_entry("context_edit", vec![(String::from("targetId"), text(target)),
+            (String::from("replacement"), replacement)], now(), String::from(id))
+    }
+
+    pub fn model(&self) -> Option<(&str, &str)> {
+        self.branch_entries().into_iter().rev().find_map(|entry| match field(entry, "type") {
+            Some("model_change") => Some((field(entry, "provider")?, field(entry, "modelId")?)),
+            Some("message") => {
+                let message = json::get(entry, "message")?;
+                if field(message, "role") != Some("assistant") { return None; }
+                Some((field(message, "provider")?, field(message, "model")?))
+            }
+            _ => None,
+        })
+    }
+
+    pub fn omit_message(&mut self, id: Value) -> Result<(), &'static str> {
+        self.append_entry("context_edit", vec![(String::from("targetId"), id),
+            (String::from("replacement"), Value::Null)], now())
+    }
+
+    pub fn omit_last_truncated_attempt(&mut self, model: &Value) -> Result<bool, &'static str> {
+        let projected = self.projected_messages();
+        let Some(index) = projected.iter().rposition(|(_, message)| field(message, "role") == Some("assistant"))
+            else { return Ok(false); };
+        let (source, message) = &projected[index];
+        let cutoff = self.last_compaction_time();
+        if field(message, "stopReason") != Some("length") ||
+            field(message, "provider").is_none() || field(message, "provider") != field(model, "provider") ||
+            field(message, "model") != field(model, "id") ||
+            (cutoff > 0 && numeric_field(message, "timestamp") <= cutoff) ||
+            json::get(message, "usage").map_or(0, |usage| numeric_field(usage, "output")) >= numeric_field(model, "maxTokens") {
+            return Ok(false);
+        }
+        let calls: Vec<&str> = match json::get(message, "content") {
+            Some(Value::Array(content)) => content.iter().filter(|block| field(block, "type") == Some("toolCall"))
+                .filter_map(|block| field(block, "id")).collect(),
+            _ => Vec::new(),
+        };
+        let branch = self.branch_entries();
+        let mut targets = vec![json::get(branch[*source], "id").cloned().ok_or("missing assistant entry ID")?];
+        for (source, message) in &projected[index + 1..] {
+            if field(message, "role") == Some("toolResult") && field(message, "toolCallId").is_some_and(|id| calls.contains(&id)) {
+                targets.push(json::get(branch[*source], "id").cloned().ok_or("missing tool result entry ID")?);
+            }
+        }
+        for target in targets { self.omit_message(target)?; }
+        Ok(true)
+    }
+
+    fn append_entry(&mut self, kind: &str, fields: Vec<(String, Value)>, millis: u64) -> Result<(), &'static str> {
+        let id = self.next_id();
+        self.write_entry(kind, fields, millis, id)
+    }
+
+    pub fn next_id(&mut self) -> String {
+        let id = loop {
+            self.serial += 1;
+            let id = format!("{:08x}", self.serial);
+        if !self.by_id.contains_key(id.as_str()) { break id; }
+        };
+        id
+    }
+
+    pub fn append_boundary(&mut self, drafts: &[Value]) -> Result<Vec<Value>, &'static str> {
+        let start = self.entries.len();
+        for draft in drafts {
+            let millis = now();
+            match field(draft, "type") {
+                Some("compaction") => {
+                    let summary = field(draft, "summary").ok_or("expected compaction summary")?;
+                    let kept = match json::get(draft, "firstKeptEntryId") {
+                        Some(Value::Null) => None,
+                        Some(id @ Value::Text(_)) => Some(id.clone()),
+                        _ => return Err("expected compaction boundary"),
+                    };
+                    let tokens = self.messages().iter().map(estimate).sum();
+                    self.append_compaction(summary, kept, tokens, json::get(draft, "details"), json::get(draft, "usage"), true, None)?;
+                }
+                Some("context_edit") => {
+                    let id = self.next_id();
+                    let target = field(draft, "targetId").ok_or("expected context edit target")?;
+                    let replacement = json::get(draft, "replacement").ok_or("expected context edit replacement")?;
+                    self.append_context_edit(id.as_str(), target, replacement)?;
+                }
+                Some(kind @ ("custom" | "custom_message")) => {
+                    let custom_type = field(draft, "customType").ok_or("expected custom entry type")?;
+                    let mut fields = vec![(String::from("customType"), text(custom_type))];
+                    let keys = if kind == "custom" { &["data"][..] } else { &["content", "display", "details"][..] };
+                    for &key in keys {
+                        if let Some(value) = json::get(draft, key) { fields.push((String::from(key), value.clone())); }
+                    }
+                    self.append_entry(kind, fields, millis)?;
+                }
+                _ => return Err("unknown boundary draft type"),
+            }
+        }
+        Ok(self.entries[start..].to_vec())
+    }
+
+    /// Takes over an entry of a copy of this session, at the end of what is here now.
+    pub fn adopt(&mut self, entry: &Value) -> Result<(), &'static str> {
+        let Value::Object(fields) = entry else { return Err("expected a session entry"); };
+        let fields = fields.iter().filter(|(key, _)| !matches!(key.as_str(), "type" | "id" | "parentId" | "timestamp")).cloned().collect();
+        let millis = field(entry, "timestamp").and_then(parse_timestamp).unwrap_or_else(now);
+        self.write_entry(field(entry, "type").unwrap_or(""), fields, millis, String::from(field(entry, "id").unwrap_or("")))
+    }
+
+    /// Makes a copy like the session that it was made of, which only grew since if `grown` says so.
+    pub fn follow(&mut self, journal: &Journal, grown: bool) -> Result<(), &'static str> {
+        if !grown || journal.id() != self.id() || journal.entries.len() < self.entries.len() {
+            *self = journal.copy();
+        } else {
+            for entry in &journal.entries[self.entries.len()..] { self.index(entry.clone())?; }
+            self.leaf = journal.leaf;
+            self.serial = journal.serial;
+        }
+        self.path = journal.path.clone();
+        Ok(())
+    }
+
+    pub fn last_entry_ids(&self, count: usize) -> Vec<Value> {
+        self.entries.iter().rev().take(count).rev()
+            .filter_map(|entry| json::get(entry, "id").cloned()).collect()
+    }
+
+    fn write_entry(&mut self, kind: &str, mut fields: Vec<(String, Value)>, millis: u64, id: String) -> Result<(), &'static str> {
+        if kind == "compaction" && !fields.iter().any(|(key, _)| key.as_str() == "firstKeptEntryId") {
+            fields.push((String::from("firstKeptEntryId"), text(id.as_str())));
+        }
+        let mut entry = vec![(String::from("type"), text(kind)), (String::from("id"), Value::Text(id)), (String::from("parentId"), self.leaf_id()),
+            (String::from("timestamp"), timestamp(millis)?)];
+        entry.extend(fields);
+        let entry = Value::Object(entry);
+        if self.by_id.contains_key(field(&entry, "id").unwrap_or("")) { return Err("duplicate session entry ID"); }
+        if self.persistent && self.file.is_none() && kind == "message" &&
+            matches!(json::get(&entry, "message").and_then(|message| field(message, "role")), Some("user" | "assistant")) {
+            let parent = self.path.as_path().parent().ok_or("missing session directory")?;
+            fs::create_dir_all(parent).map_err(|_| "could not create session directory")?;
+            let mut options = fs::OpenOptions::new();
+            options.append(true).create_new(true).mode(0o600);
+            let mut file = options.open(&self.path).map_err(|_| "could not create session file")?;
+            let result = file.write_all(json::stringify_record(&self.header).as_bytes()).and_then(|_| {
+                for entry in &self.entries { file.write_all(json::stringify_record(entry).as_bytes())?; }
+                file.write_all(json::stringify_record(&entry).as_bytes())
+            });
+            if result.is_err() {
+                let _ = fs::remove_file(&self.path);
+                return Err("could not write initial session entries");
+            }
+            self.file = Some(file);
+        } else if let Some(file) = self.file.as_mut() {
+            file.write_all(json::stringify_record(&entry).as_bytes()).map_err(|_| "could not append session entry")?;
+        }
+        self.index(entry)
+    }
+
+    pub fn branch(&mut self, target: Option<&str>) -> Result<(), &'static str> {
+        self.leaf = match target {
+            Some(target) => Some(*self.by_id.get(target).ok_or("session entry not found")?),
+            None => None,
+        };
+        Ok(())
+    }
+
+    pub fn prepare_tree_navigation(&self, id: &str) -> Option<Value> {
+        let index = *self.by_id.get(id)?;
+        let target = &self.entries[index];
+        let editor_text = if field(target, "type") == Some("custom_message") {
+            Some(json::get(target, "content").and_then(content_text).unwrap_or_default())
+        } else if field(target, "type") == Some("message") &&
+            json::get(target, "message").and_then(|message| field(message, "role")) == Some("user") {
+            Some(fork_user_text(target).unwrap_or_default())
+        } else {
+            None
+        };
+        let new_leaf = if editor_text.is_some() { json::get(target, "parentId").cloned().unwrap_or(Value::Null) }
+            else { text(id) };
+        let new_path = self.entries_to(json::text(&new_leaf).and_then(|id| self.by_id.get(id)).copied());
+        let old_path = self.branch_entries();
+        let shared = old_path.iter().zip(new_path.iter())
+            .take_while(|(old, new)| field(old, "id") == field(new, "id")).count();
+        let common = shared.checked_sub(1).and_then(|i| json::get(old_path[i], "id")).cloned().unwrap_or(Value::Null);
+        let old_leaf = self.leaf_id();
+        let no_op = json::text(&new_leaf) == Some(id) && json::text(&old_leaf) == Some(id);
+        let abandoned = &old_path[shared..];
+        Some(object([
+            ("oldLeafId", old_leaf), ("newLeafId", new_leaf), ("commonAncestorId", common),
+            ("entriesToSummarize", Value::Array(abandoned.iter().map(|entry| (*entry).clone()).collect())),
+            ("editorText", editor_text.map(Value::Text).unwrap_or(Value::Null)),
+            ("noOp", Value::Bool(no_op)),
+        ]))
+    }
+
+    pub fn append_branch_summary(&mut self, from_id: Value, summary: &Value) -> Result<(), &'static str> {
+        let content = json::get(summary, "summary").and_then(json::text).ok_or("expected branch summary")?;
+        let millis = now();
+        let mut fields = vec![(String::from("summary"), text(content)), (String::from("fromId"), from_id)];
+        fields.push((String::from("fromHook"), Value::Bool(!matches!(json::get(summary, "fromHook"), Some(Value::Bool(false))))));
+        for key in ["details", "usage"] {
+            if let Some(value) = json::get(summary, key) { fields.push((String::from(key), value.clone())); }
+        }
+        self.append_entry("branch_summary", fields, millis)
+    }
+
+    pub fn append_custom_message(&mut self, id: &str, draft: &Value) -> Result<(), &'static str> {
+        if id.is_empty() || self.by_id.contains_key(id) { return Err("invalid or duplicate session entry ID"); }
+        let millis = now();
+        let kind = field(draft, "customType").ok_or("expected custom entry type")?;
+        let mut fields = vec![(String::from("customType"), text(kind))];
+        for key in ["content", "display", "details"] {
+            if let Some(value) = json::get(draft, key) { fields.push((String::from(key), value.clone())); }
+        }
+        self.write_entry("custom_message", fields, millis, String::from(id))
+    }
+
+    pub fn append_info(&mut self, id: &str, name: &str) -> Result<(), &'static str> {
+        if id.is_empty() || self.by_id.contains_key(id) { return Err("invalid or duplicate session entry ID"); }
+        self.write_entry("session_info", vec![(String::from("name"), Value::Text(sanitize_name(name)))], now(), String::from(id))
+    }
+
+    /// Records model-attributed usage that takes no part in the model context.
+    pub fn append_usage(&mut self, id: &str, draft: &Value) -> Result<(), &'static str> {
+        if id.is_empty() || self.by_id.contains_key(id) { return Err("invalid or duplicate session entry ID"); }
+        let mut fields = Vec::new();
+        for name in ["kind", "provider", "model"] {
+            fields.push((String::from(name), text(field(draft, name).ok_or("expected usage attribution")?)));
+        }
+        let usage @ Value::Object(_) = json::get(draft, "usage").ok_or("expected usage")? else { return Err("expected usage"); };
+        fields.push((String::from("usage"), usage.clone()));
+        if let Some(note) = field(draft, "note").filter(|note| !note.is_empty()) { fields.push((String::from("note"), text(note))); }
+        self.write_entry("usage", fields, now(), String::from(id))
+    }
+
+    pub fn append_label(&mut self, id: &str, target: &str, label: Option<&str>) -> Result<(), &'static str> {
+        if !self.by_id.contains_key(target) { return Err("session entry not found"); }
+        if id.is_empty() || self.by_id.contains_key(id) { return Err("invalid or duplicate session entry ID"); }
+        let mut fields = vec![(String::from("targetId"), text(target))];
+        if let Some(label) = label { fields.push((String::from("label"), text(label))); }
+        self.write_entry("label", fields, now(), String::from(id))
+    }
+
+    pub fn fork(&self, target: &str, path: &str) -> Result<Journal, &'static str> {
+        let index = *self.by_id.get(target).ok_or("session entry not found")?;
+        let entries = self.fork_entries(Some(index))?;
+        Journal::create(PathBuf::from(path), Some(&self.path), &entries.iter().collect::<Vec<_>>())
+    }
+
+    pub fn fork_for_rpc(&self, target: Option<&str>, at: bool, directory: Option<&PathBuf>, id: &str)
+        -> Result<(Journal, Option<String>), &'static str> {
+        let (leaf, selected) = if let Some(target) = target {
+            let index = *self.by_id.get(target).ok_or("Invalid entry ID for forking")?;
+            if at { (Some(index), None) } else {
+                let entry = &self.entries[index];
+                let selected = fork_user_text(entry).ok_or("Invalid entry ID for forking")?;
+                let parent = field(entry, "parentId").and_then(|id| self.by_id.get(id)).copied();
+                (parent, Some(selected))
+            }
+        } else {
+            (Some(self.leaf.ok_or("Cannot clone session: no current entry selected")?), None)
+        };
+        if directory.is_some() && leaf.is_some() && self.file.is_none() {
+            return Err("This session has not been saved yet. Send a message before cloning or forking it.");
+        }
+        let entries = self.fork_entries(leaf)?;
+        let mut next = if let Some(directory) = directory {
+            let mut next = Journal::pending(directory, id)?;
+            next.set_parent_session(self.path.as_path().to_str().ok_or("invalid parent session path")?);
+            if entries.iter().any(|entry| field(entry, "type") == Some("message") &&
+                matches!(json::get(entry, "message").and_then(|message| field(message, "role")), Some("user" | "assistant"))) {
+                fs::create_dir_all(directory).map_err(|_| "could not create session directory")?;
+                let mut options = fs::OpenOptions::new();
+                options.append(true).create_new(true).mode(0o600);
+                next.file = Some(options.open(&next.path).map_err(|_| "could not create session file")?);
+            }
+            next
+        } else { Journal::in_memory(id)? };
+        if next.file.is_some() {
+            if let Err(error) = next.write_initial(&entries.iter().collect::<Vec<_>>()) {
+                let _ = fs::remove_file(&next.path);
+                return Err(error);
+            }
+        } else {
+            for entry in entries { next.index(entry)?; }
+        }
+        Ok((next, selected))
+    }
+
+    fn fork_entries(&self, target: Option<usize>) -> Result<Vec<Value>, &'static str> {
+        let mut entries = Vec::new();
+        let mut replacements = HashMap::new();
+        let mut pending = Vec::new();
+        let mut parent = Value::Null;
+        for entry in self.entries_to(target) {
+            let id = field(entry, "id").ok_or("missing session entry ID")?;
+            let kind = field(entry, "type");
+            if kind == Some("label") {
+                pending.push(id);
+                continue;
+            }
+            for label in pending.drain(..) { replacements.insert(label, id); }
+            let Value::Object(mut fields) = entry.clone() else { return Err("invalid session entry"); };
+            json::set_entry(&mut fields, String::from("parentId"), parent);
+            if kind == Some("compaction") {
+                if let Some(kept) = field(entry, "firstKeptEntryId").and_then(|id| replacements.get(id)) {
+                    json::set_entry(&mut fields, String::from("firstKeptEntryId"), text(*kept));
+                }
+            }
+            entries.push(Value::Object(fields));
+            parent = text(id);
+        }
+        let retained: HashMap<&str, ()> = entries.iter().filter_map(|entry| field(entry, "id").map(|id| (id, ()))).collect();
+        let mut labels = Vec::new();
+        for entry in self.entries.iter().rev() {
+            if field(entry, "type") != Some("label") { continue; }
+            let Some(target) = field(entry, "targetId") else { continue; };
+            if !retained.contains_key(target) || labels.iter().any(|(id, _)| *id == target) { continue; }
+            labels.push((target, entry));
+        }
+        for (_, entry) in labels.into_iter().rev() {
+            if !field(entry, "label").is_some_and(|label| !label.is_empty()) { continue; }
+            let Value::Object(mut fields) = entry.clone() else { return Err("invalid label entry"); };
+            json::set_entry(&mut fields, String::from("parentId"), parent);
+            parent = text(field(entry, "id").ok_or("missing session entry ID")?);
+            entries.push(Value::Object(fields));
+        }
+        Ok(entries)
+    }
+
+    pub fn state(&self) -> Value {
+        let model = self.model().map(|(provider, id)| object([("provider", text(provider)), ("modelId", text(id))]))
+            .unwrap_or(Value::Null);
+        object([("header", self.header.clone()), ("entries", Value::Array(self.entries.clone())),
+            ("leafId", self.leaf_id()), ("messages", Value::Array(self.messages())), ("model", model),
+            ("thinkingLevel", text(self.thinking_level().unwrap_or("off")))])
+    }
+
+    pub fn entries_since(&self, since: Option<&str>) -> Option<Value> {
+        let start = match since {
+            Some(id) => self.by_id.get(id).copied()? + 1,
+            None => 0,
+        };
+        Some(object([("entries", Value::Array(self.entries[start..].to_vec())), ("leafId", self.leaf_id())]))
+    }
+
+    pub fn fork_messages(&self) -> Value {
+        let messages = self.entries.iter().filter_map(|entry| {
+            let content = fork_user_text(entry)?;
+            if content.is_empty() { return None; }
+            Some(object([("entryId", text(field(entry, "id")?)), ("text", Value::Text(content))]))
+        }).collect();
+        object([("messages", Value::Array(messages))])
+    }
+
+    /// Every entry with its place in the tree, children by the time they were made.
+    pub fn tree_entries(&self) -> Vec<TreeEntry<'_>> {
+        let mut nodes: Vec<TreeEntry<'_>> = self.entries.iter().map(|entry| {
+            let parent = field(entry, "parentId").and_then(|id| self.by_id.get(id)).copied();
+            TreeEntry { entry, parent, children: Vec::new(), label: None, labeled: None }
+        }).collect();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if let Some(parent) = nodes[index].parent { nodes[parent].children.push(index); }
+            if field(entry, "type") != Some("label") { continue; }
+            if let Some(&target) = field(entry, "targetId").and_then(|id| self.by_id.get(id)) {
+                nodes[target].label = field(entry, "label").filter(|label| !label.is_empty());
+                nodes[target].labeled = field(entry, "timestamp");
+            }
+        }
+        for node in &mut nodes {
+            node.children.sort_by(|&left, &right| field(&self.entries[left], "timestamp").cmp(&field(&self.entries[right], "timestamp")));
+        }
+        nodes
+    }
+
+    pub fn tree(&self) -> Value {
+        let mut roots = Vec::new();
+        let mut nodes: Vec<Value> = vec![Value::Null; self.entries.len()];
+        for (index, node) in self.tree_entries().into_iter().enumerate().rev() {
+            // Entries come after their parents, so what is below this one is done.
+            let children = node.children.iter().map(|&child| std::mem::replace(&mut nodes[child], Value::Null)).collect();
+            let mut fields = vec![(String::from("entry"), node.entry.clone()), (String::from("children"), Value::Array(children))];
+            if let Some(label) = node.label {
+                fields.push((String::from("label"), text(label)));
+                if let Some(stamp) = node.labeled { fields.push((String::from("labelTimestamp"), text(stamp))); }
+            }
+            nodes[index] = Value::Object(fields);
+            if node.parent.is_none() { roots.push(std::mem::replace(&mut nodes[index], Value::Null)); }
+        }
+        roots.reverse();
+        object([("tree", Value::Array(roots)), ("leafId", self.leaf_id())])
+    }
+
+    pub fn entry(&self, id: &str) -> Option<&Value> { self.by_id.get(id).map(|&index| &self.entries[index]) }
+
+    pub fn compaction_count(&self) -> usize {
+        self.entries.iter().filter(|entry| field(entry, "type") == Some("compaction")).count()
+    }
+
+    pub fn last_compaction_time(&self) -> u64 {
+        let branch = self.branch_entries();
+        branch.iter().rev().find(|entry| field(entry, "type") == Some("compaction"))
+            .and_then(|entry| field(entry, "timestamp")).and_then(parse_timestamp).unwrap_or(0)
+    }
+
+    pub fn messages(&self) -> Vec<Value> {
+        self.projected_messages().into_iter().map(|(_, message)| message).collect()
+    }
+
+    pub fn projection(&self) -> Value {
+        let branch = self.branch_entries();
+        let compacted = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"));
+        let first_kept = compacted.and_then(|index| field(branch[index], "firstKeptEntryId"))
+            .and_then(|id| branch.iter().position(|entry| field(entry, "id") == Some(id)))
+            .or(compacted).unwrap_or(0);
+        let projected = self.projected_messages();
+        let mut by_owner = HashMap::<usize, Vec<Value>>::new();
+        for (owner, message) in &projected {
+            by_owner.entry(*owner).or_default().push(message.clone());
+        }
+        let entries = compacted.into_iter().chain((first_kept..branch.len()).filter(|&index| {
+            compacted != Some(index) && !compacted.is_some_and(|compact| index < compact &&
+                field(branch[index], "type") == Some("message") &&
+                json::get(branch[index], "message").and_then(|message| field(message, "role")) == Some("system"))
+        })).map(|index| {
+            let messages = by_owner.remove(&index).unwrap_or_default();
+            object([("sourceEntry", branch[index].clone()), ("messages", Value::Array(messages))])
+        }).collect();
+        let model = self.model().map(|(provider, id)| object([("provider", text(provider)), ("modelId", text(id))]))
+            .unwrap_or(Value::Null);
+        object([("entries", Value::Array(entries)),
+            ("messages", Value::Array(projected.into_iter().map(|(_, message)| message).collect())),
+            ("model", model), ("thinkingLevel", text(self.thinking_level().unwrap_or("off")))])
+    }
+
+    pub fn preview_boundary(&self, drafts: &[Value]) -> Result<Value, &'static str> {
+        if drafts.is_empty() { return Ok(self.projection()); }
+        let mut preview = Self::new(None, PathBuf::new(), self.header.clone());
+        preview.persistent = false;
+        preview.entries = self.entries.clone();
+        preview.by_id = self.by_id.clone();
+        preview.leaf = self.leaf;
+        preview.serial = self.serial;
+        preview.append_boundary(drafts)?;
+        Ok(preview.projection())
+    }
+
+    pub fn context_usage(&self, model: Option<&Value>, registry: Option<&crate::models::Registry>) -> Value {
+        let messages = self.projected_messages();
+        let assistant = |message: &Value| field(message, "role") == Some("assistant") &&
+            !matches!(field(message, "stopReason"), Some("error" | "aborted"));
+        let window = if model.and_then(|model| field(model, "api")) == Some("pi-virtual") {
+            messages.iter().rev().filter(|(_, message)| assistant(message))
+                .find_map(|(_, message)| registry?.get(field(message, "provider")?, field(message, "model")?))
+                .or(model)
+        } else { model }.map(|model| numeric_field(model, "contextWindow")).unwrap_or(0);
+        if window == 0 { return Value::Null; }
+        let tokens = self.estimate_context(&messages, true);
+        object([("tokens", tokens.map(number).unwrap_or(Value::Null)), ("contextWindow", number(window)),
+            ("percent", tokens.map(|tokens| Value::Number(((tokens as f64 / window as f64) * 100.0).to_string())).unwrap_or(Value::Null))])
+    }
+
+    pub fn projected_context_tokens(&self) -> u64 {
+        self.estimate_context(&self.projected_messages(), false).unwrap_or(0)
+    }
+
+    fn estimate_context(&self, messages: &[(usize, Value)], require_post_compaction_usage: bool) -> Option<u64> {
+        let branch = self.branch_entries();
+        let compaction = if require_post_compaction_usage {
+            branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"))
+        } else { None };
+        let invalidating = branch.iter().rposition(|entry| matches!(field(entry, "type"), Some("compaction" | "context_edit")));
+        let usage = messages.iter().enumerate().rev().find_map(|(position, (index, message))| {
+            if field(message, "role") != Some("assistant") || matches!(field(message, "stopReason"), Some("error" | "aborted")) {
+                return None;
+            }
+            let tokens = crate::agent::usage_tokens(message);
+            if tokens == 0 { None } else { Some((position, *index, tokens)) }
+        });
+        match usage {
+            _ if compaction.is_some_and(|cutoff| !usage.is_some_and(|(_, index, _)| index > cutoff)) => None,
+            Some((position, index, tokens)) if !invalidating.is_some_and(|cutoff| index <= cutoff) =>
+                Some(messages[position + 1..].iter().fold(tokens, |sum, (_, message)| sum.saturating_add(estimate(message)))),
+            _ => {
+                let system = messages.iter().rev().find(|(_, message)| field(message, "role") == Some("system"))
+                    .map(|(_, message)| estimate(message)).unwrap_or(0);
+                Some(messages.iter().filter(|(_, message)| field(message, "role") != Some("system"))
+                    .fold(system, |sum, (_, message)| sum.saturating_add(estimate(message))))
+            }
+        }
+    }
+
+    fn projected_messages(&self) -> Vec<(usize, Value)> {
+        let branch = self.branch_entries();
+        Self::project_branch_messages(&branch)
+    }
+
+    fn project_branch_messages(branch: &[&Value]) -> Vec<(usize, Value)> {
+        let mut messages = Vec::new();
+        let compacted = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"));
+        let first_kept = compacted.and_then(|index| field(branch[index], "firstKeptEntryId"))
+            .and_then(|id| branch.iter().position(|entry| field(entry, "id") == Some(id)))
+            .or(compacted).unwrap_or(0);
+        let edits = context_edits(&branch[first_kept..]);
+        if let Some(index) = compacted {
+            let entry = branch[index];
+            if let Some(system) = json::get(entry, "systemMessage") { messages.push((index, system.clone())); }
+            messages.push((index, compaction_message(entry)));
+        }
+        for (index, entry) in branch.iter().enumerate().skip(first_kept) {
+            if let Some(message) = visible_message(entry, &edits) {
+                if compacted.is_some_and(|compact| index < compact) && field(&message, "role") == Some("system") { continue; }
+                messages.push((index, message));
+            }
+        }
+        messages
+    }
+
+    /// How much of the last request the provider had cached, in percent.
+    pub fn cache_hits(&self) -> Option<f64> {
+        let usage = self.entries.iter().rev().filter(|entry| field(entry, "type") == Some("message")).filter_map(|entry| json::get(entry, "message"))
+            .find(|message| field(message, "role") == Some("assistant")).and_then(|message| json::get(message, "usage"))?;
+        let [input, read, written] = ["input", "cacheRead", "cacheWrite"].map(|key| numeric_field(usage, key));
+        let total = input + read + written;
+        (total > 0).then(|| read as f64 / total as f64 * 100.0)
+    }
+
+    pub fn stats(&self, session_id: &str, path: Option<&str>, model: &Value) -> Value {
+        let mut counts = [0u64; 5];
+        let mut tokens = [0u64; 4];
+        let mut cost = 0.0;
+        for entry in &self.entries {
+            let usage = match field(entry, "type") {
+                Some("usage" | "branch_summary" | "compaction") => json::get(entry, "usage"),
+                Some("message") => {
+                    counts[4] += 1;
+                    let Some(message) = json::get(entry, "message") else { continue; };
+                    match field(message, "role") {
+                        Some("user") => { counts[0] += 1; None }
+                        Some("assistant") => {
+                            counts[1] += 1;
+                            if let Some(Value::Array(blocks)) = json::get(message, "content") {
+                                counts[2] += blocks.iter().filter(|block| field(block, "type") == Some("toolCall")).count() as u64;
+                            }
+                            json::get(message, "usage")
+                        }
+                        Some("toolResult") => { counts[3] += 1; json::get(message, "usage") }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(usage) = usage {
+                for (index, key) in ["input", "output", "cacheRead", "cacheWrite"].into_iter().enumerate() {
+                    tokens[index] = tokens[index].saturating_add(numeric_field(usage, key));
+                }
+                if let Some(Value::Number(total)) = json::get(usage, "cost").and_then(|cost| json::get(cost, "total")) {
+                    cost += total.as_str().parse::<f64>().unwrap_or(0.0);
+                }
+            }
+        }
+        let mut stats = object([
+            ("sessionId", text(session_id)), ("userMessages", number(counts[0])), ("assistantMessages", number(counts[1])),
+            ("toolCalls", number(counts[2])), ("toolResults", number(counts[3])), ("totalMessages", number(counts[4])),
+            ("tokens", object([("input", number(tokens[0])), ("output", number(tokens[1])), ("cacheRead", number(tokens[2])),
+                ("cacheWrite", number(tokens[3])), ("total", number(tokens.into_iter().fold(0u64, u64::saturating_add)))])),
+            ("cost", Value::Number(cost.to_string())),
+        ]);
+        if let Value::Object(fields) = &mut stats {
+            if let Some(path) = path { fields.insert(0, (String::from("sessionFile"), text(path))); }
+            let context_window = numeric_field(model, "contextWindow");
+            if context_window > 0 {
+                let tokens = self.context_tokens();
+                let percent = tokens.map(|tokens| Value::Number((tokens as f64 / context_window as f64 * 100.0).to_string()))
+                    .unwrap_or(Value::Null);
+                fields.push((String::from("contextUsage"), object([("tokens", tokens.map(number).unwrap_or(Value::Null)),
+                    ("contextWindow", number(context_window)), ("percent", percent)])));
+            }
+        }
+        stats
+    }
+
+    fn context_tokens(&self) -> Option<u64> {
+        let branch = self.branch_entries();
+        let projected = self.projected_messages();
+        let compaction = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"));
+        let latest_edit = branch.iter().rposition(|entry| field(entry, "type") == Some("context_edit"));
+        let mut trailing = 0u64;
+        for (index, message) in projected.iter().rev() {
+            if field(message, "role") == Some("assistant") && !matches!(field(message, "stopReason"), Some("error" | "aborted")) {
+                let tokens = json::get(message, "usage").map(assistant_tokens).unwrap_or(0);
+                if tokens > 0 {
+                    if compaction.is_some_and(|compaction| *index <= compaction) { return None; }
+                    if !latest_edit.is_some_and(|edit| *index <= edit) { return Some(tokens.saturating_add(trailing)); }
+                    break;
+                }
+            }
+            trailing = trailing.saturating_add(estimate(message));
+        }
+        if compaction.is_some() && !projected.iter().any(|(index, message)| {
+            *index > compaction.unwrap() && field(message, "role") == Some("assistant")
+                && !matches!(field(message, "stopReason"), Some("error" | "aborted"))
+                && json::get(message, "usage").map(assistant_tokens).unwrap_or(0) > 0
+        }) { return None; }
+        let system = projected.iter().rev().find(|(_, message)| field(message, "role") == Some("system"))
+            .map_or(0, |(_, message)| estimate(message));
+        Some(projected.iter().filter(|(_, message)| field(message, "role") != Some("system"))
+            .fold(system, |tokens, (_, message)| tokens.saturating_add(estimate(message))))
+    }
+
+    pub fn compact(&mut self, summary: &str, keep: usize, tokens_before: u64) -> Result<(), &'static str> {
+        let branch = self.branch_entries();
+        let first_kept = if keep > 0 {
+            branch.iter().rev().filter(|entry| field(entry, "type") == Some("message")).take(keep).last()
+            .and_then(|entry| field(entry, "id")).map(text)
+        } else { None };
+        self.append_compaction(summary, first_kept, tokens_before, None, None, false, None)
+    }
+
+    pub fn append_generated_compaction(&mut self, summary: &str, keep_from: &str, tokens_before: u64,
+                                       details: Option<&Value>, usage: Option<&Value>, from_extension: bool) -> Result<Value, &'static str> {
+        if !self.branch_entries().iter().any(|entry| field(entry, "id") == Some(keep_from)) {
+            return Err("unknown compaction boundary");
+        }
+        self.append_compaction(summary, Some(text(keep_from)), tokens_before, details, usage, from_extension, None)?;
+        let mut result = object([("summary", text(summary)), ("firstKeptEntryId", text(keep_from)),
+            ("tokensBefore", number(tokens_before)),
+            ("estimatedTokensAfter", number(self.messages().iter().map(estimate).sum()))]);
+        if let Value::Object(fields) = &mut result {
+            if let Some(details) = details { fields.push((String::from("details"), details.clone())); }
+            if let Some(usage) = usage { fields.push((String::from("usage"), usage.clone())); }
+        }
+        Ok(result)
+    }
+
+    pub fn append_compaction(&mut self, summary: &str, first_kept: Option<Value>, tokens_before: u64,
+                         details: Option<&Value>, usage: Option<&Value>, from_extension: bool, id: Option<&str>) -> Result<(), &'static str> {
+        let millis = now();
+        // The checkpoint carries every prompt section and tool declared so far, not only the latest patch.
+        let system = crate::agent::replay_system(&self.messages()).map(|mut system| {
+            if let Value::Object(fields) = &mut system { json::set_entry(fields, String::from("timestamp"), number(millis)); }
+            system
+        });
+        let mut fields = vec![(String::from("summary"), text(summary)), (String::from("tokensBefore"), number(tokens_before))];
+        if let Some(first_kept) = first_kept { fields.push((String::from("firstKeptEntryId"), first_kept)); }
+        if let Some(system) = system { fields.push((String::from("systemMessage"), system)); }
+        if let Some(details) = details { fields.push((String::from("details"), details.clone())); }
+        if let Some(usage) = usage { fields.push((String::from("usage"), usage.clone())); }
+        if from_extension { fields.push((String::from("fromHook"), Value::Bool(true))); }
+        match id {
+            Some(id) if id.is_empty() || self.by_id.contains_key(id) => Err("invalid or duplicate session entry ID"),
+            Some(id) => self.write_entry("compaction", fields, millis, String::from(id)),
+            None => self.append_entry("compaction", fields, millis),
+        }
+    }
+
+    /// Finds what to compact so that about `keep_tokens` of the newest messages stay.
+    pub fn prepare_compaction(&self, keep_tokens: u64) -> Option<Preparation> {
+        const STARTS: [&str; 5] = ["user", "bashExecution", "custom", "branchSummary", "compactionSummary"];
+        let branch = self.branch_entries();
+        if field(branch.last()?, "type") == Some("compaction") { return None; }
+        let compacted = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"));
+        // The entries in the context that follow the last compaction.
+        let entries: Vec<&Value> = match compacted {
+            Some(index) => {
+                let kept = field(branch[index], "firstKeptEntryId");
+                branch[..index].iter().skip_while(|entry| field(entry, "id") != kept)
+                    .filter(|entry| json::get(entry, "message").and_then(|message| field(message, "role")) != Some("system"))
+                    .chain(&branch[index + 1..]).copied().collect()
+            }
+            None => branch.clone(),
+        };
+        let edits = context_edits(&entries);
+        let visible: Vec<Option<Value>> = entries.iter().map(|entry| visible_message(entry, &edits)).collect();
+        let role = |index: usize| visible[index].as_ref().and_then(|message| field(message, "role"));
+        let starts = |index: usize| role(index).is_some_and(|role| STARTS.contains(&role));
+        let candidates: Vec<usize> = (0..entries.len()).filter(|&index| starts(index) || role(index) == Some("assistant")).collect();
+        let mut cut = candidates.first().copied().unwrap_or(0);
+        if !candidates.is_empty() {
+            let mut count = 0u64;
+            let mut exceeded = false;
+            for (index, message) in visible.iter().enumerate().rev() {
+                count = count.saturating_add(message.as_ref().map_or(0, estimate));
+                if message.is_some() && count >= keep_tokens && count != 0 {
+                    exceeded = true;
+                    cut = candidates.iter().copied().find(|&candidate| candidate >= index).unwrap_or(*candidates.last()?);
+                    break;
+                }
+            }
+            // An attempt that was dropped after the last input isn't in the context. A cut may move past it,
+            // but not past input that was never sent.
+            let nothing = HashMap::new();
+            let shows = |index: usize| field(entries[index], "type") == Some("compaction") || visible_message(entries[index], &nothing).is_some();
+            let omitted = |index: usize| shows(index) && visible[index].is_none();
+            let suffix = cut + 1..entries.len();
+            let replaced = suffix.clone().any(|index| field(entries[index], "type") == Some("context_edit")
+                && !matches!(json::get(entries[index], "replacement"), Some(Value::Null))
+                && !suffix.clone().any(|other| omitted(other) && field(entries[other], "id") == field(entries[index], "targetId")));
+            let attempt = |index: usize| json::get(entries[index], "message").and_then(|message| field(message, "role")) == Some("assistant");
+            if exceeded && !replaced && suffix.clone().any(|index| attempt(index) && omitted(index))
+                && suffix.clone().all(|index| field(entries[index], "type") != Some("compaction") && (!shows(index) || omitted(index))) {
+                cut += 1;
+            }
+            while cut > 0 && field(entries[cut - 1], "type") != Some("compaction") && visible[cut - 1].is_none() { cut -= 1; }
+        }
+        let turn = if candidates.is_empty() || starts(cut) { None } else { (0..=cut).rev().find(|&index| starts(index)) };
+        let keep_from = String::from(field(entries.get(cut)?, "id")?);
+        let messages = |range: std::ops::Range<usize>| -> Vec<Value> {
+            visible[range].iter().flatten().filter(|message| field(message, "role") != Some("system")).cloned().collect()
+        };
+        let history = messages(0..turn.unwrap_or(cut));
+        let turn_messages = turn.map_or_else(Vec::new, |turn| messages(turn..cut));
+        if history.is_empty() && turn_messages.is_empty() { return None; }
+        let mut files = Files::default();
+        if let Some(index) = compacted { files.summary(branch[index]); }
+        for message in history.iter().chain(&turn_messages) { files.message(message); }
+        Some(Preparation { keep_from, messages: history, turn: turn_messages, split: turn.is_some(), tokens: self.projected_context_tokens(),
+            previous: compacted.and_then(|index| field(branch[index], "summary")).map(String::from), files })
+    }
+
+    pub fn leaf_id(&self) -> Value {
+        self.leaf_entry().and_then(|entry| json::get(entry, "id")).cloned().unwrap_or(Value::Null)
+    }
+
+    pub fn leaf_entry(&self) -> Option<&Value> {
+        self.leaf.map(|index| &self.entries[index])
+    }
+
+    pub fn branch_values(&self) -> Value {
+        Value::Array(self.branch_entries().into_iter().cloned().collect())
+    }
+
+    pub fn export_jsonl(&self, path: &PathBuf) -> Result<(), &'static str> {
+        let data = self.branch_records(None)?;
+        if let Some(directory) = path.as_path().parent() {
+            fs::create_dir_all(directory).map_err(|_| "Could not create session export directory")?;
+        }
+        fs::write(path, data.as_bytes()).map_err(|_| "Could not write session export")
+    }
+
+    /// The current branch as a session file of its own. `shared` is what someone who looks at a shared session needs besides.
+    pub fn branch_records(&self, shared: Option<Value>) -> Result<String, &'static str> {
+        let time = timestamp(now())?;
+        let header = object([("type", text("session")), ("version", number(3)), ("id", text(self.id())),
+            ("timestamp", time.clone()), ("cwd", text(field(&self.header, "cwd").unwrap_or("")))]);
+        let mut data = json::stringify(&header);
+        data.push('\n');
+        let mut parent = Value::Null;
+        for entry in self.branch_entries() {
+            let Value::Object(mut fields) = entry.clone() else { return Err("invalid session entry"); };
+            json::set_entry(&mut fields, String::from("parentId"), parent);
+            parent = text(field(entry, "id").ok_or("missing session entry ID")?);
+            data.push_str(&json::stringify(&Value::Object(fields)));
+            data.push('\n');
+        }
+        if let Some(shared) = shared {
+            let id = crate::oauth::uuid()?;
+            data.push_str(&json::stringify(&object([("type", text("custom")), ("customType", text("pi.share")), ("id", text(&id[..8])),
+                ("parentId", parent), ("timestamp", time), ("data", shared)])));
+            data.push('\n');
+        }
+        Ok(data)
+    }
+
+    pub fn virtual_model_state(&self, provider: &str, model: &str) -> Option<Value> {
+        self.branch_entries().into_iter().rev().find_map(|entry| {
+            if field(entry, "type") != Some("custom") || field(entry, "customType") != Some("pi.virtual-model-state") { return None; }
+            let data = json::get(entry, "data")?;
+            if field(data, "provider") == Some(provider) && field(data, "modelId") == Some(model) {
+                Some(json::get(data, "state").cloned().unwrap_or(Value::Null))
+            } else { None }
+        })
+    }
+
+    pub fn branch_entries(&self) -> Vec<&Value> {
+        self.entries_to(self.leaf)
+    }
+
+    fn entries_to(&self, mut target: Option<usize>) -> Vec<&Value> {
+        let mut branch = Vec::new();
+        while let Some(index) = target {
+            let entry = &self.entries[index];
+            branch.push(entry);
+            target = field(entry, "parentId").and_then(|id| self.by_id.get(id)).copied();
+        }
+        branch.reverse();
+        branch
+    }
+}
+
+fn fork_user_text(entry: &Value) -> Option<String> {
+    if field(entry, "type") != Some("message") { return None; }
+    let message = json::get(entry, "message")?;
+    if field(message, "role") != Some("user") { return None; }
+    json::get(message, "content").and_then(content_text)
+}
+
+fn content_text(content: &Value) -> Option<String> {
+    match content {
+        Value::Text(content) => Some(content.clone()),
+        Value::Array(blocks) => Some(blocks.iter().filter(|block| field(block, "type") == Some("text"))
+            .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("")),
+        _ => None,
+    }
+}
+
+fn context_edits<'a>(branch: &[&'a Value]) -> HashMap<&'a str, &'a Value> {
+    let mut edits = HashMap::new();
+    for entry in branch {
+        if field(entry, "type") == Some("context_edit") {
+            if let (Some(target), Some(replacement)) = (field(entry, "targetId"), json::get(entry, "replacement")) {
+                edits.insert(target, replacement);
+            }
+        }
+    }
+    edits
+}
+
+fn entry_time(entry: &Value) -> Value { number(field(entry, "timestamp").and_then(parse_timestamp).unwrap_or(0)) }
+
+fn visible_message(entry: &Value, edits: &HashMap<&str, &Value>) -> Option<Value> {
+    if field(entry, "type") == Some("branch_summary") {
+        return Some(object([("role", text("branchSummary")),
+            ("summary", json::get(entry, "summary")?.clone()), ("fromId", json::get(entry, "fromId")?.clone()),
+            ("timestamp", entry_time(entry))]));
+    }
+    let mut message = if field(entry, "type") == Some("custom_message") {
+        let mut value = object([("role", text("custom")), ("customType", json::get(entry, "customType")?.clone()),
+            ("content", json::get(entry, "content").cloned().unwrap_or(Value::Null)), ("display", json::get(entry, "display")?.clone()),
+            ("timestamp", entry_time(entry))]);
+        if let (Value::Object(fields), Some(details)) = (&mut value, json::get(entry, "details")) {
+            fields.push((String::from("details"), details.clone()));
+        }
+        value
+    } else { json::get(entry, "message")?.clone() };
+    match field(entry, "id").and_then(|id| edits.get(id)).copied() {
+        Some(Value::Null) => return None,
+        Some(replacement) => {
+            if let (Value::Object(fields), Some(content)) = (&mut message, json::get(replacement, "content")) {
+                json::set_entry(fields, String::from("content"), content.clone());
+            }
+        }
+        None => (),
+    }
+    if matches!(json::get(&message, "content"), None | Some(Value::Null)) {
+        let content = match field(&message, "role") {
+            Some("system") => Some(text("")),
+            Some("user" | "assistant" | "toolResult" | "custom") => Some(Value::Array(Vec::new())),
+            _ => None,
+        };
+        if let (Some(content), Value::Object(fields)) = (content, &mut message) {
+            json::set_entry(fields, String::from("content"), content);
+        }
+    }
+    Some(message)
+}
+
+/// The messages that a summary of a branch is made from, with their entries. Tool results aren't among them.
+pub fn branch_summary_messages<'a>(entries: &[&'a Value]) -> Vec<(&'a Value, Value)> {
+    let edits = context_edits(entries);
+    entries.iter().filter_map(|&entry| {
+        let message = if field(entry, "type") == Some("compaction") { compaction_message(entry) } else { visible_message(entry, &edits)? };
+        (field(&message, "role") != Some("toolResult")).then_some((entry, message))
+    }).collect()
+}
+
+fn compaction_message(entry: &Value) -> Value {
+    object([("role", text("compactionSummary")), ("summary", json::get(entry, "summary").cloned().unwrap_or(text(""))),
+        ("tokensBefore", json::get(entry, "tokensBefore").cloned().unwrap_or(number(0))),
+        ("timestamp", entry_time(entry))])
+}
+
+pub fn entry_messages(entry: &Value) -> Value {
+    Value::Array(visible_message(entry, &HashMap::new()).into_iter().collect())
+}
+
+pub fn estimate(message: &Value) -> u64 {
+    let content = json::get(message, "content");
+    let characters = match field(message, "role") {
+        Some("system") => {
+            let sections = match json::get(message, "sections") {
+                Some(Value::Object(fields)) => fields.iter().filter_map(|(_, value)| json::text(value)).map(text_len).sum::<u64>(),
+                _ => 0,
+            };
+            let tools = json::get(message, "toolsAdded").filter(|value| !matches!(value, Value::Null))
+                .map(|value| text_len(json::stringify(value).as_str())).unwrap_or(0);
+            content_len(content) + sections + tools
+        }
+        Some("user" | "custom" | "toolResult") => content_len(content),
+        Some("assistant") => match content {
+            Some(Value::Array(blocks)) => blocks.iter().map(|block| match field(block, "type") {
+                Some("text") => field(block, "text").map(text_len).unwrap_or(0),
+                Some("thinking") => field(block, "thinking").map(text_len).unwrap_or(0),
+                Some("toolCall") => field(block, "name").map(text_len).unwrap_or(0) +
+                    json::get(block, "arguments").map(|args| text_len(json::stringify(args).as_str())).unwrap_or(0),
+                _ => 0,
+            }).sum(),
+            Some(Value::Text(value)) => text_len(value.as_str()),
+            _ => 0,
+        },
+        Some("bashExecution") if !matches!(json::get(message, "excludeFromContext"), Some(Value::Bool(true))) =>
+            field(message, "command").map(text_len).unwrap_or(0) + field(message, "output").map(text_len).unwrap_or(0),
+        Some("branchSummary" | "compactionSummary") => field(message, "summary").map(text_len).unwrap_or(0),
+        _ => 0,
+    };
+    characters.saturating_add(3) / 4
+}
+
+fn text_len(value: &str) -> u64 {
+    value.chars().map(|ch| if ch as u32 > 0xffff { 2u64 } else { 1u64 }).sum()
+}
+
+fn content_len(content: Option<&Value>) -> u64 {
+    match content {
+        Some(Value::Text(value)) => text_len(value.as_str()),
+        Some(Value::Array(blocks)) => blocks.iter().map(|block| match field(block, "type") {
+            Some("image") => 4800,
+            Some("text") => field(block, "text").map(text_len).unwrap_or(0),
+            _ => 0,
+        }).sum(),
+        _ => 0,
+    }
+}
+
+/// A new session's id, a version 7 UUID: ids sort by the time that they were made.
+pub fn new_id() -> Result<String, &'static str> {
+    let random = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
+    let time = format!("{:012x}", now());
+    Ok(format!("{}-{}-7{}", &time[..8], &time[8..], random.trim().get(15..).ok_or("Could not create session ID")?))
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis() as u64).unwrap_or(0)
+}
+
+pub fn sanitize_name(name: &str) -> String {
+    let mut sanitized = String::new();
+    let mut newline = false;
+    for ch in name.chars() {
+        if matches!(ch, '\r' | '\n') {
+            if !newline { sanitized.push(' '); }
+            newline = true;
+        } else {
+            sanitized.push(ch);
+            newline = false;
+        }
+    }
+    String::from(sanitized.as_str().trim())
+}
+
+pub fn ephemeral_header(id: &str) -> Result<Value, &'static str> {
+    let cwd = env::current_dir().map_err(|_| "could not read working directory")?;
+    Ok(object([("type", text("session")), ("version", number(3)), ("id", text(id)),
+        ("timestamp", timestamp(now())?), ("cwd", text(cwd.as_path().to_str().ok_or("invalid working directory")?))]))
+}
+
+pub fn current_timestamp() -> Result<Value, &'static str> { timestamp(now()) }
+
+/// Milliseconds since the epoch of a `YYYY-MM-DDTHH:MM:SS.mmmZ` timestamp.
+pub fn parse_timestamp(value: &str) -> Option<u64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 24 || bytes[10] != b'T' || bytes[23] != b'Z' { return None; }
+    let part = |start: usize, end: usize| value.get(start..end).and_then(|part| part.parse::<u64>().ok());
+    let (year, month, day) = (part(0, 4)?, part(5, 7)?, part(8, 10)?);
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) { return None; }
+    // Days from the civil date, counting years from March so that the leap day comes last.
+    let (year, month) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day - 1 - 719468;
+    let seconds = days * 86400 + part(11, 13)? * 3600 + part(14, 16)? * 60 + part(17, 19)?;
+    Some(seconds * 1000 + part(20, 23)?)
+}
+
+fn timestamp(millis: u64) -> Result<Value, &'static str> {
+    let mut bytes = [0u8; 25];
+    let len = unsafe { pi_session_timestamp(millis, bytes.as_mut_ptr(), bytes.len()) };
+    if len != 24 { return Err("could not format session timestamp"); }
+    Ok(text(str::from_utf8(&bytes[..len]).map_err(|_| "invalid session timestamp")?))
+}
+
+fn numeric_field(value: &Value, key: &str) -> u64 {
+    match json::get(value, key) {
+        Some(Value::Number(value)) => value.as_str().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn assistant_tokens(usage: &Value) -> u64 {
+    let total = numeric_field(usage, "totalTokens");
+    if total > 0 { return total; }
+    ["input", "output", "cacheRead", "cacheWrite"].into_iter()
+        .fold(0u64, |sum, key| sum.saturating_add(numeric_field(usage, key)))
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    json::get(value, key).and_then(json::text)
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(String::from(value))
+}
+
+fn number(value: u64) -> Value {
+    Value::Number(value.to_string())
+}
+
+fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    Value::Object(entries.into_iter().map(|(key, value)| (String::from(key), value)).collect())
+}

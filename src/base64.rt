@@ -1,0 +1,54 @@
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub fn encode(bytes: &[u8]) -> String {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::new();
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        output.push(alphabet[(a >> 2) as usize] as char);
+        output.push(alphabet[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+        output.push(if chunk.len() > 1 { alphabet[(((b & 15) << 2) | (c >> 6)) as usize] as char } else { '=' });
+        output.push(if chunk.len() > 2 { alphabet[(c & 63) as usize] as char } else { '=' });
+    }
+    output
+}
+
+/// Bytes from base64 as Node.js reads it: up to the first `=`, in either alphabet, and past everything else.
+pub fn decode_loosely(text: &str) -> Vec<u8> {
+    let plain: String = text.chars().take_while(|c| *c != '=').filter_map(|c| match c {
+        '-' => Some('+'),
+        '_' => Some('/'),
+        _ if c.is_ascii_alphanumeric() || matches!(c, '+' | '/') => Some(c),
+        _ => None,
+    }).collect();
+    decode(&plain).unwrap_or_default()
+}
+
+/// Bytes from standard base64, or None when `text` is something else.
+pub fn decode(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let (mut held, mut bits) = (0u32, 0);
+    for byte in text.trim_end_matches('=').bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        held = (held << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((held >> bits) as u8);
+            held &= (1 << bits) - 1;
+        }
+    }
+    Some(bytes)
+}

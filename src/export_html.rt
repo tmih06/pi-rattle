@@ -1,0 +1,361 @@
+#![dialect(Rust)]
+
+use crate::cli::Args;
+use crate::color;
+use crate::json::{self, Value};
+use crate::theme;
+use crate::models::field;
+use crate::session_file::Journal;
+use std::{fs, env};
+use std::path::{Path, PathBuf};
+use std::string::String;
+
+pub fn from_file(args: &Args<'_>, input: &str) -> Result<String, String> {
+    let cwd = env::current_dir().map_err(|_| String::from("Could not read working directory"))?;
+    let path = if let Some(relative) = input.strip_prefix("~/") {
+        env::home_dir().ok_or_else(|| String::from("Could not resolve home directory"))?.join(relative)
+    } else { cwd.join(input) };
+    if matches!(fs::metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        return Err(format!("File not found: {}", path.as_path().to_str().unwrap_or(input)));
+    }
+    let journal = Journal::read_existing(path).map_err(String::from)?;
+    let agent = crate::settings::agent_directory(args.agent_dir);
+    export(&journal, args, &agent, &cwd, &cwd, false, &Value::Null, args.messages.first().copied(), false)
+        .map_err(String::from)
+}
+
+fn escape(output: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            '\'' => output.push_str("&#039;"),
+            '\u{1b}' => (),
+            _ => output.push(ch),
+        }
+    }
+}
+
+/// Theme colors that take another token's color when a theme leaves them out.
+const FALLBACKS: [(&str, &str); 5] = [("scrollbarTrack", "muted"), ("scrollbarThumb", "text"),
+    ("searchMatchBg", "selectedBg"), ("searchMatchText", "text"), ("thinkingMax", "thinkingXhigh")];
+
+/// The colors a page is drawn with, as CSS values.
+struct Theme {
+    colors: Vec<(String, String)>,
+    page: String,
+    card: String,
+    info: String,
+}
+
+impl Theme {
+    fn color(&self, name: &str) -> &str {
+        self.colors.iter().find(|(key, _)| key == name).map_or("", |(_, value)| value.as_str())
+    }
+}
+
+/// A theme value with its variables resolved; `None` when it names no variable or color.
+fn resolve<'a>(theme: &'a Value, value: &'a Value) -> Option<&'a Value> {
+    let mut value = value;
+    for _ in 0..16 {
+        let Value::Text(name) = value else { break; };
+        if name.is_empty() || color::parse(name).is_some() { break; }
+        value = json::get(theme, "vars").and_then(|vars| json::get(vars, name))?;
+    }
+    match value {
+        Value::Number(_) | Value::Text(_) => Some(value),
+        _ => None,
+    }
+}
+
+fn concrete(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(index) => index.parse::<u8>().ok().map(|index| color::hex(color::indexed(index))),
+        Value::Text(value) => color::parse(value).map(color::hex),
+        _ => None,
+    }
+}
+
+fn scale(color: color::Rgb, factor: f64) -> String {
+    let channel = |value: u8| ((value as f64 * factor + 0.5).floor() as i64).min(255);
+    format!("rgb({}, {}, {})", channel(color.0), channel(color.1), channel(color.2))
+}
+
+/// Page, card and notice backgrounds that suit a theme's user message background.
+fn derived(base: color::Rgb) -> (String, String, String) {
+    let linear = |value: u8| {
+        let value = value as f64 / 255.0;
+        if value <= 0.03928 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+    };
+    let (red, green, blue) = (base.0 as u32, base.1 as u32, base.2 as u32);
+    if 0.2126 * linear(base.0) + 0.7152 * linear(base.1) + 0.0722 * linear(base.2) > 0.5 {
+        let info = format!("rgb({}, {}, {})", (red + 10).min(255), (green + 5).min(255), blue.saturating_sub(20));
+        (scale(base, 0.96), color::hex(base), info)
+    } else {
+        let info = format!("rgb({}, {}, {})", (red + 20).min(255), (green + 15).min(255), blue);
+        (scale(base, 0.7), scale(base, 0.85), info)
+    }
+}
+
+/// Resolves a user theme, or a built-in one when `user` is null.
+fn page_theme(user: &Value, name: &str) -> Result<Theme, &'static str> {
+    let builtins = json::parse(include_str!("export/themes.json")).map_err(|_| "Invalid built-in themes")?;
+    let builtin = json::get(&builtins, if matches!(name, "dark" | "light") { name } else { "system" }).ok_or("Missing built-in theme")?;
+    let theme = if matches!(user, Value::Null) { builtin } else { user };
+    let Some(Value::Object(tokens)) = json::get(builtin, "colors") else { return Err("Invalid built-in themes"); };
+    let own = json::get(theme, "colors").unwrap_or(&Value::Null);
+    // Pi lists a theme's tokens in the theme's order, the missing ones after them, and backgrounds last.
+    let mut names: Vec<&String> = Vec::new();
+    if let Value::Object(own) = own {
+        names.extend(own.iter().map(|(name, _)| name).filter(|name| tokens.iter().any(|(token, _)| token == *name)));
+    }
+    for (name, _) in tokens { if !names.contains(&name) { names.push(name); } }
+    let (foregrounds, backgrounds): (Vec<&String>, Vec<&String>) = names.into_iter().partition(|name| !name.ends_with("Bg"));
+    // An empty color is the terminal's own, which a page has to guess.
+    let light = field(theme, "appearance") == Some("light");
+    let guess = |name: &str| match (name.ends_with("Bg"), light) {
+        (true, true) => "#ffffff",
+        (true, false) | (false, true) => "#000000",
+        (false, false) => "#e5e5e7",
+    };
+    let mut colors = Vec::new();
+    let mut unset = Vec::new();
+    for token in foregrounds.into_iter().chain(backgrounds) {
+        let fallback = FALLBACKS.iter().find(|(key, _)| *key == token.as_str()).and_then(|(_, from)| json::get(own, from));
+        let value = json::get(own, token).or(fallback).and_then(|value| resolve(theme, value));
+        if value.and_then(json::text) == Some("") {
+            unset.push((token.clone(), String::from(guess(token))));
+            continue;
+        }
+        let default = tokens.iter().find(|(name, _)| name == token).and_then(|(_, value)| json::text(value)).unwrap_or("");
+        colors.push((token.clone(), value.and_then(concrete).unwrap_or_else(|| String::from(default))));
+    }
+    colors.append(&mut unset);
+    // The terminal may have told its own colors, and what other themes leave to it are these.
+    for (token, value) in theme::page_colors(name).unwrap_or_default() {
+        if let Some(color) = colors.iter_mut().find(|(name, _)| name == token) { color.1 = value; }
+    }
+    let base = colors.iter().find(|(key, _)| key == "userMessageBg").and_then(|(_, value)| color::parse(value)).unwrap_or((52, 53, 65));
+    let (page, card, info) = derived(base);
+    let explicit = |key: &str, derived: String| {
+        let value = json::get(theme, "export").and_then(|section| json::get(section, key)).and_then(|value| resolve(theme, value));
+        match value {
+            Some(Value::Text(value)) if value.is_empty() => derived,
+            // CSS reads the other notations itself.
+            Some(Value::Text(value)) if !value.to_ascii_lowercase().starts_with("okhsl(") => value.clone(),
+            _ => value.and_then(concrete).unwrap_or(derived),
+        }
+    };
+    Ok(Theme { page: explicit("pageBg", page), card: explicit("cardBg", card), info: explicit("infoBg", info), colors })
+}
+
+fn line_html(line: &str) -> String {
+    format!("<div class=\"ansi-line\">{}</div>", if line.is_empty() { "&nbsp;" } else { line })
+}
+
+fn colored(color: &str, bold: bool, value: &str) -> String {
+    let mut output = format!("<span style=\"color:{}{}\">", color, if bold { ";font-weight:bold" } else { "" });
+    escape(&mut output, value);
+    output.push_str("</span>");
+    output
+}
+
+/// `server/tool` for the name of an MCP tool.
+pub fn mcp_label(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("mcp__")?;
+    let split = rest.char_indices().skip(1).map(|(index, _)| index).find(|&index| rest[index..].starts_with("__"))?;
+    let (server, tool) = (&rest[..split], &rest[split + 2..]);
+    if tool.is_empty() { None } else { Some(format!("{}/{}", server, tool)) }
+}
+
+const WIDTH: usize = 100;
+
+/// The one-line call header Pi shows for an MCP tool: its label and the start of its arguments.
+fn call_html(label: &str, args: &Value, theme: &Theme) -> String {
+    let pairs: Vec<String> = match args {
+        Value::Object(fields) => fields.iter().map(|(key, value)| format!("{}={}", key, json::stringify(value))).collect(),
+        Value::Null => Vec::new(),
+        value => vec![format!("args={}", json::stringify(value))],
+    };
+    let mut preview = pairs.join(" ");
+    if preview.chars().count() > WIDTH {
+        preview = preview.chars().take(WIDTH - 3).collect();
+        preview.push_str("...");
+    }
+    let header = if preview.is_empty() { String::from(label) } else { format!("{} {}", label, preview) };
+    // The label opens the first line; a label wider than the page wraps like the rest.
+    let mut remaining = label.len();
+    crate::wrap::wrap(&header, WIDTH).iter().map(|line| {
+        let titled = remaining.min(line.len());
+        remaining -= titled;
+        let mut output = String::new();
+        if titled > 0 { output.push_str(&colored(theme.color("toolTitle"), true, &line[..titled])); }
+        if titled < line.len() { output.push_str(&colored(theme.color("muted"), false, &line[titled..])); }
+        line_html(&output)
+    }).collect()
+}
+
+/// Collapsed and expanded HTML of an MCP tool's text output.
+fn result_html(message: &Value, theme: &Theme) -> (Option<String>, String) {
+    let mut parts = Vec::new();
+    if let Some(Value::Array(blocks)) = json::get(message, "content") {
+        for block in blocks {
+            match field(block, "type") {
+                Some("text") => parts.push(field(block, "text").unwrap_or("").replace('\r', "").replace('\t', "   ")),
+                Some("image") => parts.push(format!("[Image: {}]", field(block, "mimeType").unwrap_or("image/unknown"))),
+                _ => (),
+            }
+        }
+    }
+    let output = parts.join("\n");
+    let output = output.trim();
+    if output.is_empty() { return (None, String::new()); }
+    let color = theme.color(if matches!(json::get(message, "isError"), Some(Value::Bool(true))) { "error" } else { "toolOutput" });
+    let lines: Vec<String> = crate::wrap::wrap(output, WIDTH).iter()
+        .map(|line| line_html(&if line.is_empty() { String::new() } else { colored(color, false, line) })).collect();
+    let expanded = lines.join("");
+    if lines.len() <= PREVIEW_LINES { return (None, expanded); }
+    let mut collapsed = lines[..PREVIEW_LINES].join("");
+    let mut hint = colored(theme.color("muted"), false, &format!("... ({} more lines,", lines.len() - PREVIEW_LINES));
+    hint.push(' ');
+    hint.push_str(&colored(theme.color("dim"), false, "ctrl+o"));
+    hint.push_str(&colored(theme.color("muted"), false, " to expand)"));
+    collapsed.push_str(&line_html(&hint));
+    (Some(collapsed), expanded)
+}
+
+const PREVIEW_LINES: usize = 5;
+
+/// HTML of the tool calls the page's own script does not know how to draw, by call ID.
+fn rendered_tools(entries: &[Value], theme: &Theme) -> Vec<(String, Value)> {
+    let mut rendered: Vec<(String, Value)> = Vec::new();
+    for message in entries.iter().filter(|entry| field(entry, "type") == Some("message")).filter_map(|entry| json::get(entry, "message")) {
+        match (field(message, "role"), json::get(message, "content")) {
+            (Some("assistant"), Some(Value::Array(blocks))) => {
+                for block in blocks.iter().filter(|block| field(block, "type") == Some("toolCall")) {
+                    let (Some(id), Some(label)) = (field(block, "id"), field(block, "name").and_then(mcp_label)) else { continue; };
+                    let call = call_html(&label, json::get(block, "arguments").unwrap_or(&Value::Null), theme);
+                    json::set_entry(&mut rendered, String::from(id),
+                        Value::Object(vec![(String::from("callHtml"), Value::Text(call))]));
+                }
+            }
+            (Some("toolResult"), _) if field(message, "toolName").and_then(mcp_label).is_some() => {
+                let Some(id) = field(message, "toolCallId") else { continue; };
+                let mut fields = match rendered.iter().find(|(key, _)| key == id) {
+                    Some((_, Value::Object(fields))) => fields.clone(),
+                    _ => Vec::new(),
+                };
+                let (collapsed, expanded) = result_html(message, theme);
+                if let Some(collapsed) = collapsed { fields.push((String::from("resultHtmlCollapsed"), Value::Text(collapsed))); }
+                fields.push((String::from("resultHtmlExpanded"), Value::Text(expanded)));
+                json::set_entry(&mut rendered, String::from(id), Value::Object(fields));
+            }
+            _ => (),
+        }
+    }
+    rendered
+}
+
+fn page(session: &Value, theme: &Theme) -> String {
+    let mut variables = String::new();
+    for (name, value) in &theme.colors { variables.push_str(&format!("--{}: {};\n      ", name, value)); }
+    variables.push_str(&format!("--exportPageBg: {};\n      --exportCardBg: {};\n      --exportInfoBg: {};", theme.page, theme.card, theme.info));
+    let css = fill(include_str!("export/template.css"), &[("{{THEME_VARS}}", &variables), ("{{BODY_BG}}", &theme.page),
+        ("{{CONTAINER_BG}}", &theme.card), ("{{INFO_BG}}", &theme.info)]);
+    let data = crate::base64::encode(json::stringify(session).as_bytes());
+    fill(include_str!("export/template.html"), &[("{{CSS}}", &css), ("{{SESSION_DATA}}", &data),
+        ("{{MARKED_JS}}", include_str!("export/marked.min.js")),
+        ("{{MARKED_CJK_FRIENDLY_JS}}", include_str!("export/marked-cjk-friendly.min.js")),
+        ("{{HIGHLIGHT_JS}}", include_str!("export/highlight.min.js")), ("{{JS}}", include_str!("export/template.js"))])
+}
+
+/// Replaces placeholders that appear once each, in the given order, without looking inside the inserted text.
+fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut output = String::new();
+    let mut rest = template;
+    for (placeholder, value) in values {
+        let Some((before, after)) = rest.split_once(*placeholder) else { continue; };
+        output.push_str(before);
+        output.push_str(value);
+        rest = after;
+    }
+    output.push_str(rest);
+    output
+}
+
+fn read_theme(path: &Path, name: &str) -> Option<Value> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("json") ||
+        !fs::metadata(path).is_ok_and(|stat| stat.is_file() && stat.len() <= 1024 * 1024) {
+        return None;
+    }
+    let contents = fs::read_to_string(path).ok()?;
+    let theme = json::parse(contents.trim_start_matches('\u{feff}')).ok()?;
+    if field(&theme, "name") == Some(name) && matches!(json::get(&theme, "colors"), Some(Value::Object(_))) {
+        Some(theme)
+    } else {
+        None
+    }
+}
+
+fn find_theme(path: &Path, name: &str) -> Option<Value> {
+    if !fs::metadata(path).is_ok_and(|stat| stat.is_dir()) { return read_theme(path, name); }
+    let mut files: Vec<_> = fs::read_dir(path).ok()?.flatten().map(|entry| entry.path()).collect();
+    files.sort();
+    files.iter().find_map(|path| read_theme(path.as_path(), name))
+}
+
+fn user_theme(args: &Args<'_>, agent: &PathBuf, cwd: &PathBuf, base: &PathBuf, trusted: bool, name: &str) -> Value {
+    if name.is_empty() || name.contains('/') || matches!(name, "system" | "dark" | "light") { return Value::Null; }
+    for path in args.flags.iter().filter(|flag| flag.0 == "--theme").filter_map(|flag| flag.1) {
+        let resolved = if let Some(relative) = path.strip_prefix("~/") {
+            let Some(home) = env::home_dir() else { continue; };
+            home.join(relative)
+        } else { base.join(path) };
+        if let Some(theme) = find_theme(resolved.as_path(), name) { return theme; }
+    }
+    if args.has("--no-themes") { return Value::Null; }
+    if trusted {
+        if let Some(theme) = find_theme(cwd.join(".pi").join("themes").as_path(), name) { return theme; }
+    }
+    find_theme(agent.join("themes").as_path(), name).unwrap_or(Value::Null)
+}
+
+/// Exports a session page. A live session also shows its prompt, its tools and calls to MCP tools as Pi draws them.
+pub fn write(journal: &Journal, args: &Args<'_>, agent: &PathBuf, cwd: &PathBuf, base: &PathBuf, trusted: bool,
+             settings: &Value, output: Option<&str>) -> Result<String, &'static str> {
+    export(journal, args, agent, cwd, base, trusted, settings, output, true)
+}
+
+fn export(journal: &Journal, args: &Args<'_>, agent: &PathBuf, cwd: &PathBuf, base: &PathBuf, trusted: bool,
+             settings: &Value, output: Option<&str>, live: bool) -> Result<String, &'static str> {
+    let file = journal.path().as_path();
+    let stem = file.file_stem().and_then(|stem| stem.to_str()).ok_or("Cannot export in-memory session to HTML")?;
+    if !fs::metadata(journal.path()).is_ok_and(|stat| stat.is_file()) {
+        return Err("Nothing to export yet - start a conversation first");
+    }
+    let path = match output.filter(|path| !path.is_empty()) {
+        Some(path) => match path.strip_prefix("~/") {
+            Some(relative) => env::home_dir().ok_or("Could not resolve home directory")?.join(relative),
+            None => PathBuf::from(path),
+        },
+        None => PathBuf::from(format!("pi-session-{}.html", stem).as_str()),
+    };
+    let name = field(settings, "theme").unwrap_or("system");
+    let theme = page_theme(&user_theme(args, agent, cwd, base, trusted, name), name)?;
+    let mut session = vec![(String::from("header"), journal.header().clone()),
+        (String::from("entries"), Value::Array(journal.entries().to_vec())), (String::from("leafId"), journal.leaf_id())];
+    if let Some(system) = live.then(|| crate::agent::replay_system(&journal.messages())).flatten() {
+        session.push((String::from("systemPrompt"), Value::Text(crate::wire::prompt_text(&system))));
+        if let Some(Value::Array(tools)) = json::get(&system, "toolsAdded") {
+            let tools = tools.iter().map(|tool| Value::Object(["name", "description", "parameters"].into_iter()
+                .filter_map(|key| json::get(tool, key).map(|value| (String::from(key), value.clone()))).collect())).collect();
+            session.push((String::from("tools"), Value::Array(tools)));
+        }
+    }
+    let rendered = if live { rendered_tools(journal.entries(), &theme) } else { Vec::new() };
+    if !rendered.is_empty() { session.push((String::from("renderedTools"), Value::Object(rendered))); }
+    fs::write(&path, page(&Value::Object(session), &theme).as_bytes()).map_err(|_| "Could not write session export")?;
+    Ok(String::from(path.as_path().to_str().ok_or("Invalid export path")?))
+}

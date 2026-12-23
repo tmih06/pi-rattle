@@ -1,0 +1,206 @@
+#![dialect(Rust)]
+
+use std::collections::VecDeque;
+use std::string::String;
+use std::vec::Vec;
+
+pub fn color_reply_body(sequence: &[u8]) -> Option<&[u8]> {
+    let sequence = sequence.strip_prefix(b"\x1b]")?;
+    if let Some(body) = sequence.strip_prefix(b"10;").or_else(|| sequence.strip_prefix(b"11;")) {
+        return Some(body);
+    }
+    let indexed = sequence.strip_prefix(b"4;")?;
+    let separator = indexed.iter().position(|&byte| byte == b';')?;
+    if (1..=3).contains(&separator) && indexed[..separator].iter().all(u8::is_ascii_digit) {
+        Some(&indexed[separator + 1..])
+    } else { None }
+}
+
+pub fn color_reply_complete(sequence: &[u8]) -> Option<bool> {
+    if let Some(body) = color_reply_body(sequence) {
+        return Some(body.ends_with(b"\x07") || body.ends_with(b"\x1b\\") || sequence.len() > 4096);
+    }
+    if [b"\x1b]10;".as_slice(), b"\x1b]11;", b"\x1b]4;"].iter().any(|header| header.starts_with(sequence)) {
+        return Some(false);
+    }
+    let indexed = sequence.strip_prefix(b"\x1b]4;")?;
+    (indexed.len() <= 3 && indexed.iter().all(u8::is_ascii_digit)).then_some(false)
+}
+
+pub fn discard_interrupted_color_reply(sequence: &mut Vec<u8>, byte: u8) -> bool {
+    if color_reply_body(sequence).is_none() { return false; }
+    if matches!(byte, 0x18 | 0x1a) {
+        sequence.clear();
+        return true;
+    }
+    if sequence.ends_with(b"\x1b") && byte != b'\\' {
+        sequence.clear();
+        sequence.push(0x1b);
+    }
+    false
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ColorTarget {
+    Foreground,
+    Background,
+    Palette(u16),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ColorScheme {
+    Dark,
+    Light,
+}
+
+pub fn parse_color_response(input: &str) -> Option<(ColorTarget, Option<(u8, u8, u8)>)> {
+    let input = input.strip_prefix("\x1b]")?;
+    let input = input.strip_suffix('\x07').or_else(|| input.strip_suffix("\x1b\\"))?;
+    let (command, value) = input.split_once(';')?;
+    let (target, value) = match command {
+        "10" => (ColorTarget::Foreground, value),
+        "11" => (ColorTarget::Background, value),
+        "4" => {
+            let (index, value) = value.split_once(';')?;
+            if index.is_empty() || index.len() > 3 || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            (ColorTarget::Palette(index.parse().ok()?), value)
+        }
+        _ => return None,
+    };
+    if value.contains('\x07') || value.contains('\x1b') { return None; }
+    Some((target, parse_color(value.trim())))
+}
+
+fn parse_color(value: &str) -> Option<(u8, u8, u8)> {
+    if let Some(hex) = value.strip_prefix('#') {
+        if !matches!(hex.len(), 6 | 12) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let size = hex.len() / 3;
+        return Some((channel(&hex[..size])?, channel(&hex[size..2 * size])?, channel(&hex[2 * size..])?));
+    }
+    let value = match value.split_once(':') {
+        Some((prefix, colors)) if prefix.eq_ignore_ascii_case("rgb") || prefix.eq_ignore_ascii_case("rgba") => colors,
+        _ => value,
+    };
+    let mut channels = value.split('/');
+    Some((channel(channels.next()?)?, channel(channels.next()?)?, channel(channels.next()?)?))
+}
+
+fn channel(hex: &str) -> Option<u8> {
+    if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
+    let mut value = 0.0;
+    for byte in hex.bytes().rev() {
+        let digit = (byte as char).to_digit(16)?;
+        value = (value + digit as f64) / 16.0;
+    }
+    let max = 1.0 - (1.0f64 / 16.0).powi(hex.len().min(256) as i32);
+    Some((value * 255.0 / max).round() as u8)
+}
+
+pub fn parse_scheme_report(mut input: &str) -> Option<ColorScheme> {
+    let mut scheme = None;
+    while !input.is_empty() {
+        if let Some(rest) = input.strip_prefix("\x1b[?997;1n") {
+            scheme = Some(ColorScheme::Dark);
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("\x1b[?997;2n") {
+            scheme = Some(ColorScheme::Light);
+            input = rest;
+        } else {
+            return None;
+        }
+    }
+    scheme
+}
+
+type Rgb = (u8, u8, u8);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Colors {
+    pub foreground: Option<Rgb>,
+    pub background: Option<Rgb>,
+    pub palette: Option<[Rgb; 16]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery { Initial(u64, Colors), Late(u64, Colors) }
+
+struct Query {
+    id: u64,
+    deadline: u64,
+    foreground: Option<Rgb>,
+    background: Option<Rgb>,
+    palette: [Option<Rgb>; 16],
+    replied: Vec<ColorTarget>,
+    late: bool,
+    expired: bool,
+    done: bool,
+}
+
+impl Query {
+    fn colors(&self) -> Colors {
+        Colors { foreground: self.foreground, background: self.background,
+            palette: self.palette.iter().all(Option::is_some).then(|| self.palette.map(Option::unwrap)) }
+    }
+
+    fn complete(&mut self, deliveries: &mut Vec<Delivery>) {
+        if self.done { return; }
+        self.done = true;
+        if !self.expired { deliveries.push(Delivery::Initial(self.id, self.colors())); }
+        else if self.late { deliveries.push(Delivery::Late(self.id, self.colors())); }
+    }
+}
+
+#[derive(Default)]
+pub struct ColorQueries {
+    pending: VecDeque<Query>,
+    next_id: u64,
+}
+
+impl ColorQueries {
+    pub fn start(&mut self, now_ms: u64, timeout_ms: u64, late: bool) -> (u64, String) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.pending.push_back(Query { id, deadline: now_ms.saturating_add(timeout_ms), foreground: None,
+            background: None, palette: [None; 16], replied: Vec::new(), late, expired: false, done: false });
+        let mut command = String::from("\x1b]10;?\x07\x1b]11;?\x07");
+        for index in 0..16 { command.push_str(&format!("\x1b]4;{};?\x07", index)); }
+        command.push_str("\x1b[c");
+        (id, command)
+    }
+
+    pub fn tick(&mut self, now_ms: u64, deliveries: &mut Vec<Delivery>) {
+        for query in &mut self.pending {
+            if !query.done && !query.expired && now_ms >= query.deadline {
+                deliveries.push(Delivery::Initial(query.id, query.colors()));
+                query.expired = true;
+                query.done = !query.late;
+            }
+        }
+    }
+
+    pub fn input(&mut self, input: &str, deliveries: &mut Vec<Delivery>) -> bool {
+        let Some(query) = self.pending.front_mut() else { return false; };
+        let da = input.strip_prefix("\x1b[?").and_then(|input| input.strip_suffix('c'))
+            .is_some_and(|payload| payload.bytes().all(|byte| byte.is_ascii_digit() || byte == b';'));
+        if da {
+            query.complete(deliveries);
+            self.pending.pop_front();
+            return true;
+        }
+        let Some((target, color)) = parse_color_response(input) else { return false; };
+        if query.done || query.replied.contains(&target) { return true; }
+        match target {
+            ColorTarget::Foreground => query.foreground = color,
+            ColorTarget::Background => query.background = color,
+            ColorTarget::Palette(index) if index < 16 => query.palette[index as usize] = color,
+            ColorTarget::Palette(_) => (),
+        }
+        query.replied.push(target);
+        if query.replied.len() == 18 { query.complete(deliveries); }
+        true
+    }
+}

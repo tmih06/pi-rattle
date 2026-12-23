@@ -1,0 +1,49 @@
+#![dialect(Rust)]
+
+pub enum ScrollLines {
+    Fixed(f64),
+    Auto,
+}
+
+pub struct WheelScrollAccelerator {
+    lines: ScrollLines,
+    accelerate: bool,
+    last_event: Option<(bool, u64)>,
+    average_gap: Option<f64>,
+    carry: f64,
+}
+
+impl WheelScrollAccelerator {
+    pub fn new(lines: ScrollLines, accelerate: bool) -> Self {
+        Self { lines, accelerate, last_event: None, average_gap: None, carry: 0.0 }
+    }
+
+    pub fn set_lines(&mut self, lines: ScrollLines) {
+        *self = Self::new(lines, self.accelerate);
+    }
+
+    pub fn next(&mut self, forward: bool, now_ms: u64) -> usize {
+        if let ScrollLines::Fixed(lines) = self.lines {
+            return if lines.is_finite() { lines.max(1.0) as usize } else { 1 };
+        }
+        if !self.accelerate { return 1; }
+        let prior = self.last_event.replace((forward, now_ms));
+        let gap = prior.and_then(|(direction, time)| {
+            (direction == forward).then(|| now_ms.checked_sub(time)).flatten()
+                .filter(|gap| *gap <= 200)
+        });
+        let Some(gap) = gap else {
+            self.average_gap = None;
+            self.carry = 0.0;
+            return 1;
+        };
+        if gap < 5 { return 1; }
+        let gap = gap as f64;
+        let average = self.average_gap.map_or(gap, |previous| (previous + gap) / 2.0);
+        self.average_gap = Some(average);
+        let lines = (100.0 / average).max(1.0).min(6.0) + self.carry;
+        let whole = lines as usize;
+        self.carry = lines - whole as f64;
+        whole
+    }
+}

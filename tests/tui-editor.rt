@@ -1,0 +1,2130 @@
+#![dialect(Rust)]
+
+use editor_source::tui::{composite_line, editor_border, Box, Component, Container, EditorViewport, Input, Loader, Overlay, OverlayAlign, OverlayOptions, OverlaySize, Spacer, Text, TruncatedText, Tui, CURSOR_MARKER};
+use editor_source::fuzzy::{FuzzyQuery, fuzzy_match};
+use editor_source::keybindings::{Keybindings, TUI_DEFAULTS};
+use editor_source::program_status::{format_status, is_reply, QUERY};
+use editor_source::select_list::{Item, SelectList};
+use editor_source::slash_completion;
+use editor_source::settings_list::{self, Action as SettingAction, Binding, Event as SettingEvent, SettingsList};
+use editor_source::terminal_image::{self, Image, ImageProtocol};
+use editor_source::terminal_input::{BracketedPaste, KeyboardProtocol, KittyPrintableEcho, escape_timeout, kitty_keypad_codepoint, title_sequence};
+use editor_source::undo_stack::{UNDO_STACK_LIMIT, UndoStack};
+use editor_source::wheel_scroll::{ScrollLines, WheelScrollAccelerator};
+use editor_source::{grapheme, width, wrap, Editor, Key};
+use core::cell::{Cell, RefCell};
+use std::fs;
+use std::rc::RcSlice;
+use std::string::String;
+use std::vec::Vec;
+
+fn insert(editor: &mut Editor, text: &str) {
+    for &byte in text.as_bytes() { editor.insert(byte, false); }
+}
+
+fn escape_timeout_cases() {
+    assert_eq!(escape_timeout(Some("80"), None, None), 80);
+    assert_eq!(escape_timeout(Some("80"), None, Some("/dev/pts/1")), 80);
+    for invalid in ["abc", "0", "-5", ""] {
+        assert_eq!(escape_timeout(Some(invalid), None, None), 10);
+    }
+    assert_eq!(escape_timeout(None, Some("10.0.0.1 22"), None), 100);
+    assert_eq!(escape_timeout(None, None, Some("/dev/pts/1")), 100);
+    assert_eq!(escape_timeout(None, None, None), 10);
+}
+
+fn keyboard_protocol_cases() {
+    let mut kitty = KeyboardProtocol::start();
+    assert_eq!(kitty.negotiate(b"a"), None);
+    assert_eq!(kitty.negotiate(b"\x1b[?7u"), None);
+    assert_eq!(kitty.negotiate(b"\x1b[?62;4;52c"), None);
+    assert_eq!(kitty.negotiate(b"\x1b[?0u"), None);
+
+    let mut fallback = KeyboardProtocol::start();
+    assert_eq!(fallback.negotiate(b"\x1b[?0u"), Some(true));
+    assert_eq!(fallback.negotiate(b"\x1b[?62;4;52c"), None);
+    assert_eq!(fallback.negotiate(b"\x1b[?7u"), Some(false));
+
+    let mut attributes = KeyboardProtocol::start();
+    assert_eq!(attributes.negotiate(b"\x1b[?62;4;52c"), Some(true));
+    assert_eq!(attributes.negotiate(b"\x1b[?62;4;52c"), None);
+    println!("Rattle keyboard protocol: Kitty confirmation and modifyOtherKeys fallback passed");
+}
+
+fn word_navigation_boundaries() {
+    for (text, forward, backward) in [
+        ("hello world", &[5, 11][..], &[6, 0][..]),
+        ("foo.bar", &[3, 4, 7], &[4, 3, 0]),
+        ("foo:bar", &[3, 4, 7], &[4, 3, 0]),
+        ("path/to/file", &[4, 5, 7, 8, 12], &[8, 7, 5, 4, 0]),
+        ("  hello  ", &[7, 9], &[2, 0]),
+        ("foo...bar", &[3, 6, 9], &[6, 3, 0]),
+    ] {
+        let mut editor = Editor::new();
+        insert(&mut editor, text);
+        editor.edit(Key::Home);
+        editor.edit(Key::WordLeft);
+        assert_eq!(editor.cursor, 0);
+        for &column in forward {
+            editor.edit(Key::WordRight);
+            assert_eq!(editor.cursor, column);
+        }
+        editor.edit(Key::WordRight);
+        assert_eq!(editor.cursor, text.len());
+        for &column in backward {
+            editor.edit(Key::WordLeft);
+            assert_eq!(editor.cursor, column);
+        }
+    }
+}
+
+fn kitty_printable_echo_cases() {
+    let mut echo = KittyPrintableEcho::default();
+    echo.expect(b"\x1b[224u");
+    for byte in "à".bytes() { assert!(echo.observe(byte).0); }
+    assert!(!echo.observe(b'b').0);
+    echo.expect(b"\x1b[64u");
+    assert!(echo.observe(b'@').0);
+    assert!(!echo.observe(b'@').0);
+    echo.expect(b"\x1b[97u");
+    assert!(!echo.observe(b'b').0);
+    echo.expect(b"\x1b[64;3u");
+    assert!(!echo.observe(b'@').0);
+    echo.expect(b"\x1b[224u");
+    let mut other = "á".bytes();
+    assert!(echo.observe(other.next().unwrap()).0);
+    let (suppress, preceding) = echo.observe(other.next().unwrap());
+    assert!(!suppress);
+    assert_eq!(preceding, &[0xc3]);
+    println!("Rattle terminal input: duplicate Kitty printable echo and nonmatching input passed");
+}
+
+fn kitty_keypad_cases() {
+    for (code, expected) in (57399..=57408).zip('0'..='9').chain([
+        (57409, '.'), (57410, '/'), (57411, '*'), (57412, '-'),
+        (57413, '+'), (57415, '='), (57416, ','),
+    ]) {
+        assert_eq!(char::from_u32(kitty_keypad_codepoint(code)), Some(expected));
+    }
+    assert_eq!(kitty_keypad_codepoint(57417), 57417);
+    println!("Rattle Kitty keypad: logical digits and symbols passed");
+}
+
+fn kill_to_line_end_and_yank() {
+    let mut editor = Editor::new();
+    insert(&mut editor, "hello world");
+    editor.edit(Key::Home);
+    editor.edit(Key::KillEnd);
+    assert_eq!(editor.bytes.as_slice(), b"");
+    editor.edit(Key::Yank);
+    assert_eq!(editor.bytes.as_slice(), b"hello world");
+}
+
+fn yank_with_empty_ring() {
+    let mut editor = Editor::new();
+    insert(&mut editor, "test");
+    editor.edit(Key::Yank);
+    assert_eq!(editor.bytes.as_slice(), b"test");
+}
+
+fn yank_pop_rotates_ring() {
+    let mut editor = Editor::new();
+    for word in ["first", "second", "third"] {
+        insert(&mut editor, word);
+        editor.edit(Key::KillWordLeft);
+    }
+    assert_eq!(editor.bytes.as_slice(), b"");
+    editor.edit(Key::Yank);
+    assert_eq!(editor.bytes.as_slice(), b"third");
+    for word in [b"second".as_slice(), b"first".as_slice(), b"third".as_slice()] {
+        editor.edit(Key::YankPop);
+        assert_eq!(editor.bytes.as_slice(), word);
+    }
+}
+
+fn yank_pop_in_middle() {
+    let mut editor = Editor::new();
+    for word in ["FIRST", "SECOND"] {
+        insert(&mut editor, word);
+        editor.edit(Key::KillWordLeft);
+    }
+    insert(&mut editor, "hello world");
+    editor.edit(Key::Home);
+    for _ in 0..6 { editor.edit(Key::Right); }
+    editor.edit(Key::Yank);
+    assert_eq!(editor.bytes.as_slice(), b"hello SECONDworld");
+    editor.edit(Key::YankPop);
+    assert_eq!(editor.bytes.as_slice(), b"hello FIRSTworld");
+}
+
+fn kill_at_line_end_and_accumulate() {
+    let mut editor = Editor::new();
+    insert(&mut editor, "ab\ncd");
+    editor.edit(Key::Up);
+    editor.edit(Key::End);
+    editor.edit(Key::KillEnd);
+    assert_eq!(editor.bytes.as_slice(), b"abcd");
+    editor.edit(Key::KillEnd);
+    assert_eq!(editor.bytes.as_slice(), b"ab");
+    editor.edit(Key::Yank);
+    assert_eq!(editor.bytes.as_slice(), b"ab\ncd");
+}
+
+fn kill_word_at_line_end() {
+    let mut editor = Editor::new();
+    insert(&mut editor, "line1\nline2");
+    editor.edit(Key::Up);
+    editor.edit(Key::End);
+    editor.edit(Key::KillWordRight);
+    assert_eq!(editor.bytes.as_slice(), b"line1line2");
+    editor.edit(Key::Yank);
+    assert_eq!(editor.bytes.as_slice(), b"line1\nline2");
+}
+
+fn vertical_movement_preserves_column_across_short_line() {
+    let mut editor = Editor::new();
+    insert(&mut editor, "é123\nx\né456");
+    let end = editor.cursor;
+    editor.edit(Key::Up);
+    assert_eq!(editor.cursor, "é123\nx".len());
+    editor.edit(Key::Up);
+    assert_eq!(editor.cursor, "é123".len());
+    editor.edit(Key::Down);
+    editor.edit(Key::Down);
+    assert_eq!(editor.cursor, end);
+}
+
+fn bracketed_paste_buffer() {
+    for body in ["hello world", "ab", "pasted", "line1\nline2\nline3", "Hello 世界 🎉", ""] {
+        let packet = format!("{body}\x1b[201~");
+        for chunk_size in 1..=packet.len() {
+            let mut paste = BracketedPaste::default();
+            let mut index = 0;
+            for chunk in packet.as_bytes().chunks(chunk_size) {
+                for &byte in chunk {
+                    index += 1;
+                    let expected = if index == packet.len() { Some(body.as_bytes()) } else { None };
+                    assert_eq!(paste.push(byte), expected);
+                }
+            }
+        }
+    }
+    println!("Rattle bracketed paste buffer: complete and fragmented payloads, newlines, and Unicode passed");
+}
+
+fn editor_bracketed_paste() {
+    let mut editor = Editor::new();
+    insert(&mut editor, "before ");
+    editor.paste(b"line1\x1b[106;5uline2\x1b[106;5uline3");
+    assert_eq!(editor.bytes.as_slice(), b"before line1\nline2\nline3");
+    editor.edit(Key::Undo);
+    assert_eq!(editor.bytes.as_slice(), b"before ");
+    editor.paste("A\r\nB\rC\t界\x07".as_bytes());
+    assert_eq!(editor.take(), "before A\nB\nC    界");
+    println!("Rattle editor paste: CSI-u controls, CRLF, tabs, Unicode, and atomic undo passed");
+}
+
+fn editor_graphemes() {
+    let mut editor = Editor::new();
+    insert(&mut editor, "😀👍🎉");
+    editor.edit(Key::Left);
+    editor.edit(Key::Left);
+    insert(&mut editor, "x");
+    assert_eq!(editor.take(), "😀x👍🎉");
+
+    for cluster in ["é", "e\u{301}", "👍🏽", "🇻🇳", "👨\u{200d}👩\u{200d}👧\u{200d}👦", "क्ष"] {
+        insert(&mut editor, "x");
+        insert(&mut editor, cluster);
+        editor.edit(Key::Backspace);
+        assert_eq!(editor.take(), "x");
+        insert(&mut editor, cluster);
+        insert(&mut editor, "x");
+        editor.edit(Key::Home);
+        editor.edit(Key::Delete);
+        assert_eq!(editor.take(), "x");
+    }
+}
+
+fn grapheme_conformance() {
+    let fixture = fs::read_to_string("tests/grapheme-17.txt").ok().unwrap();
+    let mut count = 0;
+    for (line_no, line) in fixture.lines().enumerate() {
+        if line.starts_with('#') || line.is_empty() { continue; }
+        let mut text = String::new();
+        let mut breaks = Vec::new();
+        for field in line.split_whitespace() {
+            match field {
+                "÷" => breaks.push(text.len()),
+                "×" => (),
+                hex => text.push(char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap()),
+            }
+        }
+        for pair in breaks.windows(2) {
+            assert_eq!(grapheme::next(text.as_bytes(), pair[0]), pair[1], "line {}", line_no + 1);
+            assert_eq!(grapheme::previous(text.as_bytes(), pair[1]), pair[0], "line {}", line_no + 1);
+        }
+        count += 1;
+    }
+    println!("Rattle grapheme segmentation: {} Unicode 17 conformance cases passed in both directions", count);
+}
+
+fn visible_width_cases() {
+    for (text, columns) in [
+        ("\x1b[38;5;4mhello\x1b[39m world", 11), ("\x1b]8;;https://example.com\x07link\x1b]8;;\x07", 4),
+        ("\x1b]133;A\x1b\\prompt", 6), ("\x1b_pi:c\x07cursor", 6), ("\x1b[1ma\tb\x1b[22m", 5),
+        ("\x1b[31m日本\x1b[39m ok", 7), ("\x1b[31m─→\x1b[39m", 2), ("\x1b[31", 3), ("a\x1b", 1),
+        ("╭─╮\t█░", 8), ("│\u{0301}│", 2), ("─\u{093e}", 2), ("│日本│", 6),
+        ("│👩\u{200d}💻│", 4), ("│❤\u{fe0f}│", 4), ("café e\u{0301} →", 8),
+        ("🇨", 2), ("      - 🇨", 10), ("🇨🇳", 2), ("🇯🇵", 2), ("🇬🇧", 2),
+        ("👍🏻", 2), ("✅", 2), ("⚡\u{fe0f}", 2), ("🏳\u{fe0f}\u{200d}🌈", 2),
+    ] {
+        assert_eq!(width::visible(text), columns, "{}", text);
+    }
+    for code in 0x2500..=0x259f {
+        assert_eq!(width::visible(char::from_u32(code).unwrap().encode_utf8(&mut [0; 4])), 1);
+    }
+    for row in 0..1024 {
+        assert_eq!(width::visible(&format!("\x1b[31m│ row {:04} │\x1b[0m", row)), 12);
+        assert_eq!(width::visible(&format!("\x1b[31m│ café → 日本 {:04} │\x1b[0m", row)), 20);
+        assert_eq!(editor_source::standalone_run_width(&format!("\x1b[31m│ row {:04} │\x1b[0m", row)), Some(12));
+        assert_eq!(editor_source::standalone_run_width(&format!("\x1b[31m│ café → 日本 {:04} │\x1b[0m", row)), Some(20));
+    }
+    assert_eq!(width::visible("\x1b]8;;https://example.com\x07│link│\x1b]8;;\x07"), 6);
+    for code in 0x1f1e6..=0x1f1ff {
+        assert_eq!(width::visible(char::from_u32(code).unwrap().encode_utf8(&mut [0; 4])), 2);
+    }
+    for (vowel, decomposed, syllable) in [("ำ", "\u{0e4d}า", "กำ"), ("ຳ", "\u{0ecd}າ", "ກຳ")] {
+        assert_eq!(width::visible(vowel), 1);
+        assert_eq!(width::visible(syllable), 2);
+        assert_eq!(width::normalize_terminal_output(vowel).as_ref(), decomposed);
+        let text = format!("{}abc", vowel);
+        assert_eq!(width::visible(width::normalize_terminal_output(&text).as_ref()), width::visible(&text));
+    }
+    assert_eq!(width::normalize_terminal_output("\x1b]8;;https://example.com/\t\x07a\tb").as_ref(),
+        "\x1b]8;;https://example.com/\t\x07a   b");
+    assert_eq!(width::fit("X👩\u{200d}💻!", 2), "X");
+    assert_eq!(width::fit("X👩\u{200d}💻!", 3), "X👩\u{200d}💻");
+    println!("Rattle terminal width: ANSI, tabs, spacing marks, CJK, emoji, flags and cluster-safe fit passed");
+    println!("Rattle visible width: 8 upstream cases passed, including standalone fast paths");
+}
+
+fn prompt_history_restores_draft() {
+    let mut editor = Editor::new();
+    editor.add_history("older prompt");
+    editor.add_history("newer\nmultiline prompt");
+    insert(&mut editor, "draft");
+    editor.edit(Key::Left);
+    editor.edit(Key::Left);
+    editor.edit(Key::HistoryPrevious);
+    assert_eq!(editor.bytes.as_slice(), b"newer\nmultiline prompt");
+    assert_eq!(editor.cursor, 0);
+    editor.edit(Key::HistoryPrevious);
+    assert_eq!(editor.bytes.as_slice(), b"older prompt");
+    editor.edit(Key::HistoryNext);
+    assert_eq!(editor.bytes.as_slice(), b"newer\nmultiline prompt");
+    assert_eq!(editor.cursor, editor.bytes.len());
+    editor.edit(Key::HistoryNext);
+    assert_eq!(editor.bytes.as_slice(), b"draft");
+    assert_eq!(editor.cursor, 3);
+}
+
+fn character_jumps() {
+    let mut editor = Editor::new();
+    insert(&mut editor, "abéc\ndé");
+    editor.edit(Key::Home);
+    editor.edit(Key::JumpForward);
+    insert(&mut editor, "é");
+    assert_eq!(editor.cursor, "abéc\nd".len());
+    editor.edit(Key::JumpBackward);
+    insert(&mut editor, "é");
+    assert_eq!(editor.cursor, 2);
+    editor.edit(Key::JumpForward);
+    editor.edit(Key::JumpBackward);
+    insert(&mut editor, "!");
+    assert_eq!(editor.take(), "ab!éc\ndé");
+    insert(&mut editor, "hello world");
+    editor.edit(Key::Home);
+    editor.edit(Key::JumpForward);
+    editor.edit(Key::JumpForward);
+    insert(&mut editor, "o");
+    assert_eq!(editor.take(), "ohello world");
+}
+
+fn backslash_enter() {
+    for (input, moves, newline, expected) in [
+        ("\\", 0, true, "\n"),
+        ("\\x", 0, false, "\\x"),
+        ("\\\\\\", 0, true, "\\\\\n"),
+        ("abc\\def", 3, true, "abc\ndef"),
+    ] {
+        let mut editor = Editor::new();
+        insert(&mut editor, input);
+        assert_eq!(editor.bytes.as_slice(), input.as_bytes());
+        for _ in 0..moves { editor.edit(Key::Left); }
+        assert_eq!(editor.backslash_newline(), newline);
+        assert_eq!(editor.take(), expected);
+    }
+}
+fn text_cache_identity() {
+    let mut text = Text::new("hello world", 0, 0);
+    let lines = text.rendered_lines(5);
+    let unchanged = String::from("hello world");
+    text.set_text(&unchanged);
+    assert!(RcSlice::ptr_eq(&text.rendered_lines(5), &lines));
+    assert!(!RcSlice::ptr_eq(&text.rendered_lines(6), &lines));
+    text.set_text("changed");
+    let changed = text.rendered_lines(5);
+    assert_eq!(changed.as_ref()[0], "chang");
+    assert_eq!(lines.as_ref()[0], "hello");
+}
+
+fn container_output_reuse() {
+    struct MutableRows(RefCell<RcSlice<String>>);
+    impl Component for MutableRows {
+        fn render(&self, _width: usize, lines: &mut Vec<String>) {
+            lines.extend_from_slice(self.0.borrow().as_ref());
+        }
+        fn rendered_lines(&self, _width: usize) -> RcSlice<String> { self.0.borrow().clone() }
+    }
+    let text = MutableRows(RefCell::new(RcSlice::from([String::from("head")])));
+    let tail = Text::new("tail", 0, 0);
+    let inner = Container::new(vec![&text]);
+    let mut spacer = Spacer::new(1);
+    let blank = spacer.rendered_lines(10);
+    assert!(RcSlice::ptr_eq(&spacer.rendered_lines(20), &blank));
+    spacer.set_lines(2);
+    assert_eq!(spacer.rendered_lines(20).len(), 2);
+    assert_eq!(blank.len(), 1);
+    let mut outer = Container::new(vec![&inner, &spacer]);
+    let first = outer.rendered_lines(20);
+    assert!(RcSlice::ptr_eq(&outer.rendered_lines(20), &first));
+    *text.0.borrow_mut() = RcSlice::from([String::from("head")]);
+    assert!(RcSlice::ptr_eq(&outer.rendered_lines(20), &first));
+    *text.0.borrow_mut() = RcSlice::from([String::from("new"), String::from("lines")]);
+    let changed = outer.rendered_lines(20);
+    assert_eq!(changed.as_ref().join("|"), "new|lines||");
+    assert_eq!(first.as_ref().join("|"), "head||");
+    outer.add_child(&tail);
+    assert_eq!(outer.rendered_lines(20).as_ref().join("|").trim_end(), "new|lines|||tail");
+    assert!(!RcSlice::ptr_eq(&outer.rendered_lines(10), &changed));
+}
+
+fn text_and_box_layout() {
+    let mut lines = Vec::new();
+    Text::new("hello world", 1, 1).render(7, &mut lines);
+    assert_eq!(lines.join("|"), "       | hello | world |       ");
+    lines.clear();
+    Text::new(" 日本\t ", 4, 0).render(3, &mut lines);
+    assert!(!lines.is_empty());
+    assert!(lines.iter().all(|row| width::visible(row) == 3));
+    lines.clear();
+    let paint = |row: &str| format!("\x1b[44m{}\x1b[49m", row);
+    Box::new(vec![&Text::new("x", 0, 0), &Spacer::new(1)], 1, 1, Some(&paint)).render(5, &mut lines);
+    assert_eq!(lines.join("|"), "\x1b[44m     \x1b[49m|\x1b[44m x   \x1b[49m|\x1b[44m     \x1b[49m|\x1b[44m     \x1b[49m");
+    lines.clear();
+    Box::new(Vec::new(), 1, 1, None).render(5, &mut lines);
+    assert!(lines.is_empty());
+}
+
+fn container_child_rendering() {
+    struct Prefix<'a> {
+        inner: Container<'a>,
+        prefix: &'a str,
+    }
+    impl Component for Prefix<'_> {
+        fn render(&self, width: usize, lines: &mut Vec<String>) {
+            let first = lines.len();
+            self.inner.render(width.saturating_sub(self.prefix.len()), lines);
+            for line in &mut lines[first..] { line.insert_str(0, self.prefix); }
+        }
+    }
+    let message = Text::new("quoted", 0, 0);
+    let quoted = Prefix { inner: Container::new(vec![&message]), prefix: "> " };
+    let outer = Container::new(vec![&quoted]);
+    assert_eq!(outer.rendered_lines(20)[0].trim_end(), "> quoted");
+
+    let inner = Prefix { inner: Container::new(vec![&message]), prefix: "*" };
+    let outer = Prefix { inner: Container::new(vec![&inner]), prefix: "*" };
+    assert_eq!(outer.rendered_lines(20)[0].trim_end(), "**quoted");
+
+    let first = Text::new("message", 0, 0);
+    let second = Text::new("next", 0, 0);
+    let spacer = Spacer::new(1);
+    let mut inner = Container::new(vec![&first]);
+    let previous = {
+        let outer = Container::new(vec![&inner, &spacer]);
+        let previous = outer.rendered_lines(20);
+        assert!(RcSlice::ptr_eq(&previous, &outer.rendered_lines(20)));
+        previous
+    };
+    inner.add_child(&second);
+    let outer = Container::new(vec![&inner, &spacer]);
+    let current = outer.rendered_lines(20);
+    assert_eq!(current.iter().map(|row| row.trim_end()).collect::<Vec<_>>(), ["message", "next", ""]);
+    assert_eq!(previous.iter().map(|row| row.trim_end()).collect::<Vec<_>>(), ["message", ""]);
+    println!("Rattle Container: nested custom rendering and child updates passed");
+}
+
+fn box_output_reuse() {
+    let color = Cell::new("red");
+    let calls = Cell::new(0);
+    let paint = |text: &str| {
+        calls.set(calls.get() + 1);
+        format!("<{}>{}", color.get(), text)
+    };
+    let green = |text: &str| format!("<green>{}", text);
+    let child = Text::new("boxed", 0, 0);
+    let mut panel = Box::new(vec![&child], 0, 0, Some(&paint));
+    let first = panel.rendered_lines(20);
+    let before = calls.get();
+    color.set("blue");
+    assert!(RcSlice::ptr_eq(&panel.rendered_lines(20), &first));
+    assert_eq!(calls.get(), before);
+    panel.invalidate();
+    assert!(panel.rendered_lines(20).as_ref()[0].starts_with("<blue>"));
+    color.set("yellow");
+    panel.set_background(Some(&paint));
+    assert!(panel.rendered_lines(20).as_ref()[0].starts_with("<yellow>"));
+    panel.set_background(Some(&green));
+    assert!(panel.rendered_lines(20).as_ref()[0].starts_with("<green>"));
+    assert!(first.as_ref()[0].starts_with("<red>"));
+}
+
+fn shrinking_tui_clears_previous_rows() {
+    let mut tui = Tui::new(false);
+    let empty = Container::new(Vec::new());
+    let content = Text::new("first\nsecond\nthird", 0, 0);
+    let mut output = String::new();
+    tui.render(40, 10, &content, &empty, None, |frame| { output.push_str(frame); Ok(()) }).unwrap();
+    for line in ["first", "second", "third"] { assert!(output.contains(line)); }
+
+    output.clear();
+    tui.render(40, 10, &empty, &empty, None, |frame| { output.push_str(frame); Ok(()) }).unwrap();
+    assert_eq!(output.matches("\x1b[2K").count(), 3);
+    assert_eq!(output.matches("\x1b[1B\r").count(), 2);
+    for line in ["first", "second", "third"] { assert!(!output.contains(line)); }
+
+    output.clear();
+    tui.render(40, 10, &empty, &empty, None, |frame| { output.push_str(frame); Ok(()) }).unwrap();
+    assert!(output.is_empty());
+
+    let replacement = Text::new("New Line 0\nNew Line 1", 0, 0);
+    tui.render(40, 10, &replacement, &empty, None,
+        |frame| { output.push_str(frame); Ok(()) }).unwrap();
+    assert!(output.contains("\x1b[2A\rNew Line 0"));
+    assert!(output.contains("\r\nNew Line 1"));
+    println!("Rattle inline TUI: adding content after an empty frame resumes at the first row");
+}
+
+fn removed_trailing_empty_row() {
+    struct Rows<'a>(&'a [&'a str]);
+    impl Component for Rows<'_> {
+        fn render(&self, _: usize, lines: &mut Vec<String>) {
+            lines.extend(self.0.iter().map(|&row| String::from(row)));
+        }
+    }
+    let empty = Container::new(Vec::new());
+    let mut tui = Tui::new(false);
+    let mut draw = |rows: &[&str]| {
+        let mut output = String::new();
+        tui.render(20, 5, &Rows(rows), &empty, None,
+            |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        output
+    };
+    let initial = draw(&["top", "a", ""]);
+    assert_eq!(initial.matches("\r\n").count(), 2);
+    let removed = draw(&["top", "a"]);
+    assert_eq!(removed.matches("\x1b[2K").count(), 1);
+    let appended = draw(&["top", "a", "b"]);
+    assert!(appended.contains("\x1b[1A\r\n\x1b[2Kb"));
+    assert!(!appended.contains("top"));
+    println!("Rattle inline TUI: a removed blank row is cleared and reused on append");
+}
+
+fn prompt_markers_stay_internal() {
+    let mut tui = Tui::new(false);
+    let empty = Container::new(Vec::new());
+    let mut output = String::new();
+    let mut capture = |frame: &str| { output.push_str(frame); Ok(()) };
+    tui.render(40, 10, &Text::new("\x1b]133;A\x07prompt\n\x1b]133;B\x07\x1b]133;C\x07output", 0, 0),
+        &empty, None, &mut capture).unwrap();
+    tui.render(40, 10, &Text::new("\x1b]133;A\x07prompt\n\x1b]133;B\x07\x1b]133;C\x07output\n\x1b]133;A\x1b\\reply\n\x1b]133;B\x1b\\\x1b]133;C\x1b\\done", 0, 0),
+        &empty, None, &mut capture).unwrap();
+    assert!(!output.contains("\x1b]133;"));
+    for word in ["prompt", "output", "reply", "done"] { assert!(output.contains(word)); }
+    println!("Rattle TUI: OSC 133 prompt markers stay internal during initial and appended renders");
+}
+
+fn inline_resize_cases() {
+    let empty = Container::new(Vec::new());
+    let source = (0..20).map(|i| format!("Line {}", i)).collect::<Vec<_>>().join("\n");
+    let document = Text::new(&source, 0, 0);
+    for preserve in [false, true] {
+        let mut tui = Tui::new(false).preserve_inline_height(preserve);
+        let mut draw = |width, height, cursor| {
+            let mut output = String::new();
+            tui.render(width, height, &document, &empty, cursor,
+                |frame| { output.push_str(frame); Ok(()) }).unwrap();
+            output
+        };
+        assert!(draw(40, 10, None).contains("Line 19"));
+        for height in [15, 8, 14, 11] {
+            let output = draw(40, height, None);
+            assert_eq!(output.contains("\x1b[2J"), !preserve);
+            assert_eq!(output.contains("\x1b[3J"), !preserve);
+            assert_eq!(output.contains("Line 19"), !preserve);
+        }
+        if preserve {
+            assert!(draw(40, 15, Some((12, 2))).contains("\x1b[2G\x1b[?25h"));
+            assert!(draw(40, 8, Some((12, 2))).contains("\x1b[?25l"));
+        }
+        let output = draw(38, 15, None);
+        assert!(output.contains("\x1b[2J") && output.contains("\x1b[3J") && output.contains("Line 19"));
+    }
+    println!("Rattle inline TUI: Termux height changes preserve the viewport; width changes still redraw");
+}
+
+fn cursor_markers_stay_internal() {
+    struct Rows(Vec<String>);
+    impl Component for Rows {
+        fn render(&self, _width: usize, lines: &mut Vec<String>) { lines.extend_from_slice(&self.0); }
+    }
+    let empty = Container::new(Vec::new());
+    for fullscreen in [false, true] {
+        for (rows, height, column) in [
+            (vec![format!("\x1b[31m界🙂\x1b[0m{CURSOR_MARKER} world{CURSOR_MARKER}")], 2, 5),
+            (vec![format!("offscreen{CURSOR_MARKER}"), format!("a{CURSOR_MARKER}"),
+                format!("visible-b{CURSOR_MARKER}")], 2, 10),
+        ] {
+            let mut output = String::new();
+            let mut tui = Tui::new(fullscreen);
+            tui.render(40, height, &Rows(rows), &empty, None,
+                |frame| { output.push_str(frame); Ok(()) }).unwrap();
+            assert!(!output.contains(CURSOR_MARKER));
+            if column == 5 { assert!(output.contains("\x1b[31m界🙂\x1b[0m world")); }
+            if column == 10 {
+                assert!(output.contains("visible-b"));
+                assert_eq!(output.contains("offscreen"), !fullscreen);
+            }
+            let cursor = if fullscreen { format!("\x1b[{};{}H\x1b[?25h", if column == 5 { 1 } else { 2 }, column) }
+                else { format!("\x1b[{}G\x1b[?25h", column) };
+            assert!(output.contains(&cursor), "{:?}", output);
+        }
+    }
+    println!("Rattle TUI: duplicate and offscreen cursor markers stay internal in both terminal modes");
+}
+
+fn cursor_next_to_overlay() {
+    struct Row<'a>(&'a str);
+    impl Component for Row<'_> {
+        fn render(&self, _: usize, lines: &mut Vec<String>) { lines.push(String::from(self.0)); }
+    }
+    let source = format!("abc{CURSOR_MARKER}def");
+    let document = Row(&source);
+    let panel = Text::new("XXX", 0, 0);
+    let empty = Container::new(Vec::new());
+    for fullscreen in [false, true] {
+        let mut tui = Tui::new(fullscreen);
+        let mut draw = |overlay_width| {
+            let overlay = Overlay { content: &panel, options: OverlayOptions {
+                width: Some(OverlaySize::Cells(overlay_width)), row: Some(OverlaySize::Cells(0)),
+                column: Some(OverlaySize::Cells(0)), ..OverlayOptions::default()
+            }};
+            let mut output = String::new();
+            tui.render_with_overlays(20, 5, &document, &empty, None, &[overlay],
+                |frame| { output.push_str(frame); Ok(()) }).unwrap();
+            output
+        };
+        let adjacent = draw(3);
+        assert!(adjacent.contains("XXX") && !adjacent.contains(CURSOR_MARKER));
+        let positioned = if fullscreen { "\x1b[1;4H\x1b[?25h" } else { "\x1b[4G\x1b[?25h" };
+        assert!(adjacent.contains(positioned), "{:?}", adjacent);
+        let covered = draw(4);
+        assert!(covered.contains("\x1b[?25l") && !covered.contains(positioned));
+    }
+    println!("Rattle TUI: an overlay preserves an adjacent hardware cursor and hides a covered one");
+}
+
+fn bounded_inline_writes() {
+    struct Rows(Vec<String>);
+    impl Component for Rows {
+        fn render(&self, _width: usize, lines: &mut Vec<String>) { lines.extend_from_slice(&self.0); }
+    }
+    let empty = Container::new(Vec::new());
+    let image = format!("\x1b_Ga=T,f=100;{}\x1b\\", "🙂".repeat(300_000));
+    for incremental in [false, true] {
+        let mut tui = Tui::new(false);
+        let mut rows = Vec::new();
+        if incremental {
+            let before = Rows(vec![String::from("before")]);
+            tui.render(80, 24, &before, &empty, None, |_| Ok(())).unwrap();
+            rows = before.0;
+        }
+        rows.extend([image.clone(), image.clone()]);
+        let mut output = String::new();
+        let mut writes = 0;
+        tui.render(80, 24, &Rows(rows), &empty, None,
+            |chunk| {
+                assert!(chunk.len() <= 1024 * 1024);
+                writes += 1;
+                output.push_str(chunk);
+                Ok(())
+            }).unwrap();
+        assert!(writes > 2);
+        let content = if incremental { format!("\r\n\x1b[2K{image}\r\n\x1b[2K{image}") }
+            else { format!("{image}\r\n{image}") };
+        assert!(output == format!("\x1b[?2026h\x1b[?7s\x1b[?7l{content}\x1b[?25l\x1b[?7h\x1b[?7r\x1b[?2026l"));
+    }
+    println!("Rattle TUI: large full and differential frames stay byte-identical across bounded UTF-8 writes");
+}
+
+fn overlay_line_cases() {
+    let base = "abcd让EFGH";
+    let segments = width::extract_segments(base, 5, 9, 11, true);
+    assert_eq!((segments.before.as_str(), segments.before_width), ("abcd", 4));
+    assert_eq!((segments.after.as_str(), segments.after_width), ("H", 1));
+    let ascii = width::extract_segments("abcdG EFGH", 5, 9, 11, true);
+    assert_eq!((ascii.before.as_str(), ascii.before_width), ("abcdG", 5));
+    for column in [4, 5] {
+        let line = composite_line(base, "│XX│", column, 4, 20);
+        assert!(!line.contains('让'));
+        assert_eq!(width::visible(&line), 20);
+        assert_eq!(width::slice_cells(&line, 0, column, true).1, column);
+        let (overlay, cells) = width::slice_cells(&line, column, 4, true);
+        assert!(overlay.contains("│XX│"));
+        assert_eq!(cells, 4);
+    }
+    let reset = "\x1b[0m\x1b]8;;\x07";
+    assert_eq!(composite_line("\x1b[3mXXXXXXXXXX\x1b[23m", "OVR", 3, 3, 10),
+        format!("\x1b[3mXXX{reset}OVR{reset}\x1b[3mXXXX"));
+    assert_eq!(composite_line("base 1", "\tX", 4, 4, 16),
+        format!("base{reset}\tX{reset}        "));
+    let image = terminal_image::encode_kitty("eA==", 2, 1, None, false);
+    assert_eq!(composite_line(&image, "OVR", 0, 3, 10), image);
+}
+
+fn overlay_overflow_cases() {
+    struct Row<'a>(&'a str);
+    impl Component for Row<'_> {
+        fn render(&self, _: usize, lines: &mut Vec<String>) {
+            lines.push(String::from(self.0));
+        }
+    }
+    let wide = "中文日本語한글テスト漢字";
+    let long = "X".repeat(100);
+    let styled = format!("\x1b[48;2;40;50;40m \x1b[38;2;128;128;128mSome styled content\x1b[39m\x1b[49m\x1b]8;;http://example.com\x07link\x1b]8;;\x07{}", " more content ".repeat(10));
+    let background = format!("\x1b[1m\x1b[38;2;255;0;0m{}\x1b[0m", "X".repeat(80));
+    let link = "See \x1b]8;;file:///path/to/file.ts\x07file.ts\x1b]8;;\x07 for details";
+    for (base, overlay, column, columns, expected) in [
+        ("", long.as_str(), 30, 20, "XXXXXXXXXXXXXXXXXXXX"),
+        ("", styled.as_str(), 10, 60, "Some styled content"),
+        (background.as_str(), "OVERLAY", 30, 20, "OVERLAY"),
+        ("", wide, 32, 15, "中文日本語한글"),
+        ("", long.as_str(), 60, 20, "XXXXXXXXXXXXXXXXXXXX"),
+        (link, "OVERLAY-TEXT", 30, 20, "OVERLAY-TEXT"),
+    ] {
+        let composite = composite_line(base, overlay, column, columns, 80);
+        assert_eq!(width::visible(&composite), 80);
+        let (slice, cells) = width::slice_cells(&composite, column, columns, true);
+        assert_eq!(cells, columns);
+        assert!(slice.contains(expected));
+        if overlay == wide { assert!(!slice.contains('テ')); }
+        if base == link { assert!(composite.contains(link)); }
+        if base == background {
+            assert!(composite.starts_with("\x1b[1m\x1b[38;2;255;0;0m"));
+            assert!(composite.ends_with(&format!("\x1b[1;38;2;255;0;0m{}", "X".repeat(30))));
+        }
+        if overlay == styled { assert!(slice.contains("\x1b]8;;http://example.com\x07link")); }
+        let overlays = [Overlay { content: &Row(overlay), options: OverlayOptions {
+            width: Some(OverlaySize::Cells(columns)), column: Some(OverlaySize::Cells(column)),
+            row: Some(OverlaySize::Cells(0)), ..OverlayOptions::default()
+        }}];
+        for fullscreen in [false, true] {
+            let mut output = String::new();
+            Tui::new(fullscreen).render_with_overlays(80, 24, &Row(base), &Container::new(Vec::new()),
+                None, &overlays, |frame| { output.push_str(frame); Ok(()) }).unwrap();
+            assert!(output.contains(width::normalize_terminal_output(&composite).as_ref()));
+        }
+    }
+    println!("Rattle overlays: six upstream overflow scenarios passed in inline and fullscreen renderers");
+}
+
+fn overlay_geometry_cases() {
+    struct Rows<'a> {
+        text: &'a [&'a str],
+        width: std::cell::Cell<usize>,
+    }
+    impl Component for Rows<'_> {
+        fn render(&self, width: usize, lines: &mut Vec<String>) {
+            self.width.set(width);
+            lines.extend(self.text.iter().map(|row| String::from(*row)));
+        }
+    }
+    let empty = Container::new(Vec::new());
+    let start = || OverlayOptions {
+        width: Some(OverlaySize::Cells(10)), horizontal: OverlayAlign::Start,
+        vertical: OverlayAlign::Start, ..OverlayOptions::default()
+    };
+    let end = || OverlayOptions { horizontal: OverlayAlign::End, vertical: OverlayAlign::End, ..start() };
+    let terminal_row = |percent| OverlayOptions { row: Some(OverlaySize::Percent(percent)), ..start() };
+    for (options, row, col) in [
+        (start(), 0, 0),
+        (end(), 23, 70),
+        (OverlayOptions { horizontal: OverlayAlign::Center, ..start() }, 0, 35),
+        (OverlayOptions { margin: [-5, 0, 0, -10], ..start() }, 0, 0),
+        (OverlayOptions { margin: [5; 4], ..start() }, 5, 5),
+        (OverlayOptions { margin: [2, 0, 0, 3], ..start() }, 2, 3),
+        (OverlayOptions { offset_x: 10, offset_y: 5, ..start() }, 5, 10),
+        (OverlayOptions { column: Some(OverlaySize::Percent(50.0)), ..terminal_row(50.0) }, 11, 35),
+        (terminal_row(0.0), 0, 0),
+        (terminal_row(100.0), 23, 0),
+        (OverlayOptions { row: Some(OverlaySize::Cells(3)), column: Some(OverlaySize::Cells(5)), ..end() }, 3, 5),
+    ] {
+        let content = Rows { text: &["OVERLAY"], width: std::cell::Cell::new(0) };
+        let mut output = String::new();
+        Tui::new(true).render_with_overlays(80, 24, &empty, &empty, None, &[Overlay {
+            content: &content, options,
+        }], |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert_eq!(content.width.get(), 10);
+        let expected = format!("\x1b[{};1H{}", row + 1, composite_line("", "OVERLAY", col, 10, 80));
+        assert!(output.contains(&expected));
+    }
+    for (percent, min_width, expected) in [(50.0, 0, 50), (10.0, 30, 30)] {
+        let content = Rows { text: &["test"], width: std::cell::Cell::new(0) };
+        Tui::new(true).render_with_overlays(100, 24, &empty, &empty, None, &[Overlay {
+            content: &content, options: OverlayOptions {
+                width: Some(OverlaySize::Percent(percent)), min_width, ..OverlayOptions::default()
+            },
+        }], |_| Ok(())).unwrap();
+        assert_eq!(content.width.get(), expected);
+    }
+    for (limit, height, count) in [(OverlaySize::Cells(3), 24, 3), (OverlaySize::Percent(50.0), 10, 5)] {
+        let rows = ["Line1", "Line2", "Line3", "Line4", "Line5", "Line6", "Line7", "Line8", "Line9", "Line10"];
+        let content = Rows { text: &rows, width: std::cell::Cell::new(0) };
+        let mut output = String::new();
+        Tui::new(true).render_with_overlays(80, height, &empty, &empty, None, &[Overlay {
+            content: &content, options: OverlayOptions { max_height: Some(limit), ..OverlayOptions::default() },
+        }], |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(output.contains(&format!("{} ", row)), index < count);
+        }
+    }
+    println!("Rattle overlays: fifteen upstream width, anchor, margin, offset, and height scenarios passed");
+}
+
+fn overlay_renderer_cases() {
+    let empty = Container::new(Vec::new());
+    let base = Text::new("short", 0, 0);
+    let lower = Text::new("ABCDE\nFGHIJ\nKLMNO", 0, 0);
+    let upper = Text::new("xx", 0, 0);
+    let overlays = [
+        Overlay { content: &lower, options: OverlayOptions {
+            width: Some(OverlaySize::Percent(15.0)), min_width: 5,
+            max_height: Some(OverlaySize::Percent(25.0)), horizontal: OverlayAlign::Start,
+            vertical: OverlayAlign::End, offset_y: -1, margin: [1, 1, 1, 1],
+            ..OverlayOptions::default()
+        }},
+        Overlay { content: &upper, options: OverlayOptions {
+            width: Some(OverlaySize::Cells(2)), row: Some(OverlaySize::Percent(60.0)),
+            column: Some(OverlaySize::Cells(2)), ..OverlayOptions::default()
+        }},
+    ];
+    for fullscreen in [false, true] {
+        let mut tui = Tui::new(fullscreen);
+        let mut output = String::new();
+        tui.render_with_overlays(20, 8, &base, &empty, None, &overlays,
+            |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert!(output.contains("short") && output.contains("xx") && output.contains("DE") && !output.contains("ABCDE"));
+        assert!(!output.contains("KLMNO"));
+        output.clear();
+        tui.render_with_overlays(20, 8, &base, &empty, None, &overlays[..1],
+            |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert!(output.contains("\x1b[2K") && output.contains("ABCDE") && !output.contains("xx"));
+        output.clear();
+        tui.render(20, 8, &base, &empty, None, |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert!(output.contains("\x1b[2K") && !output.contains("ABCDE"));
+    }
+}
+
+fn overlay_short_content() {
+    let empty = Container::new(Vec::new());
+    let content = Text::new("Line 1\nLine 2\nLine 3", 0, 0);
+    let overlay = Text::new("OVERLAY_TOP\nOVERLAY_MID\nOVERLAY_BOT", 0, 0);
+    let overlays = [Overlay { content: &overlay, options: OverlayOptions::default() }];
+    let mut tui = Tui::new(false);
+    let mut output = String::new();
+    tui.render_with_overlays(80, 24, &content, &empty, None, &overlays,
+        |frame| { output.push_str(frame); Ok(()) }).unwrap();
+    let first = output.find("OVERLAY_TOP").unwrap();
+    let middle = output.find("OVERLAY_MID").unwrap();
+    let last = output.find("OVERLAY_BOT").unwrap();
+    assert!(output.find("Line 3").unwrap() < first && first < middle && middle < last);
+    println!("Rattle overlays: centered overlay renders after short document content");
+}
+
+fn overlay_italic_does_not_leak() {
+    struct StyledViewport;
+    impl Component for StyledViewport {
+        fn render(&self, _: usize, lines: &mut Vec<String>) {
+            lines.push(format!("\x1b[3m{}\x1b[23m", "X".repeat(20)));
+            lines.push(String::from("INPUT"));
+        }
+    }
+    let empty = Container::new(Vec::new());
+    let overlay = Text::new("OVR", 0, 0);
+    let overlays = [Overlay { content: &overlay, options: OverlayOptions {
+        width: Some(OverlaySize::Cells(3)), row: Some(OverlaySize::Cells(0)),
+        column: Some(OverlaySize::Cells(5)), ..OverlayOptions::default()
+    }}];
+    for fullscreen in [false, true] {
+        for overlays in [&overlays[..0], &overlays[..]] {
+            let mut output = String::new();
+            Tui::new(fullscreen).render_with_overlays(20, 6, &StyledViewport, &empty, None, overlays,
+                |frame| { output.push_str(frame); Ok(()) }).unwrap();
+            let between_rows = if fullscreen { "\x1b[2;1H" } else { "\r\n" };
+            assert!(output.contains(format!("\x1b[0m\x1b]8;;\x07{}INPUT", between_rows).as_str()));
+            assert_eq!(output.contains("OVR"), !overlays.is_empty());
+        }
+    }
+    println!("Rattle overlays: italic resets before the next physical row with and without overlays");
+}
+
+fn terminal_color_reports() {
+    use editor_source::terminal_colors::{parse_color_response, parse_scheme_report, ColorScheme, ColorTarget};
+    for (input, scheme) in [
+        ("\x1b[?997;1n", Some(ColorScheme::Dark)),
+        ("\x1b[?997;2n", Some(ColorScheme::Light)),
+        ("\x1b[?997;2n\x1b[?997;1n\x1b[?997;1n", Some(ColorScheme::Dark)),
+        ("\x1b[?997;1n\x1b[?997;2n\x1b[?997;2n", Some(ColorScheme::Light)),
+        ("\x1b[?997;3n", None), ("\x1b[?996n", None), ("x\x1b[?997;1n", None),
+    ] {
+        assert_eq!(parse_scheme_report(input), scheme);
+    }
+    for (input, expected) in [
+        ("\x1b]10;rgb:ffff/ffff/ffff\x07", Some((ColorTarget::Foreground, Some((255, 255, 255))))),
+        ("\x1b]4;13;#ff0080\x1b\\", Some((ColorTarget::Palette(13), Some((255, 0, 128))))),
+        ("\x1b]4;1;bogus\x07", Some((ColorTarget::Palette(1), None))),
+        ("\x1b]12;#ffffff\x07", None),
+        ("\x1b]11; #8000ffff0000 \x07", Some((ColorTarget::Background, Some((128, 255, 0))))),
+        ("\x1b]11;RGBA:8/0/f/00\x1b\\", Some((ColorTarget::Background, Some((136, 0, 255))))),
+        ("\x1b]4;1234;#000000\x07", None),
+        ("\x1b]11;#000000\x07x\x07", None),
+    ] {
+        assert_eq!(parse_color_response(input), expected);
+    }
+}
+
+fn interrupted_terminal_color_replies() {
+    use editor_source::terminal_colors::{color_reply_complete, discard_interrupted_color_reply};
+    for cancel in [0x18, 0x1a] {
+        let mut reply = b"\x1b]11;rgb:0000".to_vec();
+        assert!(discard_interrupted_color_reply(&mut reply, cancel));
+        assert!(reply.is_empty());
+    }
+    let mut reply = b"\x1b]4;1;rgb:eaea/6c\x1b".to_vec();
+    assert!(!discard_interrupted_color_reply(&mut reply, b'['));
+    reply.push(b'[');
+    assert_eq!(reply, b"\x1b[");
+
+    let mut reply = b"\x1b]11;rgb:0000/0000/0000\x1b".to_vec();
+    assert!(!discard_interrupted_color_reply(&mut reply, b'\\'));
+    reply.push(b'\\');
+    assert_eq!(color_reply_complete(&reply), Some(true));
+    println!("Rattle terminal color replies: cancellation, escape recovery, and string termination passed");
+}
+
+fn terminal_color_queries() {
+    use editor_source::terminal_colors::{color_reply_body, color_reply_complete, ColorQueries, Colors, Delivery};
+    let mut queries = ColorQueries::default();
+    let mut deliveries = Vec::new();
+    let da = "\x1b[?62;22c";
+    let white = (255, 255, 255);
+    let black = (0, 0, 0);
+
+    let (id, command) = queries.start(0, 1000, false);
+    assert!(command.starts_with("\x1b]10;?\x07\x1b]11;?\x07\x1b]4;0;?\x07") && command.ends_with("\x1b[c"));
+    assert!(!queries.input("x", &mut deliveries));
+    assert!(queries.input("\x1b]10;#ffffff\x07", &mut deliveries));
+    assert!(queries.input("\x1b]11;rgb:0000/0000/0000\x1b\\", &mut deliveries));
+    for index in 0..16 {
+        assert!(queries.input(&format!("\x1b]4;{};#000000\x07", index), &mut deliveries));
+    }
+    assert_eq!(deliveries, vec![Delivery::Initial(id, Colors {
+        foreground: Some(white), background: Some(black), palette: Some([black; 16]),
+    })]);
+    assert!(queries.input(da, &mut deliveries));
+    assert_eq!(deliveries.len(), 1);
+    deliveries.clear();
+
+    let (first, _) = queries.start(0, 1000, false);
+    let (second, _) = queries.start(0, 1000, false);
+    assert!(queries.input("\x1b]11;#000000\x07", &mut deliveries));
+    for index in 0..8 {
+        assert!(queries.input(&format!("\x1b]4;{};#000000\x07", index), &mut deliveries));
+    }
+    assert!(queries.input(da, &mut deliveries));
+    assert!(queries.input(da, &mut deliveries));
+    assert_eq!(deliveries, vec![Delivery::Initial(first, Colors { background: Some(black), ..Colors::default() }),
+        Delivery::Initial(second, Colors::default())]);
+    deliveries.clear();
+
+    let (late, _) = queries.start(0, 1, true);
+    queries.tick(5, &mut deliveries);
+    assert_eq!(deliveries, vec![Delivery::Initial(late, Colors::default())]);
+    assert!(queries.input("\x1b]11;#ffffff\x07", &mut deliveries));
+    assert!(queries.input(da, &mut deliveries));
+    assert_eq!(deliveries[1], Delivery::Late(late, Colors { background: Some(white), ..Colors::default() }));
+    assert!(!queries.input("\x1b]11;#ffffff\x07", &mut deliveries));
+
+    deliveries.clear();
+    let (fragmented, _) = queries.start(5, 1000, false);
+    let mut fragment = Vec::new();
+    for byte in b"\x1b]4;1;rgb:eaea/6c" {
+        fragment.push(*byte);
+        assert_eq!(color_reply_complete(&fragment), Some(false));
+    }
+    assert!(color_reply_body(&fragment).is_some());
+    queries.tick(105, &mut deliveries);
+    assert!(deliveries.is_empty());
+    for byte in b"6c/6d6d\x07" { fragment.push(*byte); }
+    assert_eq!(color_reply_complete(&fragment), Some(true));
+    assert!(queries.input(std::str::from_utf8(&fragment).unwrap(), &mut deliveries));
+    assert!(queries.input(da, &mut deliveries));
+    assert_eq!(deliveries, vec![Delivery::Initial(fragmented, Colors::default())]);
+    assert!(!queries.input("\x07", &mut deliveries));
+    println!("Rattle terminal color queries: complete palette, ordered DA1, and late replies passed");
+}
+
+fn overlay_image_cases() {
+    use terminal_image::{image_extent, ImageExtent};
+    let kitty = terminal_image::encode_kitty("AAAA", 6, 3, Some(11590), false);
+    let image = format!("  {}", kitty);
+    let iterm = format!("\x1b[2A{}", terminal_image::encode_iterm2("AAAA", Some("5"), Some("auto"), None, true, true));
+    assert_eq!(image_extent(&image), Some(ImageExtent { rows_up: 0, rows_down: 2, start_column: 2, end_column: 8 }));
+    assert_eq!(image_extent(&iterm), Some(ImageExtent { rows_up: 2, rows_down: 0, start_column: 0, end_column: 5 }));
+    assert_eq!(image_extent("plain text"), None);
+    assert_eq!(terminal_image::strip_image_sequences(&format!("left{iterm}right")), "leftright");
+    struct ImageRows<'a>(&'a str);
+    impl Component for ImageRows<'_> {
+        fn render(&self, _: usize, lines: &mut Vec<String>) {
+            lines.push(String::from(self.0));
+            lines.resize(lines.len() + 2, String::new());
+        }
+    }
+    let empty = Container::new(Vec::new());
+    let base = ImageRows(&image);
+    let content = Text::new("XX", 0, 0);
+    let mut overlays = [Overlay { content: &content, options: OverlayOptions {
+        width: Some(OverlaySize::Cells(2)), row: Some(OverlaySize::Cells(1)),
+        column: Some(OverlaySize::Cells(8)), ..OverlayOptions::default()
+    }}];
+    let delete = terminal_image::delete_kitty_image(11590);
+    for fullscreen in [false, true] {
+        let mut tui = Tui::new(fullscreen);
+        let mut output = String::new();
+        tui.render_with_overlays(20, 8, &base, &empty, None, &overlays,
+            |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert!(output.contains(&kitty) && output.contains("XX"));
+        overlays[0].options.column = Some(OverlaySize::Cells(7));
+        output.clear();
+        tui.render_with_overlays(20, 8, &base, &empty, None, &overlays,
+            |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert!(output.contains(&delete) && !output.contains(&kitty));
+        output.clear();
+        tui.render(20, 8, &base, &empty, None, |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert!(output.contains(&kitty));
+        overlays[0].options.column = Some(OverlaySize::Cells(8));
+    }
+}
+
+fn fullscreen_kitty_redraw() {
+    struct ImageRows<'a> { image: &'a str, covered: &'a str, outside: &'a str }
+    impl Component for ImageRows<'_> {
+        fn render(&self, _: usize, lines: &mut Vec<String>) {
+            for line in [self.image, self.covered, self.outside] {
+                lines.push(String::from(line));
+            }
+        }
+    }
+    let image = terminal_image::encode_kitty("AAAA", 2, 2, Some(42), false);
+    let mut document = ImageRows { image: &image, covered: "initial", outside: "" };
+    let mut tui = Tui::new(true);
+    let empty = Container::new(Vec::new());
+    let mut frame = String::new();
+    tui.render(20, 8, &document, &empty, None, |output| { frame.push_str(output); Ok(()) }).unwrap();
+    assert!(frame.find("initial").unwrap() < frame.find(&image).unwrap());
+    frame.clear();
+    document.covered = "changed";
+    tui.render(20, 8, &document, &empty, None, |output| { frame.push_str(output); Ok(()) }).unwrap();
+    assert!(frame.find("changed").unwrap() < frame.find(&image).unwrap());
+    frame.clear();
+    document.outside = "outside";
+    tui.render(20, 8, &document, &empty, None, |output| { frame.push_str(output); Ok(()) }).unwrap();
+    assert!(frame.contains("outside") && !frame.contains(&image));
+}
+
+fn overlay_image_coverage() {
+    struct Rows<'a>(&'a [&'a str]);
+    impl Component for Rows<'_> {
+        fn render(&self, _: usize, lines: &mut Vec<String>) {
+            lines.extend(self.0.iter().map(|row| String::from(*row)));
+        }
+    }
+    let panel = Text::new("PANEL", 0, 0);
+    let empty = Container::new(Vec::new());
+    let kitty = terminal_image::encode_kitty("AAAA", 4, 2, Some(11585), false);
+    let unknown_width = "\x1b_Ga=T,f=100,r=2,i=11589;AAAA\x1b\\";
+    let iterm = format!("\x1b[2A{}", terminal_image::encode_iterm2("AAAA", Some("4"), Some("auto"), None, true, true));
+    let auto = terminal_image::encode_iterm2("AAAA", Some("50%"), Some("auto"), None, true, true);
+    assert_eq!(terminal_image::image_extent(&auto).unwrap().end_column, usize::MAX);
+    for (image, image_row, overlay_row, overlay_column, delete_id) in [
+        (kitty.as_str(), 0, 4, 0, None),
+        (unknown_width, 1, 2, 15, Some(11589)),
+        (iterm.as_str(), 3, 1, 0, None),
+    ] {
+        let mut rows = ["", "", "", "", "", ""];
+        rows[image_row] = image;
+        let base = Rows(&rows);
+        let mut tui = Tui::new(false);
+        let mut output = String::new();
+        tui.render(20, 6, &base, &empty, None, |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert!(output.contains(image));
+        let overlays = [Overlay { content: &panel, options: OverlayOptions {
+            width: Some(OverlaySize::Cells(5)), row: Some(OverlaySize::Cells(overlay_row)),
+            column: Some(OverlaySize::Cells(overlay_column)), ..OverlayOptions::default()
+        }}];
+        output.clear();
+        tui.render_with_overlays(20, 6, &base, &empty, None, &overlays,
+            |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert!(output.contains("PANEL") && !output.contains(image));
+        if let Some(id) = delete_id {
+            assert!(output.contains(&terminal_image::delete_kitty_image(id)));
+        } else {
+            assert!(!output.contains(&terminal_image::delete_kitty_image(11585)));
+        }
+        if image_row == 3 {
+            output.clear();
+            tui.render(20, 6, &base, &empty, None, |frame| { output.push_str(frame); Ok(()) }).unwrap();
+            assert!(output.contains(image));
+        }
+    }
+    let kitty = terminal_image::encode_kitty("AAAA", 4, 3, Some(11587), false);
+    let image_rows = [kitty.as_str(), "", ""];
+    let image = Rows(&image_rows);
+    let overlays = [
+        Overlay { content: &image, options: OverlayOptions {
+            width: Some(OverlaySize::Cells(10)), row: Some(OverlaySize::Cells(0)),
+            column: Some(OverlaySize::Cells(0)), ..OverlayOptions::default()
+        }},
+        Overlay { content: &panel, options: OverlayOptions {
+            width: Some(OverlaySize::Cells(8)), row: Some(OverlaySize::Cells(2)),
+            column: Some(OverlaySize::Cells(0)), ..OverlayOptions::default()
+        }},
+    ];
+    let mut tui = Tui::new(false);
+    let mut output = String::new();
+    tui.render_with_overlays(20, 6, &empty, &empty, None, &overlays[..1],
+        |frame| { output.push_str(frame); Ok(()) }).unwrap();
+    assert!(output.contains(&kitty));
+    output.clear();
+    tui.render_with_overlays(20, 6, &empty, &empty, None, &overlays,
+        |frame| { output.push_str(frame); Ok(()) }).unwrap();
+    assert!(output.contains(&terminal_image::delete_kitty_image(11587)) && output.contains("PANEL"));
+    assert!(!output.contains(&kitty));
+    println!("Rattle image overlays: disjoint rows, unknown width, iTerm2 upward coverage, and stacked overlays passed");
+}
+
+fn select_item(label: &str, description: &str) -> Item {
+    Item { value: String::from(label), label: String::from(label), description: String::from(description) }
+}
+
+fn select_list_cases() {
+    let mut rows = Vec::new();
+    let list = SelectList::new(vec![select_item("test", "Line one\nLine two\r\nLine three")], 5);
+    list.render(100, &mut rows);
+    assert!(rows[0].contains("Line one Line two Line three"));
+    assert!(!rows[0].contains('\n'));
+    for (long, bounds, column) in [
+        ("very-long-command-name-that-needs-truncation", (32, 32), 34),
+        ("bb", (12, 20), 14),
+        ("very-long-command-name-that-needs-truncation", (12, 20), 22),
+    ] {
+        let mut list = SelectList::new(vec![select_item(long, "first"), select_item("short", "second")], 5);
+        list.bounds = bounds;
+        rows.clear();
+        list.render(80, &mut rows);
+        assert_eq!(width::visible(&rows[0][..rows[0].find("first").unwrap()]), column);
+        assert_eq!(width::visible(&rows[1][..rows[1].find("second").unwrap()]), column);
+    }
+    let truncate = |item: &Item, _: bool, max: usize, _: usize| {
+        if width::visible(&item.label) > max { format!("{}…", width::fit(&item.label, max.saturating_sub(1))) }
+        else { item.label.clone() }
+    };
+    let mut list = SelectList::new(vec![select_item("very-long-command-name-that-needs-truncation", "first"),
+        select_item("short", "second")], 5);
+    list.bounds = (12, 12);
+    list.truncate = Some(&truncate);
+    rows.clear();
+    list.render(80, &mut rows);
+    assert!(rows[0].contains('…'));
+    assert_eq!(width::visible(&rows[0][..rows[0].find("first").unwrap()]),
+        width::visible(&rows[1][..rows[1].find("second").unwrap()]));
+    let mut list = SelectList::new((0..12).map(|index| select_item(&format!("Item {}", index), "")).collect(), 5);
+    let mut changes = Vec::new();
+    for key in ["\x1b[6~", "\x1b[6~", "\x1b[6~", "\x1b[6~", "\x1b[5~"] {
+        if list.navigate(key) { changes.push(list.selected().unwrap().value.clone()); }
+    }
+    assert_eq!(changes.join("|"), "Item 5|Item 10|Item 11|Item 6");
+    list.filter("no match");
+    assert!(!list.navigate("\x1b[6~"));
+    assert!(list.selected().is_none());
+    rows.clear();
+    list.render(80, &mut rows);
+    assert_eq!(rows.join("|"), "  No matching commands");
+    list.filter("ITEM 1");
+    assert!(list.navigate("\x1b[A"));
+    assert_eq!(list.selected().unwrap().value, "Item 11");
+}
+
+fn select_list_styled_truncation() {
+    let mut rows = Vec::new();
+    let long = format!("\x1b[31m{}\x1b[39m", "x".repeat(80));
+    let mut list = SelectList::new(vec![select_item(&long, &long), select_item("short", "second")], 5);
+    list.bounds = (12, 12);
+    list.render(60, &mut rows);
+    assert!(rows[0].starts_with("→ \x1b[31mxxxxxxxxxx\x1b[0m  \x1b[31m"));
+    assert!(rows[0].ends_with("\x1b[0m"));
+    assert_eq!(width::visible(&rows[0]), 58);
+    let truncate = |_: &Item, _: bool, _: usize, _: usize| long.clone();
+    list.truncate = Some(&truncate);
+    rows.clear();
+    list.render(16, &mut rows);
+    assert_eq!(rows[0], "→ \x1b[31mxxxxxxxxxxxx\x1b[0m");
+}
+
+fn input_set_value() {
+    let mut input = Editor::new();
+    input.set_value("son");
+    insert(&mut input, "net");
+    input.edit(Key::Backspace);
+    assert_eq!(input.bytes, b"sonne");
+    input.set_value("");
+    insert(&mut input, "x");
+    input.edit(Key::Undo);
+    assert!(input.bytes.is_empty());
+    input.edit(Key::Undo);
+    assert_eq!(input.bytes, b"sonne");
+    input.edit(Key::Home);
+    input.set_value("abc");
+    insert(&mut input, "d");
+    assert_eq!(input.bytes, b"abcd");
+
+    input.set_value("one two");
+    input.edit(Key::KillWordLeft);
+    input.set_value("first");
+    input.edit(Key::KillWordLeft);
+    input.edit(Key::Yank);
+    assert_eq!(input.bytes, b"first");
+    input.set_value("abcdef");
+    input.edit(Key::YankPop);
+    assert_eq!(input.bytes, b"abcdef");
+    println!("Rattle input value: cursor, undo, kill and yank boundaries passed");
+}
+
+fn input_layout() {
+    let dim = |row: &str| format!("\x1b[2m{}\x1b[22m", row);
+    let mut lines = Vec::new();
+    Input { prompt: "", value: "", cursor: 0, placeholder: "Find transcript",
+        placeholder_style: Some(&dim) }.render(20, &mut lines);
+    assert_eq!(lines[0], "\x1b[7m\x1b[2mF\x1b[22m\x1b[27m\x1b[2mind transcript\x1b[22m     ");
+    for value in ["가나다라마바사아자차카타파하", "日本語のテキスト", "ＡＢＣＤＥＦＧＨＩＪＫ"] {
+        for cursor in [0, 6, value.len()] {
+            lines.clear();
+            Input { prompt: "> ", value, cursor, placeholder: "", placeholder_style: None }.render(12, &mut lines);
+            assert_eq!(width::visible(&lines[0]), 12);
+            assert!(!lines[0].contains("\x1b[7m\x1b[27m"));
+        }
+    }
+}
+
+fn ansi_wrapping_cases() {
+    for (input, columns, expected) in [
+        ("first\nsecond\r\nthird\rfourth", 80, "first|second|third|fourth"),
+        ("aaaa \x1b[1mbold\x1b[22m next word", 9, "aaaa \x1b[1mbold\x1b[22m|next word"),
+        ("aaaa \x1b[31mred\x1b[39m  next", 8, "aaaa \x1b[31mred\x1b[39m|next"),
+        ("aaa\x1b[9m    abcdefghij\x1b[29m", 9, "aaa\x1b[9m\x1b[29m|\x1b[9mabcdefghi\x1b[29m|\x1b[9mj\x1b[29m"),
+        ("\x1b[41;9mstrike me\x1b[0m", 6, "\x1b[41;9mstrike\x1b[29m|\x1b[9;41mme\x1b[0m"),
+        ("      - 🇨", 9, "      -|🇨"),
+        ("abc日本語", 5, "abc日|本語"),
+        ("\x1b]8;;https://example.com\x07abcdef\x1b]8;;\x07", 3,
+            "\x1b]8;;https://example.com\x07abc\x1b]8;;\x07|\x1b]8;;https://example.com\x07def\x1b]8;;\x07"),
+        ("\x1b]8;;https://example.com\x1b\\abcdef\x1b]8;;\x1b\\", 3,
+            "\x1b]8;;https://example.com\x1b\\abc\x1b]8;;\x1b\\|\x1b]8;;https://example.com\x1b\\def\x1b]8;;\x1b\\"),
+    ] {
+        assert_eq!(wrap::wrap(input, columns).join("|"), expected);
+    }
+    for line in wrap::wrap("ab\x1b[41m                    \x1b[49mcd", 10) {
+        assert!(width::visible(&line) <= 10);
+    }
+    for input in ["\x1b[41m                    \x1b[0m", "\x1b[33m                    x\x1b[39m"] {
+        assert!(wrap::wrap(input, 10).iter().all(|line| width::visible(line) <= 10));
+    }
+    let rows = wrap::wrap("read this thread \x1b[4mhttps://example.com/very/long/path/that/will/wrap\x1b[24m", 40);
+    assert_eq!(rows[0], "read this thread");
+    assert!(rows[1].starts_with("\x1b[4mhttps://"));
+    let rows = wrap::wrap("\x1b[4munderlined text here \x1b[24mmore", 18);
+    assert!(!rows[0].contains(" \x1b[24m"));
+    let rows = wrap::wrap("prefix \x1b[4mhttps://example.com/very/long/path/that/will/definitely/wrap\x1b[24m suffix", 30);
+    for row in &rows[1..rows.len() - 1] {
+        if row.contains("\x1b[4m") { assert!(row.ends_with("\x1b[24m")); }
+    }
+    assert_eq!(wrap::wrap("aaaa \x1b[9mstrike me\x1b[29m next", 12).join("|"),
+        "aaaa \x1b[9mstrike\x1b[29m|\x1b[9mme\x1b[29m next");
+    for (text, columns, style) in [
+        ("\x1b[44mhello world this is blue background text\x1b[0m", 15, "\x1b[44m"),
+        ("\x1b[31mhello world this is red\x1b[0m", 10, "\x1b[31m"),
+    ] {
+        let rows = wrap::wrap(text, columns);
+        assert!(rows.iter().all(|row| row.starts_with(style)));
+        assert!(rows[..rows.len() - 1].iter().all(|row| !row.ends_with("\x1b[0m")));
+    }
+    let rows = wrap::wrap("\x1b[41mprefix \x1b[4mUNDERLINED_CONTENT_THAT_WRAPS\x1b[24m suffix\x1b[0m", 20);
+    assert!(rows.iter().all(|row| row.contains("[41m") || row.contains(";41m") || row.contains("[41;")));
+    for row in &rows[..rows.len() - 1] {
+        if row.contains("[4m") || row.contains("[4;") || row.contains(";4m") {
+            assert!(row.ends_with("\x1b[24m"));
+        }
+    }
+    assert_eq!(wrap::wrap("\x1b[31mfirst\r\nsecond\rthird\x1b[0m", 80).join("|"),
+        "\x1b[31mfirst|\x1b[31msecond|\x1b[31mthird\x1b[0m");
+    let plain = wrap::wrap("hello world this is a test", 10);
+    assert!(plain.len() > 1 && plain.iter().all(|row| width::visible(row) <= 10));
+    let latin_cjk = "This is an example 中文汉字测试段落内容中文汉字测试段落内容.";
+    assert_eq!(wrap::wrap(latin_cjk, 40).join("|"), "This is an example 中文汉字测试段落内容|中文汉字测试段落内容.");
+    assert_eq!(wrap::wrap(&format!("\x1b[31m{}\x1b[0m", latin_cjk), 40).join("|"),
+        "\x1b[31mThis is an example 中文汉字测试段落内容|\x1b[31m中文汉字测试段落内容.\x1b[0m");
+    assert_eq!(width::visible("\x1b]133;A\x07hello\x1b]133;B\x07"), 5);
+    assert_eq!(width::visible("\x1b]133;A\x1b\\hello\x1b]133;B\x1b\\"), 5);
+    assert_eq!(width::visible("🇨"), 2);
+    assert_eq!(width::visible("🇨🇳"), 2);
+    assert!(width::visible(&wrap::wrap("  ", 1)[0]) <= 1);
+    for row in wrap::wrap("\x1b]8;;https://example.com\x1b\\0123456789\x1b]8;;\x1b\\", 6) {
+        assert!(row.starts_with("\x1b]8;;https://example.com\x1b\\"));
+        assert!(row.ends_with("\x1b]8;;\x1b\\"));
+    }
+    let url = format!("https://example.com/oauth/{}", "a".repeat(32));
+    let linked = format!("\x1b]8;;{}\x07{}\x1b]8;;\x07", url, url);
+    let rows = wrap::wrap(&linked, 20);
+    assert!(rows.len() > 1);
+    assert!(rows.iter().all(|row| row.starts_with(&format!("\x1b]8;;{}\x07", url)) && row.ends_with("\x1b]8;;\x07")
+        && !row.contains(&format!("\x1b]8;;{}\x1b\\", url))));
+    let short = "before \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ after";
+    assert_eq!(wrap::wrap(short, 80).join("|"), short);
+    println!("Rattle ANSI wrap: 25 upstream wrapping, width, and hyperlink cases passed");
+}
+
+fn grapheme_slice_cases() {
+    let framed = "│ a → 中文 ✓ │";
+    assert_eq!(width::slice_cells(framed, 0, 6, true), (String::from("│ a → "), 6));
+    assert_eq!(width::slice_cells(framed, 6, 4, true), (String::from("中文"), 4));
+    assert_eq!(width::slice_cells(framed, 7, 3, true), (String::from("文"), 2));
+    assert_eq!(width::cell_range(framed, 7), Some((6, 8)));
+    assert_eq!(width::slice_cells("x👨\u{200d}❤y", 1, 2, true).0, "👨\u{200d}❤");
+    for (text, cluster) in [("→e\u{0301}→", "e\u{0301}"), ("→ж\u{0483}→", "ж\u{0483}")] {
+        assert_eq!(width::slice_cells(text, 1, 1, true), (String::from(cluster), 1));
+        assert_eq!(width::cell_range(text, 2), Some((2, 3)));
+    }
+    assert_eq!(width::slice_cells("привет αβγ", 2, 6, true), (String::from("ивет α"), 6));
+    assert_eq!(width::slice_cells("out 192M\t", 0, 10, true), (String::from("out 192M"), 8));
+    assert_eq!(width::slice_cells("out 192M\t", 0, 11, true), (String::from("out 192M\t"), 11));
+    assert_eq!(width::slice_cells("中", 0, 1, false), (String::from("中"), 2));
+    assert_eq!(width::slice_cells("\x1b[31m\x1b_pi:c\x07a\x1b[34mbc", 1, 1, true),
+        (String::from("\x1b[31m\x1b[34mb"), 1));
+    assert_eq!(width::slice_cells("\x1b[32mfoo\x1b[39m bar", 3, 4, true).0, "\x1b[32m\x1b[39m bar");
+    assert_eq!(width::slice_cells("Another \x1b[35malpha\x1b[39m line with \x1b[35mbeta\x1b[39m later.", 13, 100, true).0,
+        "\x1b[35m\x1b[39m line with \x1b[35mbeta\x1b[39m later.");
+    assert_eq!(width::cell_range("\x1b[31m中文", 2), Some((2, 4)));
+    assert_eq!(width::cell_range("中", 2), None);
+    assert_eq!(wrap::wrap("привет мир", 6).join("|"), "привет|мир");
+    assert_eq!(wrap::wrap("ае\u{0301}бвгд", 3).join("|"), "ае\u{0301}б|вгд");
+    assert_eq!(width::truncate("Ελληνικά κείμενο", 8, "…", false), "Ελληνικ\x1b[0m…\x1b[0m");
+    assert_eq!(width::truncate("ж\u{0483}ж\u{0483}ж\u{0483}", 2, "", false), "ж\u{0483}ж\u{0483}\x1b[0m");
+    let segments = width::extract_segments("абв\u{0301}гдежз", 2, 5, 3, true);
+    assert_eq!((segments.before.as_str(), segments.before_width, segments.after.as_str(), segments.after_width), ("аб", 2, "ежз", 3));
+    assert_eq!(width::extract_segments("абв\u{0301}гд", 3, 4, 2, true).before, "абв\u{0301}");
+    for (limit, expected, cells) in [(10, "out 192M", 8), (11, "out 192M\t", 11)] {
+        let segments = width::extract_segments("out 192M\t.pi/skill-tests/results-ha", limit, 13, 10, true);
+        assert_eq!((segments.before.as_str(), segments.before_width), (expected, cells));
+        assert_eq!(width::visible(&segments.before), cells);
+    }
+    let segments = width::extract_segments("\x1b[31mab\x1b[44mcd\x1b[39m\x1b_pi:c\x07ef", 2, 4, 2, true);
+    assert_eq!(segments.before, "\x1b[31mab");
+    assert_eq!(segments.after, "\x1b_pi:c\x07\x1b[44mef");
+    assert_eq!(segments.after_width, 2);
+}
+
+fn regional_indicator_width_cases() {
+    assert_eq!(width::visible("🇨"), 2);
+    assert_eq!(width::visible("      - 🇨"), 10);
+    let wrapped = wrap::wrap("      - 🇨", 9);
+    assert_eq!(wrapped.len(), 2);
+    assert_eq!(width::visible(&wrapped[0]), 7);
+    assert_eq!(width::visible(&wrapped[1]), 2);
+    for code in 0x1f1e6..=0x1f1ff {
+        assert_eq!(width::visible(char::from_u32(code).unwrap().encode_utf8(&mut [0; 4])), 2);
+    }
+    for flag in ["🇯🇵", "🇺🇸", "🇬🇧", "🇨🇳", "🇩🇪", "🇫🇷"] {
+        assert_eq!(width::visible(flag), 2, "{}", flag);
+    }
+    for emoji in ["👍", "👍🏻", "✅", "⚡", "⚡\u{fe0f}", "👨", "👨\u{200d}💻", "🏳\u{fe0f}\u{200d}🌈"] {
+        assert_eq!(width::visible(emoji), 2, "{}", emoji);
+    }
+}
+
+fn tab_width_cases() {
+    let tabbed = "out 192M\t.pi/skill-tests/results-ha";
+    let (slice, cells) = width::slice_cells(tabbed, 0, 10, true);
+    assert_eq!((slice.as_str(), cells), ("out 192M", 8));
+    assert_eq!(width::visible(&slice), cells);
+
+    let marker = "ab\x1b_pi:c\x07cdefghij";
+    assert_eq!(width::slice_cells(marker, 4, 2, true), (String::from("ef"), 2));
+    assert_eq!(width::slice_cells(marker, 6, 4, true), (String::from("ghij"), 4));
+    assert_eq!(width::slice_cells("\x1b[31mabcdefghij\x1b[0m", 4, 2, true),
+        (String::from("\x1b[31mef"), 2));
+
+    for control in ["\x1b]8;;https://example.test/a\tb\x07",
+        "\x1b]0;window\ttitle\x1b\\", "\x1b_payload\tdata\x1b\\"] {
+        let row = format!("{}label\ttext", control);
+        assert_eq!(width::normalize_terminal_output(&row).as_ref(), format!("{}label   text", control));
+    }
+
+    struct TabOverlay;
+    impl Component for TabOverlay {
+        fn render(&self, _: usize, lines: &mut Vec<String>) {
+            lines.push(String::from("\tX"));
+        }
+    }
+    let empty = Container::new(Vec::new());
+    let document = Text::new("base 0\nbase 1\nbase 2", 0, 0);
+    let overlays = [Overlay { content: &TabOverlay, options: OverlayOptions {
+        width: Some(OverlaySize::Cells(4)), row: Some(OverlaySize::Cells(1)),
+        column: Some(OverlaySize::Cells(4)), ..OverlayOptions::default()
+    }}];
+    for fullscreen in [false, true] {
+        let mut tui = Tui::new(fullscreen);
+        let mut output = String::new();
+        tui.render_with_overlays(16, 3, &document, &empty, None, &overlays,
+            |frame| { output.push_str(frame); Ok(()) }).unwrap();
+        assert!(!output.contains('\t'));
+        let second = if fullscreen { "\x1b[2;1H" } else { "\r\n" };
+        let third = if fullscreen { "\x1b[3;1H" } else { "\r\n" };
+        assert!(output.contains(format!("base 0          \x1b[0m\x1b]8;;\x07{}base\x1b[0m\x1b]8;;\x07   X\x1b[0m\x1b]8;;\x07        \x1b[0m\x1b]8;;\x07{}base 2          ",
+            second, third).as_str()), "{:?}", output);
+    }
+}
+
+fn truncate_to_width_cases() {
+    let clipped = width::truncate(&"🙂界".repeat(100_000), 40, "…", false);
+    assert!(width::visible(&clipped) <= 40 && clipped.ends_with("…\x1b[0m"));
+    let clipped = width::truncate(&format!("\x1b[31m{}\x1b[0m", "hello ".repeat(1000)), 20, "…", false);
+    assert!(width::visible(&clipped) <= 20 && clipped.contains("\x1b[31m") && clipped.ends_with("\x1b[0m…\x1b[0m"));
+    let open = "\x1b]8;;https://example.com\x07";
+    let close = "\x1b]8;;\x07";
+    assert_eq!(width::truncate(&format!("{}some-longer-label-here{}", open, close), 15, "...", false),
+        format!("{}some-longer-{}\x1b[0m...\x1b[0m", open, close));
+    let clipped = width::truncate(&format!("abc\x1bnot-ansi {}", "🙂".repeat(1000)), 20, "…", false);
+    assert!(width::visible(&clipped) <= 20);
+    assert_eq!(width::truncate("abcdef", 1, "🙂", false), "");
+    assert_eq!(width::truncate("abcdef", 2, "🙂", false), "\x1b[0m🙂\x1b[0m");
+    assert_eq!(width::truncate("a", 2, "🙂", false), "a");
+    assert_eq!(width::truncate("界", 2, "🙂", false), "界");
+    assert_eq!(width::visible(&width::truncate("🙂界🙂界🙂界", 8, "…", true)), 8);
+    let clipped = width::truncate(&format!("\x1b[31m{}", "hello".repeat(100)), 10, "", false);
+    assert!(width::visible(&clipped) <= 10 && clipped.ends_with("\x1b[0m"));
+    assert_eq!(width::truncate("🙂\t界 \x1b_abc\x07", 7, "…", true), "🙂\t\x1b[0m…\x1b[0m ");
+}
+
+fn truncate_visible_width_cases() {
+    assert_eq!(width::visible("\t\x1b[31m界\x1b[0m"), 5);
+    for (value, cells) in [("र्क", 2), ("नेटवर्क", 5), ("सर्वाधिकार सुरक्षित। ऑर्डर पर क्लिक करें", 33),
+        ("র্ক", 2), ("ર્ક", 2), ("ର୍କ", 2), ("ర్క", 2), ("ര്\u{200d}ക", 2),
+        ("e\u{301}", 1), ("čřžůú", 5), ("שָׁ", 1), ("بّ", 1), ("རྐ", 1), ("ᜠ᜴", 1), ("가〮", 2), ("가〯", 2),
+        ("网络", 4), ("ネットワーク", 12), ("が", 2), ("か\u{3099}", 2),
+        ("ကာ", 2), ("ကေ", 2), ("က်", 2), ("ကျ", 2), ("ကြ", 2), ("ကဳ", 2), ("ကဴ", 2),
+        ("ကဵ", 2), ("ကး", 2), ("ကို", 1), ("က္", 1)] {
+        assert_eq!(width::visible(value), cells, "{}", value);
+    }
+}
+
+fn truncated_text_cases() {
+    let render = |value: &str, padding_x: usize, padding_y: usize, columns: usize| {
+        let mut lines = Vec::new();
+        TruncatedText { text: value, padding_x, padding_y }.render(columns, &mut lines);
+        assert_eq!(lines.len(), 1 + padding_y * 2);
+        assert!(lines.iter().all(|line| width::visible(line) == columns));
+        lines
+    };
+    render("Hello world", 1, 0, 50);
+    let padded = render("Hello", 0, 2, 40);
+    for index in [0, 1, 3, 4] { assert_eq!(padded[index], " ".repeat(40)); }
+    assert!(render("This is a very long piece of text that will definitely exceed the available width", 1, 0, 30)[0].contains("..."));
+    let styled = "\x1b[31mHello\x1b[39m \x1b[34mworld\x1b[39m";
+    assert!(render(styled, 1, 0, 40)[0].contains(styled));
+    assert!(render("\x1b[31mThis is a very long red text that will be truncated\x1b[39m", 1, 0, 20)[0].contains("\x1b[0m..."));
+    assert!(!render("Hello world", 1, 0, 30)[0].contains("..."));
+    assert_eq!(render("", 1, 0, 30)[0], " ".repeat(30));
+    let first = render("First line\nSecond line\nThird line", 1, 0, 40);
+    assert_eq!(first[0].trim(), "First line");
+    let first = render("This is a very long first line that needs truncation\nSecond line", 1, 0, 25);
+    assert!(first[0].contains("...") && !first[0].contains("Second line"));
+}
+
+fn image_line_regressions() {
+    assert!(terminal_image::is_image_line("Read image file [image/jpeg]\x1b]1337;File=size=800,600;inline=1:base64data...\x07"));
+    for sequence in ["\x1b_Ga=T,data...\x1b\\", "\x1b]1337;File=inline=1:data==\x07"] {
+        for (prefix, suffix) in [("", ""), ("Prefix ", ""), ("", " suffix"), ("Middle ", " more text")] {
+            assert!(terminal_image::is_image_line(&format!("{}{}{}", prefix, sequence, suffix)));
+        }
+        assert!(terminal_image::is_image_line(&format!("Text before {}{} text after", sequence, "A".repeat(300_000))));
+    }
+    assert!(terminal_image::is_image_line("Read image file [image/jpeg]\x1b]1337;File=size=800,600;inline=1:base64image...\x07"));
+    assert!(terminal_image::is_image_line("\x1b_Ga=T,f=100,t=f,d=base64data...\x1b\\\x1b_Gm=i=1;\x1b\\"));
+    for line in ["\x1b[31mError\x1b[0m: \x1b]1337;File=inline=1:base64==\x07",
+        "\x1b[33mWarning\x1b[0m: \x1b_Ga=T,data...\x1b\\",
+        "\x1b[1mBold\x1b[0m \x1b]1337;File=:base64==\x07\x1b[0m"] {
+        assert!(terminal_image::is_image_line(line));
+    }
+    let long = format!("Output: \x1b]1337;File=size=800,600;inline=1:{} end of output", "A".repeat(304_000));
+    assert!(long.len() > 300_000 && terminal_image::is_image_line(&long));
+    let prefix = "Text\x1b_Ga=T,f=100";
+    let exact = format!("{}{}End", prefix, "A".repeat(58_649 - prefix.len() - 3));
+    assert_eq!(exact.len(), 58_649);
+    assert!(terminal_image::is_image_line(&exact));
+    assert!(!terminal_image::is_image_line(&"A".repeat(100_000)));
+    for path in ["/path/to/1337/image.jpg", "/usr/local/bin/File_converter", "~/Documents/1337File_backup.png", "./_G_test_file.txt"] {
+        assert!(!terminal_image::is_image_line(path));
+    }
+    for (line, expected) in [
+        ("\x1b]1337;File=:\x07", true),
+        ("\x1b_Ga=T,f=100:data...\x1b\\\x1b[0m reset", true),
+        ("Kitty: \x1b_Ga=T...\x1b\\ iTerm2: \x1b]1337;File=inline=1:data==\x07", true),
+        ("Start \x1b]1337;File=img1==\x07 middle \x1b]1337;File=img2==\x07 end", true),
+        ("This is just a regular text line without any escape sequences", false),
+        ("\x1b[31mRed text\x1b[0m and \x1b[32mgreen text\x1b[0m", false),
+        ("\x1b[1A\x1b[2KLine cleared and moved up", false),
+        ("Some text with ]1337;File but missing ESC at start", false),
+        ("Some text with _G but missing ESC at start", false),
+        ("\n", false),
+        ("\n\n", false),
+    ] {
+        assert_eq!(terminal_image::is_image_line(line), expected, "{:?}", line);
+    }
+}
+
+fn terminal_images() {
+    assert_eq!(terminal_image::cell_size_response(b"\x1b[6;20;10t"), Some((10, 20)));
+    for invalid in [b"\x1b".as_slice(), b"q", b"\x1b[6;0;10t", b"\x1b[6;20;+10t"] {
+        assert_eq!(terminal_image::cell_size_response(invalid), None);
+    }
+    assert_eq!(terminal_image::encode_iterm2("AAAA", Some("2"), Some("auto"), None, true, true),
+        "\x1b]1337;File=inline=1;size=3;width=2;height=auto:AAAA\x07");
+    assert_eq!(terminal_image::encode_iterm2("aBc=", None, None, None, true, false),
+        "\x1b]1337;File=inline=0;size=2:aBc=\x07");
+    assert_eq!(terminal_image::encode_kitty("AAAA", 2, 3, Some(42), false),
+        "\x1b_Ga=T,f=100,q=2,C=1,c=2,r=3,i=42;AAAA\x1b\\");
+    assert_eq!(terminal_image::delete_kitty_image(42), "\x1b_Ga=d,d=I,i=42,q=2\x1b\\");
+    assert_eq!(terminal_image::delete_kitty_all(false), "\x1b_Ga=d,d=A,q=2\x1b\\");
+    assert_eq!(terminal_image::delete_kitty_all(true), "\x1b_Ga=d,d=a,q=2\x1b\\");
+    let data = "A".repeat(8192) + "AAAA";
+    let chunks = terminal_image::encode_kitty(&data, 0, 0, None, true);
+    assert_eq!(chunks, format!("\x1b_Ga=T,f=100,q=2,m=1;{}\x1b\\\x1b_Gm=1;{}\x1b\\\x1b_Gm=0;AAAA\x1b\\",
+        &data[..4096], &data[..4096]));
+    for line in ["\x1b_G;AAAA\x1b\\", "text \x1b]1337;File=inline=1:AAAA\x07", &chunks] {
+        assert!(terminal_image::is_image_line(line));
+    }
+    for line in ["", "\x1b[1mtext", "\x1b_", "\x1b]1337;File"] {
+        assert!(!terminal_image::is_image_line(line));
+    }
+    let mut image = Image { data: "AAAA", mime_type: "image/png", dimensions: Some((10, 100)),
+        cell_dimensions: (10, 20), protocol: Some(ImageProtocol::Kitty { id: Some(42) }),
+        max_width: 10, max_height: None, filename: None, home: None, hyperlinks: false, fallback_style: None };
+    let mut lines = Vec::new();
+    image.render(12, &mut lines);
+    assert_eq!(lines.len(), 5);
+    assert_eq!(terminal_image::kitty_placement_rows(&lines[0]), Some(5));
+    assert_eq!(lines[0], "\x1b_Ga=T,f=100,q=2,C=1,c=1,r=5,i=42;AAAA\x1b\\");
+    assert!(lines[1..].iter().all(|line| line.is_empty()));
+    image.protocol = Some(ImageProtocol::ITerm2);
+    lines.clear();
+    image.render(12, &mut lines);
+    assert_eq!(lines.len(), 5);
+    assert!(lines[..4].iter().all(|line| line.is_empty()));
+    assert_eq!(lines[4], "\x1b[4A\x1b]1337;File=inline=1;size=3;width=1;height=auto:AAAA\x07");
+    image.protocol = Some(ImageProtocol::Kitty { id: None });
+    image.mime_type = "image/jpeg";
+    lines.clear();
+    image.render(40, &mut lines);
+    assert_eq!(lines[0], "[Image: [image/jpeg] 10x100]");
+}
+
+fn terminal_image_sizing() {
+    for (cells, dimensions, max_width, max_height, columns, rows) in [
+        ((9, 18), (1200, 12), 60, None, 60, 1),
+        ((15, 28), (615, 86), 60, None, 60, 5),
+        ((1, 1), (1, 1000), 30, Some(10), 1, 10),
+        ((1, 1), (140, 1000), 30, Some(10), 1, 10),
+        ((1, 1), (149, 1000), 30, Some(10), 2, 10),
+        ((10, 10), (10, 100), 10, Some(5), 1, 5),
+    ] {
+        let image = Image { data: "AAAA", mime_type: "image/png", dimensions: Some(dimensions),
+            cell_dimensions: cells, protocol: Some(ImageProtocol::Kitty { id: Some(42) }), max_width, max_height,
+            filename: None, home: None, hyperlinks: false, fallback_style: None };
+        let mut lines = Vec::new();
+        image.render(max_width + 2, &mut lines);
+        assert_eq!(lines.len(), rows);
+        assert_eq!(lines[0], format!("\x1b_Ga=T,f=100,q=2,C=1,c={},r={},i=42;AAAA\x1b\\", columns, rows));
+        assert!(lines[1..].iter().all(|line| line.is_empty()));
+    }
+    for (cells, dimensions, max_width, max_height, columns, rows) in [
+        ((9, 18), (615, 86), 60, None, 60, 5),
+        ((14, 28), (400, 900), 30, Some(15), 14, 15),
+    ] {
+        let image = Image { data: "AAAA", mime_type: "image/png", dimensions: Some(dimensions),
+            cell_dimensions: cells, protocol: Some(ImageProtocol::ITerm2), max_width, max_height,
+            filename: None, home: None, hyperlinks: false, fallback_style: None };
+        let mut lines = Vec::new();
+        image.render(max_width + 2, &mut lines);
+        assert_eq!(lines.len(), rows);
+        assert!(lines[..rows - 1].iter().all(|line| line.is_empty()));
+        assert_eq!(lines[rows - 1], format!("\x1b[{}A\x1b]1337;File=inline=1;size=3;width={};height=auto:AAAA\x07", rows - 1, columns));
+    }
+}
+
+fn terminal_capabilities() {
+    let cases: &[(&[(&str, &str)], Option<&str>, bool, bool, Option<bool>)] = &[
+        (&[], None, false, false, None),
+        (&[("PI_HYPERLINKS", "1"), ("PI_IMAGE_PROTOCOL", "KITTY"), ("PI_TRUE_COLOR", "1")], Some("kitty"), true, true, None),
+        (&[("TERM_PROGRAM", "iterm.app"), ("PI_HYPERLINKS", "0"), ("PI_IMAGE_PROTOCOL", "none"), ("PI_TRUE_COLOR", "0")], None, false, false, None),
+        (&[("TERM_PROGRAM", "ghostty"), ("PI_HYPERLINKS", "auto"), ("PI_IMAGE_PROTOCOL", "auto"), ("PI_TRUE_COLOR", "auto")], Some("kitty"), true, true, None),
+        (&[("TMUX", "session"), ("TERM_PROGRAM", "ghostty")], None, false, true, Some(true)),
+        (&[("TMUX", "session"), ("TERM_PROGRAM", "ghostty")], None, false, false, Some(false)),
+        (&[("TERM", "tmux-256color"), ("TERM_PROGRAM", "iterm.app")], None, false, true, Some(true)),
+        (&[("TERM", "tmux-256color"), ("PI_HYPERLINKS", "1")], None, false, true, None),
+        (&[("TERM", "screen-256color"), ("COLORTERM", "truecolor")], None, false, false, None),
+        (&[("TERM", "screen-direct")], None, true, false, None),
+        (&[("TERM_PROGRAM", "herdr"), ("KITTY_WINDOW_ID", "1")], Some("kitty"), false, true, None),
+        (&[("TERM_PROGRAM", "rex")], Some("kitty"), true, true, None),
+        (&[("TERM_PROGRAM", "orca")], None, false, false, None),
+        (&[("TERM_PROGRAM", "orca"), ("ORCA_IMAGE_PROTOCOL", "kitty")], Some("kitty"), true, true, None),
+        (&[("TERM_PROGRAM", "WarpTerminal")], Some("kitty"), true, true, None),
+        (&[("WARP_SESSION_ID", "session")], Some("kitty"), true, true, None),
+        (&[("WARP_TERMINAL_SESSION_UUID", "session")], Some("kitty"), true, true, None),
+        (&[("TERM_PROGRAM", "WarpTerminal"), ("TMUX", "session")], None, false, false, Some(false)),
+        (&[("TERM_PROGRAM", "iTerm.app")], Some("iterm2"), true, true, None),
+        (&[("TERM_PROGRAM", "vscode")], None, true, true, None),
+        (&[("TERM", "alacritty")], None, true, true, None),
+        (&[("TERM_PROGRAM", "zed")], None, true, true, None),
+        (&[("WT_SESSION", "session")], None, true, true, None),
+        (&[("WT_SESSION", "session"), ("TERM", "tmux-256color")], None, false, false, Some(false)),
+        (&[("COLORTERM", "truecolor"), ("TERM", "tmux-256color")], None, true, false, Some(false)),
+        (&[("TERMINAL_EMULATOR", "JetBrains-JediTerm")], None, true, false, None),
+        (&[("TERM", "xterm-direct")], None, true, false, None),
+    ];
+    for &(environment, images, true_color, hyperlinks, tmux) in cases {
+        let caps = terminal_image::detect_capabilities(
+            |name| environment.iter().find(|(key, _)| *key == name).map(|(_, value)| String::from(*value)),
+            || tmux.expect("unexpected tmux probe"));
+        let protocol = match caps.images {
+            Some(ImageProtocol::Kitty { .. }) => Some("kitty"),
+            Some(ImageProtocol::ITerm2) => Some("iterm2"),
+            None => None,
+        };
+        assert_eq!((protocol, caps.true_color, caps.hyperlinks), (images, true_color, hyperlinks), "{:?}", environment);
+    }
+}
+
+fn terminal_image_dimensions() {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAACgAAAAK";
+    for (mime, data) in [
+        ("image/png", png),
+        ("image/jpeg", "/9j/4AAEAAD/wAALCAAKACgBAREA"),
+        ("image/gif", "R0lGODlhKAAKAA=="),
+        ("image/webp", "UklGRhYAAABXRUJQVlA4IAoAAAAAAAAAAAAoAAoA"),
+        ("image/webp", "UklGRhYAAABXRUJQVlA4TAoAAAAvJ0ACAAAAAAAA"),
+        ("image/webp", "UklGRhYAAABXRUJQVlA4WAoAAAAAAAAAJwAACQAA"),
+    ] {
+        assert_eq!(terminal_image::image_dimensions(data, mime), Some((40, 10)), "{}", data);
+        assert_eq!(terminal_image::image_dimensions(&data[..8], mime), None);
+    }
+    assert_eq!(terminal_image::image_dimensions(png, "image/svg+xml"), None);
+    let mut image = Image { data: png, mime_type: "image/png", dimensions: None,
+        cell_dimensions: (10, 10), protocol: Some(ImageProtocol::Kitty { id: None }),
+        max_width: 60, max_height: None, filename: None, home: None, hyperlinks: false, fallback_style: None };
+    let mut lines = Vec::new();
+    image.render(20, &mut lines);
+    assert_eq!(lines.len(), 5);
+    image.data = "AAAA";
+    image.protocol = None;
+    lines.clear();
+    image.render(40, &mut lines);
+    assert_eq!(lines[0], "[Image: [image/png] 800x600]");
+}
+
+fn terminal_image_fallback() {
+    let home = Some("/home/user");
+    let path = Some("/home/user/.pi/agent/shot.png");
+    assert_eq!(terminal_image::image_fallback("image/png", Some((1280, 720)), path, home, false),
+        "[Image: ~/.pi/agent/shot.png [image/png] 1280x720]");
+    assert_eq!(terminal_image::image_fallback("image/png", Some((10, 10)), path, home, true),
+        "[Image: \x1b]8;;file:///home/user/.pi/agent/shot.png\x1b\\~/.pi/agent/shot.png\x1b]8;;\x1b\\ [image/png] 10x10]");
+    assert_eq!(terminal_image::image_fallback("image/png", Some((1, 1)), Some("clankolas.png"), home, true),
+        "[Image: clankolas.png [image/png] 1x1]");
+    assert_eq!(terminal_image::image_fallback("image/png", Some((8, 6)), None, home, false),
+        "[Image: [image/png] 8x6]");
+    assert!(terminal_image::image_fallback("image/png", None, Some("/home/user/screens #1.png"), home, true)
+        .contains("file:///home/user/screens%20%231.png"));
+    for (label, url) in [("click me", "https://example.com"), ("\x1b[4m\x1b[34mclick me\x1b[0m", "https://example.com"),
+        ("", "https://example.com"), ("README.md", "file:///home/user/README.md")] {
+        assert_eq!(terminal_image::hyperlink(label, url), format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", url, label));
+    }
+    let path = format!("/home/user/images/{}.png", "generated-image-with-a-very-long-absolute-path".repeat(4));
+    let style = |label: &str| format!("\x1b[33m{}\x1b[0m", label);
+    let image = Image { data: "AAAA", mime_type: "image/png", dimensions: Some((1280, 720)),
+        cell_dimensions: (9, 18), protocol: None, max_width: 40, max_height: None,
+        filename: Some(&path), home, hyperlinks: false, fallback_style: Some(&style) };
+    let mut lines = Vec::new();
+    image.render(40, &mut lines);
+    assert_eq!(lines.len(), 1);
+    assert!(width::visible(&lines[0]) <= 40 && lines[0].contains("~/") && lines[0].contains("..."));
+}
+
+fn fuzzy_cases() {
+    let score = |query: &str, text: &str| fuzzy_match(query, text).unwrap();
+    assert_eq!(fuzzy_match("", "anything"), Some(0.0));
+    assert_eq!(fuzzy_match("longquery", "short"), None);
+    assert!(score("test", "test") < 0.0);
+    assert!(fuzzy_match("abc", "aXbXc").is_some());
+    assert_eq!(fuzzy_match("abc", "cba"), None);
+    assert!(fuzzy_match("ABC", "abc").is_some());
+    assert!(fuzzy_match("abc", "ABC").is_some());
+    assert!(score("foo", "foobar") < score("foo", "f_o_o_bar"));
+    assert!(score("fb", "foo-bar") < score("fb", "afbx"));
+
+    let opus = score("opus", "openrouter openrouter/anthropic/claude-opus-4.1");
+    assert!(opus < score("opus", "openrouter openrouter/anthropic/claude-sonnet-4.5"));
+    assert!(opus < score("opus", "openrouter openrouter/openai/gpt-oss-120b"));
+    assert_eq!(score("opus", "xxopus opus"), score("opus", "xxxxxx opus"));
+    assert!(fuzzy_match("codex52", "gpt-5.2-codex").is_some());
+
+    let opus = "anthropic anthropic/claude-opus-5-5 anthropic claude-opus-5-5 Claude Opus 5.5";
+    let sonnet = "anthropic anthropic/claude-sonnet-5-5 anthropic claude-sonnet-5-5 Claude Sonnet 5.5";
+    for query in ["opus55", "opus5", "55opus"] {
+        assert!(score(query, opus) < score(query, sonnet));
+    }
+    assert_eq!(score("55opus", opus), score("opus55", opus) + 5.0);
+
+    let fruit = ["apple", "banana", "cherry"];
+    assert_eq!(FuzzyQuery::new("").filter(&fruit, None), vec![0, 1, 2]);
+    assert_eq!(FuzzyQuery::new("an").filter(&fruit, None), vec![1]);
+    assert_eq!(FuzzyQuery::new("app").filter(&["a_p_p", "app", "application"], None)[0], 1);
+    assert_eq!(FuzzyQuery::new("cl").filter(&["clone", "cl"], None), vec![1, 0]);
+    let entries = [("foo", 1), ("bar", 2), ("foobar", 3)];
+    let names: Vec<_> = entries.iter().map(|&(name, _)| name).collect();
+    let matches: Vec<_> = FuzzyQuery::new("foo").filter(&names, None).into_iter().map(|i| entries[i].0).collect();
+    assert_eq!(matches, vec!["foo", "foobar"]);
+
+    let models = [
+        "radius radius/gpt-5.4 radius gpt-5.4 GPT 5.4",
+        "radius radius/agentic radius agentic Agentic",
+        "radius radius/gpt-6-sol radius gpt-6-sol GPT 6 Sol",
+        "radius radius/gpt-6-astra radius gpt-6-astra GPT 6 Astra",
+    ];
+    assert_eq!(FuzzyQuery::new("astra").filter(&models, None)[0], 3);
+    assert_eq!(FuzzyQuery::new("openai-codex/gpt-5.5").filter(&["gpt-5.5 openai-codex"], None), vec![0]);
+    let models = ["qwen3.8-27b-draft", "qwen3.8-27b", "llama-3b"];
+    let penalties = |index: usize| [40.0, 0.0, 20.0][index];
+    let qwen = FuzzyQuery::new("qwen");
+    assert_eq!(qwen.filter(&models, None), vec![0, 1]);
+    assert_eq!(qwen.filter(&models, Some(&penalties)), vec![1, 0]);
+    assert_eq!(FuzzyQuery::new("3b").filter(&models, Some(&penalties))[0], 2);
+}
+
+fn settings_list_cases() {
+    let toggle = |label: &'static str| settings_list::Item {
+        id: label, label, description: "", value: String::from("off"), values: &["off", "on"],
+    };
+    let mode = || settings_list::Item {
+        id: "tui-mode", label: "TUI mode", description: "", value: String::from("regular"),
+        values: &["regular", "fullscreen"],
+    };
+    let render = |list: &SettingsList<'_>| {
+        let mut lines = Vec::new();
+        list.render(80, &mut lines);
+        lines
+    };
+    let changed = |event: SettingEvent<'_>| match event {
+        SettingEvent::Change(id, value) => (String::from(id), value),
+        _ => panic!("Expected a settings change"),
+    };
+    let mut list = SettingsList::new(vec![mode()], 10, true);
+    for key in ["T", "U", "I", " ", "m", "o", "d", "e"] {
+        assert!(matches!(list.input(key), SettingEvent::None));
+    }
+    assert!(render(&list)[0].contains("TUI mode"));
+    assert_eq!(changed(list.input("\r")), (String::from("tui-mode"), String::from("fullscreen")));
+
+    let mut list = SettingsList::new(vec![toggle("Alpha mode"), toggle("Beta mode"), toggle("Other")], 10, true);
+    for key in ["m", "o", "d", "e", "\x1b[B"] { list.input(key); }
+    let row = |list: &SettingsList<'_>| render(list).into_iter().skip(1).find(|line| line.starts_with("> ")).unwrap();
+    let browsed = row(&list);
+    list.input("\x1b[D");
+    list.input("\x1b[H");
+    assert_eq!(row(&list), browsed);
+    let (id, _) = changed(list.input("\r"));
+    assert!(browsed.contains(id.as_str()));
+
+    let mut list = SettingsList::new(vec![mode()], 10, true);
+    assert_eq!(changed(list.input(" ")), (String::from("tui-mode"), String::from("fullscreen")));
+
+    let labels: Vec<_> = (0..12).map(|index| format!("Setting {}", index)).collect();
+    let items = labels.iter().enumerate().map(|(index, label)| settings_list::Item {
+        id: label, label, description: "", value: index.to_string(), values: &[],
+    }).collect();
+    let mut list = SettingsList::new(items, 5, false);
+    list.input("\x1b[6~");
+    assert!(render(&list).join("\n").contains("> Setting 5"));
+    list.input("\x1b[6~");
+    list.input("\x1b[6~");
+    assert!(render(&list).join("\n").contains("> Setting 11"));
+    list.input("\x1b[5~");
+    assert!(render(&list).join("\n").contains("> Setting 6"));
+
+    let bindings = [
+        Binding { action: SettingAction::Confirm, key: "\x19", label: "ctrl+y" },
+        Binding { action: SettingAction::Cancel, key: "\x11", label: "ctrl+q" },
+    ];
+    let mut list = SettingsList::new(vec![mode()], 10, false);
+    list.bindings = &bindings;
+    assert!(render(&list).join("\n").contains("ctrl+y/space to change · ctrl+q to cancel"));
+    assert!(matches!(list.input("\x11"), SettingEvent::Cancel));
+    assert_eq!(changed(list.input("\x19")), (String::from("tui-mode"), String::from("fullscreen")));
+}
+
+fn undo_stack_cases() {
+    let mut stack = UndoStack::new();
+    let mut lines = vec![String::from("a")];
+    stack.push(&lines);
+    lines.push(String::from("b"));
+    stack.push(&lines);
+    assert_eq!(stack.pop(), Some(vec![String::from("a"), String::from("b")]));
+    assert_eq!(stack.pop(), Some(vec![String::from("a")]));
+    assert_eq!(stack.pop(), None);
+
+    let mut stack = UndoStack::new();
+    for step in 0..UNDO_STACK_LIMIT + 5 { stack.push(&step); }
+    assert_eq!(stack.len(), UNDO_STACK_LIMIT);
+    assert_eq!(stack.pop(), Some(UNDO_STACK_LIMIT + 4));
+    let mut oldest = None;
+    while let Some(step) = stack.pop() { oldest = Some(step); }
+    assert_eq!(oldest, Some(5));
+}
+
+fn loader_cases() {
+    let spinner = |text: &str| format!("[{}]", text);
+    let message = |text: &str| format!("({})", text);
+    let mut loader = Loader::new(&spinner, &message);
+    let display = |loader: &Loader<'_>| {
+        let mut lines = Vec::new();
+        loader.render(32, &mut lines);
+        assert_eq!(lines[0], "");
+        String::from(lines[1].trim_end())
+    };
+    loader.start(10);
+    assert_eq!(display(&loader), " [⠋] (Loading...)");
+    assert!(!loader.tick(89));
+    assert!(loader.tick(90));
+    assert_eq!(display(&loader), " [⠙] (Loading...)");
+    loader.stop();
+    assert!(!loader.tick(500));
+    loader.message = "Updated";
+    assert_eq!(display(&loader), " [⠙] (Updated)");
+    loader.set_indicator(&["1", "2", "3"], 10, 500);
+    assert!(loader.tick(525));
+    assert_eq!(display(&loader), " 3 (Updated)");
+    assert!(loader.tick(530));
+    assert_eq!(display(&loader), " 1 (Updated)");
+    loader.set_indicator(&[], 0, 540);
+    assert!(!loader.tick(999));
+    assert_eq!(display(&loader), " (Updated)");
+}
+
+fn editor_scroll_indicators() {
+    let mut viewport = EditorViewport::default();
+    assert_eq!(viewport.visible_rows(19, 20, 24), (13, 20));
+    for cursor in (9..19).rev() { viewport.visible_rows(cursor, 20, 24); }
+    let (start, end) = viewport.visible_rows(9, 20, 24);
+    assert_eq!((start, end), (9, 16));
+    assert_eq!(editor_border(40, '↑', start), format!("{} ↑ 9 more {}", "─".repeat(15), "─".repeat(15)));
+    assert_eq!(editor_border(40, '↓', 20 - end), format!("{} ↓ 4 more {}", "─".repeat(15), "─".repeat(15)));
+    assert_eq!(editor_border(10, '↑', start), "─── ↑ 9...");
+    assert_eq!(editor_border(10, '↓', 20 - end), "─── ↓ 4...");
+    assert_eq!(viewport.visible_rows(10, 20, 24), (9, 16));
+    assert_eq!(viewport.visible_rows(10, 20, 40), (8, 20));
+}
+
+fn editor_page_navigation() {
+    let mut editor = Editor::new();
+    insert(&mut editor, "abcdef\na\n🍉ghi");
+    editor.cursor = 4;
+    editor.page(false, 3, 2);
+    assert_eq!(editor.cursor, 9);
+    editor.page(false, 3, 2);
+    assert_eq!(editor.cursor, 14);
+    editor.page(true, 3, 4);
+    assert_eq!(editor.cursor, 0);
+    let mut editor = Editor::new();
+    insert(&mut editor, "abcd\nx\nabcd");
+    editor.cursor = 3;
+    editor.page(false, 10, 1);
+    assert_eq!(editor.cursor, 6);
+    editor.page(false, 10, 1);
+    assert_eq!(editor.cursor, 10);
+}
+
+fn wheel_scroll_cases() {
+    let scroll = |accelerator: &mut WheelScrollAccelerator, times: &[u64]| {
+        times.iter().map(|time| accelerator.next(true, *time)).collect::<Vec<_>>()
+    };
+
+    let mut fixed = WheelScrollAccelerator::new(ScrollLines::Fixed(3.0), true);
+    assert_eq!(scroll(&mut fixed, &[0, 10, 20, 1000]).as_slice(), &[3, 3, 3, 3]);
+    fixed.set_lines(ScrollLines::Fixed(0.5));
+    assert_eq!(fixed.next(true, 2000), 1);
+
+    let mut terminal = WheelScrollAccelerator::new(ScrollLines::Auto, false);
+    assert_eq!(scroll(&mut terminal, &[0, 10, 20, 30]).as_slice(), &[1, 1, 1, 1]);
+
+    let auto = || WheelScrollAccelerator::new(ScrollLines::Auto, true);
+    let mut velocity = auto();
+    assert_eq!(scroll(&mut velocity, &[0, 150, 300, 450]).as_slice(), &[1, 1, 1, 1]);
+    assert_eq!(scroll(&mut velocity, &[1000, 1050, 1100, 1150]).as_slice(), &[1, 2, 2, 2]);
+    assert_eq!(scroll(&mut velocity, &[2000, 2020, 2040, 2060]).as_slice(), &[1, 5, 5, 5]);
+    assert_eq!(scroll(&mut velocity, &[3000, 3010, 3020, 3030]).as_slice(), &[1, 6, 6, 6]);
+
+    assert_eq!(scroll(&mut auto(), &[0, 3, 6, 9]).as_slice(), &[1, 1, 1, 1]);
+
+    let mut gesture = auto();
+    assert_eq!(scroll(&mut gesture, &[0, 20, 40]).as_slice(), &[1, 5, 5]);
+    assert_eq!(gesture.next(false, 60), 1);
+    assert_eq!(scroll(&mut gesture, &[500, 520]).as_slice(), &[1, 5]);
+
+    assert_eq!(scroll(&mut auto(), &[0, 40, 80, 120, 160]).as_slice(), &[1, 2, 3, 2, 3]);
+    println!("Rattle wheel scroll: 6 upstream acceleration cases passed");
+}
+
+fn program_status_cases() {
+    assert_eq!(format_status("blocked", "pi", "permission", "Allow bash?"),
+        "\x1b]7501;state=blocked:app=pi:kind=permission:msg=QWxsb3cgYmFzaD8=\x1b\\");
+    assert_eq!(format_status("clear", "", "", ""), "\x1b]7501;state=clear\x1b\\");
+    assert_eq!(format_status("working", "my app", "auth", " \n "),
+        "\x1b]7501;state=working\x1b\\");
+    assert!(format_status("idle", "a".repeat(32).as_str(), "", "").contains(":app="));
+    assert!(!format_status("idle", "a".repeat(33).as_str(), "", "").contains(":app="));
+    assert_eq!(format_status("error", "", "", "first\nsecond\x1b[31m\u{009b}third\t"),
+        "\x1b]7501;state=error:msg=Zmlyc3Qgc2Vjb25kIFszMW0gdGhpcmQ=\x1b\\");
+    let truncated = format_status("working", "pi", "", "é".repeat(2000).as_str());
+    assert_eq!(truncated, format_status("working", "pi", "", "é".repeat(1024).as_str()));
+    assert!(truncated.len() <= 4096);
+    for reply in [QUERY, "\x1b]7501;?\x07", "\x1b]7501;?version=2\x1b\\"] {
+        assert!(is_reply(reply));
+    }
+    for other in ["\x1b]7501;state=idle\x1b\\", "\x1b]11;rgb:0000/0000/0000\x07"] {
+        assert!(!is_reply(other));
+    }
+    println!("Rattle program status: 5 upstream protocol cases passed");
+}
+
+fn skill_slash_completion_cases() {
+    let commands = ["skill:deep-research", "skill:research-idea", "skill:to-sidecar",
+        "skill:brainstorm", "model"];
+    let suggestions = |line| slash_completion::suggest(line, &commands, |_, _| Vec::new()).unwrap();
+    let idea = suggestions("/idea");
+    assert_eq!(idea.items.first().copied(), Some("skill:research-idea"));
+    assert!(idea.items.iter().position(|item| *item == "skill:deep-research").unwrap() > 0);
+    assert!(suggestions("/mod").items.contains(&"model"));
+    for (line, expected) in [(" /", " /model "), ("  /mod", "  /model "), ("\t/mod", "\t/model ")] {
+        let result = slash_completion::suggest(line, &["model"], |_, _| Vec::new()).unwrap();
+        assert_eq!(result.prefix, line.trim_start());
+        assert_eq!(result.items.as_slice(), &["model"]);
+        assert_eq!(slash_completion::apply(line, line.len(), result.prefix, result.items[0]),
+            Some((String::from(expected), expected.len())));
+    }
+    let line = "  /model son";
+    let result = slash_completion::suggest(line, &commands, |name, prefix| {
+        assert_eq!((name, prefix), ("model", "son"));
+        vec!["sonnet"]
+    }).unwrap();
+    assert_eq!(result.prefix, "son");
+    assert_eq!(slash_completion::apply(line, line.len(), result.prefix, result.items[0]),
+        Some((String::from("  /model sonnet"), 15)));
+    assert!(suggestions("/skill:side").items.contains(&"skill:to-sidecar"));
+    let skills: Vec<_> = suggestions("/skill").items.into_iter().filter(|item| item.starts_with("skill:")).collect();
+    assert_eq!(skills.as_slice(), &commands[..4]);
+    assert!(suggestions("/skbra").items.contains(&"skill:brainstorm"));
+    println!("Rattle slash completion: 7 upstream skill and command cases passed");
+}
+
+fn keybinding_cases() {
+    let defaults = Keybindings::new(TUI_DEFAULTS, &[]);
+    let check = |bindings: &Keybindings, id: &str, expected: &[&str]| {
+        let actual: Vec<_> = bindings.keys(id).iter().map(|key| key.as_str()).collect();
+        assert_eq!(actual.as_slice(), expected, "{}", id);
+    };
+    check(&defaults, "tui.input.newLine", &["shift+enter", "ctrl+j"]);
+    assert!(defaults.matches_newline(b"\n"));
+    assert!(defaults.matches_newline(b"\x1b[106;5u"));
+    check(&defaults, "tui.editor.cursorLineStart", &["home", "ctrl+a"]);
+    check(&defaults, "tui.editor.cursorLineEnd", &["end", "ctrl+e"]);
+    check(&defaults, "tui.editor.pageUp", &["pageUp", "ctrl+pageUp"]);
+    check(&defaults, "tui.editor.pageDown", &["pageDown", "ctrl+pageDown"]);
+    check(&defaults, "tui.editor.historyPrevious", &[]);
+    check(&defaults, "tui.editor.historyNext", &[]);
+    for (id, keys) in [
+        ("tui.altScreen.pageUp", &["pageUp"][..]), ("tui.altScreen.pageDown", &["pageDown"][..]),
+        ("tui.altScreen.halfPageUp", &[][..]), ("tui.altScreen.halfPageDown", &[][..]),
+        ("tui.altScreen.lineUp", &[][..]), ("tui.altScreen.lineDown", &[][..]),
+        ("tui.altScreen.previousPrompt", &["ctrl+shift+up", "ctrl+up"][..]),
+        ("tui.altScreen.nextPrompt", &["ctrl+shift+down", "ctrl+down"][..]),
+        ("tui.altScreen.search", &["ctrl+shift+f"][..]),
+        ("tui.altScreen.searchNext", &["enter", "ctrl+g"][..]),
+        ("tui.altScreen.searchPrevious", &["shift+enter", "ctrl+shift+g"][..]),
+        ("tui.altScreen.searchClose", &["escape"][..]),
+        ("tui.altScreen.top", &["ctrl+home"][..]), ("tui.altScreen.bottom", &["ctrl+end"][..]),
+    ] { check(&defaults, id, keys); }
+    let submit = Keybindings::new(TUI_DEFAULTS, &[("tui.input.submit", &["enter", "ctrl+enter"])]);
+    check(&submit, "tui.input.submit", &["enter", "ctrl+enter"]);
+    check(&submit, "tui.select.confirm", &["enter"]);
+    let select = Keybindings::new(TUI_DEFAULTS, &[("tui.select.up", &["up", "ctrl+p"])]);
+    check(&select, "tui.select.up", &["up", "ctrl+p"]);
+    check(&select, "tui.editor.cursorUp", &["up"]);
+    let conflict = Keybindings::new(TUI_DEFAULTS,
+        &[("tui.input.submit", &["ctrl+x"]), ("tui.select.confirm", &["ctrl+x"])]);
+    assert_eq!(conflict.conflicts(), &[
+        (String::from("ctrl+x"), vec![String::from("tui.input.submit"), String::from("tui.select.confirm")]),
+    ]);
+    check(&conflict, "tui.editor.cursorLeft", &["left", "ctrl+b"]);
+    println!("Rattle keybindings: upstream defaults, overrides and explicit conflicts passed");
+}
+
+fn main() {
+    keybinding_cases();
+    skill_slash_completion_cases();
+    program_status_cases();
+    escape_timeout_cases();
+    keyboard_protocol_cases();
+    kitty_printable_echo_cases();
+    kitty_keypad_cases();
+    prompt_markers_stay_internal();
+    cursor_markers_stay_internal();
+    cursor_next_to_overlay();
+    bounded_inline_writes();
+    println!("Rattle terminal input: configured, invalid, SSH and local Escape timeouts passed");
+    assert_eq!(title_sequence("pi - work\x07\x1b]52;c;Zm9v\x07\u{009b}2J - repo"),
+        "\x1b]0;pi - work ]52;c;Zm9v 2J - repo\x07");
+    println!("Rattle terminal title: consecutive C0 and C1 controls replaced");
+    wheel_scroll_cases();
+    word_navigation_boundaries();
+    println!("Rattle word navigation: upstream whitespace, punctuation and path boundaries passed");
+    editor_page_navigation();
+    println!("Rattle editor: visual row paging preserves preferred columns and grapheme boundaries");
+    editor_scroll_indicators();
+    println!("Rattle editor: retained viewport and upstream centered and clipped scroll indicators passed");
+    kill_to_line_end_and_yank();
+    yank_with_empty_ring();
+    yank_pop_rotates_ring();
+    yank_pop_in_middle();
+    kill_at_line_end_and_accumulate();
+    kill_word_at_line_end();
+    vertical_movement_preserves_column_across_short_line();
+    println!("Rattle editor: 6 upstream kill ring tests and 1 vertical movement test passed");
+    undo_stack_cases();
+    println!("Rattle UndoStack: 2 upstream snapshot and capacity cases passed");
+    bracketed_paste_buffer();
+    editor_bracketed_paste();
+    editor_graphemes();
+    println!("Rattle editor: grapheme movement and whole-cluster Backspace/Delete passed");
+    grapheme_conformance();
+    visible_width_cases();
+    prompt_history_restores_draft();
+    character_jumps();
+    backslash_enter();
+    println!("Rattle editor: Backslash+Enter newline workaround passed");
+    println!("Rattle editor: prompt history draft restoration and character jumps passed");
+    text_and_box_layout();
+    text_cache_identity();
+    container_output_reuse();
+    container_child_rendering();
+    box_output_reuse();
+    shrinking_tui_clears_previous_rows();
+    removed_trailing_empty_row();
+    inline_resize_cases();
+    overlay_line_cases();
+    overlay_overflow_cases();
+    overlay_geometry_cases();
+    overlay_renderer_cases();
+    overlay_short_content();
+    overlay_italic_does_not_leak();
+    terminal_color_reports();
+    interrupted_terminal_color_replies();
+    terminal_color_queries();
+    overlay_image_cases();
+    fullscreen_kitty_redraw();
+    overlay_image_coverage();
+    println!("Rattle fullscreen Kitty: placement follows covered row writes and survives unrelated changes");
+    ansi_wrapping_cases();
+    grapheme_slice_cases();
+    tab_width_cases();
+    println!("Rattle terminal width: grapheme slicing, strict cell bounds, tab width, and ANSI order passed");
+    println!("Rattle terminal tabs: strict slices, positional markers, control payloads, and overlay rows passed");
+    regional_indicator_width_cases();
+    println!("Rattle terminal width: 5 upstream regional-indicator regression cases passed");
+    truncate_to_width_cases();
+    truncate_visible_width_cases();
+    println!("Rattle terminal width: 16 upstream truncation and visible-width cases passed");
+    truncated_text_cases();
+    println!("Rattle TruncatedText: 9 upstream cases passed");
+    println!("Rattle TUI: Text and Box layout, ANSI/OSC wrapping, CJK and partial flags passed");
+    println!("Rattle Text: upstream unchanged wrapped-line identity passed");
+    println!("Rattle Container and Spacer: nested reuse, equal replacements, width and child changes passed");
+    println!("Rattle Box: stable output and background invalidation passed");
+    println!("Rattle TUI shrinking: all three removed rows cleared exactly once");
+    println!("Rattle TUI overlay: CJK boundaries, style isolation, tab width and image passthrough passed");
+    println!("Rattle TUI overlay renderer: sizing, short content, stacking and removal passed");
+    println!("Rattle terminal colors: OSC 4/10/11 and color scheme reports passed");
+    println!("Rattle overlay images: extents, adjacent placement, deletion and redraw passed");
+    select_list_cases();
+    select_list_styled_truncation();
+    println!("Rattle SelectList: 6 upstream layout and page-navigation cases passed");
+    fuzzy_cases();
+    println!("Rattle fuzzy search: 20 upstream matching and ranking cases passed");
+    settings_list_cases();
+    println!("Rattle SettingsList: 5 upstream search, navigation, and configurable binding cases passed");
+    input_set_value();
+    input_layout();
+    println!("Rattle Input: placeholder styling and wide-text cursor layout passed");
+    terminal_images();
+    println!("Rattle Image: Kitty and iTerm2 framing, placement and text fallback passed");
+    terminal_image_sizing();
+    println!("Rattle Image: upstream Kitty and iTerm2 cell sizing and reserved rows passed");
+    terminal_image_fallback();
+    println!("Rattle Image: upstream fallback labels, filename links and width clipping passed");
+    terminal_capabilities();
+    println!("Rattle terminal capabilities: 27 detection and override fixtures passed");
+    terminal_image_dimensions();
+    println!("Rattle Image: PNG, JPEG, GIF, and WebP dimensions and fallback passed");
+    image_line_regressions();
+    println!("Rattle Image: upstream image-line detection and negative cases passed");
+    loader_cases();
+    println!("Rattle Loader: default and custom frames, timing, stop, and hidden indicator passed");
+}

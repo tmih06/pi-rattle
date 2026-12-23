@@ -1,0 +1,508 @@
+#![dialect(Rust)]
+
+//! What `/bug` sends to the developers of Pi: a description of this program and of what failed, without secrets.
+
+use crate::json::{self, Value};
+use crate::model_catalog::{Catalog, Status};
+use crate::picker::{choose_described, Waiting};
+use crate::radius;
+use crate::session_file::{self, Journal};
+use crate::storage;
+use crate::terminal::Terminal;
+use crate::wire::{entry, field, text};
+use crate::{provider, summaries};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+const REDACTED: &str = "<redacted>";
+const SENSITIVE: [&str; 10] = ["apikey", "api-key", "api_key", "secret", "token", "password", "passwd", "credential", "authorization", "cookie"];
+const MAX_CRASHES: usize = 5;
+const MAX_CRASH_AGE: u64 = 7 * 24 * 60 * 60 * 1000;
+
+const SUMMARY_SYSTEM: &str = "You are helping a user file a bug report about pi, the coding agent they are talking to. You will be shown the conversation transcript. Write a report for the pi developers describing what the user was doing and what went wrong.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the report.";
+
+const SUMMARY_INSTRUCTIONS: &str = "Write the bug report in Markdown with these sections:
+
+## What the user was doing
+One short paragraph.
+
+## What went wrong
+Concrete description of the failure: wrong output, errors, hangs, tool failures, unexpected behavior. Quote error messages and tool output verbatim where they exist.
+
+## Steps to reproduce
+Numbered list, as specific as the transcript allows.
+
+## Relevant details
+Tool calls involved, files touched, model behavior, anything else that helps a developer reproduce or locate the problem.
+
+Do not include file contents, secrets, or credentials from the transcript; refer to files by path only. Keep the report factual and concise.";
+
+unsafe extern "C" {
+    fn pi_uname(field: i32, text: *mut u8, capacity: usize) -> usize;
+}
+
+/// Whether a name is one of a secret: it has such a word in it, set apart by `-`, `_` or a capital letter.
+fn is_sensitive(name: &str) -> bool {
+    let mut apart = String::new();
+    let mut before = ' ';
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() && (before.is_ascii_lowercase() || before.is_ascii_digit()) { apart.push('_'); }
+        apart.push(ch.to_ascii_lowercase());
+        before = ch;
+    }
+    let bytes = apart.as_bytes();
+    let ends = |index: usize| matches!(bytes.get(index), None | Some(b'-' | b'_'));
+    SENSITIVE.iter().any(|word| (0..apart.len()).filter(|&start| bytes[start..].starts_with(word.as_bytes()))
+        .any(|start| (start == 0 || ends(start - 1)) && ends(start + word.len())))
+}
+
+/// The length of the scheme of a URL with its colon.
+fn scheme(url: &str) -> Option<usize> {
+    let end = url.find(':')?;
+    let known = url.starts_with(|ch: char| ch.is_ascii_alphabetic()) && url[..end].bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+.-".contains(&byte));
+    known.then_some(end + 1)
+}
+
+/// Takes the user, the password and what looks like a secret in the query out of a URL. Other text stays as it is.
+pub fn redact_url(value: &str) -> String {
+    let Some(start) = scheme(value) else { return String::from(value); };
+    if scheme(&value[start..]).is_some_and(|end| value[start + end..].starts_with("//")) {
+        return format!("{}{}", &value[..start], redact_url(&value[start..]));
+    }
+    let special = matches!(value[..start].to_ascii_lowercase().as_str(), "http:" | "https:" | "ws:" | "wss:" | "ftp:" | "file:");
+    let (rest, fragment) = match value[start..].split_once('#') { Some((rest, fragment)) => (rest, Some(fragment)), None => (&value[start..], None) };
+    let (place, query) = match rest.split_once('?') { Some((place, query)) => (place, Some(query)), None => (rest, None) };
+    let mut changed = false;
+    let mut url = value[..start].to_ascii_lowercase();
+    if let Some(place) = place.strip_prefix("//") {
+        let (authority, path) = place.split_at(place.find('/').unwrap_or(place.len()));
+        let host = authority.rsplit_once('@').map_or(authority, |(user, host)| {
+            changed |= !matches!(user, "" | ":");
+            host
+        });
+        if special && host.is_empty() && url != "file:" { return String::from(value); }
+        url.push_str("//");
+        url.push_str(&if special { host.to_lowercase() } else { String::from(host) });
+        url.push_str(if special && path.is_empty() { "/" } else { path });
+    } else { url.push_str(place); }
+    if let Some(query) = query {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut secret = false;
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let name = crate::oauth::param(&format!("x={}", pair.split('=').next().unwrap_or("")), "x").unwrap_or_default();
+            let content = crate::oauth::param(&format!("x={}", pair.split_once('=').map_or("", |(_, content)| content)), "x").unwrap_or_default();
+            if is_sensitive(&name) {
+                secret = true;
+                if !pairs.iter().any(|(known, _)| *known == name) { pairs.push((name, String::from(REDACTED))); }
+            } else { pairs.push((name, content)); }
+        }
+        url.push('?');
+        if secret {
+            let mut form = String::new();
+            for (name, content) in &pairs { crate::oauth::form_field(&mut form, name, content); }
+            url.push_str(form.trim_start_matches('&'));
+        } else { url.push_str(query); }
+        changed |= secret;
+    }
+    if let Some(fragment) = fragment { url.push('#'); url.push_str(fragment); }
+    if changed { url } else { String::from(value) }
+}
+
+/// A copy without the values that may hold secrets.
+fn redacted(value: &Value) -> Value {
+    match value {
+        Value::Text(value) => Value::Text(redact_url(value)),
+        Value::Array(items) => Value::Array(items.iter().map(redacted).collect()),
+        Value::Object(fields) => Value::Object(fields.iter().map(|(name, value)| (name.clone(),
+            if !matches!(value, Value::Null) && is_sensitive(name) { text(REDACTED) } else { redacted(value) })).collect()),
+        value => value.clone(),
+    }
+}
+
+fn settings(settings: &Value) -> Value {
+    let mut shown = redacted(settings);
+    if let Value::Object(fields) = &mut shown { fields.retain(|(name, _)| name != "trackingId" && name != "deviceId"); }
+    shown
+}
+
+fn variable(name: &str) -> Value { env::var(name).ok().filter(|value| !value.is_empty()).map_or(Value::Null, Value::Text) }
+
+fn header_names(headers: Option<&Value>) -> Value {
+    let mut names: Vec<&str> = match headers { Some(Value::Object(fields)) => fields.iter().map(|(name, _)| name.as_str()).collect(), _ => Vec::new() };
+    names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    Value::Array(names.into_iter().map(text).collect())
+}
+
+fn environment() -> Value {
+    let system = |part: i32| {
+        let mut bytes = [0u8; 256];
+        let size = unsafe { pi_uname(part, bytes.as_mut_ptr(), bytes.len()) };
+        Value::Text(String::from_utf8_lossy(&bytes[..size]).into_owned())
+    };
+    let is_set = |names: &[&str]| Value::Bool(names.iter().any(|name| env::var(name).is_ok_and(|value| !value.is_empty())));
+    let mut own: Vec<String> = env::vars_os().filter_map(|(name, _)| name.into_string().ok()).filter(|name| name.starts_with("PI_")).collect();
+    own.sort();
+    let shell = env::var("SHELL").ok().and_then(|shell| shell.rsplit('/').next().filter(|name| !name.is_empty()).map(text)).unwrap_or(Value::Null);
+    Value::Object(vec![
+        entry("version", text(crate::cli::VERSION)), entry("userAgent", text(&provider::user_agent("pi-coding-agent"))), entry("runtime", text("rattle")),
+        entry("platform", text("linux")), entry("arch", text(if env::consts::ARCH == "aarch64" { "arm64" } else { "x64" })),
+        entry("osRelease", system(0)), entry("osVersion", system(2)), entry("shell", shell),
+        entry("terminal", Value::Object(vec![
+            entry("term", variable("TERM")), entry("program", variable("TERM_PROGRAM")), entry("programVersion", variable("TERM_PROGRAM_VERSION")),
+            entry("colorterm", variable("COLORTERM")), entry("tmux", is_set(&["TMUX"])), entry("ssh", is_set(&["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"])),
+            entry("ci", is_set(&["CI"])),
+        ])),
+        entry("piEnvironmentVariables", Value::Array(own.into_iter().map(Value::Text).collect())),
+    ])
+}
+
+fn model(model: &Value) -> Value {
+    let part = |name: &str| json::get(model, name).cloned();
+    let mut fields: Vec<(String, Value)> = ["provider", "id", "name", "api"].iter().filter_map(|name| Some(entry(name, part(name)?))).collect();
+    fields.push(entry("baseUrl", text(&redact_url(field(model, "baseUrl").unwrap_or("")))));
+    fields.extend(["reasoning", "input", "contextWindow", "maxTokens"].iter().filter_map(|name| Some(entry(name, part(name)?))));
+    for name in ["samplingParams", "compat"] { fields.push(entry(name, part(name).map_or(Value::Null, |value| redacted(&value)))); }
+    fields.push(entry("thinkingLevelMap", part("thinkingLevelMap").unwrap_or(Value::Null)));
+    fields.push(entry("headerNames", header_names(json::get(model, "headers"))));
+    Value::Object(fields)
+}
+
+fn provider(catalog: &Catalog, id: &str) -> Value {
+    let Some(sign_in) = catalog.sign_ins().into_iter().find(|provider| provider.id == id) else { return Value::Null; };
+    let mut kinds = Vec::new();
+    if sign_in.key.is_some() { kinds.push(text("api_key")); }
+    if sign_in.account().is_some() { kinds.push(text("oauth")); }
+    let mut oauth = false;
+    let status = match catalog.status(id) {
+        Status::Unset => vec![entry("configured", Value::Bool(false))],
+        Status::Unresolved => vec![entry("configured", Value::Bool(false)), entry("source", text("stored"))],
+        Status::Set { oauth: account, source } => {
+            oauth = account;
+            let known = matches!(source.as_str(), "stored" | "runtime" | "models_json_command" | "models_json_key");
+            let mut status = vec![entry("configured", Value::Bool(true)), entry("source", text(if known { &source } else { "environment" }))];
+            if !known { status.push(entry("label", text(&source))); }
+            status
+        }
+    };
+    let added = catalog.added.as_ref().is_some_and(|added| json::get(added, id).is_some());
+    Value::Object(vec![
+        entry("id", text(id)), entry("name", text(sign_in.name)), entry("baseUrl", catalog.address(id).map_or(Value::Null, |url| text(&redact_url(&url)))),
+        entry("headerNames", header_names(None)), entry("authTypes", Value::Array(kinds)), entry("authStatus", Value::Object(status)),
+        entry("usingOAuth", Value::Bool(oauth)), entry("registeredByExtension", Value::Bool(added)),
+    ])
+}
+
+fn extension(extension: &Value) -> Value {
+    let info = json::get(extension, "sourceInfo").unwrap_or(&Value::Null);
+    let part = |name: &str| json::get(info, name).cloned().unwrap_or(Value::Null);
+    Value::Object(vec![entry("path", json::get(extension, "path").cloned().unwrap_or(Value::Null)), entry("source", text(&redact_url(field(info, "source").unwrap_or("")))),
+        entry("scope", part("scope")), entry("origin", part("origin")), entry("hidden", Value::Bool(false))])
+}
+
+/// What the user decided about a report.
+pub struct Choices {
+    pub hint: Option<String>,
+    pub transcript: bool,
+    pub summary: Option<String>,
+}
+
+/// What a report is about.
+pub struct Subject<'a> {
+    pub journal: &'a Journal,
+    pub messages: usize,
+    pub model: &'a Value,
+    pub catalog: &'a Catalog,
+    pub thinking: &'a str,
+    pub extensions: &'a [Value],
+    pub problems: &'a [Value],
+    /// The user's settings and those of the project.
+    pub settings: (Value, Value),
+    pub crashes: Vec<Value>,
+    /// The session with what the viewer of shared sessions needs, if it is sent along.
+    pub session: Option<String>,
+}
+
+pub struct Report {
+    pub id: String,
+    created: Value,
+    hint: Value,
+    session_included: bool,
+    summary_included: bool,
+    crashed: bool,
+    files: Vec<(&'static str, &'static str, String)>,
+}
+
+fn count(value: usize) -> Value { Value::Number(value.to_string()) }
+
+impl Report {
+    pub fn new(choices: Choices, subject: Subject<'_>) -> Result<Report, &'static str> {
+        let id = String::from(session_file::new_id()?.trim());
+        let created = session_file::current_timestamp()?;
+        let hint = choices.hint.as_deref().map_or(Value::Null, text);
+        let journal = subject.journal;
+        let mut session = vec![entry("id", text(journal.id())), entry("included", Value::Bool(choices.transcript)),
+            entry("summaryIncluded", Value::Bool(choices.summary.is_some())), entry("messageCount", count(subject.messages))];
+        if choices.transcript { session.push(entry("cwd", text(field(journal.header(), "cwd").unwrap_or("")))); }
+        let has_model = !matches!(subject.model, Value::Null);
+        let metadata = Value::Object(vec![
+            entry("schemaVersion", count(1)), entry("id", text(&id)), entry("createdAt", created.clone()), entry("hint", hint.clone()),
+            entry("environment", environment()), entry("session", Value::Object(session)),
+            entry("model", if has_model { model(subject.model) } else { Value::Null }),
+            entry("provider", field(subject.model, "provider").map_or(Value::Null, |id| provider(subject.catalog, id))),
+            entry("thinkingLevel", text(subject.thinking)),
+            entry("extensions", Value::Array(subject.extensions.iter().map(extension).collect())),
+            entry("extensionErrors", Value::Array(subject.problems.to_vec())),
+            entry("settings", Value::Object(vec![entry("global", settings(&subject.settings.0)), entry("project", settings(&subject.settings.1))])),
+        ]);
+        let crashed = !subject.crashes.is_empty();
+        let mut files = vec![("report.json", "application/json", format!("{}\n", json::stringify_pretty(&metadata))),
+            ("diagnostics.json", "application/json", format!("{}\n", json::stringify_pretty(&diagnostics(journal, subject.crashes))))];
+        if let Some(session) = subject.session { files.push(("session.jsonl", "application/x-ndjson", session)); }
+        let summary_included = choices.summary.is_some();
+        if let Some(mut summary) = choices.summary {
+            if !summary.ends_with('\n') { summary.push('\n'); }
+            files.push(("summary.md", "text/markdown", summary));
+        }
+        Ok(Report { id, created, hint, session_included: choices.transcript, summary_included, crashed, files })
+    }
+
+    /// The body of a form with the files, and the line between them.
+    pub fn form(&self) -> (String, String) {
+        let boundary = format!("----pi-bug-report-{}", self.id);
+        let mut form = String::new();
+        for (name, kind, data) in &self.files {
+            form.push_str(&format!("--{}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n{}\r\n", boundary, name, name, kind, data));
+        }
+        form.push_str(&format!("--{}--\r\n", boundary));
+        (form, boundary)
+    }
+
+    pub fn write_archive(&self, path: &PathBuf) -> Result<(), String> {
+        fs::write(path, archive(&self.files)).map_err(|error| error.to_string())
+    }
+
+    /// Notes in the session that the report was made. The crashes in it are then done with.
+    pub fn record(&self, journal: &mut Journal, agent_dir: &PathBuf, path: Option<&str>) -> Result<(), &'static str> {
+        let mut data = vec![entry("id", text(&self.id)), entry("createdAt", self.created.clone()), entry("hint", self.hint.clone()),
+            entry("sessionIncluded", Value::Bool(self.session_included)), entry("summaryIncluded", Value::Bool(self.summary_included)),
+            entry("delivery", text(if path.is_some() { "zip" } else { "upload" }))];
+        if let Some(path) = path { data.push(entry("path", text(path))); }
+        journal.append_boundary(&[Value::Object(vec![entry("type", text("custom")), entry("customType", text("pi.bug-report")), entry("data", Value::Object(data))])])?;
+        if self.crashed { let _ = fs::remove_file(crash_log(agent_dir)); }
+        Ok(())
+    }
+}
+
+/// The replies that failed, without what was said.
+fn diagnostics(journal: &Journal, crashes: Vec<Value>) -> Value {
+    let mut replies = 0;
+    let mut failed = Vec::new();
+    for item in journal.entries() {
+        let Some(message) = json::get(item, "message").filter(|message| field(item, "type") == Some("message") && field(message, "role") == Some("assistant")) else { continue; };
+        replies += 1;
+        let notes = json::get(message, "diagnostics").cloned().unwrap_or_else(|| Value::Array(Vec::new()));
+        let fine = matches!(&notes, Value::Array(notes) if notes.is_empty()) && !matches!(field(message, "stopReason"), Some("error" | "aborted"))
+            && field(message, "errorMessage").is_none_or(str::is_empty);
+        if fine { continue; }
+        let mut fields = Vec::new();
+        for (name, source, key) in [("entryId", item, "id"), ("timestamp", item, "timestamp"), ("provider", message, "provider"), ("model", message, "model"), ("api", message, "api"),
+            ("stopReason", message, "stopReason"), ("rawStopReason", message, "rawStopReason"), ("errorMessage", message, "errorMessage")] {
+            if let Some(value) = json::get(source, key) { fields.push(entry(name, value.clone())); }
+        }
+        fields.push(entry("diagnostics", notes));
+        failed.push(Value::Object(fields));
+    }
+    let crashes = crashes.into_iter().map(|mut crash| {
+        if let Value::Object(fields) = &mut crash { fields.retain(|(name, _)| name != "notified"); }
+        crash
+    }).collect();
+    Value::Object(vec![entry("schemaVersion", count(1)), entry("sessionId", text(journal.id())), entry("entryCount", count(journal.entries().len())),
+        entry("assistantMessageCount", count(replies)), entry("assistant", Value::Array(failed)), entry("crashes", Value::Array(crashes))])
+}
+
+/// What the model is asked for when the user does not want to send the conversation itself.
+pub fn summary_prompt(messages: &[Value], hint: Option<&str>, window: u64) -> [Value; 2] {
+    let budget = (if window > 0 { window } else { 128000 }) as f64 * 0.6;
+    let mut tokens = 0;
+    let mut first = messages.len();
+    while first > 0 {
+        let next = session_file::estimate(&messages[first - 1]);
+        if first < messages.len() && (tokens + next) as f64 > budget.floor() { break; }
+        first -= 1;
+        tokens += next;
+    }
+    let mut prompt = String::new();
+    if first > 0 { prompt.push_str(&format!("Note: only the last {} of {} messages are shown.\n\n", messages.len() - first, messages.len())); }
+    prompt.push_str(&format!("<conversation>\n{}\n</conversation>\n\n", summaries::serialize(&messages[first..])));
+    if let Some(hint) = hint { prompt.push_str(&format!("<user-report>\n{}\n</user-report>\n\n", hint)); }
+    prompt.push_str(SUMMARY_INSTRUCTIONS);
+    let system = Value::Object(vec![entry("role", text("system")), entry("timestamp", count(0)), entry("content", text(SUMMARY_SYSTEM))]);
+    [system, crate::agent::summary_request(&prompt)]
+}
+
+/// The summary in what the model answered.
+pub fn summary(response: &Value) -> Result<String, String> {
+    if let Some(error) = crate::agent::summary_failure(response, "Bug report summary") { return Err(error); }
+    let summary = String::from(summaries::text_blocks(response, "\n").trim());
+    if summary.is_empty() { return Err(String::from("Bug report summary was empty")); }
+    Ok(summary)
+}
+
+fn crash_log(agent_dir: &PathBuf) -> PathBuf { agent_dir.join("crashes.json") }
+
+pub fn crashes(agent_dir: &PathBuf) -> Vec<Value> {
+    match fs::read_to_string(crash_log(agent_dir)).ok().and_then(|text| json::parse(&text).ok()) {
+        Some(Value::Array(mut records)) => {
+            records.retain(|record| field(record, "timestamp").is_some() && field(record, "message").is_some());
+            records
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn write_crashes(agent_dir: &PathBuf, records: Vec<Value>) {
+    let _ = fs::create_dir_all(agent_dir);
+    let _ = storage::replace(&crash_log(agent_dir), &format!("{}\n", json::stringify_pretty(&Value::Array(records))));
+}
+
+/// Keeps for the next start that the program ended because its terminal was gone.
+pub fn record_terminal_loss(agent_dir: &PathBuf, journal: &Journal, cwd: &str) {
+    let Ok(timestamp) = session_file::current_timestamp() else { return; };
+    let mut records = crashes(agent_dir);
+    records.push(Value::Object(vec![entry("timestamp", timestamp), entry("version", text(crate::cli::VERSION)),
+        entry("kind", text("terminal_lost")), entry("message", text("Could not read from terminal")), entry("stack", Value::Null),
+        entry("sessionFile", journal.path().to_str().filter(|path| !path.is_empty()).map_or(Value::Null, text)),
+        entry("cwd", text(field(journal.header(), "cwd").unwrap_or(cwd)))]));
+    if records.len() > MAX_CRASHES { records.drain(..records.len() - MAX_CRASHES); }
+    write_crashes(agent_dir, records);
+}
+
+/// What to say about the last crash, unless that was said before.
+pub fn crash_notice(agent_dir: &PathBuf) -> Option<String> {
+    let mut records = crashes(agent_dir);
+    let told = |record: &Value| matches!(json::get(record, "notified"), Some(Value::Bool(true)));
+    let time = |record: &Value| field(record, "timestamp").and_then(session_file::parse_timestamp);
+    let crash = records.iter().rev().find(|record| !told(record) && time(record).is_some_and(|time| session_file::now() <= time + MAX_CRASH_AGE))?;
+    let [year, month, day, hour, minute] = session_file::local_time(time(crash)?);
+    let when = format!("{}/{}/{}, {}:{:02}:{:02} {}", month, day, year, if hour % 12 == 0 { 12 } else { hour % 12 }, minute, time(crash)? / 1000 % 60, if hour < 12 { "AM" } else { "PM" });
+    let message = field(crash, "message").unwrap_or("");
+    let notice = if field(crash, "kind") == Some("terminal_lost") {
+        format!("pi exited on {} because its terminal went away ({}). Use /resume to continue that session.", when, message)
+    } else { format!("pi crashed on {} ({}). Run /bug to report it; the crash details are attached automatically.", when, message) };
+    for record in &mut records {
+        if let Value::Object(fields) = record { json::set_entry(fields, String::from("notified"), Value::Bool(true)); }
+    }
+    write_crashes(agent_dir, records);
+    Some(notice)
+}
+
+fn checksum(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (index, slot) in table.iter_mut().enumerate() {
+        let mut value = index as u32;
+        for _ in 0..8 { value = if value & 1 == 1 { 0xedb88320 ^ (value >> 1) } else { value >> 1 }; }
+        *slot = value;
+    }
+    !data.iter().fold(!0u32, |sum, byte| table[((sum ^ *byte as u32) & 255) as usize] ^ (sum >> 8))
+}
+
+/// A ZIP archive. Its files are stored as they are, which every program can read.
+fn archive(files: &[(&'static str, &'static str, String)]) -> Vec<u8> {
+    let [year, month, day, hour, minute] = session_file::local_time(session_file::now());
+    let time = (hour << 11 | minute << 5 | (session_file::now() / 2000 % 30) as i32) as u16;
+    let date = ((year.max(1980) - 1980) << 9 | month << 5 | day) as u16;
+    let (mut archive, mut directory) = (Vec::new(), Vec::new());
+    for (name, _, data) in files {
+        let offset = archive.len() as u32;
+        // The version that can read it, UTF-8 names, no compression.
+        let mut shared = Vec::new();
+        for part in [20u16, 0x0800, 0, time, date] { shared.extend_from_slice(&part.to_le_bytes()); }
+        for part in [checksum(data.as_bytes()), data.len() as u32, data.len() as u32] { shared.extend_from_slice(&part.to_le_bytes()); }
+        shared.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        archive.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        archive.extend_from_slice(&shared);
+        archive.extend_from_slice(&[0, 0]);
+        archive.extend_from_slice(name.as_bytes());
+        archive.extend_from_slice(data.as_bytes());
+        directory.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        directory.extend_from_slice(&20u16.to_le_bytes());
+        directory.extend_from_slice(&shared);
+        directory.extend_from_slice(&[0; 12]);
+        directory.extend_from_slice(&offset.to_le_bytes());
+        directory.extend_from_slice(name.as_bytes());
+    }
+    let start = archive.len() as u32;
+    archive.extend_from_slice(&directory);
+    archive.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    archive.extend_from_slice(&[0; 4]);
+    for _ in 0..2 { archive.extend_from_slice(&(files.len() as u16).to_le_bytes()); }
+    for part in [directory.len() as u32, start] { archive.extend_from_slice(&part.to_le_bytes()); }
+    archive.extend_from_slice(&[0, 0]);
+    archive
+}
+
+const DISCLAIMER: &str = "This report goes to the Pi developers (Earendil) and is not shared publicly. It includes your pi version, operating system, the current model and provider configuration (without API keys), loaded extensions, settings, and provider error diagnostics from this session.";
+const TRANSCRIPT_NOTE: &str = "The transcript contains your messages, model output, tool calls and their results, including file contents and command output read during this session.";
+
+/// What the user wants to send, and how.
+pub struct Wishes {
+    pub hint: Option<String>,
+    pub transcript: bool,
+    pub summary: bool,
+    pub upload: bool,
+}
+
+/// Asks what a report should have in it. None if the user gave up.
+pub fn ask(terminal: &mut Terminal, hint: &str, model: &Value) -> Result<Option<Wishes>, &'static str> {
+    let options = |options: &[&str]| -> Vec<String> { options.iter().map(|option| String::from(*option)).collect() };
+    let Some(hint) = terminal.ask_about("Report a bug", &format!("{}\n\nWhat went wrong? (optional)", DISCLAIMER), hint)? else { return Ok(None); };
+    let Some(choice) = choose_described(terminal, "Include the session transcript?", TRANSCRIPT_NOTE, &options(&["Yes, include the transcript", "No"]))? else { return Ok(None); };
+    let transcript = choice == 0;
+    let name = field(model, "name").unwrap_or("the current model");
+    let mut summary = false;
+    if !transcript {
+        let about = format!("The transcript is sent to {} with your credentials and tokens. Only the generated summary is attached; the transcript stays on your machine.",
+            field(model, "provider").unwrap_or("your provider"));
+        let Some(choice) = choose_described(terminal, &format!("Attach a summary written by {} instead?", name), &about, &options(&["Yes, generate a summary", "No"]))? else { return Ok(None); };
+        summary = choice == 0;
+    }
+    let hint = String::from(hint.trim());
+    let gateway = radius::origin(&radius::reports());
+    let about = format!("Description: {}\nTranscript: {}\nSummary: {}\n\nUpload sends the report to {}. Export writes a zip archive to the current directory instead.",
+        if hint.is_empty() { "none" } else { &hint }, if transcript { "included" } else { "not included" },
+        if summary { format!("written by {}", name) } else { String::from("none") }, gateway.split_once("://").map_or(gateway.as_str(), |(_, host)| host));
+    let choice = choose_described(terminal, "Bug report", &about, &options(&["Upload Report", "Export as Zip", "Cancel"]))?;
+    Ok(choice.filter(|choice| *choice < 2).map(|choice| Wishes { hint: (!hint.is_empty()).then_some(hint), transcript, summary, upload: choice == 0 }))
+}
+
+/// How an upload ended.
+pub enum Upload { Done(String), Cancelled, Failed(String) }
+
+/// Uploads a report, for the owner of `key` if there is one.
+pub fn upload(terminal: &mut Terminal, report: &Report, key: &dyn Fn() -> Result<Option<String>, String>) -> Upload {
+    let waiting = Waiting::new(terminal, "Uploading bug report...");
+    waiting.goes_on();
+    let key = match key() { Ok(key) => key, Err(error) => return Upload::Failed(error) };
+    let (form, boundary) = report.form();
+    let answer = radius::send(Some(&radius::reports()), "/v1/bug-reports", key.as_deref(), &format!("multipart/form-data; boundary={}", boundary), &form, &mut || waiting.goes_on());
+    if waiting.stopped() { return Upload::Cancelled; }
+    let response = match answer { Ok(response) => response, Err(error) => return Upload::Failed(error) };
+    let content = std::str::from_utf8(&response.body).ok().and_then(|body| json::parse(body).ok()).unwrap_or(Value::Null);
+    let accepted = matches!(json::get(&content, "ok"), Some(Value::Bool(true)));
+    if let Some(id) = json::get(&content, "bug_report").and_then(|report| field(report, "id")).filter(|_| accepted && (200..300).contains(&response.status)) {
+        return Upload::Done(String::from(id));
+    }
+    let detail = ["description", "error"].iter().find_map(|name| field(&content, name).filter(|text| !text.is_empty())).filter(|_| !accepted);
+    Upload::Failed(format!("Bug report upload failed: {}", detail.map_or_else(|| response.problem(), String::from)))
+}
+
+/// Asks whether to keep a report as a file that could not be uploaded.
+pub fn keeps(terminal: &mut Terminal, failure: &str) -> Result<bool, &'static str> {
+    let options = [String::from("Export as Zip"), String::from("Cancel")];
+    Ok(choose_described(terminal, "Upload failed", &format!("{}\n\nExport the report as a zip archive instead?", failure), &options)? == Some(0))
+}

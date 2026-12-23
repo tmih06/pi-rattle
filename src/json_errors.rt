@@ -1,0 +1,182 @@
+#![dialect(Rust)]
+
+// What JavaScript's JSON.parse, as V8 implements it, says about invalid JSON. Models read these messages after a
+// malformed tool call.
+
+use std::string::String;
+use std::vec::Vec;
+
+struct Reader { units: Vec<u16>, at: usize }
+
+/// The message for `source`, or None when it is valid.
+pub fn describe(source: &str) -> Option<String> {
+    let mut reader = Reader { units: source.encode_utf16().collect(), at: 0 };
+    reader.document().err()
+}
+
+fn is_digit(unit: Option<u16>) -> bool { unit.is_some_and(|unit| (0x30..=0x39).contains(&unit)) }
+
+fn is(unit: Option<u16>, wanted: char) -> bool { unit == Some(wanted as u16) }
+
+impl Reader {
+    fn unit(&self) -> Option<u16> { self.units.get(self.at).copied() }
+
+    fn peek(&mut self) -> Option<u16> {
+        while matches!(self.unit(), Some(0x20 | 0x09 | 0x0a | 0x0d)) { self.at += 1; }
+        self.unit()
+    }
+
+    fn take(&mut self, wanted: char) -> bool {
+        let found = is(self.peek(), wanted);
+        if found { self.at += 1; }
+        found
+    }
+
+    fn expect(&mut self, wanted: char, problem: &str) -> Result<(), String> {
+        if self.take(wanted) { Ok(()) } else { Err(self.located(problem)) }
+    }
+
+    fn located(&self, problem: &str) -> String {
+        let (mut line, mut column) = (1, 1);
+        for (index, unit) in self.units[..self.at].iter().enumerate() {
+            let ends = *unit == 0x0a || (*unit == 0x0d && self.units.get(index + 1) != Some(&0x0a));
+            if ends { line += 1; column = 1; } else { column += 1; }
+        }
+        format!("{} in JSON at position {} (line {} column {})", problem, self.at, line, column)
+    }
+
+    fn unexpected(&self) -> String {
+        const CONTEXT: usize = 10;
+        let Some(unit) = self.unit() else { return String::from("Unexpected end of JSON input"); };
+        if unit == '"' as u16 { return self.located("Unexpected string"); }
+        if is_digit(Some(unit)) || unit == '-' as u16 { return self.located("Unexpected number"); }
+        let length = self.units.len();
+        let text = |from: usize, to: usize| String::from_utf16_lossy(&self.units[from..to]);
+        let whole = text(0, length);
+        if matches!(whole.as_str(), "NaN" | "Infinity" | "undefined" | "[object Object]") { return format!("\"{}\" is not valid JSON", whole); }
+        let (from, to) = if length <= 2 * CONTEXT { (0, length) } else {
+            (self.at.saturating_sub(CONTEXT), if self.at + CONTEXT < length { self.at + CONTEXT } else { length })
+        };
+        format!("Unexpected token '{}', {}\"{}\"{} is not valid JSON", text(self.at, self.at + 1), if length > 2 * CONTEXT && self.at >= CONTEXT { "..." } else { "" },
+            text(from, to), if to < length { "..." } else { "" })
+    }
+
+    fn document(&mut self) -> Result<(), String> {
+        // Whether each open container is an object.
+        let mut open: Vec<bool> = Vec::new();
+        loop {
+            match self.peek().and_then(|unit| char::from_u32(u32::from(unit))) {
+                Some('{') => {
+                    self.at += 1;
+                    if !self.take('}') {
+                        if !is(self.peek(), '"') { return Err(self.located("Expected property name or '}'")); }
+                        self.key()?;
+                        open.push(true);
+                        continue;
+                    }
+                }
+                Some('[') => {
+                    self.at += 1;
+                    if !self.take(']') {
+                        open.push(false);
+                        continue;
+                    }
+                }
+                Some('"') => self.string()?,
+                Some('-' | '0'..='9') => self.number()?,
+                Some('t') => self.literal("true")?,
+                Some('f') => self.literal("false")?,
+                Some('n') => self.literal("null")?,
+                _ => return Err(self.unexpected()),
+            }
+            loop {
+                let Some(object) = open.last() else {
+                    return if self.peek().is_none() { Ok(()) } else {
+                        Err(self.located("Unexpected non-whitespace character after JSON").replacen(" in JSON at", " at", 1))
+                    };
+                };
+                if *object {
+                    if self.take(',') {
+                        if !is(self.peek(), '"') { return Err(self.located("Expected double-quoted property name")); }
+                        self.key()?;
+                        break;
+                    }
+                    self.expect('}', "Expected ',' or '}' after property value")?;
+                } else {
+                    if self.take(',') { break; }
+                    self.expect(']', "Expected ',' or ']' after array element")?;
+                }
+                open.pop();
+            }
+        }
+    }
+
+    fn key(&mut self) -> Result<(), String> {
+        self.string()?;
+        self.expect(':', "Expected ':' after property name")
+    }
+
+    fn literal(&mut self, word: &str) -> Result<(), String> {
+        for ch in word.chars() {
+            if !is(self.unit(), ch) { return Err(self.unexpected()); }
+            self.at += 1;
+        }
+        Ok(())
+    }
+
+    fn digits(&mut self) { while is_digit(self.unit()) { self.at += 1; } }
+
+    fn number(&mut self) -> Result<(), String> {
+        if is(self.unit(), '-') {
+            self.at += 1;
+            if !is_digit(self.unit()) { return Err(self.located("No number after minus sign")); }
+        }
+        if is(self.unit(), '0') {
+            self.at += 1;
+            if is_digit(self.unit()) { return Err(self.located("Unexpected number")); }
+        }
+        self.digits();
+        if is(self.unit(), '.') {
+            self.at += 1;
+            if !is_digit(self.unit()) { return Err(self.located("Unterminated fractional number")); }
+            self.digits();
+        }
+        if is(self.unit(), 'e') || is(self.unit(), 'E') {
+            self.at += 1;
+            if is(self.unit(), '+') || is(self.unit(), '-') { self.at += 1; }
+            if !is_digit(self.unit()) { return Err(self.located("Exponent part is missing a number")); }
+            self.digits();
+        }
+        Ok(())
+    }
+
+    fn string(&mut self) -> Result<(), String> {
+        self.at += 1;
+        loop {
+            match self.unit().and_then(|unit| char::from_u32(u32::from(unit)).or(Some('?'))) {
+                None => return Err(self.located("Unterminated string")),
+                Some('"') => {
+                    self.at += 1;
+                    return Ok(());
+                }
+                Some('\0'..='\u{1f}') => return Err(self.located("Bad control character in string literal")),
+                Some('\\') => {
+                    self.at += 1;
+                    let Some(escape) = self.unit() else { return Err(self.unexpected()); };
+                    match char::from_u32(u32::from(escape)) {
+                        Some('u') => for _ in 0..4 {
+                            self.at += 1;
+                            let digit = self.unit().and_then(|unit| char::from_u32(u32::from(unit)));
+                            if !digit.is_some_and(|digit| digit.is_ascii_hexdigit()) { return Err(self.located("Bad Unicode escape")); }
+                        },
+                        Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') => (),
+                        _ if escape > 0xff => return Err(self.unexpected()),
+                        _ => return Err(self.located("Bad escaped character")),
+                    }
+                    self.at += 1;
+                }
+                Some(_) => self.at += 1,
+            }
+        }
+    }
+}

@@ -1,0 +1,404 @@
+#![dialect(Rust)]
+
+//! Radius, Pi's own model gateway: its accounts, and the models that an account may use. Other gateways of the same kind
+//! come from models.json.
+
+use crate::http;
+use crate::json::{self, Value};
+use crate::oauth::{self, form_field};
+use crate::storage;
+use crate::wire::{entry, field, number, text};
+use std::cell::RefCell;
+use std::env;
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::string::{String, ToString};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
+/// Where the default gateway offers its tools.
+pub const MCP_URL: &str = "https://radius.pi.dev/mcp";
+const CLIENT: &str = "pi-gateway";
+const SCOPE: &str = "gateway offline_access";
+const CALLBACK_PORT: u16 = 1456;
+const CALLBACK_PATH: &str = "/oauth/callback";
+/// A token with less time left is renewed first.
+const VALIDITY: f64 = 300000.0;
+/// How much earlier than the server says a token counts as expired.
+const EXPIRY_MARGIN: f64 = 60000.0;
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+/// What a sign-in says that the user ended.
+const CANCELLED: &str = "Login cancelled";
+
+/// The gateway that a provider stands for: the built-in one, or one that models.json describes.
+pub fn gateway(id: &str, config: &Value) -> Option<String> {
+    if field(config, "oauth") == Some("radius") {
+        let url = field(config, "baseUrl").filter(|url| !url.is_empty())?;
+        return Some(normalize(url.strip_suffix("/v1/").or_else(|| url.strip_suffix("/v1")).unwrap_or(url)));
+    }
+    (id == "radius").then(|| String::from(DEFAULT_GATEWAY))
+}
+
+fn normalize(url: &str) -> String {
+    let known = ["http://", "https://"].iter().any(|scheme| url.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)));
+    let url = if known { String::from(url) } else { format!("https://{}", url) };
+    String::from(url.trim_end_matches('/'))
+}
+
+/// The scheme, host and port of a gateway, which its tokens and lists are kept with.
+pub fn origin(gateway: &str) -> String {
+    let start = gateway.find("://").map_or(0, |index| index + 3);
+    let end = gateway[start..].find(['/', '?', '#']).map_or(gateway.len(), |index| start + index);
+    let origin = gateway[..end].to_lowercase();
+    let port = if origin.starts_with("https:") { ":443" } else { ":80" };
+    String::from(origin.strip_suffix(port).unwrap_or(&origin))
+}
+
+/// The gateway that reports about this program go to.
+pub fn reports() -> String { normalize(&env::var("PI_RADIUS_GATEWAY").unwrap_or_else(|_| String::from(DEFAULT_GATEWAY))) }
+
+/// Sends `body` to the gateway at `path`, for the owner of `key` or for nobody in particular.
+pub fn send(gateway: Option<&str>, path: &str, key: Option<&str>, kind: &str, body: &str, going: &mut dyn FnMut() -> bool) -> Result<http::Response, String> {
+    let mut headers = format!("Content-Type: {}", kind);
+    if let Some(key) = key { headers.push_str(&format!("\nAuthorization: Bearer {}", key)); }
+    http::cancellable_exchange(&address(gateway.unwrap_or(DEFAULT_GATEWAY), path), &headers, body, &mut |_| false, going)
+        .map_err(|_| String::from("fetch failed"))
+}
+
+/// The address of `path`. Tests put a server of their own in the place of the default gateway.
+fn address(gateway: &str, path: &str) -> String {
+    match env::var("PI_RATTLE_CATALOG_URL") {
+        Ok(base) if gateway == DEFAULT_GATEWAY => format!("{}/radius{}", base, path),
+        _ => format!("{}{}", origin(gateway), path),
+    }
+}
+
+fn now() -> f64 { crate::reply::now() as f64 }
+
+/// Why the server did not give what was asked for: the code of its error, and what to say.
+struct Refused { code: String, message: String }
+
+impl From<String> for Refused {
+    fn from(message: String) -> Self { Self { code: String::new(), message } }
+}
+
+fn failed(what: &str, response: &http::Response) -> Refused {
+    let body = String::from_utf8_lossy(&response.body).into_owned();
+    let (code, description) = match json::parse(&body) {
+        _ if body.is_empty() => (String::new(), String::new()),
+        Err(_) => (String::new(), body),
+        Ok(parsed) => (String::from(field(&parsed, "error").unwrap_or("")), String::from(field(&parsed, "error_description").unwrap_or(""))),
+    };
+    let detail = match (code.is_empty(), description.is_empty()) {
+        (false, false) => format!("{}: {}", code, description),
+        (false, true) => code.clone(),
+        (true, false) => description,
+        (true, true) => response.status.to_string(),
+    };
+    Refused { code, message: format!("{}: {}", what, detail) }
+}
+
+fn parsed(response: &http::Response) -> Option<Value> { std::str::from_utf8(&response.body).ok().and_then(|body| json::parse(body).ok()) }
+
+fn post(gateway: &str, path: &str, form: &str, what: &str, going: &mut dyn FnMut() -> bool) -> Result<Value, Refused> {
+    let headers = "Accept: application/json\nContent-Type: application/x-www-form-urlencoded";
+    let response = http::cancellable_exchange(&address(gateway, path), headers, form, &mut |_| false, going);
+    if !going() { return Err(Refused::from(String::from(CANCELLED))); }
+    let response = response.map_err(|_| String::from("fetch failed"))?;
+    if !(200..300).contains(&response.status) { return Err(failed(what, &response)); }
+    parsed(&response).ok_or_else(|| Refused::from(format!("{}: invalid response", what)))
+}
+
+/// Asks for tokens, and returns them as auth.json keeps them.
+fn tokens(gateway: &str, form: &str, going: &mut dyn FnMut() -> bool) -> Result<Value, Refused> {
+    const WHAT: &str = "Radius OAuth token request failed";
+    let answer = post(gateway, "/v1/oauth/token", form, WHAT, going)?;
+    let (Some(access), Some(refresh), Some(seconds)) = (field(&answer, "access_token"), field(&answer, "refresh_token"), number(json::get(&answer, "expires_in"))) else {
+        return Err(Refused::from(format!("{}: invalid response", WHAT)));
+    };
+    let mut credential = vec![entry("type", text("oauth")), entry("access", text(access)), entry("refresh", text(refresh)),
+        entry("expires", Value::Number(((now() + seconds * 1000.0 - EXPIRY_MARGIN) as u64).to_string()))];
+    if let Some(scope) = json::get(&answer, "scope") { credential.push(entry("scope", scope.clone())); }
+    // Another gateway never gets these tokens.
+    credential.push(entry("gateway", Value::Text(origin(gateway))));
+    Ok(Value::Object(credential))
+}
+
+fn expires_within(credential: &Value, validity: f64) -> bool { now() + validity >= number(json::get(credential, "expires")).unwrap_or(0.0) }
+
+/// Whether the gateway gave these tokens itself. Those from before that was noted pass.
+fn is_own(credential: &Value, gateway: &str) -> bool { field(credential, "gateway").is_none_or(|issuer| issuer == origin(gateway)) }
+
+fn foreign(credential: &Value, gateway: &str) -> String {
+    format!("This Radius sign-in is from {}, not {}. Sign in to Radius again.", field(credential, "gateway").unwrap_or("another gateway"), origin(gateway))
+}
+
+static RENEWALS: AtomicU32 = AtomicU32::new(0);
+
+/// A renewal that may be going on. The server takes the old token only once, so the new one must be stored before the program ends.
+struct Renewal;
+
+impl Renewal {
+    fn begin() -> Self {
+        RENEWALS.fetch_add(1, Ordering::SeqCst);
+        Renewal
+    }
+}
+
+impl Drop for Renewal {
+    fn drop(&mut self) { RENEWALS.fetch_sub(1, Ordering::SeqCst); }
+}
+
+/// Waits until the renewals that are going on are stored. Call it before the program ends.
+pub fn settle() {
+    while RENEWALS.load(Ordering::SeqCst) != 0 { thread::sleep(Duration::from_millis(2)); }
+}
+
+/// The token of an account for requests. One that is about to expire is renewed first, by one program at a time.
+/// It then lasts for `minimum` milliseconds if that is asked for.
+/// Without one, the user signed out meanwhile. No renewal begins once `going` returns false, but one that began goes on.
+pub fn access(agent_dir: &PathBuf, id: &str, gateway: &str, credential: &Value, minimum: Option<f64>, going: &mut dyn FnMut() -> bool) -> Result<Option<String>, String> {
+    let expires_soon = |credential: &Value| expires_within(credential, minimum.unwrap_or(0.0).max(VALIDITY));
+    let derived = |credential: &Value| match field(credential, "access").filter(|_| is_own(credential, gateway)) {
+        Some(access) => Ok(Some(String::from(access))),
+        None => Err(format!("OAuth auth derivation failed for {}: {}", id, foreign(credential, gateway))),
+    };
+    if !expires_soon(credential) { return derived(credential); }
+    let mut refused = None;
+    let _renewal = Renewal::begin();
+    if !going() { return Err(String::from("This operation was aborted")); }
+    let going = RefCell::new(going);
+    let renewed = storage::locked_while(agent_dir, "auth.json", true, storage::PATIENT, &mut || (*going.borrow_mut())(), |path| {
+        if !(*going.borrow_mut())() { return Err("This operation was aborted"); }
+        let mut stored = storage::read(path, true)?;
+        let Some(current) = stored.iter().find(|(name, _)| name == id).map(|(_, value)| value.clone())
+            .filter(|current| field(current, "type") == Some("oauth")) else { return Ok(None); };
+        if !expires_soon(&current) { return Ok(Some(current)); }
+        let mut form = String::from("grant_type=refresh_token");
+        form_field(&mut form, "client_id", CLIENT);
+        form_field(&mut form, "refresh_token", field(&current, "refresh").unwrap_or(""));
+        // Only the time limits this, since the old token can be spent already.
+        let until = Instant::now() + REFRESH_TIMEOUT;
+        let answer = if is_own(&current, gateway) { tokens(gateway, &form, &mut || Instant::now() < until) } else { Err(Refused::from(foreign(&current, gateway))) };
+        let next = match answer {
+            Ok(next) => next,
+            Err(refusal) => {
+                refused = Some(if refusal.message == CANCELLED { String::from("The operation was aborted due to timeout") } else { refusal.message });
+                return Err("refused");
+            }
+        };
+        json::set_entry(&mut stored, String::from(id), next.clone());
+        storage::replace_private(path, &Value::Object(stored))?;
+        Ok(Some(next))
+    });
+    match renewed {
+        Ok(None) => Ok(None),
+        Ok(Some(credential)) if minimum.is_some() && expires_soon(&credential) => Err(format!("OAuth refresh returned a token that expires too soon for {}", id)),
+        Ok(Some(credential)) => derived(&credential),
+        Err(error) => Err(match refused {
+            Some(refusal) => format!("OAuth refresh failed for {}: {}", id, refusal),
+            None => format!("Credential store modify failed for {}: {}", id, error),
+        }),
+    }
+}
+
+/// Where the user follows a sign-in.
+pub trait Dialog {
+    /// Whether the user gave up. It is called often, and keeps the dialog going.
+    fn cancelled(&self) -> bool;
+    /// Shows the address to open in the browser, with room for the one that the browser is sent to.
+    fn open(&self, url: &str);
+    /// The address that the user pasted.
+    fn pasted(&self) -> Option<String>;
+    fn progress(&self, message: &str);
+    /// Shows the code to enter at an address.
+    fn device(&self, url: &str, code: &str);
+}
+
+/// The http address that `url` is, so that nothing else is opened.
+fn trusted(url: Option<&str>) -> Option<&str> {
+    url.filter(|url| url.starts_with("https://") || url.starts_with("http://")).filter(|url| !url.contains(|ch: char| ch.is_control() || ch == ' '))
+}
+
+fn wait(dialog: &dyn Dialog, duration: Duration) -> Result<(), Refused> {
+    let until = Instant::now() + duration;
+    loop {
+        if dialog.cancelled() { return Err(Refused::from(String::from(CANCELLED))); }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Ok(()); }
+        thread::sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
+/// Signs in with a code that the user enters on any device.
+pub fn sign_in_with_code(gateway: &str, dialog: &dyn Dialog) -> Result<Value, String> { with_code(gateway, dialog).map_err(|refused| refused.message) }
+
+fn with_code(gateway: &str, dialog: &dyn Dialog) -> Result<Value, Refused> {
+    let mut form = format!("client_id={}", CLIENT);
+    form_field(&mut form, "scope", SCOPE);
+    let device = post(gateway, "/v1/oauth/device", &form, "Radius OAuth device authorization failed", &mut || !dialog.cancelled())?;
+    let given = |name: &str| field(&device, name).filter(|value| !value.is_empty());
+    let (Some(secret), Some(code), Some(url), Some(lifetime)) = (given("device_code"), given("user_code"), given("verification_uri"),
+        number(json::get(&device, "expires_in")).filter(|seconds| *seconds > 0.0)) else {
+        return Err(Refused::from(String::from("Radius OAuth device authorization response is missing required fields")));
+    };
+    let url = trusted(Some(url)).ok_or_else(|| String::from("Untrusted verification_uri in Radius OAuth device authorization response"))?;
+    dialog.device(url, code);
+    let deadline = Instant::now() + Duration::from_secs(lifetime as u64);
+    let mut interval = Duration::from_millis((number(json::get(&device, "interval")).unwrap_or(5.0) * 1000.0).max(1000.0) as u64);
+    let mut form = String::from("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code");
+    form_field(&mut form, "client_id", CLIENT);
+    form_field(&mut form, "device_code", secret);
+    let mut slowed = false;
+    while Instant::now() < deadline {
+        match tokens(gateway, &form, &mut || !dialog.cancelled()) {
+            Ok(credential) => return Ok(credential),
+            Err(refused) => match refused.code.as_str() {
+                "authorization_pending" => (),
+                "slow_down" => {
+                    slowed = true;
+                    interval += Duration::from_secs(5);
+                }
+                "expired_token" => return Err(Refused::from(String::from("Device authorization expired."))),
+                "access_denied" => return Err(Refused::from(String::from("Device authorization was denied."))),
+                _ => return Err(refused),
+            },
+        }
+        wait(dialog, interval.min(deadline.saturating_duration_since(Instant::now())))?;
+    }
+    Err(Refused::from(String::from(if slowed {
+        "Device flow timed out after one or more slow_down responses. This is often caused by clock drift in WSL or VM environments. Please sync or restart the VM clock and try again."
+    } else { "Device flow timed out" })))
+}
+
+/// Signs in with the browser on this machine, or on another one if the user pastes the address it was sent to.
+pub fn sign_in_with_browser(gateway: &str, dialog: &dyn Dialog) -> Result<Value, String> {
+    with_browser(gateway, dialog).map_err(|refused| refused.message)
+}
+
+fn with_browser(gateway: &str, dialog: &dyn Dialog) -> Result<Value, Refused> {
+    let response = http::get(&address(gateway, "/v1/oauth"), "accept: application/json", &mut || !dialog.cancelled());
+    if dialog.cancelled() { return Err(Refused::from(String::from(CANCELLED))); }
+    let response = response.map_err(|_| String::from("fetch failed"))?;
+    if !(200..300).contains(&response.status) {
+        return Err(Refused::from(format!("Could not load Radius OAuth config from {}: {} {}", gateway, response.status, String::from_utf8_lossy(&response.body))));
+    }
+    let discovery = parsed(&response).unwrap_or(Value::Null);
+    let endpoint = trusted(field(&discovery, "authorizationEndpoint")).ok_or_else(|| format!("Invalid Radius OAuth config from {}", gateway))?;
+    let (verifier, state) = (oauth::random().map_err(String::from)?, oauth::uuid().map_err(String::from)?);
+    let listener = TcpListener::bind(("127.0.0.1", CALLBACK_PORT)).or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
+        .map_err(|_| String::from("OAuth callback server did not bind to TCP"))?;
+    listener.set_nonblocking(true).map_err(|_| String::from("OAuth callback server did not bind to TCP"))?;
+    let port = listener.local_addr().map_err(|_| String::from("OAuth callback server did not bind to TCP"))?.port();
+    let redirect = format!("http://127.0.0.1:{}{}", port, CALLBACK_PATH);
+    let mut query = String::from("response_type=code");
+    for (name, value) in [("client_id", CLIENT), ("redirect_uri", &redirect), ("scope", SCOPE), ("code_challenge", &oauth::challenge(&verifier)),
+        ("code_challenge_method", "S256"), ("handoff", "url"), ("state", &state)] { form_field(&mut query, name, value); }
+    dialog.open(&format!("{}?{}", endpoint.split(['?', '#']).next().unwrap_or(endpoint), query));
+    let exchange = |code: &str| {
+        let mut form = String::from("grant_type=authorization_code");
+        for (name, value) in [("client_id", CLIENT), ("redirect_uri", &redirect), ("code", code), ("code_verifier", &verifier)] { form_field(&mut form, name, value); }
+        tokens(gateway, &form, &mut || !dialog.cancelled())
+    };
+    loop {
+        if dialog.cancelled() { return Err(Refused::from(String::from(CANCELLED))); }
+        if let Some(pasted) = dialog.pasted() {
+            let pasted = pasted.trim();
+            if trusted(Some(pasted)).is_none() { return Err(Refused::from(String::from("Expected the full address from the browser's address bar"))); }
+            let query = pasted.split_once('?').map_or("", |(_, query)| query).split('#').next().unwrap_or("");
+            if oauth::param(query, "state").as_deref() != Some(state.as_str()) { return Err(Refused::from(String::from("State mismatch"))); }
+            let code = code_of(query)?.ok_or_else(|| String::from("Missing authorization code"))?;
+            dialog.progress("Exchanging authorization code for tokens...");
+            return exchange(&code);
+        }
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(_) => return Err(Refused::from(String::from("OAuth callback server closed"))),
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
+        let mut request = Vec::new();
+        let mut bytes = [0u8; 1024];
+        while request.len() < 16384 && !request.contains(&b'\n') {
+            match stream.read(&mut bytes) { Ok(count) if count > 0 => request.extend_from_slice(&bytes[..count]), _ => break }
+        }
+        let line = String::from_utf8_lossy(&request).into_owned();
+        // A browser can open a connection before it has something to ask.
+        if line.is_empty() { continue; }
+        let target = line.strip_prefix("GET ").and_then(|line| line.split_once(' ')).map_or("", |(target, _)| target);
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let mut answer = |status: &str, message: &str| {
+            let _ = stream.write_all(format!("HTTP/1.1 {}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status, message.len(), message).as_bytes());
+        };
+        if path != CALLBACK_PATH { answer("404 Not Found", "Callback route not found."); continue; }
+        if oauth::param(query, "state").as_deref() != Some(state.as_str()) { answer("400 Bad Request", "State mismatch."); continue; }
+        let code = match code_of(query) {
+            Ok(Some(code)) => code,
+            Ok(None) => { answer("400 Bad Request", "Missing authorization code."); continue; }
+            Err(refused) => { answer("400 Bad Request", &refused.message); return Err(refused); }
+        };
+        // The page tells how it went, so it comes after the exchange.
+        let result = exchange(&code);
+        match &result {
+            Ok(_) => answer("200 OK", "Signed in to Radius. You may now close this page."),
+            Err(refused) => answer("502 Bad Gateway", &format!("Radius sign-in failed.\n{}", refused.message)),
+        }
+        return result;
+    }
+}
+
+fn code_of(query: &str) -> Result<Option<String>, Refused> {
+    if let Some(error) = oauth::param(query, "error").filter(|error| !error.is_empty()) {
+        return Err(Refused::from(format!("Radius authorization failed: {}", oauth::param(query, "error_description").unwrap_or(error))));
+    }
+    Ok(oauth::param(query, "code").filter(|code| !code.is_empty()))
+}
+
+/// The models that the gateway offers to the owner of `key`, as models-store.json keeps them.
+pub fn models(id: &str, gateway: &str, key: &str, going: &mut dyn FnMut() -> bool) -> Result<Vec<Value>, String> {
+    let mut headers = String::from("accept: application/json\n");
+    if !key.is_empty() { headers.push_str(&format!("authorization: Bearer {}\n", key)); }
+    let response = http::get(&address(gateway, "/v1/config"), &headers, going).map_err(|_| String::from("fetch failed"))?;
+    if !(200..300).contains(&response.status) { return Err(format!("Could not load Radius config from {}: {}", gateway, response.status)); }
+    let config = parsed(&response).unwrap_or(Value::Null);
+    let (Some(url), Some(Value::Array(_))) = (field(&config, "baseUrl"), json::get(&config, "models")) else {
+        return Err(format!("Invalid Radius config from {}", gateway));
+    };
+    let mut models = Vec::new();
+    for (list, kind, api) in [("models", "", "pi-messages"), ("decision", "classifier", "pi-decision"), ("images", "image", "pi-image")] {
+        for model in crate::wire::list(&config, list) {
+            if !is_complete(model, kind) { continue; }
+            let Value::Object(mut fields) = model.clone() else { continue; };
+            if kind == "image" {
+                for name in ["input", "output"] {
+                    let known = crate::wire::list(model, name).iter().filter(|value| matches!(json::text(value), Some("text" | "image"))).cloned().collect();
+                    json::set_entry(&mut fields, String::from(name), Value::Array(known));
+                }
+            }
+            if !kind.is_empty() { json::set_entry(&mut fields, String::from("type"), text(kind)); }
+            for (name, value) in [("api", api), ("provider", id), ("baseUrl", url)] { json::set_entry(&mut fields, String::from(name), text(value)); }
+            models.push(Value::Object(fields));
+        }
+    }
+    Ok(models)
+}
+
+fn is_complete(model: &Value, kind: &str) -> bool {
+    let is_number = |name: &str| matches!(json::get(model, name), Some(Value::Number(_)));
+    let is_list = |name: &str| matches!(json::get(model, name), Some(Value::Array(_)));
+    field(model, "id").is_some() && field(model, "name").is_some() && is_list("input") && matches!(json::get(model, "cost"), Some(Value::Object(_)))
+        && match kind {
+            "image" => crate::wire::list(model, "output").iter().any(|value| json::text(value) == Some("image")),
+            "classifier" => is_number("contextWindow"),
+            _ => is_number("contextWindow") && is_number("maxTokens") && matches!(json::get(model, "reasoning"), Some(Value::Bool(_))),
+        }
+}

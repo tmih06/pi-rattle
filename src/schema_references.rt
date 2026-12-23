@@ -1,0 +1,229 @@
+#![dialect(Rust)]
+
+// What the references of a JSON Schema name: the resources and anchors of the schema and of the documents known
+// beside it, following packages/schema/src/resolver.ts.
+
+use crate::json::{self, Value};
+use crate::wire::field;
+use std::string::String;
+use std::vec::Vec;
+
+pub struct References<'a> {
+    draft7: bool,
+    /// Whether anything has an identifier. Otherwise every schema lies in the root document.
+    identified: bool,
+    bases: Vec<(&'a Value, String)>,
+    resources: Vec<(String, &'a Value)>,
+    anchors: Vec<(String, &'a Value)>,
+    dynamic_anchors: Vec<(String, &'a Value)>,
+}
+
+fn lookup<'a>(list: &[(String, &'a Value)], uri: &str) -> Option<&'a Value> {
+    list.iter().rev().find(|(known, _)| known == uri).map(|(_, node)| *node)
+}
+
+fn has_identifier(node: &Value) -> bool {
+    match node {
+        Value::Array(items) => items.iter().any(has_identifier),
+        Value::Object(fields) => fields.iter().any(|(key, value)|
+            matches!(key.as_str(), "$id" | "$anchor" | "$dynamicAnchor") || has_identifier(value)),
+        _ => false,
+    }
+}
+
+impl<'a> References<'a> {
+    /// The base of a schema without an `$id`.
+    pub const ROOT: &'static str = "https://json-schema.invalid/root.json";
+
+    pub fn new(root: &'a Value, documents: &'a [(String, Value)], draft7: bool) -> Self {
+        let mut references = Self { draft7, identified: !documents.is_empty() || has_identifier(root), bases: Vec::new(),
+            resources: vec![(String::from(Self::ROOT), root)], anchors: Vec::new(), dynamic_anchors: Vec::new() };
+        if !references.identified { return references; }
+        references.index(root, Self::ROOT);
+        for (uri, document) in documents {
+            let uri = String::from(document_of(&resolve(uri, Self::ROOT)));
+            if lookup(&references.resources, &uri).is_some() { continue; }
+            references.resources.push((uri.clone(), document));
+            references.index(document, &uri);
+        }
+        references
+    }
+
+    /// Notes the identifiers in keywords that hold schemas; an `$id` anywhere else names nothing.
+    fn index(&mut self, node: &'a Value, base: &str) {
+        let Value::Object(fields) = node else { return; };
+        if self.known_base(node).is_some() { return; }
+        let mut base = String::from(base);
+        // In draft 7 nothing beside a `$ref` counts.
+        let only_reference = self.draft7 && field(node, "$ref").is_some();
+        if let Some(id) = field(node, "$id").filter(|_| !only_reference) {
+            if self.draft7 && id.starts_with('#') { self.anchors.push((format!("{}{}", document_of(&base), id), node)); }
+            else {
+                let uri = resolve(id, &base);
+                base = String::from(document_of(&uri));
+                self.resources.push((base.clone(), node));
+                if uri.len() > base.len() + 1 { self.anchors.push((uri, node)); }
+            }
+        }
+        self.bases.push((node, base.clone()));
+        if only_reference { return; }
+        if !self.draft7 {
+            if let Some(name) = field(node, "$anchor") { self.anchors.push((format!("{}#{}", base, name), node)); }
+            if let Some(name) = field(node, "$dynamicAnchor") {
+                self.anchors.push((format!("{}#{}", base, name), node));
+                self.dynamic_anchors.push((format!("{}#{}", base, name), node));
+            }
+        }
+        for (key, value) in fields {
+            match (key.as_str(), value) {
+                ("additionalProperties" | "propertyNames" | "contains" | "not" | "if" | "then" | "else" | "unevaluatedProperties"
+                    | "unevaluatedItems" | "additionalItems" | "contentSchema" | "items", Value::Object(_)) => self.index(value, &base),
+                ("properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" | "dependencies", Value::Object(entries)) =>
+                    for (_, node) in entries { self.index(node, &base); },
+                ("allOf" | "anyOf" | "oneOf" | "prefixItems" | "items", Value::Array(nodes)) => for node in nodes { self.index(node, &base); },
+                _ => (),
+            }
+        }
+    }
+
+    fn known_base(&self, node: &Value) -> Option<&str> {
+        self.bases.iter().find(|(known, _)| std::ptr::eq(*known, node)).map(|(_, base)| base.as_str())
+    }
+
+    /// The document that the references of `node` start from, when its parent's start from `base`.
+    pub fn base(&self, node: &Value, base: &str) -> String {
+        if !self.identified { return String::from(base); }
+        if let Some(base) = self.known_base(node) { return String::from(base); }
+        match field(node, "$id") {
+            Some(id) if !self.draft7 || (field(node, "$ref").is_none() && !id.starts_with('#')) => String::from(document_of(&resolve(id, base))),
+            _ => String::from(base),
+        }
+    }
+
+    pub fn is_resource(&self, node: &Value, base: &str) -> bool {
+        self.identified && lookup(&self.resources, base).is_some_and(|known| std::ptr::eq(known, node))
+    }
+
+    pub fn absolute(&self, reference: &str, base: &str) -> String { resolve(reference, base) }
+
+    pub fn dynamic(&self, resource: &str, name: &str) -> Option<(&'a Value, String)> {
+        let node = lookup(&self.dynamic_anchors, &format!("{}#{}", resource, name))?;
+        Some((node, String::from(self.known_base(node).unwrap_or(resource))))
+    }
+
+    /// The schema that `reference` names, and the document it lies in.
+    pub fn find(&self, reference: &str, base: &str) -> Result<(&'a Value, String), String> {
+        let uri = resolve(reference, base);
+        let document = document_of(&uri);
+        let fragment = if uri.len() > document.len() { decoded(&uri[document.len() + 1..]).ok_or_else(|| String::from("URI malformed"))? }
+            else { String::new() };
+        let Some(root) = lookup(&self.resources, document) else {
+            return Err(format!("Unresolved $ref {} (no schema registered for {})", reference, document));
+        };
+        if fragment.is_empty() { return Ok((root, String::from(document))); }
+        if !fragment.starts_with('/') {
+            let Some(node) = lookup(&self.anchors, &format!("{}#{}", document, fragment)) else {
+                return Err(format!("Unresolved $ref {} (no anchor {} in {})", reference, fragment, document));
+            };
+            return Ok((node, String::from(self.known_base(node).unwrap_or(document))));
+        }
+        let mut node = root;
+        let mut base = document;
+        for key in fragment.split('/').skip(1) {
+            let key = key.replace("~1", "/").replace("~0", "~");
+            let next = match node {
+                Value::Object(_) => json::get(node, &key),
+                Value::Array(items) => key.parse::<usize>().ok().filter(|index| format!("{}", index) == key).and_then(|index| items.get(index)),
+                _ => None,
+            };
+            node = next.ok_or_else(|| format!("Unresolved $ref #{} in {}", fragment, document))?;
+            base = self.known_base(node).unwrap_or(base);
+        }
+        Ok((node, String::from(base)))
+    }
+}
+
+/// `uri` without its fragment.
+pub fn document_of(uri: &str) -> &str { uri.split('#').next().unwrap_or(uri) }
+
+fn decoded(text: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        if byte != b'%' {
+            bytes.push(byte);
+            rest = after;
+            continue;
+        }
+        let digit = |at: usize| after.get(at).and_then(|digit| (*digit as char).to_digit(16));
+        bytes.push((digit(0)? * 16 + digit(1)?) as u8);
+        rest = &after[2..];
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// The length of the scheme that `uri` starts with, or None for a relative reference.
+fn scheme(uri: &str) -> Option<usize> {
+    let end = uri.find(':')?;
+    let bytes = &uri.as_bytes()[..end];
+    if bytes.first()?.is_ascii_alphabetic() && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(byte)) { Some(end) } else { None }
+}
+
+/// Where the path of an absolute URI starts and ends.
+fn path_range(uri: &str) -> (usize, usize) {
+    let after = scheme(uri).map_or(0, |end| end + 1);
+    let start = match uri[after..].strip_prefix("//") {
+        Some(rest) => after + 2 + rest.find(['/', '?', '#']).unwrap_or(rest.len()),
+        None => after,
+    };
+    (start, start + uri[start..].find(['?', '#']).unwrap_or(uri.len() - start))
+}
+
+/// Without `.` and `..` segments.
+fn plain_path(path: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    for (index, segment) in segments.iter().enumerate() {
+        let last = index + 1 == segments.len();
+        match *segment {
+            "." => if last { kept.push(""); },
+            ".." => {
+                kept.pop();
+                if last { kept.push(""); }
+            }
+            segment => kept.push(segment),
+        }
+    }
+    format!("/{}", kept.join("/"))
+}
+
+/// `reference` made absolute with `base`. Bases without a path, such as URNs, take fragments only.
+pub fn resolve(reference: &str, base: &str) -> String {
+    if let Some(end) = scheme(reference) {
+        let name = reference[..end].to_ascii_lowercase();
+        let rest = &reference[end..];
+        if !rest.starts_with("://") { return format!("{}{}", name, rest); }
+        let (start, stop) = path_range(reference);
+        let host = reference[end..start].to_ascii_lowercase();
+        let host = match name.as_str() {
+            "http" => host.strip_suffix(":80").unwrap_or(&host),
+            "https" => host.strip_suffix(":443").unwrap_or(&host),
+            _ => &host,
+        };
+        return format!("{}{}{}{}", name, host, plain_path(&reference[start..stop]), &reference[stop..]);
+    }
+    let document = document_of(base);
+    if reference.is_empty() || reference.starts_with('#') { return format!("{}{}", document, reference); }
+    let (start, stop) = path_range(document);
+    if !document[..start].contains("//") { return String::from(reference); }
+    if let Some(rest) = reference.strip_prefix("//") {
+        return resolve(&format!("{}://{}", &document[..scheme(document).unwrap_or(0)], rest), base);
+    }
+    if reference.starts_with('?') { return format!("{}{}", &document[..stop], reference); }
+    let end = reference.find(['?', '#']).unwrap_or(reference.len());
+    let path = if reference.starts_with('/') { String::from(&reference[..end]) } else {
+        let folder = document[start..stop].rfind('/').map_or("/", |at| &document[start..start + at + 1]);
+        format!("{}{}", folder, &reference[..end])
+    };
+    format!("{}{}{}", &document[..start], plain_path(&path), &reference[end..])
+}
