@@ -467,6 +467,13 @@ sed -i -e 's/const continueSpy = vi.spyOn(harness.session.agent, "continue");/co
 sed -i '/globals: true,/a\            setupFiles: [fileURLToPath(new URL("./test/suite/simulation-setup.ts", import.meta.url))],' \
     "$copy/packages/coding-agent/vitest.config.ts"
 cd "$copy"
+if (($#)); then
+    # Name test files to run only those, with the readable reporter and no score.
+    exec_filters=("${@/#/packages/coding-agent/test/suite/}")
+    ./test.sh env "PI_RATTLE_SIMULATION=$binary" "PI_RATTLE_RELEASE=$release" node node_modules/vitest/dist/cli.js --run \
+        --project @earendil-works/pi-coding-agent --project pi-coding-agent-isolated "${exec_filters[@]}"
+    exit
+fi
 report="$root/build/simulation-results.json"
 log="$root/build/simulation-suite.log"
 rm -f -- "$report"

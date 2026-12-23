@@ -397,6 +397,8 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
     let agentEndCallback: number | undefined;
     let contextCallbacks: { context: number[]; context_with_system: number[] } | undefined;
     let routeModelCallback: number | undefined;
+    let prepareRequestCallback: number | undefined;
+    let prepareRequest: Harness["session"]["agent"]["prepareRequest"];
     let collectingCustom: CustomMessageEntryDraft[] | undefined;
     let collectingHookQueue: Promise<void>[] | undefined;
     let handlingBeforeStart = false;
@@ -478,7 +480,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
             systemPrompt, missingTool: missingToolCallback, ...toolHookIds,
             turnStart: turnStartCallback, turnEnd: turnEndCallback, beforeSettle: beforeSettleCallback,
-            agentStart: agentStartCallback, agentEnd: agentEndCallback, context: contextCallbacks, routeModel: routeModelCallback };
+            agentStart: agentStartCallback, agentEnd: agentEndCallback, context: contextCallbacks, routeModel: routeModelCallback, prepareRequest: prepareRequestCallback };
         write = write.then(async () => {
             const modelTools = await native.request("session.setToolLoadout", params);
             if (options.nativeCodemode && modelTools) {
@@ -593,6 +595,21 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
     }
     const agent = {
         streamFunction: undefined as Harness["session"]["agent"]["streamFunction"] | undefined,
+        get prepareRequest() { return prepareRequest; },
+        set prepareRequest(next: Harness["session"]["agent"]["prepareRequest"]) {
+            prepareRequest = next;
+            const callback = prepareRequestCallback ??= ++nextCallback;
+            native.callbacks.set(callback, async () => {
+                try {
+                    const update = await prepareRequest?.({ context: { messages, tools: declaredTools }, model: model!, thinkingLevel }, promptSignal?.signal);
+                    if (update) throw new Error("Unsupported native simulation: replaced request");
+                    return {};
+                } catch (error) {
+                    return { error: error instanceof Error ? error.message : String(error) };
+                }
+            });
+            applyToolLoadout();
+        },
         hasQueuedMessages: () => pendingMessageCount > 0,
         subscribe(listener: (event: Harness["events"][number]) => void) {
             listeners.add(listener);

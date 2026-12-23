@@ -108,8 +108,8 @@ export class NativeSimulation {
         try {
             if (!run) throw new Error("Unknown simulation callback");
             reply = JSON.stringify({ callback, result: await run(...args) });
-        } catch {
-            reply = JSON.stringify({ callback, error: "Simulation callback failed" });
+        } catch (error) {
+            reply = JSON.stringify({ callback, error: "Simulation callback failed", message: error instanceof Error ? error.message : String(error) });
         }
         if (!this.#fault) this.#child.stdin.write(reply + "\n");
     }

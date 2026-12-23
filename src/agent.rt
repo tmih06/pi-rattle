@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use crate::provider_errors::{context_overflow, transient};
 use crate::faux::Provider;
 use crate::json::{self, Value};
 use crate::models::field as value_field;
@@ -10,6 +11,9 @@ use std::io;
 use std::string::{String, ToString};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
+
+const OVERFLOW_RECOVERY_FAILED: &str = "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.";
+const LENGTH_RECOVERY_FAILED: &str = "Truncated response recovery failed after one compact-and-retry attempt.";
 
 pub struct Session {
     messages: Vec<Value>,
@@ -258,16 +262,14 @@ impl Session {
         let provider = json::get(message, "provider").and_then(json::text);
         let same_model = provider.is_some() && provider == json::get(model, "provider").and_then(json::text) &&
             json::get(message, "model").and_then(json::text) == json::get(model, "id").and_then(json::text);
-        let overflow = same_model && ((stop == "error" && context_overflow(json::get(message, "errorMessage").and_then(json::text).unwrap_or(""))) ||
+        let overflow = same_model && ((stop == "error" && context_overflow(json::get(message, "errorMessage").and_then(json::text).unwrap_or(""), provider)) ||
             (window > 0 && ((stop == "stop" && input > window) ||
                 (stop == "length" && output == 0 && input >= window.saturating_sub(window / 100)))));
         let truncated = same_model && stop == "length" && output < setting(model, "maxTokens", 0);
         if overflow || truncated {
             let will_retry = stop != "stop";
             if will_retry && self.overflow_recovery_attempted {
-                let error = if overflow {
-                    "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
-                } else { "Truncated response recovery failed after one compact-and-retry attempt." };
+                let error = if overflow { OVERFLOW_RECOVERY_FAILED } else { LENGTH_RECOVERY_FAILED };
                 write_frame(object([("kind", text("event")), ("event", object([
                     ("type", text("compaction_end")), ("reason", text("overflow")),
                     ("aborted", Value::Bool(false)), ("willRetry", Value::Bool(false)), ("errorMessage", text(error))
@@ -743,13 +745,7 @@ impl Session {
                 journal.append(&self.messages[unpersisted..])?;
                 journal.append(&additions[persisted_additions..])?;
                 previous = self.messages.len() + additions.len();
-                if control.transport.is_none() {
-                    if let Some(delta) = journal.entries_since(leaf.as_deref()) {
-                        if matches!(json::get(&delta, "entries"), Some(Value::Array(entries)) if !entries.is_empty()) {
-                            control.emit(object([("type", text("journal_delta")), ("delta", delta)]))?;
-                        }
-                    }
-                }
+                control.journal_delta(journal, leaf.as_deref())?;
             }
             let mut assistant = if control.aborted { aborted(Value::Object(Vec::new())) }
                 else if let Some(error) = routing_error {
@@ -769,7 +765,7 @@ impl Session {
             let failed = stop == "error";
             if !matches!(stop, "error" | "length") { recovered = false; }
             let error = json::get(&assistant, "errorMessage").and_then(json::text).unwrap_or("Unknown error");
-            let overflow = (failed && context_overflow(error)) || (stop == "length" && setting(
+            let overflow = (failed && context_overflow(error, value_field(&routed, "provider"))) || (stop == "length" && setting(
                 json::get(&assistant, "usage").unwrap_or(&Value::Null), "output", 0) < setting(&routed, "maxTokens", 0));
             let will_retry = self.retry.enabled && !control.aborted && failed && !overflow && attempt < self.retry.attempts && transient(error);
             if !failed && !control.aborted && attempt > 0 {
@@ -778,11 +774,15 @@ impl Session {
             }
             let (tool_results, terminate) = if matches!(stop, "toolUse" | "length") && !control.aborted {
                 if let Some(journal) = journal.as_deref_mut() {
-                    if codemode_call(&assistant, &self.native_tools, control.tool_loadout.as_ref()) {
+                    let hooked = control.tool_loadout.as_ref().and_then(|value| json::get(value, "beforeTool"))
+                        .is_some_and(|hooks| matches!(hooks, Value::Array(hooks) if !hooks.is_empty()));
+                    if hooked || codemode_call(&assistant, &self.native_tools, control.tool_loadout.as_ref()) {
+                        let leaf = journal.leaf_entry().and_then(|entry| json::get(entry, "id")).and_then(json::text).map(String::from);
                         let persisted_additions = previous.saturating_sub(self.messages.len());
                         journal.append(&self.messages[previous.min(self.messages.len())..])?;
                         journal.append(&additions[persisted_additions..])?;
                         previous = self.messages.len() + additions.len();
+                        control.journal_delta(journal, leaf.as_deref())?;
                     }
                 }
                 execute_tools(&assistant, stop == "length", &mut self.tool_serial, &self.sequential_tools, &self.native_tools,
@@ -850,6 +850,12 @@ impl Session {
                     }
                 }
             }
+            if control.aborted && !failed && stop != "aborted" && continue_tools {
+                // The next request sees the aborted signal, so the run closes with an aborted response.
+                self.messages.append(&mut additions);
+                current = Vec::new();
+                continue;
+            }
             if !failed && !control.aborted {
                 let queued = control.take_queued(continue_tools)?;
                 if continue_tools || continue_boundary || !queued.is_empty() {
@@ -907,6 +913,18 @@ impl Session {
                         }
                     }
                 }
+            }
+            if self.compact_enabled && !control.aborted && overflow && recovered {
+                let usage = json::get(&assistant, "usage").unwrap_or(&Value::Null);
+                let window = setting(&routed, "contextWindow", 0);
+                let input = setting(usage, "input", 0).saturating_add(setting(usage, "cacheRead", 0));
+                let full = failed || (window > 0 && setting(usage, "output", 0) == 0 && input >= window.saturating_sub(window / 100));
+                let message = if full { OVERFLOW_RECOVERY_FAILED } else { LENGTH_RECOVERY_FAILED };
+                control.emit(object([("type", text("compaction_end")), ("reason", text("overflow")), ("aborted", Value::Bool(false)),
+                    ("willRetry", Value::Bool(false)), ("errorMessage", text(message))]))?;
+                control.compaction_hook("session_compact_failed", object([("type", text("session_compact_failed")),
+                    ("reason", text("overflow")), ("errorMessage", text(message)), ("aborted", Value::Bool(false)),
+                    ("willRetry", Value::Bool(false)), ("fromExtension", Value::Bool(false))]))?;
             }
             if !will_retry {
                 if failed && attempt > 0 {
@@ -1019,7 +1037,11 @@ impl Session {
                 let reserve = if virtual_request { physical_reserve(window, reserve) } else { reserve };
                 if let Some(tokens) = threshold_tokens(&self.messages, &last_model, reserve) {
                     if let Some((keep_from, history, split)) = journal.prepare_compaction(keep) {
-                        if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry,
+                        let filled = self.messages.iter().rev().find(|message| value_field(message, "role") == Some("assistant"))
+                            .and_then(|message| json::get(message, "usage"))
+                            .is_some_and(|usage| setting(usage, "input", 0).saturating_add(setting(usage, "cacheRead", 0)) > window);
+                        let reason = if filled { "overflow" } else { "threshold" };
+                        if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, reason, None, &self.retry,
                             (split, self.compact_enabled, reserve, keep), false, &mut control)?.is_ok() {
                             self.messages = journal.messages();
                         }
@@ -1421,6 +1443,14 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
     let mut messages: Vec<Value> = history.iter().chain(input.iter()).filter_map(llm_message).collect();
     if transformed.is_none() { prepare_request_system(&mut messages, control); }
     let live = control.transport.is_some();
+    if let Some(callback) = control.loadout_hook("prepareRequest") {
+        let reply = control.extension_hook(callback, Value::Null)?;
+        if let Some(error) = json::get(&reply, "error") {
+            return Ok(object([("role", text("assistant")), ("content", Value::Array(vec![object([("type", text("text")), ("text", text(""))])])),
+                ("stopReason", text("error")), ("errorMessage", error.clone())]));
+        }
+        if control.aborted { return Ok(aborted(Value::Null)); }
+    }
     if live && messages.iter().filter(|message| is_system(message)).skip(1).any(|message|
         ["codemode", "mcp_servers"].into_iter().any(|name| json::get(message, "sections")
             .is_some_and(|sections| json::get(sections, name).is_some()))) {
@@ -1457,10 +1487,12 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
     if !blocks.iter().all(|block| matches!(json::get(block, "type").and_then(json::text), Some("text" | "thinking" | "toolCall"))) {
         return Err("unsupported assistant content block");
     }
-    let usage = if !live && !control.aborted && usage_tokens(&assistant) == 0 {
+    let thrown = json::get(&assistant, "_thrown").is_some();
+    let usage = if !live && !control.aborted && !thrown && usage_tokens(&assistant) == 0 {
         Some(crate::faux::estimate_usage(input_tokens, &assistant))
     } else { None };
     let Value::Object(fields) = &mut assistant else { return Err("expected an assistant response"); };
+    if thrown { fields.retain(|(key, _)| key != "_thrown"); }
     if let Some(usage) = usage { json::set_entry(fields, String::from("usage"), usage); }
     for (index, (target, source)) in [("api", "api"), ("provider", "provider"), ("model", "id")].into_iter().enumerate() {
         if let Some(value) = json::get(model, source) {
@@ -2104,7 +2136,12 @@ fn run_callback(callback: &String, model: &Value, messages: Vec<Value>, calls: u
         ("args", Value::Array(args.into_iter().collect()))]);
     write_frame(request)?;
     match control.wait(Some(&Value::Number(callback.clone())))? {
-        Some(reply) => json::get(&reply, "result").cloned().ok_or("simulation callback failed"),
+        Some(reply) => match (json::get(&reply, "result"), json::get(&reply, "message")) {
+            (Some(result), _) => Ok(result.clone()),
+            (None, Some(message @ Value::Text(_))) => Ok(object([("role", text("assistant")), ("content", Value::Array(Vec::new())),
+                ("stopReason", text("error")), ("errorMessage", message.clone()), ("_thrown", Value::Bool(true))])),
+            _ => Err("simulation callback failed"),
+        },
         None => Ok(aborted(Value::Object(Vec::new()))),
     }
 }
@@ -2162,6 +2199,13 @@ impl<'a> Control<'a> {
         self.extension_hook(callback, event)?;
     }
     Ok(())
+ }
+
+ fn journal_delta(&mut self, journal: &Journal, leaf: Option<&str>) -> Result<(), &'static str> {
+    if self.transport.is_some() { return Ok(()); }
+    let Some(delta) = journal.entries_since(leaf) else { return Ok(()); };
+    if !matches!(json::get(&delta, "entries"), Some(Value::Array(entries)) if !entries.is_empty()) { return Ok(()); }
+    self.emit(object([("type", text("journal_delta")), ("delta", delta)]))
  }
 
  fn compaction_cancelled(&self) -> bool {
@@ -2791,33 +2835,6 @@ fn setting(config: &Value, key: &str, default: u64) -> u64 {
         Some(Value::Number(value)) => value.as_str().parse::<u64>().unwrap_or(default),
         _ => default,
     }
-}
-
-fn transient(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    if ["insufficient_quota", "quota exceeded", "billing", "out of budget", "usage limit", "available balance"]
-        .iter().any(|word| lower.contains(*word)) {
-        return false;
-    }
-    ["overloaded", "server_busy", "rate limit", "rate_limit", "too many requests", "temporarily unavailable",
-        "fetch failed", "connection reset", "connection lost", "timeout", "internal server error", "terminated",
-        "getaddrinfo", "enotfound", "eai_again", "pending stream has been canceled",
-        "you can retry your request", "try your request again", "please retry your request",
-        "websocket connection limit reached", "websocket_connection_limit_reached"]
-        .iter().any(|word| lower.contains(*word))
-        || lower.split(|character: char| !character.is_ascii_alphanumeric())
-            .any(|word| matches!(word, "429" | "500" | "502" | "503" | "504" | "520" | "524" | "525"))
-}
-
-fn context_overflow(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    if ["rate limit", "too many requests", "throttling", "service unavailable"]
-        .iter().any(|word| lower.contains(*word)) { return false; }
-    lower == "413" || lower.starts_with("413 ") || lower.starts_with("413:") || lower.contains("api error (413):")
-        || ["prompt too long", "prompt is too long", "input is too long for requested model",
-            "exceeds the context window", "context window exceeded", "maximum context length",
-            "context_length_exceeded", "context length exceeded", "model_context_window_exceeded",
-            "too many tokens", "token limit exceeded", "request_too_large"].iter().any(|word| lower.contains(*word))
 }
 
 fn number(value: u64) -> Value {
