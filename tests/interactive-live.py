@@ -12,6 +12,7 @@ import queue
 import re
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -122,8 +123,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
         request = json.loads(body)
         self.server.requests.put([message_text(message) for message in request["messages"] if message["role"] == "user"])
         try:
-            chunk = self.server.chunks.get(timeout=30)
-        except queue.Empty:  # The scenario ended while this request was open.
+            chunk = self.next_chunk()
+        except (ConnectionResetError, queue.Empty):  # The request was given up, or the scenario ended.
             return
         if isinstance(chunk, int):
             body = json.dumps({"error": {"message": "unknown field" if chunk == 422 else "overloaded"}}).encode()
@@ -139,10 +140,22 @@ class Provider(http.server.BaseHTTPRequestHandler):
             while chunk is not END:
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 self.wfile.flush()
-                chunk = self.server.chunks.get(timeout=30)
+                chunk = self.next_chunk()
             self.wfile.write(b"data: [DONE]\n\n")
         except (BrokenPipeError, ConnectionResetError, queue.Empty):
             pass
+
+    def next_chunk(self):
+        """Waits for what the scenario sends next, unless the client gave this request up: then it is for another one."""
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
+                raise ConnectionResetError
+            try:
+                return self.server.chunks.get(timeout=0.02)
+            except queue.Empty:
+                pass
+        raise queue.Empty
 
     def answer(self, status, content):
         body = json.dumps(content).encode()
@@ -177,7 +190,7 @@ def report_lines(files):
             text = re.sub(r'("(?:id|parentId|entryId)": )"[0-9a-f]{8}"', r'\1"ID"', text)
             text = re.sub(r'"durationMs": \d+', '"durationMs": 0', text)
             text = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+Z", "TIME", re.sub(r"\b\d{13}\b", "TIME", text))
-            lines += re.sub(r"127\.0\.0\.1:\d+", "HOST", re.sub(r"(/pi-live-[^/]*/)[01]/", r"\1N/", text)).split("\n")
+            lines += re.sub(r"127\.0\.0\.1:\d+", "HOST", re.sub(r"(/pi-live-[^/]*/)[01]\b", r"\1N", text)).split("\n")
     return lines
 
 
@@ -368,7 +381,7 @@ class Screen:
                 row = re.sub(r"^\" [0-9a-f-]{1,40} +\".*", "ADDRESS", row)
             # The names of Pi's partners change their colors while they are selected.
             row = re.sub(r"^(\" → (?:Sign in with )?(?:Radius|OpenRouter).*\").*", r"\1", row)
-            rows.append(re.sub(r"(/pi-live-[^/]*/)[01]/", r"\1N/", row))
+            rows.append(re.sub(r"(/pi-live-[^/]*/)[01]\b", r"\1N", row))
         return rows
 
     def request(self):
@@ -508,6 +521,10 @@ def exchange(*prompts):
 TALK = [*exchange("first prompt"), ("type", "run it\r"), ("request", ["first prompt", "run it"]),
         ("feed", bash_call("echo output"), delta("tool_calls"), END), ("request", ["first prompt", "run it"]), ANSWER, ("sleep", 0.6)]
 
+# A run that waits for the rest of its reply.
+RUNNING = [*exchange("first prompt"), ("type", "hello\r"), ("request", ["first prompt", "hello"]), ("feed", delta(role="assistant", content="Some text")), ("wait", "Some text"), ("sleep", 0.3)]
+REST = [("feed", delta(content=" and more."), delta("stop"), END), ("sleep", 0.6), ("screen",)]
+
 EDITING = [*exchange("hello"), *after_each("some text", "\x07", "more", "\x07", "\x03")]
 
 WIDGETS = """
@@ -617,6 +634,19 @@ export default function (pi) {
 
 
 SCENARIOS = {
+    "commands during a reply": {**BUILTIN, "steps": [("type", "/model demo\r"), ("wait", "Model: demo"), *RUNNING, *after_each("/session\r", "/name während\r", "/hotkeys\r"), ("type", "/changelog\r"), ("wait", "What's New"), ("sleep", 0.5), *after_each("/copy\r", "/reload\r", "/settings none\r", "/export page.html\r", "/logout\r", "/thinking high\r", "/thinking\r", "\x1b[B\r",
+        "/model demo\r", "/model grok\r", "\x1b", "\x10", "\x1b[Z", "\x14", "/model demo\r", "/nonsense\r"), *REST[:1], ("prompts",), ANSWER, *REST[1:], ("type", "/session\r"), ("sleep", 0.4), ("screen",)]},
+    "menus during a reply": {**BUILTIN, "steps": [("type", "/model demo\r"), ("wait", "Model: demo"), *RUNNING, *after_each("/settings\r", "auto", "\r", "\x1b", "/scoped-models\r", "\r", "\x13", "\x1b", "/trust\r", "\x1b", "/login\r", "\x1b", "/fork\r", "\x1b", "/resume\r", "\x1b", "/tree\r", "\x1b", "/import\r", "/import x.jsonl\r", "\x1b"), *REST], "saved": True},
+    "user's command during a reply": {"steps": [*RUNNING, *after_each("!echo one; sleep 3; echo two\r", "!ls\r", "\x03", "next\r"), ("sleep", 2.6), ("screen",),
+        *after_each("!!echo hidden\r"), ("feed", delta(content=" and more."), delta("stop"), END), ("prompts",), ("screen",), ANSWER, ("sleep", 0.6), ("screen",), ("type", "last\r"), ("prompts",), ANSWER, ("sleep", 0.6), ("screen",)]},
+    "user's command that outlives a reply": {"steps": [*RUNNING, *after_each("!echo one; sleep 3; echo two\r"), *REST, ("wait", "two"), ("sleep", 0.3), ("screen",), *after_each("!echo a; sleep 30\r", "\x1b"), ("sleep", 0.3), ("screen",)]},
+    "a prompt beside the user's command": {"steps": [*exchange("first prompt"), *after_each("!echo one; sleep 2.5; echo two\r"), ("type", "hello\r"), ("request", ["first prompt", "hello"]), ("feed", delta(role="assistant", content="Some text")), ("wait", "Some text"), ("screen",),
+        ("wait", "two"), ("sleep", 0.3), ("screen",), *REST, *after_each("!sleep 20\r", "/session\r"), ("type", "/quit\r"), ("exit",)]},
+    "a new session during a reply": {"steps": [*RUNNING, *after_each("/new\r"), *exchange("again"), ("screen",)], "saved": True},
+    "a fork during a reply": {"steps": [*RUNNING, *after_each("/fork\r", "\x1b[A", "\r"), ("sleep", 0.4), ("screen",)], "saved": True},
+    "another place in the tree during a reply": {"steps": [*RUNNING, *after_each("/tree\r", "\x1b[A", "\x1b[A", "\r", "\r"), ("sleep", 0.4), ("screen",)], "saved": True},
+    "another model for the rest of a run": {**BUILTIN, "steps": [("type", "/model demo\r"), ("wait", "Model: demo"), *RUNNING, *after_each("/model gpt-6.2-sol\r", "/model demo\r", "/thinking high\r"),
+        ("feed", bash_call("echo output"), delta("tool_calls"), END), ("prompts",), ANSWER, ("sleep", 0.6), ("screen",)], "saved": True},
     "what is new in an update": {"settings": {"lastChangelogVersion": "1.9.99"}, "steps": [("screen",), ("file", "settings.json")]},
     "what is new in one line": {"settings": {"lastChangelogVersion": "v1.8.0-beta.1", "collapseChangelog": True}, "steps": [("screen",), *exchange("hello")]},
     "choosing a theme": {"themes": [unique_theme()], "colors": "dark", "steps": [*TALK, *after_each(
@@ -657,7 +687,7 @@ SCENARIOS = {
     "interrupted reply": {"steps": [
         ("type", "hello\r"), ("request", ["hello"]), ("feed", delta(role="assistant", content="Half an ans")), ("wait", "Half an ans"),
         ("type", "next\r"), ("wait", "Steering:"), ("type", "\x1b"), ("wait", "Operation aborted"), ("screen",),
-        ("type", " prompt\r"), ("feed", END), ("request", ["hello", "next prompt"]), ANSWER, ("wait", "All done"), ("screen",),
+        ("type", " prompt\r"), ("request", ["hello", "next prompt"]), ANSWER, ("wait", "All done"), ("screen",),
     ]},
     "tool output as it arrives": {"steps": [
         ("type", "run it\r"), ("request", ["run it"]),
@@ -800,7 +830,7 @@ SCENARIOS = {
     ]},
     "summarizing a branch": {"settings": {"treeFilterMode": "no-tools"}, "steps": [
         *TALK, *after_each("/tree\r", "\x1b[A", "\r", "\x1b[B", "\r"), ("wait", "Summarizing"), ("screen",), ("prompts",),
-        ("type", "\x1b"), ("wait", "summarization cancelled"), ("feed", END), ("screen",),
+        ("type", "\x1b"), ("wait", "summarization cancelled"), ("screen",),
         *after_each("\r", "\x1b[B\x1b[B\r", "some", "\x1b", "\x1b[B\x1b[B\r", "Keep it\x1b\r short", "\r"), ("prompts",), ("feed", 400), ("sleep", 0.6), ("screen",),
         ("type", "\x1b"), ("sleep", 0.6), ("type", "\x1b\x1b"), ("sleep", 0.6), ("screen",),
         *after_each("\x1b[A", "\r", "\x1b[B\r"), ("prompts",), ("feed", delta(content="What **happened**.")), ("feed", delta("stop"), END),

@@ -136,6 +136,19 @@ impl Extended {
         self.added.push(id);
         Ok(self.view.leaf_entry().cloned().unwrap_or(Value::Null))
     }
+
+    /// Takes over what was added to a copy of the session.
+    pub fn keep(&mut self, journal: &Journal) -> Result<(), &'static str> {
+        for entry in journal.entries() {
+            let Some(id) = field(entry, "id").filter(|id| self.view.entry(id).is_none()) else { continue; };
+            self.view.adopt(entry)?;
+            self.added.push(String::from(id));
+        }
+        Ok(())
+    }
+
+    /// How many calls into the extensions are under way.
+    pub fn depth(&self) -> usize { self.depth }
 }
 
 /// Lets an extension's request to a model end when the user stops it.
@@ -187,7 +200,8 @@ impl<'b> PrintTransport<'b> {
             self.extended.depth += 1;
             let mut reach = Reach { transport: self, terminal, queues, listening: false };
             let result = run(&extensions, &mut reach);
-            while let Some(event) = reach.transport.extended.events.pop_front() {
+            // Extensions that are at work hear of it afterwards.
+            while let Some(event) = if reach.transport.extended.depth > 1 { None } else { reach.transport.extended.events.pop_front() } {
                 if let Err(error) = extensions.event(&event, &mut reach) { reach.fail("<runtime>", field(&event, "type").unwrap_or(""), &error, None); }
             }
             reach.draw(&extensions);
@@ -393,7 +407,7 @@ impl<'b> PrintTransport<'b> {
     pub fn take_next_turn_now(&mut self) -> Vec<Value> { std::mem::take(&mut self.extended.next_turn) }
 
     pub fn share(&mut self, journal: &mut Journal) -> Result<bool, &'static str> {
-        if self.extensions.is_empty() { return Ok(false); }
+        if self.extensions.is_empty() && !self.is_interactive() { return Ok(false); }
         let added = std::mem::take(&mut self.extended.added);
         let mut messages = false;
         for id in &added {
@@ -606,13 +620,15 @@ impl Reach<'_, '_> {
         Ok(())
     }
 
-    fn set_model(&mut self, wanted: &Value) -> Result<bool, String> {
+    fn set_model(&mut self, wanted: &Value, level: Option<&str>, source: &str) -> Result<bool, String> {
         let catalog = self.transport.catalog()?;
         let (provider, id) = (field(wanted, "provider").unwrap_or(""), field(wanted, "id").unwrap_or(""));
         if !catalog.has_key(provider) { return Ok(false); }
         let model = catalog.model(provider, id).cloned().unwrap_or_else(|| wanted.clone());
         let previous = self.transport.plain_model().cloned();
-        let level = String::from(models::thinking_level(Some(&model), None, self.transport.level()));
+        let settings = &self.transport.settings;
+        let level = level.or_else(|| crate::print::model_thinking(settings, &model)).or_else(|| field(settings, "defaultThinkingLevel")).unwrap_or(self.transport.level());
+        let level = String::from(models::thinking_level(Some(&model), None, level));
         let session = String::from(field(&self.transport.params, "sessionId").unwrap_or(""));
         let mut params = crate::print::model_params(&catalog, &model, "", &session)?;
         for key in ["sessionFile", "thinkingLevel"] {
@@ -622,11 +638,13 @@ impl Reach<'_, '_> {
         self.transport.extended.add("model_change", vec![entry("provider", text(provider)), entry("modelId", text(id))])?;
         self.transport.extended.model_changed = true;
         self.transport.name_model(&model);
-        let mut event = vec![entry("type", text("model_select")), entry("model", model)];
-        if let Some(previous) = previous { event.push(entry("previousModel", previous)); }
-        event.push(entry("source", text("set")));
-        self.transport.extended.events.push_back(Value::Object(event));
         self.set_level(&level)?;
+        if !crate::model_selector::same_model(&model, previous.as_ref()) {
+            let mut event = vec![entry("type", text("model_select")), entry("model", model)];
+            if let Some(previous) = previous { event.push(entry("previousModel", previous)); }
+            event.push(entry("source", text(source)));
+            self.transport.extended.events.push_back(Value::Object(event));
+        }
         Ok(true)
     }
 
@@ -915,6 +933,7 @@ impl Host for Reach<'_, '_> {
                 let name = session_file::sanitize_name(field(args, "name").unwrap_or(""));
                 self.transport.extended.add("session_info", vec![entry("name", text(&name))])?;
                 self.transport.extended.renamed = true;
+                self.transport.name_session(&name)?;
                 let event = object([("type", text("session_info_changed")), ("name", text(&name))]);
                 self.announce(event.clone())?;
                 self.transport.extended.events.push_back(event);
@@ -1010,7 +1029,8 @@ impl Host for Reach<'_, '_> {
                 self.transport.extended.commands_changed = true;
                 Value::Null
             }
-            "setModel" => Value::Bool(self.set_model(&part("model"))?),
+            "setModel" => Value::Bool(self.set_model(&part("model"), None, "set")?),
+            "menu.setModel" => Value::Bool(self.set_model(&part("model"), field(args, "level"), field(args, "source").unwrap_or("set"))?),
             "setThinkingLevel" => {
                 self.set_level(field(args, "level").unwrap_or("off"))?;
                 Value::Null

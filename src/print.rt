@@ -7,9 +7,9 @@ use crate::autocomplete::Argument;
 use crate::model_catalog::{self, Catalog};
 use crate::remote_catalog::Refresh;
 use crate::model_resolver;
+use crate::menu::{Desk, Picked, Taken};
 use crate::model_selector::{same_model, Status};
 use crate::codemode_section;
-use crate::scoped_models::Change;
 use crate::extension_host::{Extended, Sent};
 use crate::extensions::{Extensions, Problem};
 use crate::wire::list;
@@ -19,6 +19,7 @@ use crate::reply::{Kind, Reply, Step};
 use crate::session_file::{self, Journal, SessionMatch};
 use crate::terminal::{Action, group_tokens, safe_text, ProgramStatus, StatusKind, Terminal};
 use crate::session_share::Outcome;
+use crate::user_bash::shell_command;
 use crate::{bug_report, context_files, models, provider, settings as config, skill_resources, storage, system_prompt, tools};
 use core::cell::RefCell;
 use std::{env, fs, io};
@@ -214,7 +215,7 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
     Ok(0)
 }
 
-fn model_thinking<'a>(settings: &'a Value, model: &Value) -> Option<&'a str> {
+pub fn model_thinking<'a>(settings: &'a Value, model: &Value) -> Option<&'a str> {
     let key = format!("{}/{}", field(model, "provider")?, field(model, "id")?);
     field(json::get(settings, "modelThinkingLevels")?, key.as_str())
 }
@@ -226,7 +227,7 @@ fn initial_thinking(args: &Args<'_>, settings: &Value, model: &Value, journal: O
     models::thinking_level(Some(model), None, requested)
 }
 
-fn set_param(params: &mut Value, name: &str, value: Value) {
+pub fn set_param(params: &mut Value, name: &str, value: Value) {
     if let Value::Object(fields) = params { json::set_entry(fields, String::from(name), value); }
 }
 
@@ -332,7 +333,7 @@ fn scope_entry(model: Value, thinking: Option<&str>) -> Value {
     entry
 }
 
-fn scoped_models(scoped: &[Value]) -> Vec<&Value> { scoped.iter().filter_map(|entry| json::get(entry, "model")).collect() }
+pub fn scoped_models(scoped: &[Value]) -> Vec<&Value> { scoped.iter().filter_map(|entry| json::get(entry, "model")).collect() }
 
 /// Takes a list out of `params` that only the start of a session needs.
 fn take_list(params: &mut Value, name: &str) -> Vec<Value> {
@@ -342,7 +343,7 @@ fn take_list(params: &mut Value, name: &str) -> Vec<Value> {
 }
 
 /// Reads the key of the current model again after its provider's changed.
-fn renew_key(args: &Args<'_>, agent_dir: &PathBuf, model: &Value, thinking: &str, journal: &Journal, params: &mut Value) -> Result<(), &'static str> {
+pub fn renew_key(args: &Args<'_>, agent_dir: &PathBuf, model: &Value, thinking: &str, journal: &Journal, params: &mut Value) -> Result<(), &'static str> {
     if args.value("--api-key").is_some() { return Ok(()); }
     let catalog = current_catalog(args, agent_dir, params)?;
     if let Ok(mut renewed) = model_params(&catalog, model, "", journal.id()) {
@@ -386,13 +387,13 @@ pub fn current_catalog(args: &Args<'_>, agent_dir: &PathBuf, params: &Value) -> 
 }
 
 /// Starts to load newer model lists, for all providers with a key or for one of them, unless the program stays off the network.
-fn refresh_catalogs(args: &Args<'_>, agent_dir: &PathBuf, catalog: &Catalog, only: Option<&str>) -> Refresh {
+pub fn refresh_catalogs(args: &Args<'_>, agent_dir: &PathBuf, catalog: &Catalog, only: Option<&str>) -> Refresh {
     if args.has("--offline") || env::var("PI_OFFLINE").is_ok() { return Refresh::none(); }
     Refresh::start(agent_dir, catalog, only, false)
 }
 
 /// How a selector shows what a refresh came to.
-fn refresh_status(catalog: &Catalog, problem: Option<String>) -> Status {
+pub fn refresh_status(catalog: &Catalog, problem: Option<String>) -> Status {
     match problem {
         Some(problem) => Status::Problem(problem),
         None if catalog.errors.is_empty() => Status::Refreshed,
@@ -401,7 +402,7 @@ fn refresh_status(catalog: &Catalog, problem: Option<String>) -> Status {
 }
 
 /// The model to start with after `done`, the first sign-in, and what to say once it is chosen. Without one, says why.
-fn first_model(terminal: &mut Terminal, catalog: &Catalog, provider: &str, done: &str, agent_dir: &PathBuf)
+pub fn first_model(terminal: &mut Terminal, catalog: &Catalog, provider: &str, done: &str, agent_dir: &PathBuf)
     -> Result<Option<(Value, String)>, &'static str> {
     let file = agent_dir.join("auth.json").to_string_lossy().into_owned();
     let models: Vec<&Value> = catalog.available().into_iter().filter(|model| field(model, "provider") == Some(provider)).collect();
@@ -419,7 +420,7 @@ fn first_model(terminal: &mut Terminal, catalog: &Catalog, provider: &str, done:
 }
 
 /// The next model to use and its thinking level if the scope names one. `scoped` limits the models if it is not empty.
-fn cycle_model(catalog: &Catalog, scoped: &[Value], current: &Value, forward: bool) -> Option<(Value, Option<String>)> {
+pub fn cycle_model(catalog: &Catalog, scoped: &[Value], current: &Value, forward: bool) -> Option<(Value, Option<String>)> {
     let available = catalog.available();
     let choices: Vec<(&Value, Option<&str>)> = if scoped.is_empty() { available.iter().map(|model| (*model, None)).collect() } else {
         scoped.iter().filter_map(|entry| Some((json::get(entry, "model")?, field(entry, "thinkingLevel"))))
@@ -441,7 +442,7 @@ fn argument(value: &str, search: String, description: String) -> Argument {
 
 /// Tells the terminal about the models and providers that can be chosen now.
 /// The notes on Pi's versions.
-fn changelog(cwd: &PathBuf) -> String {
+pub fn changelog(cwd: &PathBuf) -> String {
     env::var("PI_PACKAGE_DIR").ok().filter(|path| !path.is_empty()).and_then(|path| absolute_path(&path, cwd).ok())
         .or_else(|| env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)))
         .and_then(|dir| fs::read_to_string(dir.join("CHANGELOG.md")).ok()).unwrap_or_default()
@@ -456,7 +457,7 @@ fn unseen_changes(agent_dir: &PathBuf, cwd: &PathBuf, settings: &Value) -> Optio
 }
 
 /// Offers the commands that can be typed.
-fn show_commands(terminal: &mut Terminal, transport: &PrintTransport<'_>, settings: &Value, cwd: &PathBuf) {
+pub fn show_commands(terminal: &mut Terminal, transport: &PrintTransport<'_>, settings: &Value, cwd: &PathBuf) {
     let mut commands = transport.resources.as_ref().map_or(Vec::new(), |resources| resources.interactive_commands(settings));
     for command in transport.extensions.commands() {
         let Some(name) = field(&command, "name") else { continue; };
@@ -502,7 +503,7 @@ fn show_resources(terminal: &mut Terminal, transport: &PrintTransport<'_>, setti
     terminal.resources(theme::later(|| listing.listing(wanted)))
 }
 
-fn know_models(terminal: &mut Terminal, catalog: &Catalog, scoped: &[Value]) {
+pub fn know_models(terminal: &mut Terminal, catalog: &Catalog, scoped: &[Value]) {
     terminal.show_provider(several_providers(catalog, scoped));
     let models = if scoped.is_empty() { catalog.available() } else { scoped_models(scoped) };
     terminal.set_arguments("model", models.into_iter().map(|model| {
@@ -536,7 +537,7 @@ fn several_providers(catalog: &Catalog, scoped: &[Value]) -> bool {
 }
 
 /// Adds a new default model to the models that are cycled through, here and in the settings.
-fn add_to_scope(scoped: &mut Vec<Value>, model: &Value, settings: &mut Value, agent_dir: &PathBuf, cwd: &PathBuf) -> Result<(), &'static str> {
+pub fn add_to_scope(scoped: &mut Vec<Value>, model: &Value, settings: &mut Value, agent_dir: &PathBuf, cwd: &PathBuf) -> Result<(), &'static str> {
     if scoped.is_empty() || scoped_models(scoped).iter().any(|known| same_model(known, Some(model))) { return Ok(()); }
     scoped.push(scope_entry(model.clone(), None));
     let Some(Value::Array(names)) = json::get(settings, "enabledModels") else { return Ok(()); };
@@ -739,6 +740,7 @@ pub struct PrintTransport<'b> {
     spoken: bool,
     /// The session as far as the running agent got, for the footer, with the directory and the model to show there.
     ledger: Option<(Journal, String, Value)>,
+    pub desk: Desk,
     retrying: bool,
     compacting: bool,
     leaving: bool,
@@ -748,20 +750,20 @@ pub struct PrintTransport<'b> {
     status_running: bool,
     manual_compaction: bool,
     /// The refresh of all model lists in the background, and that of a provider that was just signed in to.
-    catalogs: Option<Refresh>,
-    signing_in: Option<Completion>,
+    pub catalogs: Option<Refresh>,
+    pub signing_in: Option<Completion>,
     /// The extensions that could not be loaded anew.
     extension_problems: Vec<Value>,
 }
 
 /// A sign-in whose provider's model list is still loading.
-struct Completion {
-    refresh: Refresh,
-    provider: String,
+pub struct Completion {
+    pub refresh: Refresh,
+    pub provider: String,
     /// What was done, such as "Saved API key for OpenAI".
-    done: String,
+    pub done: String,
     /// Whether the first model is chosen once the list is there.
-    deferred: bool,
+    pub deferred: bool,
 }
 
 pub struct RpcInput {
@@ -1299,14 +1301,27 @@ fn without_images(message: &Value) -> Value {
     message
 }
 
-/// Commands that end what the agent is doing.
-const ENDING_COMMANDS: [&str; 5] = ["/new", "/quit", "/compact", "/clone", "/import"];
-
 impl PrintTransport<'_> {
+    /// Notes the model and the thinking level that the settings start with.
+    fn know_defaults(&mut self) {
+        let part = |key: &str| text(field(&self.settings, key).unwrap_or(""));
+        self.desk.default_model = Some(object([("provider", part("defaultProvider")), ("id", part("defaultModel"))]));
+        self.desk.default_thinking = field(&self.settings, "defaultThinkingLevel").map(String::from);
+    }
+
+    pub fn is_compacting(&self) -> bool { self.compacting }
+
+    pub fn is_interactive(&self) -> bool { self.interactive }
+
     /// The model that the footer and the next run use from now on.
     pub fn name_model(&mut self, model: &Value) {
         if let Some((_, _, shown)) = self.ledger.as_mut() { *shown = model.clone(); }
         if self.extended.running { self.switched = Some(model.clone()); }
+    }
+
+    /// The name that the footer shows while the agent runs.
+    pub fn name_session(&mut self, name: &str) -> Result<(), &'static str> {
+        self.ledger.as_mut().map_or(Ok(()), |(ledger, _, _)| ledger.set_name(name))
     }
 
     /// The commands that are not built in and not of extensions.
@@ -1424,6 +1439,7 @@ impl PrintTransport<'_> {
         if !self.interactive { return Ok((false, false)); }
         loop {
             let Some(screen) = screen.as_deref_mut() else { return Ok((Terminal::signal() != 0, false)); };
+            self.follow_shell(screen)?;
             if self.script.as_ref().is_some_and(|script| script.started.elapsed().as_millis() / 1000 != script.shown) { self.show_script(screen); }
             let action = screen.poll()?;
             if Terminal::signal() != 0 || screen.lost() { return Ok((true, false)); }
@@ -1458,20 +1474,32 @@ impl PrintTransport<'_> {
                     let line = line.trim();
                     let prompt = match &self.resources { Some(resources) => resources.expand(line)?, None => String::from(line) };
                     let command = line.split_whitespace().next().unwrap_or("");
-                    if line.starts_with('!') || (prompt == line && screen.knows_command(command)) {
+                    if let Some((shell_command, excluded)) = shell_command(line) {
+                        let busy = self.extended.depth() > 0 && self.extensions.handles("user_bash");
+                        if !busy {
+                            if self.start_shell(screen, Some((&mut *steer, &mut *follow_up)), line, shell_command, excluded)? { continue; }
+                            self.desk.delegated = Some(String::from(line));
+                        }
                         self.deferred.push_back(Action::Line(String::from(line)));
-                        if ENDING_COMMANDS.contains(&command) { return Ok((true, false)); }
                         continue;
+                    }
+                    if prompt == line && screen.knows_command(command) {
+                        let taken = self.take_command(screen, (&mut *steer, &mut *follow_up), line)?;
+                        if matches!(taken, Taken::Ends | Taken::Waits) && self.desk.jobs.is_empty() { self.deferred.push_back(Action::Line(String::from(line))); }
+                        match taken {
+                            Taken::Ends => return Ok((true, false)),
+                            Taken::Done | Taken::Waits => continue,
+                            Taken::Message => (),
+                        }
                     }
                     let message = crate::agent::user_message(prompt.as_str(), Some(&object([("textBlock", Value::Bool(true))])));
                     if matches!(action, Action::FollowUp(_)) { follow_up.push_back(message); } else { steer.push_back(message); }
                     screen.show_queue(&crate::agent::queue_event(steer, follow_up));
                     if self.compacting { screen.status(String::from("Queued message for after compaction"), StatusKind::Replace)?; }
                 }
-                Action::ToggleThinking => {
-                    screen.toggle_thinking()?;
-                    self.deferred.push_back(Action::ToggleThinking);
-                }
+                Action::ToggleThinking => self.toggle_thinking(screen, &working_directory()?)?,
+                Action::CycleThinking => self.next_level(screen, Some((&mut *steer, &mut *follow_up)))?,
+                Action::CycleModel(forward) => self.next_model(screen, Some((&mut *steer, &mut *follow_up)), &working_directory()?, forward)?,
                 action => self.deferred.push_back(action),
             }
         }
@@ -1611,7 +1639,7 @@ fn open_agent<'b>(args: &'b Args<'b>, agent_dir: &'b PathBuf, params: Value, set
     if let Some(Value::Array(scoped)) = json::get(&params, "scopedModels") { extended.scoped = scoped.clone(); }
     let transport = PrintTransport { script: None, args, agent_dir, trusted, extended, builtin_tools: Vec::new(), switched: None, spoken: false, params, settings: settings.clone(), tools: Vec::new(), mcp_tools, codemode_only, hidden: Vec::new(), listed: None, extensions,
         extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false,
-        screen: None, waiting: Default::default(), deferred: VecDeque::new(), resources: None, kept: Vec::new(), ledger: None,
+        screen: None, waiting: Default::default(), deferred: VecDeque::new(), resources: None, kept: Vec::new(), ledger: None, desk: Desk::default(),
         retrying: false, compacting: false, leaving: false, manual_compaction: false,
         program_status: None, status_session_name: String::new(), status_error: None, status_running: false, catalogs: None, signing_in: None, extension_problems: Vec::new() };
     Ok((session, model, transport))
@@ -1941,13 +1969,16 @@ fn with_screen<'b, T>(terminal: &mut Option<Terminal>, transport: &mut PrintTran
     let result = run(transport);
     *terminal = transport.screen.take();
     transport.compacting = false;
-    if let Some(terminal) = terminal.as_mut() { terminal.end_run(); }
+    if let Some(terminal) = terminal.as_mut() {
+        terminal.end_run();
+        terminal.settle_bash();
+    }
     Ok(result)
 }
 
 /// Where the user wants to continue in the session's tree.
-struct Target {
-    id: String,
+pub struct Target {
+    pub id: String,
     preparation: Value,
     summarize: bool,
     instructions: Option<String>,
@@ -1962,7 +1993,7 @@ enum Navigation {
 }
 
 /// Asks for a place in the session's tree and whether to summarize the branch that is left.
-fn choose_entry(terminal: &mut Terminal, journal: &mut Journal, settings: &Value, mut chosen: Option<String>) -> Result<Option<Target>, &'static str> {
+pub fn choose_entry(terminal: &mut Terminal, journal: &mut Journal, settings: &Value, mut chosen: Option<String>) -> Result<Option<Target>, &'static str> {
     let filter = field(settings, "treeFilterMode").unwrap_or("default");
     let skips = matches!(json::get(settings, "branchSummary").and_then(|summary| json::get(summary, "skipPrompt")), Some(Value::Bool(true)));
     let options = ["No summary", "Summarize", "Summarize with custom prompt"].map(String::from);
@@ -1991,6 +2022,59 @@ fn choose_entry(terminal: &mut Terminal, journal: &mut Journal, settings: &Value
     }
     Ok(None)
 }
+
+/// Lets the user choose another session of this directory or of all.
+pub fn choose_session(terminal: &mut Terminal, args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, cwd: &PathBuf, journal: &mut Journal)
+    -> Result<Option<String>, &'static str> {
+    let (directory, root, custom) = session_directories(args, agent_dir, settings, cwd)?;
+    let scope = crate::session_selector::Scope { directory: &directory, root: &root, cwd: cwd.to_str().ok_or("Invalid working directory")?, custom };
+    crate::session_selector::select(terminal, &scope, Some(journal))
+}
+
+/// Lets the user choose the message before which the session is forked.
+pub fn choose_fork(terminal: &mut Terminal, journal: &Journal) -> Result<Option<String>, &'static str> {
+    let snapshot = journal.fork_messages();
+    let candidates: Vec<_> = list(&snapshot, "messages").iter().filter_map(|entry| Some((field(entry, "entryId")?, field(entry, "text")?))).collect();
+    if candidates.is_empty() {
+        terminal.status(String::from("No messages to fork from"), StatusKind::Replace)?;
+        return Ok(None);
+    }
+    Ok(terminal.select_fork(&candidates)?.map(|index| String::from(candidates[index].0)))
+}
+
+/// Asks whether `/import` may take the place of this session.
+pub fn confirm_import(terminal: &mut Terminal, command: &str) -> Result<bool, &'static str> {
+    let Some(input) = path_command_argument(command, "/import").filter(|path| !path.is_empty()) else {
+        terminal.status(String::from("Usage: /import <path.jsonl>"), StatusKind::Error)?;
+        return Ok(false);
+    };
+    let question = format!("Import session\nReplace current session with {}?", input);
+    let agreed = crate::picker::choose(terminal, &question, &[String::from("Yes"), String::from("No")])? == Some(0);
+    if !agreed { terminal.status(String::from("Import cancelled"), StatusKind::Replace)?; }
+    Ok(agreed)
+}
+
+/// Runs `/export` and returns the path of the file.
+pub fn export_session(args: &Args<'_>, agent_dir: &PathBuf, journal: &Journal, cwd: &PathBuf, trusted: bool, settings: &Value, command: &str)
+    -> Result<String, &'static str> {
+    let output = path_command_argument(command, "/export").filter(|path| !path.is_empty());
+    let Some(output) = output.filter(|path| path.ends_with(".jsonl")) else {
+        return crate::export_html::write(journal, args, agent_dir, cwd, cwd, trusted, &with_theme(settings), output);
+    };
+    let joined = if let Some(relative) = output.strip_prefix("~/") {
+        env::home_dir().ok_or("Could not resolve home directory")?.join(relative)
+    } else { cwd.join(output) };
+    let path = tools::normalize_absolute_find_root(joined.as_path().to_str().ok_or("Invalid export path")?);
+    journal.export_jsonl(&PathBuf::from(path.as_str()))?;
+    Ok(path)
+}
+
+/// What the flags say about trusting the project.
+pub fn trust_flag(args: &Args<'_>) -> Option<bool> {
+    args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve")).map(|flag| flag.0 == "--approve")
+}
+
+pub fn working_directory() -> Result<PathBuf, &'static str> { env::current_dir().map_err(|_| "Could not read working directory") }
 
 /// Moves the session to another place in its tree.
 fn navigate(terminal: &mut Option<Terminal>, transport: &mut PrintTransport<'_>, session: &mut Session, journal: &mut Journal, model: &Value,
@@ -2045,13 +2129,12 @@ fn navigate(terminal: &mut Option<Terminal>, transport: &mut PrintTransport<'_>,
     Ok(Navigation::Done(json::text(&part("editorText")).map(String::from)))
 }
 
-/// Runs a command that the user typed, showing its output as it comes.
-fn run_user_bash(terminal: &mut Terminal, transport: &mut PrintTransport<'_>, command: &str, excluded: bool, settings: &Value, cwd: &PathBuf,
-                 source: crate::extensions::UserBash) -> Result<Result<Value, String>, &'static str> {
+/// Lets the extension that wants to run a command of the user do so, showing its output as it comes.
+fn run_delegated_bash(terminal: &mut Terminal, transport: &mut PrintTransport<'_>, command: &str, excluded: bool, cwd: &PathBuf) -> Result<(), &'static str> {
     let mut deferred = VecDeque::new();
     let mut leaving = false;
-    terminal.begin_run()?;
     terminal.start_bash(command, excluded)?;
+    terminal.begin_run()?;
     let mut failure = None;
     let result = {
         let screen = RefCell::new(&mut *terminal);
@@ -2075,17 +2158,17 @@ fn run_user_bash(terminal: &mut Terminal, transport: &mut PrintTransport<'_>, co
             }
             cancelled || Terminal::signal() != 0 || screen.lost()
         };
-        match source {
-            crate::extensions::UserBash::Operations => transport.with_reach(None, None, |extensions, host| extensions.run_bash_operations(command,
-                cwd.to_str().unwrap_or(""), &mut |chunk| on_chunk(chunk), &mut cancel, host)),
-            _ => tools::run_session_bash(command, settings, Some(&mut on_chunk), Some(&mut cancel)),
-        }
+        transport.with_reach(None, None, |extensions, host| extensions.run_bash_operations(command, cwd.to_str().unwrap_or(""), &mut |chunk| on_chunk(chunk), &mut cancel, host))
     };
     transport.deferred.append(&mut deferred);
     transport.leaving |= leaving;
-    terminal.finish_bash();
     terminal.end_run();
-    failure.map_or(Ok(result), Err)
+    terminal.finish_bash(result.as_ref().ok().cloned());
+    match result {
+        Ok(result) => transport.desk.ran.push(object([("command", text(command)), ("result", result), ("excludeFromContext", Value::Bool(excluded))])),
+        Err(error) => terminal.status(format!("Bash command failed: {}", error), StatusKind::Error)?,
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompts: &[&str], images: Vec<Value>, json_output: bool,
@@ -2125,12 +2208,11 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     let mut sections = refresh_tools(&mut session, &mut transport)?;
     session.restore(journal.messages());
     let mut thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
-    let mut default_thinking = field(settings, "defaultThinkingLevel").map(String::from);
-    let mut default_model = object([("provider", text(field(settings, "defaultProvider").unwrap_or(""))),
-        ("id", text(field(settings, "defaultModel").unwrap_or("")))]);
+    transport.know_defaults();
     let footer_cwd = if terminal.is_some() { interactive_footer_cwd(&cwd, journal) } else { String::new() };
+    transport.desk.place = footer_cwd.clone();
     let mut current_settings = settings.clone();
-    let mut scoped = take_list(&mut transport.params, "scopedModels");
+    take_list(&mut transport.params, "scopedModels");
     let warnings = take_list(&mut transport.params, "startupWarnings");
     let state = (|| {
         let mut state = Value::Null;
@@ -2147,11 +2229,11 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 terminal.header(details)?;
             }
             if terminal.is_fullscreen() {
-                if let Some(notice) = scope_notice(args, settings, Some(&Value::Array(scoped.clone())), &read_keybindings(agent_dir)) {
+                if let Some(notice) = scope_notice(args, settings, Some(&Value::Array(transport.extended.scoped.clone())), &read_keybindings(agent_dir)) {
                     terminal.scope_notice(notice)?;
                 }
             }
-            know_models(terminal, &current_catalog(args, agent_dir, &transport.params)?, &scoped);
+            know_models(terminal, &current_catalog(args, agent_dir, &transport.params)?, &transport.extended.scoped);
             terminal.unfolded = args.has("--verbose");
             show_resources(terminal, &transport, &current_settings, &[])?;
             if let Some(problem) = terminal.theme_problem.take() { terminal.status(problem, StatusKind::Error)?; }
@@ -2180,14 +2262,16 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         }
         let mut job = opened.and_then(|switch| switch.job);
         let mut outcome = job.is_some().then(|| cancelled(false));
-        // The model to use after signing in to the first provider, and what to say then.
-        let mut signed_in: Option<(Value, String)> = None;
-        // The account whose use for the MCP server of Radius is still to be offered.
-        let mut offered: Option<(String, String)> = None;
         loop {
             if let Some(answer) = outcome.take() {
                 if let Some(waiting) = job.take() { job = waiting.answer(&mut transport, terminal.as_mut(), journal, answer)?; }
             }
+            if job.is_none() && !transport.desk.jobs.is_empty() { job = Some(transport.desk.jobs.remove(0)); }
+            if std::mem::take(&mut transport.desk.settings_changed) {
+                current_settings = transport.settings.clone();
+                session.configure(&object([("settings", current_settings.clone())]));
+            }
+            for ran in std::mem::take(&mut transport.desk.ran) { session.record_bash_result(&ran, Some(&mut *journal))?; }
             if std::mem::take(&mut transport.spoken) { session.restore(journal.messages()); }
             if std::mem::take(&mut transport.extended.tools_changed) { sections = refresh_tools(&mut session, &mut transport)?; }
             if std::mem::take(&mut transport.extended.model_changed) {
@@ -2226,7 +2310,6 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 if let Some(sequence) = resume.update(next) { terminal.write(&sequence)?; }
             }
             let owned;
-            let mut cycled: Option<(Value, Option<String>)> = None;
             // Prompts that came too late for the last run, which a failure leaves for the next one.
             let sent = if job.as_ref().is_some_and(|job| job.method != "waitForIdle") { None } else { transport.extended.sent.pop_front() };
             let custom = sent.as_ref().and_then(|sent| sent.custom.clone());
@@ -2264,15 +2347,15 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 terminal.show_queue(&crate::agent::queue_event(&transport.waiting.0, &transport.waiting.1));
                 terminal.set_arguments("thinking", models::available_thinking_levels(Some(&model), None).into_iter()
                     .map(|level| argument(level, String::from(level), String::new())).collect());
-                let deferred = action.is_some();
                 let refreshing = (transport.catalogs.is_some() || transport.signing_in.is_some()).then(|| Instant::now() + Duration::from_millis(100));
-                terminal.view.due = transport.next_due().into_iter().chain(refreshing).min();
-                let configured = match offered.take() {
-                    Some(offer) if signed_in.is_some() => { offered = Some(offer); false }
+                let moving = transport.desk.shell.is_some().then(|| Instant::now() + Duration::from_millis(50));
+                terminal.view.due = transport.next_due().into_iter().chain(refreshing).chain(moving).min();
+                let configured = match transport.desk.offered.take() {
+                    Some(offer) if transport.desk.signed_in.is_some() => { transport.desk.offered = Some(offer); false }
                     Some((id, name)) => crate::login::offer_tools(terminal, agent_dir, &cwd, &id, &name)?,
                     None => false,
                 };
-                let action = if configured { Some(Action::Command("/reload")) } else if signed_in.is_some() { Some(Action::Command("/model")) } else {
+                let action = if configured { Some(Action::Command("/reload")) } else if transport.desk.signed_in.is_some() { Some(Action::Command("/model")) } else {
                     match action { Some(action) => Some(action), None => terminal.input()? }
                 };
                 let command = match action {
@@ -2281,11 +2364,12 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         match action {
                             Action::Shortcut(key) => transport.press_shortcut(&key, Some(terminal), None),
                             _ => {
+                                transport.follow_shell(terminal)?;
                                 transport.refresh_mcp_on(Some(terminal));
                                 transport.wake_extensions(Some(terminal), None);
                                 if transport.catalogs.as_mut().and_then(Refresh::poll).is_some() {
                                     transport.catalogs = None;
-                                    know_models(terminal, &current_catalog(args, agent_dir, &transport.params)?, &scoped);
+                                    know_models(terminal, &current_catalog(args, agent_dir, &transport.params)?, &transport.extended.scoped);
                                 }
                                 if let Some(outcome) = transport.signing_in.as_mut().and_then(|completion| completion.refresh.poll()) {
                                     let Some(Completion { provider, done, deferred, .. }) = transport.signing_in.take() else { continue; };
@@ -2295,10 +2379,10 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                                         terminal.status(format!("{}, but its model catalog could not be refreshed; using cached models.", done), StatusKind::Warning)?;
                                     }
                                     let catalog = current_catalog(args, agent_dir, &transport.params)?;
-                                    know_models(terminal, &catalog, &scoped);
+                                    know_models(terminal, &catalog, &transport.extended.scoped);
                                     // A model that was chosen meanwhile stays.
                                     if deferred && matches!(model, Value::Null) {
-                                        signed_in = first_model(terminal, &catalog, &provider, &done, agent_dir)?;
+                                        transport.desk.signed_in = first_model(terminal, &catalog, &provider, &done, agent_dir)?;
                                     }
                                 }
                             }
@@ -2308,6 +2392,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     }
                     Some(Action::Command(command)) => String::from(command),
                     Some(Action::Interrupt) => {
+                        if let Some(shell) = &transport.desk.shell { shell.stop(); continue; }
                         if !terminal.escape_twice()? { continue; }
                         match field(settings, "doubleEscapeAction") {
                             Some("none") => continue,
@@ -2321,30 +2406,15 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         terminal.restored(texts)?;
                         continue;
                     }
-                    Some(Action::CycleThinking) => {
-                        let levels = models::available_thinking_levels(Some(&model), None);
-                        if levels.len() < 2 {
-                            terminal.status(String::from("Current model does not support thinking"), StatusKind::Replace)?;
-                            continue;
+                    Some(action @ (Action::CycleThinking | Action::ToggleThinking | Action::CycleModel(_))) => {
+                        transport.share(journal)?;
+                        match action {
+                            Action::CycleThinking => transport.next_level(terminal, None)?,
+                            Action::CycleModel(forward) => transport.next_model(terminal, None, &cwd, forward)?,
+                            _ => transport.toggle_thinking(terminal, &cwd)?,
                         }
-                        let index = levels.iter().position(|level| *level == thinking).map_or(0, |index| index + 1);
-                        format!("/thinking {}", levels[index % levels.len()])
-                    }
-                    Some(Action::ToggleThinking) => {
-                        if !deferred { terminal.toggle_thinking()?; }
-                        config::update(agent_dir, &cwd, config::Scope::Global,
-                            vec![config::Update::Field(String::from("hideThinkingBlock"), Value::Bool(terminal.hide_thinking))])?;
+                        transport.settle(journal)?;
                         continue;
-                    }
-                    Some(Action::CycleModel(forward)) => {
-                        let catalog = current_catalog(args, agent_dir, &transport.params)?;
-                        cycled = cycle_model(&catalog, &scoped, &footer_model, forward);
-                        if cycled.is_none() {
-                            terminal.status(String::from(if scoped.is_empty() { "Only one model available" } else { "Only one model in scope" }),
-                                StatusKind::Replace)?;
-                            continue;
-                        }
-                        String::from("/model")
                     }
                     Some(Action::Resumed) => {
                         if let Some((resume, _)) = resume.as_mut() { resume.repeat(); }
@@ -2368,10 +2438,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     terminal.reload_progress(RESOURCES)?;
                     let reloaded = (|| -> Result<(), &'static str> {
                         transport.tell_session(Some(terminal), journal, "session_shutdown", "reload", None)?;
-                        let override_trust = args.flags.iter().rev()
-                            .find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
-                            .map(|flag| flag.0 == "--approve");
-                        let loaded = config::load(agent_dir, &cwd, override_trust);
+                        let loaded = config::load(agent_dir, &cwd, trust_flag(args));
                         trusted = loaded.trusted;
                         current_settings = Value::Object(loaded.values);
                         transport.settings = current_settings.clone();
@@ -2380,9 +2447,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         transport.resources = Some(PromptResources::discover(args, agent_dir, &cwd, trusted, None)?);
                         show_commands(terminal, &transport, &current_settings, &cwd);
                         terminal.reload_settings(&current_settings, &read_keybindings(agent_dir));
-                        default_thinking = field(&current_settings, "defaultThinkingLevel").map(String::from);
-                        default_model = object([("provider", text(field(&current_settings, "defaultProvider").unwrap_or(""))),
-                            ("id", text(field(&current_settings, "defaultModel").unwrap_or("")))]);
+                        transport.know_defaults();
                         session.configure(&object([("settings", current_settings.clone())]));
                         transport.codemode_only = json::get(&current_settings, "codemode")
                             .and_then(|codemode| field(codemode, "mode")) == Some("only");
@@ -2405,262 +2470,18 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     }
                     continue;
                 }
-                if let Some(shell_command) = command.strip_prefix('!') {
-                    let (excluded, shell_command) = if let Some(excluded) = shell_command.strip_prefix('!') {
-                        (true, excluded.trim())
-                    } else { (false, shell_command.trim()) };
-                    if !shell_command.is_empty() {
-                        let event = object([("type", text("user_bash")), ("command", text(shell_command)),
-                            ("excludeFromContext", Value::Bool(excluded)), ("cwd", text(cwd.as_path().to_str().unwrap_or("")))]);
-                        transport.share(journal)?;
-                        let supplied = transport.with_reach(Some(terminal), None, |extensions, host| extensions.user_bash(&event, host));
-                        transport.settle(journal)?;
-                        let supplied = match supplied {
-                            Ok(result) => result,
-                            Err(error) => {
-                                terminal.status(error, StatusKind::Error)?;
-                                continue;
-                            }
-                        };
-                        let result = match supplied {
-                            crate::extensions::UserBash::Result(result) => Ok(result),
-                            source => run_user_bash(terminal, &mut transport, shell_command, excluded, settings, &cwd, source)?,
-                        };
-                        match result {
-                            Ok(result) => {
-                                session.record_bash_result(&object([("command", text(shell_command)),
-                                    ("result", result.clone()), ("excludeFromContext", Value::Bool(excluded))]), Some(journal))?;
-                                terminal.bash(shell_command, excluded, result)?;
-                            }
-                            Err(error) => terminal.status(format!("Bash command failed: {}", error), StatusKind::Error)?,
-                        }
-                        continue;
-                    }
-                }
-                if command == "/model" || command.starts_with("/model ") {
-                    let query = command.strip_prefix("/model ").unwrap_or("").trim();
-                    let mut catalog = current_catalog(args, agent_dir, &transport.params)?;
-                    let (by_cycling, level) = cycled.map_or((None, None), |(model, level)| (Some(model), level));
-                    let cycled = by_cycling.is_some();
-                    let (by_sign_in, notice) = signed_in.take().map_or((None, None), |(model, notice)| (Some(model), Some(notice)));
-                    let find = |catalog: &Catalog| {
-                        let known = if scoped.is_empty() { catalog.available() } else { scoped_models(&scoped) };
-                        model_resolver::exact(query, &known).cloned()
-                    };
-                    let mut exact = by_cycling.or_else(|| find(&catalog));
-                    if exact.is_none() && by_sign_in.is_none() && !query.is_empty() && scoped.is_empty() {
-                        terminal.status(String::from("Refreshing model catalogs…"), StatusKind::Replace)?;
-                        let mut refresh = transport.catalogs.take().unwrap_or_else(|| refresh_catalogs(args, agent_dir, &catalog, None));
-                        let outcome = loop {
-                            if let Some(outcome) = refresh.poll() { break outcome; }
-                            terminal.show_empty_prompt()?;
-                            std::thread::sleep(Duration::from_millis(50));
-                        };
-                        if let Some(problem) = outcome.problem("searching cached models") { terminal.status(problem, StatusKind::Warning)?; }
-                        catalog = current_catalog(args, agent_dir, &transport.params)?;
-                        know_models(terminal, &catalog, &scoped);
-                        exact = find(&catalog);
-                    }
-                    let selection = if let Some(model) = by_sign_in { Some((model, true)) } else if let Some(model) = exact { Some((model, false)) } else {
-                        let models = |catalog: &Catalog| catalog.available().into_iter().cloned().collect::<Vec<_>>();
-                        let mut selector = crate::model_selector::ModelSelector::from_models(models(&catalog), Some(&footer_model), Some(&default_model),
-                            scoped_models(&scoped).into_iter().cloned().collect(), Status::Refreshing);
-                        // The one from the start goes on when the selector closes first.
-                        let at_start = transport.catalogs.is_some();
-                        let mut refresh = Some(transport.catalogs.take().unwrap_or_else(|| refresh_catalogs(args, agent_dir, &catalog, None)));
-                        let mut newer = None;
-                        let selection = terminal.select_model(&mut selector, query, &mut |selector| {
-                            let Some(outcome) = refresh.as_mut().and_then(Refresh::poll) else { return; };
-                            refresh = None;
-                            let Ok(catalog) = current_catalog(args, agent_dir, &transport.params) else { return; };
-                            let scoped = scoped_models(&scoped).into_iter().map(|model|
-                                catalog.model(field(model, "provider").unwrap_or(""), field(model, "id").unwrap_or("")).unwrap_or(model).clone()).collect();
-                            selector.update(models(&catalog), scoped, refresh_status(&catalog, outcome.counted_problem()));
-                            newer = Some(catalog);
-                        })?;
-                        if at_start { transport.catalogs = refresh; }
-                        if let Some(newer) = newer {
-                            catalog = newer;
-                            know_models(terminal, &catalog, &scoped);
-                        }
-                        selection
-                    };
-                    if let Some((selected, persist)) = selection {
-                        let mut params = match model_params(&catalog, &selected, "", journal.id()) {
-                            Ok(params) => params,
-                            Err(error) => { terminal.status(error, StatusKind::Error)?; continue; }
-                        };
-                        let provider = field(&selected, "provider").unwrap_or("");
-                        let id = field(&selected, "id").unwrap_or("");
-                        let next_thinking = models::thinking_level(Some(&selected), None,
-                            level.as_deref().or_else(|| model_thinking(settings, &selected))
-                                .or(default_thinking.as_deref()).unwrap_or(thinking.as_str()));
-                        journal.append_model(provider, id)?;
-                        if persist {
-                            config::update(agent_dir, &cwd, config::Scope::Global, vec![
-                                config::Update::Field(String::from("defaultProvider"), text(provider)),
-                                config::Update::Field(String::from("defaultModel"), text(id)),
-                            ])?;
-                            default_model = selected.clone();
-                            add_to_scope(&mut scoped, &selected, &mut current_settings, agent_dir, &cwd)?;
-                            know_models(terminal, &catalog, &scoped);
-                        }
-                        if next_thinking != thinking {
-                            journal.append_thinking_level(next_thinking)?;
-                            thinking = String::from(next_thinking);
-                        }
-                        set_param(&mut params, "thinkingLevel", text(next_thinking));
-                        transport.params = params;
-                        sections = refresh_tools(&mut session, &mut transport)?;
-                        terminal.status(if let Some(notice) = notice { notice } else if cycled {
-                                let suffix = if thinking == "off" { String::new() } else { format!(" (thinking: {})", thinking) };
-                                format!("Switched to {}{}", field(&selected, "name").unwrap_or(id), suffix)
-                            } else if persist { format!("Default model: {}/{}", provider, id) }
-                            else { format!("Model: {}", id) }, StatusKind::Replace)?;
-                        model = selected.clone();
-                        footer_model = selected;
-                    }
+                if let Some((shell_command, excluded)) = shell_command(command) {
+                    transport.share(journal)?;
+                    let started = transport.desk.delegated.take_if(|line| line == command).is_none()
+                        && transport.start_shell(terminal, None, command, shell_command, excluded)?;
+                    transport.settle(journal)?;
+                    if !started { run_delegated_bash(terminal, &mut transport, shell_command, excluded, &cwd)?; }
                     continue;
                 }
-                if command == "/settings" {
-                    // The menu starts from what is saved, which other commands may have changed since.
-                    let override_trust = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
-                        .map(|flag| flag.0 == "--approve");
-                    let reread = || Value::Object(config::load(agent_dir, &cwd, override_trust).values);
-                    let saved = reread();
-                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
-                    let keybindings = read_keybindings(agent_dir);
-                    let themes: Vec<String> = theme::available().into_iter().map(|(name, _)| name).collect();
-                    let context = crate::settings_selector::Context { settings: &saved, models: &catalog.available(), model: &model, themes: &themes,
-                        keys: ["app.message.followUp", "app.thinking.cycle", "app.message.copy"].map(|action| keybindings.label(action)),
-                        images: terminal.draws_images(), fullscreen: terminal.is_fullscreen() };
-                    crate::settings_selector::select(terminal, &context, &mut |terminal, change| {
-                        config::update(agent_dir, &cwd, config::Scope::Global, vec![change.update])?;
-                        current_settings = reread();
-                        transport.settings = current_settings.clone();
-                        terminal.reload_settings(&current_settings, &keybindings);
-                        session.configure(&object([("settings", current_settings.clone())]));
-                        match change.id {
-                            "autocompact" => interactive_footer(terminal, &footer_cwd, journal, &footer_model, thinking.as_str(), &current_settings),
-                            "skill-commands" => if let Some(resources) = &transport.resources {
-                                terminal.set_commands(resources.interactive_commands(&current_settings), &cwd.to_string_lossy());
-                            },
-                            "http-idle-timeout" => terminal.status(format!("HTTP idle timeout: {}", change.value), StatusKind::Replace)?,
-                            "theme" => terminal.choose_theme(change.value)?,
-                            "cache-warming-mode" => terminal.status(format!("Cache warming: {}", change.value), StatusKind::Replace)?,
-                            "notices" | "show-link-urls" => {
-                                terminal.clear_conversation();
-                                for message in shown_messages(journal) { render_interactive_message(terminal, message, false)?; }
-                            }
-                            "tui-mode" => {
-                                terminal.set_fullscreen(change.value == "fullscreen")?;
-                                terminal.status(format!("TUI mode: {}", change.value), StatusKind::Replace)?;
-                            }
-                            "model-thinking" => {
-                                let (reference, level) = change.value.rsplit_once('=').unwrap_or((change.value, ""));
-                                if reference != model_resolver::reference(&model) { return Ok(()); }
-                                let level = if level.is_empty() { default_thinking.as_deref().unwrap_or("medium") } else { level };
-                                let level = models::thinking_level(Some(&model), None, level);
-                                if level != thinking {
-                                    journal.append_thinking_level(level)?;
-                                    set_param(&mut transport.params, "thinkingLevel", text(level));
-                                    thinking = String::from(level);
-                                    interactive_footer(terminal, &footer_cwd, journal, &footer_model, thinking.as_str(), &current_settings);
-                                }
-                            }
-                            _ => (),
-                        }
-                        Ok(())
-                    })?;
-                    continue;
-                }
-                if command == "/scoped-models" {
-                    let mut catalog = current_catalog(args, agent_dir, &transport.params)?;
-                    let patterns: Vec<String> = match json::get(&current_settings, "enabledModels") {
-                        Some(Value::Array(names)) => names.iter().filter_map(json::text).map(String::from).collect(),
-                        _ => Vec::new(),
-                    };
-                    let configured = |models: &[&Value]| {
-                        if patterns.is_empty() { None } else {
-                            let patterns: Vec<&str> = patterns.iter().map(String::as_str).collect();
-                            let (found, warnings) = model_resolver::scope(&patterns, models);
-                            let mut ids: Vec<String> = found.iter().map(|found| model_resolver::reference(&found.model)).collect();
-                            for pattern in warnings.into_iter().filter_map(|(_, pattern)| pattern) {
-                                if !ids.contains(&pattern) { ids.push(pattern); }
-                            }
-                            Some(ids)
-                        }
-                    };
-                    let limited = !scoped.is_empty();
-                    let enabled = if limited { Some(scoped_models(&scoped).into_iter().map(model_resolver::reference).collect()) }
-                        else { configured(&catalog.available()) };
-                    let mut saved = None;
-                    let mut shown = crate::scoped_models::State::new(enabled);
-                    let at_start = transport.catalogs.is_some();
-                    let mut refresh = Some(transport.catalogs.take().unwrap_or_else(|| refresh_catalogs(args, agent_dir, &catalog, None)));
-                    loop {
-                    let models = catalog.available();
-                    let mut ended = None;
-                    let again = crate::scoped_models::select(terminal, &models, &mut shown, &mut || {
-                        ended = refresh.as_mut().and_then(Refresh::poll);
-                        ended.is_some()
-                    }, &mut |terminal, change| {
-                        match change {
-                            Change::Session(enabled) => {
-                                scoped = crate::scoped_models::scope(enabled, &models);
-                                know_models(terminal, &catalog, &scoped);
-                            }
-                            Change::Save(enabled) => {
-                                let limited = enabled.filter(|ids| ids.len() != models.len()
-                                    || !ids.iter().all(|id| models.iter().any(|model| model_resolver::reference(model) == *id)));
-                                let name = String::from("enabledModels");
-                                let update = match limited {
-                                    Some(ids) => config::Update::Field(name, Value::Array(ids.iter().map(|id| text(id)).collect())),
-                                    None => config::Update::Remove(name),
-                                };
-                                config::update(agent_dir, &cwd, config::Scope::Global, vec![update])?;
-                                saved = Some(limited.map(|ids| Value::Array(ids.iter().map(|id| text(id)).collect())));
-                                terminal.status(String::from("Model selection saved to settings"), StatusKind::Replace)?;
-                            }
-                        }
-                        Ok(())
-                    })?;
-                    let Some(outcome) = ended.filter(|_| again) else { break; };
-                    refresh = None;
-                    catalog = current_catalog(args, agent_dir, &transport.params)?;
-                    if !shown.changed && !limited { shown.enabled = configured(&catalog.available()); }
-                    shown.status = outcome.problem("showing cached models").map_or(Status::Refreshed, Status::Problem);
-                    know_models(terminal, &catalog, &scoped);
-                    }
-                    if at_start { transport.catalogs = refresh; }
-                    if let (Some(saved), Value::Object(fields)) = (saved, &mut current_settings) {
-                        fields.retain(|(name, _)| name != "enabledModels");
-                        if let Some(names) = saved { fields.push((String::from("enabledModels"), names)); }
-                    }
-                    continue;
-                }
-                if command == "/export" || command.starts_with("/export ") {
-                    let output = path_command_argument(command, "/export").filter(|path| !path.is_empty());
-                    let exported: Result<String, &'static str> = (|| {
-                        let path = if let Some(output) = output {
-                            let joined = if let Some(relative) = output.strip_prefix("~/") {
-                                env::home_dir().ok_or("Could not resolve home directory")?.join(relative)
-                            } else { cwd.join(output) };
-                            Some(tools::normalize_absolute_find_root(joined.as_path().to_str().ok_or("Invalid export path")?))
-                        } else { None };
-                        if output.is_some_and(|path| path.ends_with(".jsonl")) {
-                            let path = path.ok_or("Invalid export path")?;
-                            journal.export_jsonl(&PathBuf::from(path.as_str()))?;
-                            return Ok(path);
-                        }
-                        crate::export_html::write(journal, args, agent_dir, &cwd, &cwd, trusted, &with_theme(settings), output)
-                    })();
-                    match exported {
-                        Ok(path) => terminal.status(format!("Session exported to: {}", path), StatusKind::Replace)?,
-                        Err(error) => terminal.status(format!("Failed to export session: {}", error), StatusKind::Error)?,
-                    }
-                    continue;
-                }
+                transport.share(journal)?;
+                let done = transport.menu_command(terminal, &mut None, &cwd, command);
+                transport.settle(journal)?;
+                if done? { continue; }
                 if let Some(args) = asked_for("switchSession") {
                     let path = cwd.join(field(args, "sessionPath").unwrap_or(""));
                     let (directory, _, _) = session_directories(transport.args, agent_dir, settings, &cwd)?;
@@ -2678,12 +2499,13 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     continue;
                 }
                 if command == "/resume" {
-                    let (directory, root, custom) = session_directories(args, agent_dir, settings, &cwd)?;
-                    let scope = crate::session_selector::Scope { directory: &directory, root: &root,
-                        cwd: cwd.to_str().ok_or("Invalid working directory")?, custom };
-                    let named = journal.name().map(String::from);
-                    let picked = crate::session_selector::select(terminal, &scope, Some(&mut *journal))?;
-                    if journal.name() != named.as_deref() { interactive_title(terminal, journal, &cwd)?; }
+                    let (directory, _, _) = session_directories(args, agent_dir, settings, &cwd)?;
+                    let picked = if let Some(Picked::Session(path)) = transport.desk.picked.take() { Some(path) } else {
+                        let named = journal.name().map(String::from);
+                        let picked = choose_session(terminal, args, agent_dir, settings, &cwd, journal)?;
+                        if journal.name() != named.as_deref() { interactive_title(terminal, journal, &cwd)?; }
+                        picked
+                    };
                     if let Some(path) = picked {
                         match open_from_session(terminal, &mut transport, journal, &directory, &cwd, &path, None) {
                             Ok(Some(switch)) => { *next = Some(switch); break; }
@@ -2694,15 +2516,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     continue;
                 }
                 if command == "/import" || command.starts_with("/import ") {
-                    let Some(input) = path_command_argument(command, "/import").filter(|path| !path.is_empty()) else {
-                        terminal.status(String::from("Usage: /import <path.jsonl>"), StatusKind::Error)?;
-                        continue;
-                    };
-                    let question = format!("Import session\nReplace current session with {}?", input);
-                    if crate::picker::choose(terminal, &question, &[String::from("Yes"), String::from("No")])? != Some(0) {
-                        terminal.status(String::from("Import cancelled"), StatusKind::Replace)?;
-                        continue;
-                    }
+                    let ready = matches!(transport.desk.picked.take(), Some(Picked::Import)) || confirm_import(terminal, command)?;
+                    let Some(input) = path_command_argument(command, "/import").filter(|_| ready) else { continue; };
                     let (directory, _, _) = session_directories(args, agent_dir, settings, &cwd)?;
                     let source = if let (Some(relative), Some(home)) = (input.strip_prefix("~/"), env::home_dir()) { home.join(relative) }
                         else { cwd.join(input) };
@@ -2711,126 +2526,6 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         Ok(Some(switch)) => { *next = Some(switch); break; }
                         Ok(None) => terminal.status(String::from("Import cancelled"), StatusKind::Replace)?,
                         Err(error) => terminal.status(format!("Failed to import session: {}", error), StatusKind::Error)?,
-                    }
-                    continue;
-                }
-                if command == "/name" || command.starts_with("/name ") {
-                    if let Some(name) = command.strip_prefix("/name ").map(str::trim) {
-                        let normalized = session_file::sanitize_name(name);
-                        journal.set_name(&normalized)?;
-                        let event = object([("type", text("session_info_changed")), ("name", text(&normalized))]);
-                        transport.tell(Some(terminal), journal, event)?;
-                        interactive_title(terminal, journal, &cwd)?;
-                        if normalized != name {
-                            terminal.status(format!("Session name was normalized from {} to {}",
-                                json::stringify(&text(name)), json::stringify(&text(&normalized))), StatusKind::Warning)?;
-                        }
-                        terminal.status(format!("Session name set: {}", normalized), StatusKind::Info)?;
-                    } else if let Some(name) = journal.name() {
-                        terminal.status(format!("Session name: {}", name), StatusKind::Info)?;
-                    } else {
-                        terminal.status(String::from("Usage: /name <name>"), StatusKind::Warning)?;
-                    }
-                    continue;
-                }
-                if command == "/share" {
-                    share(terminal, &transport, journal, &cwd, settings)?;
-                    continue;
-                }
-                if command == "/bug" || command.starts_with("/bug ") {
-                    report_bug(terminal, &mut transport, &session, journal, command.strip_prefix("/bug").unwrap_or("").trim(), &cwd, &thinking)?;
-                    continue;
-                }
-                if command == "/copy" {
-                    if let Some(reply) = last_assistant_reply(session.messages()) {
-                        terminal.copy(reply.as_str(), "Copied last agent message to clipboard")?;
-                    } else {
-                        terminal.status(String::from("No agent messages to copy yet."), StatusKind::Error)?;
-                    }
-                    continue;
-                }
-                if command == "/session" {
-                    terminal.session_info(theme::later(|| interactive_session_info(journal, &model, settings)))?;
-                    continue;
-                }
-                if command == "/changelog" {
-                    terminal.markdown_panel("What's New", crate::changelog::markdown(&changelog(&cwd)))?;
-                    continue;
-                }
-                if command == "/hotkeys" {
-                    terminal.markdown_panel("Keyboard Shortcuts", interactive_hotkeys(&read_keybindings(agent_dir)))?;
-                    continue;
-                }
-                if command == "/logout" {
-                    let catalog = match current_catalog(args, agent_dir, &transport.params) {
-                        Ok(catalog) => catalog,
-                        Err(error) => {
-                            terminal.status(format!("Could not read stored credentials: {}", error), StatusKind::Error)?;
-                            continue;
-                        }
-                    };
-                    let options = crate::login::stored(&catalog);
-                    if options.is_empty() {
-                        terminal.status(String::from("No stored credentials to remove. /logout only removes credentials saved by /login; environment variables and models.json config are unchanged."), StatusKind::Replace)?;
-                    } else if let Some(index) = crate::login::select_logout(terminal, &options)? {
-                        let crate::login::Choice { id, name, oauth, .. } = &options[index];
-                        let removed = storage::locked_with_attempts(agent_dir, "auth.json", true, storage::PATIENT, |path| {
-                            let mut stored = storage::read(path, true)?;
-                            stored.retain(|(key, _)| key != id);
-                            storage::replace_private(path, &Value::Object(stored))
-                        });
-                        match removed {
-                            Ok(()) => {
-                                if field(&model, "provider") == Some(id.as_str()) { renew_key(args, agent_dir, &model, &thinking, journal, &mut transport.params)?; }
-                                know_models(terminal, &current_catalog(args, agent_dir, &transport.params)?, &scoped);
-                                terminal.status(if *oauth { format!("Logged out of {}", name) } else {
-                                    format!("Removed stored API key for {}. Environment variables and models.json config are unchanged.", name)
-                                }, StatusKind::Replace)?;
-                            }
-                            Err(error) => terminal.status(format!("Logout failed: {}", error), StatusKind::Error)?,
-                        }
-                    }
-                    continue;
-                }
-                if command == "/login" || command.starts_with("/login ") {
-                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
-                    let reference = command.strip_prefix("/login").unwrap_or("").trim();
-                    let Some(provider) = crate::login::login(terminal, agent_dir, &catalog, reference)? else { continue; };
-                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
-                    know_models(terminal, &catalog, &scoped);
-                    let done = if provider.oauth { format!("Logged in to {}", provider.name) } else { format!("Saved API key for {}", provider.name) };
-                    let refresh = refresh_catalogs(args, agent_dir, &catalog, Some(&provider.id));
-                    let first = matches!(model, Value::Null);
-                    let deferred = first && catalog.default_id(&provider.id).is_some_and(|id|
-                        !catalog.available().iter().any(|model| field(model, "provider") == Some(provider.id.as_str()) && field(model, "id") == Some(id)));
-                    if deferred {
-                        let file = agent_dir.join("auth.json");
-                        terminal.status(format!("{}. Credentials saved to {}. Refreshing model catalog…", done, file.to_string_lossy()), StatusKind::Replace)?;
-                    } else if first {
-                        signed_in = first_model(terminal, &catalog, &provider.id, &done, agent_dir)?;
-                    } else {
-                        if field(&model, "provider") == Some(provider.id.as_str()) {
-                            renew_key(args, agent_dir, &model, &thinking, journal, &mut transport.params)?;
-                        }
-                        terminal.status(format!("{}. Credentials saved to {}", done, agent_dir.join("auth.json").to_string_lossy()), StatusKind::Replace)?;
-                    }
-                    if provider.oauth && provider.id == "radius" { offered = Some((provider.id.clone(), provider.name.clone())); }
-                    transport.signing_in = Some(Completion { refresh, provider: provider.id, done, deferred });
-                    continue;
-                }
-                if command == "/trust" {
-                    let path = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
-                    match crate::trust::saved_decision(agent_dir, &path) {
-                        Ok(saved) => {
-                            if let Some(updates) = terminal.select_trust(&path, saved.as_ref(), trusted)? {
-                                let decision = crate::terminal::trust_label(updates[0].1 == Some(true));
-                                match crate::trust::update(agent_dir, updates) {
-                                    Ok(()) => terminal.status(format!("Saved trust decision: {}. Restart pi for this to take effect.", decision), StatusKind::Replace)?,
-                                    Err(error) => terminal.status(String::from(error), StatusKind::Error)?,
-                                }
-                            }
-                        }
-                        Err(error) => terminal.status(String::from(error), StatusKind::Error)?,
                     }
                     continue;
                 }
@@ -2846,18 +2541,9 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         };
                         String::from(leaf)
                     } else {
-                        let snapshot = journal.fork_messages();
-                        let candidates: Vec<_> = match json::get(&snapshot, "messages") {
-                            Some(Value::Array(entries)) => entries.iter()
-                                .filter_map(|entry| Some((field(entry, "entryId")?, field(entry, "text")?))).collect(),
-                            _ => Vec::new(),
-                        };
-                        if candidates.is_empty() {
-                            terminal.status(String::from("No messages to fork from"), StatusKind::Replace)?;
-                            continue;
-                        }
-                        let Some(index) = terminal.select_fork(&candidates)? else { continue; };
-                        String::from(candidates[index].0)
+                        let entry = if let Some(Picked::Fork(entry)) = transport.desk.picked.take() { Some(entry) } else { choose_fork(terminal, journal)? };
+                        let Some(entry) = entry else { continue; };
+                        entry
                     };
                     let forked: Result<Option<Option<String>>, &'static str> = (|| {
                         if transport.vetoed(Some(terminal), journal, object([("type", text("session_before_fork")),
@@ -2872,6 +2558,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         let (next, draft) = journal.fork_for_rpc(Some(&target), at, directory.as_ref(), id.trim())?;
                         let target = next.path().as_path().to_str().filter(|path| !path.is_empty());
                         transport.tell_session(Some(terminal), journal, "session_shutdown", "fork", target)?;
+                        transport.end_shell();
                         *journal = next;
                         transport.set_session(journal);
                         transport.reload_extensions(&cwd, &cwd, false, Some(terminal))?;
@@ -2896,31 +2583,6 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         }
                         Ok(None) => (),
                         Err(error) => terminal.status(String::from(error), StatusKind::Error)?,
-                    }
-                    continue;
-                }
-                if command == "/thinking" || command.starts_with("/thinking ") {
-                    let levels = models::available_thinking_levels(Some(&model), None);
-                    let selection = if let Some(requested) = command.strip_prefix("/thinking ").map(str::trim) {
-                        let level = levels.iter().find(|level| level.eq_ignore_ascii_case(requested)).copied();
-                        if level.is_none() {
-                            terminal.status(format!("Unknown thinking level \"{}\". Available levels: {}.",
-                                requested, levels.join(", ")), StatusKind::Error)?;
-                        }
-                        level.map(|level| (level, false))
-                    } else { terminal.select_thinking(&levels, thinking.as_str(), default_thinking.as_deref().unwrap_or("medium"))? };
-                    if let Some((level, persist)) = selection {
-                        if persist {
-                            config::update(agent_dir, &cwd, config::Scope::Global,
-                                vec![config::Update::Field(String::from("defaultThinkingLevel"), text(level))])?;
-                            default_thinking = Some(String::from(level));
-                        }
-                        if level != thinking {
-                            journal.append_thinking_level(level)?;
-                            set_param(&mut transport.params, "thinkingLevel", text(level));
-                            thinking = String::from(level);
-                        }
-                        terminal.status(format!("{}: {}", if persist { "Default thinking level" } else { "Thinking level" }, level), StatusKind::Replace)?;
                     }
                     continue;
                 }
@@ -2956,7 +2618,12 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     continue;
                 }
                 let mut chosen = None;
-                while let Some(target) = choose_entry(terminal.as_mut().unwrap(), journal, settings, chosen.take())? {
+                let mut picked = match transport.desk.picked.take() {
+                    // The entries that the end of the run added belong to what is left now.
+                    Some(Picked::Tree(target)) => journal.prepare_tree_navigation(&target.id).map(|preparation| Target { preparation, ..target }),
+                    _ => None,
+                };
+                while let Some(target) = match picked.take() { Some(target) => Some(target), None => choose_entry(terminal.as_mut().unwrap(), journal, settings, chosen.take())? } {
                     match navigate(&mut terminal, &mut transport, &mut session, journal, &model, &target)? {
                         Navigation::Done(draft) => {
                             sections = refresh_tools(&mut session, &mut transport)?;
@@ -3008,6 +2675,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 next.append_thinking_level(thinking.as_str())?;
                 let target = next.path().as_path().to_str().filter(|path| !path.is_empty()).map(String::from);
                 transport.tell_session(terminal.as_mut(), journal, "session_shutdown", "new", target.as_deref())?;
+                transport.end_shell();
                 *journal = next;
                 state = Value::Null;
                 transport.set_session(journal);
@@ -3089,6 +2757,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         }
         Ok(state)
     })();
+    transport.end_shell();
     let terminal_lost = terminal.as_ref().is_some_and(|terminal| terminal.lost());
     if terminal_lost && Terminal::signal() == 0 { bug_report::record_terminal_loss(agent_dir, journal, cwd.to_str().unwrap_or("")); }
     let interactive_quit = terminal.is_some() && !terminal_lost && Terminal::signal() == 0 && state.is_ok() && next.is_none();
@@ -3132,7 +2801,7 @@ fn presentation(transport: &PrintTransport<'_>, journal: &Journal) -> Value {
 }
 
 /// Runs `/share`.
-fn share(terminal: &mut Terminal, transport: &PrintTransport<'_>, journal: &Journal, cwd: &PathBuf, settings: &Value) -> Result<(), &'static str> {
+pub fn share(terminal: &mut Terminal, transport: &PrintTransport<'_>, journal: &Journal, cwd: &PathBuf, settings: &Value) -> Result<(), &'static str> {
     let destination = field(settings, "sessionShareDestination").unwrap_or("auto");
     let failed = |error: &str| Outcome::Failed(format!("Failed to export session: {}", error));
     if destination != "gist" {
@@ -3197,16 +2866,18 @@ fn write_summary(terminal: &mut Terminal, transport: &mut PrintTransport<'_>, me
 }
 
 /// Runs `/bug`.
-fn report_bug(terminal: &mut Terminal, transport: &mut PrintTransport<'_>, session: &Session, journal: &mut Journal, hint: &str, cwd: &PathBuf, thinking: &str) -> Result<(), &'static str> {
+pub fn report_bug(terminal: &mut Terminal, transport: &mut PrintTransport<'_>, journal: &mut Journal, hint: &str, cwd: &PathBuf) -> Result<(), &'static str> {
     let cancelled = |terminal: &mut Terminal| terminal.status(String::from("Bug report cancelled"), StatusKind::Replace);
     let model = json::get(&transport.params, "plain").cloned().unwrap_or(Value::Null);
+    let messages = journal.messages();
+    let thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
     let Some(wishes) = bug_report::ask(terminal, hint, &model)? else { return cancelled(terminal); };
     if wishes.upload && env::var("PI_OFFLINE").is_ok_and(|value| !value.is_empty()) {
         return terminal.status(String::from("Uploading bug reports requires online mode. Use Export as Zip instead."), StatusKind::Error);
     }
     let mut summary = None;
     if wishes.summary {
-        summary = match write_summary(terminal, transport, session.messages(), wishes.hint.as_deref()) {
+        summary = match write_summary(terminal, transport, &messages, wishes.hint.as_deref()) {
             Ok(None) => return cancelled(terminal),
             Ok(summary) => summary,
             Err(error) => return terminal.status(format!("Failed to write bug report summary: {}", error), StatusKind::Error),
@@ -3215,8 +2886,8 @@ fn report_bug(terminal: &mut Terminal, transport: &mut PrintTransport<'_>, sessi
     let catalog = current_catalog(transport.args, transport.agent_dir, &transport.params)?;
     let shared = if wishes.transcript { Some(journal.branch_records(Some(presentation(transport, journal)))?) } else { None };
     let choices = bug_report::Choices { hint: wishes.hint, transcript: wishes.transcript, summary };
-    let report = bug_report::Report::new(choices, bug_report::Subject { journal: &*journal, messages: session.messages().len(), model: &model, catalog: &catalog,
-        thinking, extensions: &transport.extensions.loaded, problems: &transport.extension_problems,
+    let report = bug_report::Report::new(choices, bug_report::Subject { journal: &*journal, messages: messages.len(), model: &model, catalog: &catalog,
+        thinking: &thinking, extensions: &transport.extensions.loaded, problems: &transport.extension_problems,
         settings: config::resource_settings(transport.agent_dir, cwd, transport.trusted), crashes: bug_report::crashes(transport.agent_dir), session: shared });
     let report = match report {
         Ok(report) => report,
@@ -3239,7 +2910,7 @@ fn report_bug(terminal: &mut Terminal, transport: &mut PrintTransport<'_>, sessi
     terminal.status(format!("Bug report exported to: {}\nReport ID: {}", path, report.id), StatusKind::Replace)
 }
 
-fn last_assistant_reply(messages: &[Value]) -> Option<String> {
+pub fn last_assistant_reply(messages: &[Value]) -> Option<String> {
     for message in messages.iter().rev() {
         if field(message, "role") != Some("assistant") { continue; }
         let Some(Value::Array(blocks)) = json::get(message, "content") else { continue; };
@@ -3252,7 +2923,7 @@ fn last_assistant_reply(messages: &[Value]) -> Option<String> {
 }
 
 /// The messages of a session with the entries that extensions may draw between them.
-fn shown_messages(journal: &Journal) -> Vec<Value> {
+pub fn shown_messages(journal: &Journal) -> Vec<Value> {
     if !journal.entries().iter().any(|entry| field(entry, "type") == Some("custom")) { return journal.messages(); }
     let projection = journal.projection();
     list(&projection, "entries").iter().flat_map(|shown| match json::get(shown, "sourceEntry") {
@@ -3349,7 +3020,7 @@ fn path_command_argument<'a>(text: &'a str, command: &str) -> Option<&'a str> {
     } else { argument.split_whitespace().next() }
 }
 
-fn interactive_title(terminal: &Terminal, journal: &Journal, cwd: &PathBuf) -> Result<(), &'static str> {
+pub fn interactive_title(terminal: &Terminal, journal: &Journal, cwd: &PathBuf) -> Result<(), &'static str> {
     let directory = field(journal.header(), "cwd").unwrap_or(cwd.as_path().to_str().unwrap_or(""));
     let basename = directory.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     let title = match journal.name().filter(|name| !name.is_empty()) {
@@ -3391,7 +3062,7 @@ fn footer_tokens(count: u64) -> String {
     }
 }
 
-fn interactive_session_info(journal: &Journal, model: &Value, settings: &Value) -> String {
+pub fn interactive_session_info(journal: &Journal, model: &Value, settings: &Value) -> String {
     let path = journal.path().as_path().to_str().filter(|path| !path.is_empty());
     let stats = journal.stats(journal.id(), path, model);
     let count = |key: &str| footer_number::<u64>(&stats, key).unwrap_or(0);
@@ -3424,7 +3095,7 @@ fn interactive_session_info(journal: &Journal, model: &Value, settings: &Value) 
     info
 }
 
-fn interactive_footer(terminal: &mut Terminal, cwd: &str, journal: &Journal, model: &Value, thinking: &str, settings: &Value) {
+pub fn interactive_footer(terminal: &mut Terminal, cwd: &str, journal: &Journal, model: &Value, thinking: &str, settings: &Value) {
     let stats = journal.stats(journal.id(), None, model);
     let mut parts = Vec::new();
     if let Some(tokens) = json::get(&stats, "tokens") {
@@ -3467,14 +3138,14 @@ fn interactive_footer(terminal: &mut Terminal, cwd: &str, journal: &Journal, mod
     terminal.set_footer(cwd, parts.join(" "), provider, name, thinking);
 }
 
-fn read_keybindings(agent_dir: &PathBuf) -> crate::keybindings::Keybindings {
+pub fn read_keybindings(agent_dir: &PathBuf) -> crate::keybindings::Keybindings {
     let configured = fs::read_to_string(agent_dir.join("keybindings.json")).ok()
         .and_then(|source| json::parse(source.trim_start_matches('\u{feff}')).ok())
         .unwrap_or(Value::Null);
     crate::keybindings::Keybindings::load(&configured)
 }
 
-fn interactive_hotkeys(bindings: &crate::keybindings::Keybindings) -> String {
+pub fn interactive_hotkeys(bindings: &crate::keybindings::Keybindings) -> String {
     let sections: &[(&str, &[(&[&str], &str)])] = &[
         ("Navigation", &[
             (&["tui.editor.cursorUp", "tui.editor.cursorDown", "tui.editor.cursorLeft", "tui.editor.cursorRight"], "Move cursor / browse history"),
@@ -4417,7 +4088,7 @@ impl PrintTransport<'_> {
 }
 
 /// A command of an extension that waits for the program.
-struct Job {
+pub struct Job {
     extensions: Extensions,
     method: String,
     args: Value,
@@ -4425,7 +4096,7 @@ struct Job {
 
 impl Job {
     /// Notes what a command wants next, or that it ended.
-    fn next(extensions: Extensions, step: crate::extensions::Step) -> Option<Job> {
+    pub fn next(extensions: Extensions, step: crate::extensions::Step) -> Option<Job> {
         match step {
             crate::extensions::Step::Done => None,
             crate::extensions::Step::Request(method, args) => Some(Job { extensions, method, args }),

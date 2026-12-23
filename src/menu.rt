@@ -1,0 +1,528 @@
+#![dialect(Rust)]
+
+//! The commands of the interactive mode that leave the session where it is. They read the session as the extensions see
+//! it and change it the way that extensions do, so they work the same while the agent runs.
+
+use crate::extension_host::Queues;
+use crate::extensions::{Host, Step};
+use crate::json::{self, Value};
+use crate::model_resolver;
+use crate::model_selector::{same_model, ModelSelector, Status};
+use crate::models;
+use crate::print::*;
+use crate::remote_catalog::Refresh;
+use crate::scoped_models::Change;
+use crate::session_file::{self, Journal};
+use crate::settings as config;
+use crate::storage;
+use crate::terminal::{StatusKind, Terminal};
+use crate::theme;
+use crate::wire::{field, object, text};
+use std::fs;
+use std::path::PathBuf;
+use std::string::{String, ToString};
+use std::time::Duration;
+use std::vec::Vec;
+
+/// What the commands keep between them.
+#[derive(Default)]
+pub struct Desk {
+    pub default_model: Option<Value>,
+    pub default_thinking: Option<String>,
+    /// The working directory as the footer names it.
+    pub place: String,
+    pub settings_changed: bool,
+    /// The model to use after signing in to the first provider, and what to say then.
+    pub signed_in: Option<(Value, String)>,
+    /// The account whose use for the MCP server of Radius is still to be offered.
+    pub offered: Option<(String, String)>,
+    /// What was chosen for a command that has to end the run first.
+    pub picked: Option<Picked>,
+    /// Commands of extensions that began during a run and wait for the program.
+    pub jobs: Vec<Job>,
+    /// The command that runs after `!`, and what the session has yet to record of those that ended.
+    pub shell: Option<crate::user_bash::Shell>,
+    pub ran: Vec<Value>,
+    /// A command that an extension runs once nothing else does.
+    pub delegated: Option<String>,
+}
+
+pub enum Picked { Session(String), Import, Fork(String), Tree(Target) }
+
+/// What became of a line that was typed while the agent works.
+pub enum Taken {
+    Done,
+    /// The command needs the run to end.
+    Ends,
+    /// It waits for the end of the run.
+    Waits,
+    /// It is for the model.
+    Message,
+}
+
+type Queued<'a, 'b> = &'a mut Option<Queues<'b>>;
+
+fn lend<'a>(queues: &'a mut Option<Queues<'_>>) -> Option<Queues<'a>> {
+    queues.as_mut().map(|(steer, follow_up)| (&mut **steer, &mut **follow_up))
+}
+
+impl PrintTransport<'_> {
+    fn ask(&mut self, terminal: &mut Terminal, queues: Queued<'_, '_>, method: &str, args: &Value) -> Result<Value, String> {
+        self.with_reach(Some(terminal), lend(queues), |_, host| host.request(method, args))
+    }
+
+    fn current_model(&self) -> Value { json::get(&self.params, "plain").cloned().unwrap_or(Value::Null) }
+
+    fn current_level(&self) -> String { String::from(field(&self.params, "thinkingLevel").unwrap_or("off")) }
+
+    fn draw_footer(&self, terminal: &mut Terminal) {
+        interactive_footer(terminal, &self.desk.place, &self.extended.view, &self.current_model(), &self.current_level(), &self.settings);
+    }
+
+    /// The session as it is now, which may be written to.
+    fn session_copy(&self) -> Result<Journal, &'static str> {
+        let mut journal = Journal::in_memory("")?;
+        journal.follow(&self.extended.view, false)?;
+        Ok(journal)
+    }
+
+    fn update_setting(&self, cwd: &PathBuf, name: &str, value: Value) -> Result<(), &'static str> {
+        config::update(self.agent_dir, cwd, config::Scope::Global, vec![config::Update::Field(String::from(name), value)])
+    }
+
+    /// Uses another model from now on, and by default if it is to be kept.
+    fn change_model(&mut self, terminal: &mut Terminal, queues: Queued<'_, '_>, cwd: &PathBuf, model: &Value, level: Option<&str>, keep: bool)
+        -> Result<bool, &'static str> {
+        let mut wish = object([("model", model.clone()), ("source", text(if level.is_some() { "cycle" } else { "set" }))]);
+        if let Some(level) = level.filter(|level| !level.is_empty()) { set_param(&mut wish, "level", text(level)); }
+        match self.ask(terminal, queues, "menu.setModel", &wish) {
+            Ok(Value::Bool(true)) => (),
+            Ok(_) => {
+                terminal.status(format!("No API key for {}", model_resolver::reference(model)), StatusKind::Error)?;
+                return Ok(false);
+            }
+            Err(error) => { terminal.status(error, StatusKind::Error)?; return Ok(false); }
+        }
+        if keep {
+            config::update(self.agent_dir, cwd, config::Scope::Global, vec![
+                config::Update::Field(String::from("defaultProvider"), text(field(model, "provider").unwrap_or(""))),
+                config::Update::Field(String::from("defaultModel"), text(field(model, "id").unwrap_or(""))),
+            ])?;
+            self.desk.default_model = Some(model.clone());
+            add_to_scope(&mut self.extended.scoped, model, &mut self.settings, self.agent_dir, cwd)?;
+            self.desk.settings_changed = true;
+            know_models(terminal, &self.catalog()?, &self.extended.scoped);
+        }
+        self.draw_footer(terminal);
+        Ok(true)
+    }
+
+    fn change_level(&mut self, terminal: &mut Terminal, queues: Queued<'_, '_>, level: &str) -> Result<(), &'static str> {
+        if let Err(error) = self.ask(terminal, queues, "setThinkingLevel", &object([("level", text(level))])) { terminal.status(error, StatusKind::Error)?; }
+        self.draw_footer(terminal);
+        Ok(())
+    }
+
+    /// Goes to the next model that is chosen for this, or to the one before.
+    pub fn next_model(&mut self, terminal: &mut Terminal, mut queues: Option<Queues<'_>>, cwd: &PathBuf, forward: bool) -> Result<(), &'static str> {
+        let Some((model, level)) = cycle_model(&self.catalog()?, &self.extended.scoped, &self.current_model(), forward) else {
+            return terminal.status(String::from(if self.extended.scoped.is_empty() { "Only one model available" } else { "Only one model in scope" }), StatusKind::Replace);
+        };
+        if !self.change_model(terminal, &mut queues, cwd, &model, Some(level.as_deref().unwrap_or("")), false)? { return Ok(()); }
+        let level = self.current_level();
+        let suffix = if level == "off" { String::new() } else { format!(" (thinking: {})", level) };
+        terminal.status(format!("Switched to {}{}", field(&model, "name").or(field(&model, "id")).unwrap_or(""), suffix), StatusKind::Replace)
+    }
+
+    pub fn next_level(&mut self, terminal: &mut Terminal, mut queues: Option<Queues<'_>>) -> Result<(), &'static str> {
+        let levels = models::available_thinking_levels(Some(&self.current_model()), None);
+        if levels.len() < 2 { return terminal.status(String::from("Current model does not support thinking"), StatusKind::Replace); }
+        let current = self.current_level();
+        let next = levels.iter().position(|level| *level == current).map_or(0, |index| index + 1) % levels.len();
+        self.change_level(terminal, &mut queues, levels[next])?;
+        terminal.status(format!("Thinking level: {}", levels[next]), StatusKind::Replace)
+    }
+
+    /// Shows or hides thinking, now and by default.
+    pub fn toggle_thinking(&mut self, terminal: &mut Terminal, cwd: &PathBuf) -> Result<(), &'static str> {
+        terminal.toggle_thinking()?;
+        self.update_setting(cwd, "hideThinkingBlock", Value::Bool(terminal.hide_thinking))
+    }
+
+    /// Takes a line that was typed while the agent works.
+    pub fn take_command(&mut self, terminal: &mut Terminal, queues: Queues<'_>, line: &str) -> Result<Taken, &'static str> {
+        let cwd = working_directory()?;
+        let mut queues = Some(queues);
+        let name = line.split_whitespace().next().unwrap_or("");
+        // An extension that is at work cannot be asked for something else.
+        let busy = self.extended.depth() > 0;
+        match name {
+            "/new" | "/clone" | "/quit" if line == name => return Ok(Taken::Ends),
+            "/compact" => return Ok(Taken::Ends),
+            "/reload" if line == name => {
+                let what = if self.is_compacting() { "compaction to finish" } else { "the current response to finish" };
+                terminal.status(format!("Wait for {} before reloading.", what), StatusKind::Warning)?;
+                return Ok(Taken::Done);
+            }
+            "/resume" if line == name => {
+                let mut journal = self.session_copy()?;
+                let named = journal.name().map(String::from);
+                let path = choose_session(terminal, self.args, self.agent_dir, &self.settings, &cwd, &mut journal)?;
+                self.extended.keep(&journal)?;
+                if journal.name() != named.as_deref() { interactive_title(terminal, &journal, &cwd)?; }
+                return Ok(self.pick(path.map(Picked::Session)));
+            }
+            "/import" => {
+                let ready = confirm_import(terminal, line)?;
+                return Ok(self.pick(ready.then_some(Picked::Import)));
+            }
+            "/fork" if line == name => {
+                let entry = choose_fork(terminal, &self.extended.view)?;
+                return Ok(self.pick(entry.map(Picked::Fork)));
+            }
+            "/tree" if line == name => {
+                if self.extended.view.entries().is_empty() {
+                    terminal.status(String::from("No entries in session"), StatusKind::Replace)?;
+                    return Ok(Taken::Done);
+                }
+                let mut journal = self.session_copy()?;
+                let target = choose_entry(terminal, &mut journal, &self.settings, None)?;
+                self.extended.keep(&journal)?;
+                return Ok(self.pick(target.map(Picked::Tree)));
+            }
+            _ => (),
+        }
+        if self.menu_command(terminal, &mut queues, &cwd, line)? { return Ok(Taken::Done); }
+        if let Some(args) = crate::mcp_command::arguments(line).filter(|_| self.extensions.builtin("mcp")) {
+            if busy { return Ok(Taken::Waits); }
+            if let Err(error) = self.mcp_command(Some(terminal), args) { crate::write(2, &format!("Extension error: {}\n", error)); }
+            return Ok(Taken::Done);
+        }
+        if !self.extensions.commands().iter().any(|command| field(command, "name") == name.strip_prefix('/')) { return Ok(Taken::Message); }
+        if busy { return Ok(Taken::Waits); }
+        match self.with_reach(Some(terminal), lend(&mut queues), |extensions, host| extensions.command(line, host)) {
+            Ok(None) => return Ok(Taken::Message),
+            Ok(Some(step)) => {
+                // Another session or place in it is only there once the run is over.
+                let ends = matches!(&step, Step::Request(method, _) if method != "waitForIdle");
+                self.desk.jobs.extend(Job::next(self.extensions.clone(), step));
+                if ends { return Ok(Taken::Ends); }
+            }
+            Err(error) => { crate::write(2, &format!("Extension error: {}\n", error)); }
+        }
+        Ok(Taken::Done)
+    }
+
+    fn pick(&mut self, picked: Option<Picked>) -> Taken {
+        self.desk.picked = picked;
+        if self.desk.picked.is_some() { Taken::Ends } else { Taken::Done }
+    }
+
+    /// Runs a command that leaves the session where it is. Says whether it was one.
+    pub fn menu_command(&mut self, terminal: &mut Terminal, queues: Queued<'_, '_>, cwd: &PathBuf, command: &str) -> Result<bool, &'static str> {
+        let (name, argument) = command.split_once(' ').map_or((command, None), |(name, argument)| (name, Some(argument.trim())));
+        if argument.is_some() && !matches!(name, "/model" | "/export" | "/name" | "/bug" | "/login" | "/thinking") { return Ok(false); }
+        match name {
+            "/model" => self.menu_model(terminal, queues, cwd, argument.unwrap_or(""))?,
+            "/thinking" => self.menu_thinking(terminal, queues, cwd, argument)?,
+            "/settings" => self.menu_settings(terminal, queues, cwd)?,
+            "/scoped-models" => self.menu_scope(terminal, cwd)?,
+            "/export" => {
+                match export_session(self.args, self.agent_dir, &self.extended.view, cwd, self.trusted, &self.settings, command) {
+                    Ok(path) => terminal.status(format!("Session exported to: {}", path), StatusKind::Replace)?,
+                    Err(error) => terminal.status(format!("Failed to export session: {}", error), StatusKind::Error)?,
+                }
+            }
+            "/name" => {
+                if let Some(name) = argument {
+                    let normalized = session_file::sanitize_name(name);
+                    if let Err(error) = self.ask(terminal, queues, "setSessionName", &object([("name", text(name))])) { terminal.status(error, StatusKind::Error)?; }
+                    interactive_title(terminal, &self.extended.view, cwd)?;
+                    self.draw_footer(terminal);
+                    if normalized != name {
+                        terminal.status(format!("Session name was normalized from {} to {}",
+                            json::stringify(&text(name)), json::stringify(&text(&normalized))), StatusKind::Warning)?;
+                    }
+                    terminal.status(format!("Session name set: {}", normalized), StatusKind::Info)?;
+                } else if let Some(name) = self.extended.view.name() {
+                    terminal.status(format!("Session name: {}", name), StatusKind::Info)?;
+                } else {
+                    terminal.status(String::from("Usage: /name <name>"), StatusKind::Warning)?;
+                }
+            }
+            "/share" => share(terminal, self, &self.extended.view, cwd, &self.settings)?,
+            "/bug" => {
+                let mut journal = self.session_copy()?;
+                report_bug(terminal, self, &mut journal, argument.unwrap_or(""), cwd)?;
+                self.extended.keep(&journal)?;
+            }
+            "/copy" => {
+                if let Some(reply) = last_assistant_reply(&self.extended.view.messages()) {
+                    terminal.copy(reply.as_str(), "Copied last agent message to clipboard")?;
+                } else {
+                    terminal.status(String::from("No agent messages to copy yet."), StatusKind::Error)?;
+                }
+            }
+            "/session" => terminal.session_info(theme::later(|| interactive_session_info(&self.extended.view, &self.current_model(), &self.settings)))?,
+            "/changelog" => terminal.markdown_panel("What's New", crate::changelog::markdown(&changelog(cwd)))?,
+            "/hotkeys" => terminal.markdown_panel("Keyboard Shortcuts", interactive_hotkeys(&read_keybindings(self.agent_dir)))?,
+            "/login" => self.menu_login(terminal, argument.unwrap_or(""))?,
+            "/logout" => self.menu_logout(terminal)?,
+            "/trust" => self.menu_trust(terminal, cwd)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn menu_model(&mut self, terminal: &mut Terminal, queues: Queued<'_, '_>, cwd: &PathBuf, query: &str) -> Result<(), &'static str> {
+        let mut catalog = self.catalog()?;
+        if let Some((model, notice)) = self.desk.signed_in.take() {
+            if self.change_model(terminal, queues, cwd, &model, None, true)? { terminal.status(notice, StatusKind::Replace)?; }
+            return Ok(());
+        }
+        let scoped = self.extended.scoped.clone();
+        let find = |catalog: &crate::model_catalog::Catalog| {
+            let known = if scoped.is_empty() { catalog.available() } else { scoped_models(&scoped) };
+            model_resolver::exact(query, &known).cloned()
+        };
+        let mut exact = find(&catalog);
+        if exact.is_none() && !query.is_empty() && scoped.is_empty() {
+            terminal.status(String::from("Refreshing model catalogs…"), StatusKind::Replace)?;
+            let mut refresh = self.catalogs.take().unwrap_or_else(|| refresh_catalogs(self.args, self.agent_dir, &catalog, None));
+            let outcome = loop {
+                if let Some(outcome) = refresh.poll() { break outcome; }
+                terminal.show_empty_prompt()?;
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            if let Some(problem) = outcome.problem("searching cached models") { terminal.status(problem, StatusKind::Warning)?; }
+            catalog = self.catalog()?;
+            know_models(terminal, &catalog, &scoped);
+            exact = find(&catalog);
+        }
+        let selection = if let Some(model) = exact { Some((model, false)) } else {
+            let models = |catalog: &crate::model_catalog::Catalog| catalog.available().into_iter().cloned().collect::<Vec<_>>();
+            let current = self.current_model();
+            let mut selector = ModelSelector::from_models(models(&catalog), Some(&current), self.desk.default_model.as_ref(),
+                scoped_models(&scoped).into_iter().cloned().collect(), Status::Refreshing);
+            // The one from the start goes on when the selector closes first.
+            let at_start = self.catalogs.is_some();
+            let mut refresh = Some(self.catalogs.take().unwrap_or_else(|| refresh_catalogs(self.args, self.agent_dir, &catalog, None)));
+            let mut newer = None;
+            let selection = terminal.select_model(&mut selector, query, &mut |selector| {
+                let Some(outcome) = refresh.as_mut().and_then(Refresh::poll) else { return; };
+                refresh = None;
+                let Ok(catalog) = self.catalog() else { return; };
+                let scoped = scoped_models(&scoped).into_iter().map(|model|
+                    catalog.model(field(model, "provider").unwrap_or(""), field(model, "id").unwrap_or("")).unwrap_or(model).clone()).collect();
+                selector.update(models(&catalog), scoped, refresh_status(&catalog, outcome.counted_problem()));
+                newer = Some(catalog);
+            })?;
+            if at_start { self.catalogs = refresh; }
+            if let Some(newer) = newer { know_models(terminal, &newer, &scoped); }
+            selection
+        };
+        let Some((model, keep)) = selection else { return Ok(()); };
+        if !self.change_model(terminal, queues, cwd, &model, None, keep)? { return Ok(()); }
+        terminal.status(if keep { format!("Default model: {}", model_resolver::reference(&model)) }
+            else { format!("Model: {}", field(&model, "id").unwrap_or("")) }, StatusKind::Replace)
+    }
+
+    fn menu_thinking(&mut self, terminal: &mut Terminal, queues: Queued<'_, '_>, cwd: &PathBuf, requested: Option<&str>) -> Result<(), &'static str> {
+        let levels = models::available_thinking_levels(Some(&self.current_model()), None);
+        let selection = if let Some(requested) = requested {
+            let level = levels.iter().find(|level| level.eq_ignore_ascii_case(requested)).copied();
+            if level.is_none() {
+                terminal.status(format!("Unknown thinking level \"{}\". Available levels: {}.", requested, levels.join(", ")), StatusKind::Error)?;
+            }
+            level.map(|level| (level, false))
+        } else { terminal.select_thinking(&levels, &self.current_level(), self.desk.default_thinking.as_deref().unwrap_or("medium"))? };
+        let Some((level, keep)) = selection else { return Ok(()); };
+        if keep {
+            self.update_setting(cwd, "defaultThinkingLevel", text(level))?;
+            set_param(&mut self.settings, "defaultThinkingLevel", text(level));
+            self.desk.settings_changed = true;
+            self.desk.default_thinking = Some(String::from(level));
+        }
+        self.change_level(terminal, queues, level)?;
+        terminal.status(format!("{}: {}", if keep { "Default thinking level" } else { "Thinking level" }, level), StatusKind::Replace)
+    }
+
+    fn menu_settings(&mut self, terminal: &mut Terminal, queues: Queued<'_, '_>, cwd: &PathBuf) -> Result<(), &'static str> {
+        // The menu starts from what is saved, which other commands may have changed since.
+        let (args, agent_dir) = (self.args, self.agent_dir);
+        let reread = || Value::Object(config::load(agent_dir, cwd, trust_flag(args)).values);
+        let saved = reread();
+        let catalog = self.catalog()?;
+        let keybindings = read_keybindings(agent_dir);
+        let themes: Vec<String> = theme::available().into_iter().map(|(name, _)| name).collect();
+        let model = self.current_model();
+        let context = crate::settings_selector::Context { settings: &saved, models: &catalog.available(), model: &model, themes: &themes,
+            keys: ["app.message.followUp", "app.thinking.cycle", "app.message.copy"].map(|action| keybindings.label(action)),
+            images: terminal.draws_images(), fullscreen: terminal.is_fullscreen() };
+        crate::settings_selector::select(terminal, &context, &mut |terminal, change| {
+            config::update(agent_dir, cwd, config::Scope::Global, vec![change.update])?;
+            self.settings = reread();
+            self.desk.settings_changed = true;
+            terminal.reload_settings(&self.settings, &keybindings);
+            match change.id {
+                "autocompact" => self.draw_footer(terminal),
+                "skill-commands" => show_commands(terminal, self, &self.settings, cwd),
+                "http-idle-timeout" => terminal.status(format!("HTTP idle timeout: {}", change.value), StatusKind::Replace)?,
+                "theme" => terminal.choose_theme(change.value)?,
+                "cache-warming-mode" => terminal.status(format!("Cache warming: {}", change.value), StatusKind::Replace)?,
+                "notices" | "show-link-urls" => {
+                    terminal.clear_conversation();
+                    terminal.next_message();
+                    for message in shown_messages(&self.extended.view) { render_interactive_message(terminal, message, false)?; }
+                }
+                "tui-mode" => {
+                    terminal.set_fullscreen(change.value == "fullscreen")?;
+                    terminal.status(format!("TUI mode: {}", change.value), StatusKind::Replace)?;
+                }
+                "model-thinking" => {
+                    let (reference, level) = change.value.rsplit_once('=').unwrap_or((change.value, ""));
+                    if reference != model_resolver::reference(&model) { return Ok(()); }
+                    let level = if level.is_empty() { self.desk.default_thinking.clone().unwrap_or(String::from("medium")) } else { String::from(level) };
+                    self.change_level(terminal, queues, &level)?;
+                }
+                _ => (),
+            }
+            Ok(())
+        })
+    }
+
+    fn menu_scope(&mut self, terminal: &mut Terminal, cwd: &PathBuf) -> Result<(), &'static str> {
+        let mut catalog = self.catalog()?;
+        let patterns: Vec<String> = match json::get(&self.settings, "enabledModels") {
+            Some(Value::Array(names)) => names.iter().filter_map(json::text).map(String::from).collect(),
+            _ => Vec::new(),
+        };
+        let configured = |models: &[&Value]| {
+            if patterns.is_empty() { None } else {
+                let patterns: Vec<&str> = patterns.iter().map(String::as_str).collect();
+                let (found, warnings) = model_resolver::scope(&patterns, models);
+                let mut ids: Vec<String> = found.iter().map(|found| model_resolver::reference(&found.model)).collect();
+                for pattern in warnings.into_iter().filter_map(|(_, pattern)| pattern) {
+                    if !ids.contains(&pattern) { ids.push(pattern); }
+                }
+                Some(ids)
+            }
+        };
+        let limited = !self.extended.scoped.is_empty();
+        let enabled = if limited { Some(scoped_models(&self.extended.scoped).into_iter().map(model_resolver::reference).collect()) }
+            else { configured(&catalog.available()) };
+        let mut shown = crate::scoped_models::State::new(enabled);
+        let at_start = self.catalogs.is_some();
+        let mut refresh = Some(self.catalogs.take().unwrap_or_else(|| refresh_catalogs(self.args, self.agent_dir, &catalog, None)));
+        loop {
+            let models = catalog.available();
+            let mut ended = None;
+            let again = crate::scoped_models::select(terminal, &models, &mut shown, &mut || {
+                ended = refresh.as_mut().and_then(Refresh::poll);
+                ended.is_some()
+            }, &mut |terminal, change| {
+                match change {
+                    Change::Session(enabled) => {
+                        self.extended.scoped = crate::scoped_models::scope(enabled, &models);
+                        know_models(terminal, &catalog, &self.extended.scoped);
+                    }
+                    Change::Save(enabled) => {
+                        let limited = enabled.filter(|ids| ids.len() != models.len()
+                            || !ids.iter().all(|id| models.iter().any(|model| model_resolver::reference(model) == *id)));
+                        let name = String::from("enabledModels");
+                        let update = match limited {
+                            Some(ids) => config::Update::Field(name, Value::Array(ids.iter().map(|id| text(id)).collect())),
+                            None => config::Update::Remove(name),
+                        };
+                        config::update(self.agent_dir, cwd, config::Scope::Global, vec![update])?;
+                        if let Value::Object(fields) = &mut self.settings {
+                            fields.retain(|(name, _)| name != "enabledModels");
+                            if let Some(ids) = limited { fields.push((String::from("enabledModels"), Value::Array(ids.iter().map(|id| text(id)).collect()))); }
+                        }
+                        self.desk.settings_changed = true;
+                        terminal.status(String::from("Model selection saved to settings"), StatusKind::Replace)?;
+                    }
+                }
+                Ok(())
+            })?;
+            let Some(outcome) = ended.filter(|_| again) else { break; };
+            refresh = None;
+            catalog = self.catalog()?;
+            if !shown.changed && !limited { shown.enabled = configured(&catalog.available()); }
+            shown.status = outcome.problem("showing cached models").map_or(Status::Refreshed, Status::Problem);
+            know_models(terminal, &catalog, &self.extended.scoped);
+        }
+        if at_start { self.catalogs = refresh; }
+        Ok(())
+    }
+
+    fn menu_logout(&mut self, terminal: &mut Terminal) -> Result<(), &'static str> {
+        let catalog = match self.catalog() {
+            Ok(catalog) => catalog,
+            Err(error) => return terminal.status(format!("Could not read stored credentials: {}", error), StatusKind::Error),
+        };
+        let options = crate::login::stored(&catalog);
+        if options.is_empty() {
+            return terminal.status(String::from("No stored credentials to remove. /logout only removes credentials saved by /login; environment variables and models.json config are unchanged."), StatusKind::Replace);
+        }
+        let Some(index) = crate::login::select_logout(terminal, &options)? else { return Ok(()); };
+        let crate::login::Choice { id, name, oauth, .. } = &options[index];
+        let removed = storage::locked_with_attempts(self.agent_dir, "auth.json", true, storage::PATIENT, |path| {
+            let mut stored = storage::read(path, true)?;
+            stored.retain(|(key, _)| key != id);
+            storage::replace_private(path, &Value::Object(stored))
+        });
+        if let Err(error) = removed { return terminal.status(format!("Logout failed: {}", error), StatusKind::Error); }
+        self.renew_key_of(id)?;
+        know_models(terminal, &self.catalog()?, &self.extended.scoped);
+        terminal.status(if *oauth { format!("Logged out of {}", name) } else {
+            format!("Removed stored API key for {}. Environment variables and models.json config are unchanged.", name)
+        }, StatusKind::Replace)
+    }
+
+    /// Reads the key of the current model again if this is its provider.
+    fn renew_key_of(&mut self, provider: &str) -> Result<(), &'static str> {
+        let model = json::get(&self.params, "requested").cloned().unwrap_or(Value::Null);
+        if field(&model, "provider") != Some(provider) { return Ok(()); }
+        let level = self.current_level();
+        renew_key(self.args, self.agent_dir, &model, &level, &self.extended.view, &mut self.params)
+    }
+
+    fn menu_login(&mut self, terminal: &mut Terminal, reference: &str) -> Result<(), &'static str> {
+        let catalog = self.catalog()?;
+        let Some(provider) = crate::login::login(terminal, self.agent_dir, &catalog, reference)? else { return Ok(()); };
+        let catalog = self.catalog()?;
+        know_models(terminal, &catalog, &self.extended.scoped);
+        let done = if provider.oauth { format!("Logged in to {}", provider.name) } else { format!("Saved API key for {}", provider.name) };
+        let refresh = refresh_catalogs(self.args, self.agent_dir, &catalog, Some(&provider.id));
+        let first = matches!(self.current_model(), Value::Null);
+        let deferred = first && catalog.default_id(&provider.id).is_some_and(|id|
+            !catalog.available().iter().any(|model| field(model, "provider") == Some(provider.id.as_str()) && field(model, "id") == Some(id)));
+        let file = self.agent_dir.join("auth.json").to_string_lossy().to_string();
+        if deferred {
+            terminal.status(format!("{}. Credentials saved to {}. Refreshing model catalog…", done, file), StatusKind::Replace)?;
+        } else if first {
+            self.desk.signed_in = first_model(terminal, &catalog, &provider.id, &done, self.agent_dir)?;
+        } else {
+            self.renew_key_of(&provider.id)?;
+            terminal.status(format!("{}. Credentials saved to {}", done, file), StatusKind::Replace)?;
+        }
+        if provider.oauth && provider.id == "radius" { self.desk.offered = Some((provider.id.clone(), provider.name.clone())); }
+        self.signing_in = Some(Completion { refresh, provider: provider.id, done, deferred });
+        Ok(())
+    }
+
+    fn menu_trust(&mut self, terminal: &mut Terminal, cwd: &PathBuf) -> Result<(), &'static str> {
+        let path = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.clone());
+        let saved = match crate::trust::saved_decision(self.agent_dir, &path) {
+            Ok(saved) => saved,
+            Err(error) => return terminal.status(String::from(error), StatusKind::Error),
+        };
+        let Some(updates) = terminal.select_trust(&path, saved.as_ref(), self.trusted)? else { return Ok(()); };
+        let decision = crate::terminal::trust_label(updates[0].1 == Some(true));
+        match crate::trust::update(self.agent_dir, updates) {
+            Ok(()) => terminal.status(format!("Saved trust decision: {}. Restart pi for this to take effect.", decision), StatusKind::Replace),
+            Err(error) => terminal.status(String::from(error), StatusKind::Error),
+        }
+    }
+}

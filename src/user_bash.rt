@@ -1,0 +1,110 @@
+#![dialect(Rust)]
+
+//! Commands that the user types after `!`. They run beside everything else, also while the agent works.
+
+use crate::extension_host::Queues;
+use crate::extensions::UserBash;
+use crate::json::Value;
+use crate::print::{working_directory, PrintTransport};
+use crate::terminal::{StatusKind, Terminal};
+use crate::tools;
+use crate::wire::{object, text};
+use std::string::String;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::Duration;
+
+enum News { Output(String), Ended(Result<Value, String>) }
+
+/// A command that runs.
+pub struct Shell { command: String, excluded: bool, news: Receiver<News>, stop: Arc<AtomicU32> }
+
+impl Shell {
+    fn start(command: &str, excluded: bool, settings: &Value) -> Self {
+        let (sender, news) = mpsc::channel();
+        let stop = Arc::new(AtomicU32::new(0));
+        let (own, stopped, settings) = (String::from(command), stop.clone(), settings.clone());
+        std::thread::spawn(move || {
+            let mut tell = |chunk: &str| { let _ = sender.send(News::Output(String::from(chunk))); };
+            let result = tools::run_session_bash(&own, &settings, Some(&mut tell), Some(&mut || stopped.load(Ordering::SeqCst) != 0));
+            let _ = sender.send(News::Ended(result));
+        });
+        Self { command: String::from(command), excluded, news, stop }
+    }
+
+    pub fn stop(&self) { self.stop.store(1, Ordering::SeqCst); }
+}
+
+/// The command in a line that begins with `!`, and whether the model does not get to see it.
+pub fn shell_command(line: &str) -> Option<(&str, bool)> {
+    let rest = line.strip_prefix('!')?;
+    let (command, excluded) = match rest.strip_prefix('!') { Some(rest) => (rest.trim(), true), None => (rest.trim(), false) };
+    if command.is_empty() { None } else { Some((command, excluded)) }
+}
+
+/// What the session records of a command.
+fn record(command: &str, excluded: bool, result: Value) -> Value {
+    object([("command", text(command)), ("result", result), ("excludeFromContext", Value::Bool(excluded))])
+}
+
+impl PrintTransport<'_> {
+    /// Runs a command that the user typed. Returns false if an extension runs it, which has to wait until nothing else does.
+    pub fn start_shell(&mut self, terminal: &mut Terminal, queues: Option<Queues<'_>>, line: &str, command: &str, excluded: bool) -> Result<bool, &'static str> {
+        if self.desk.shell.is_some() {
+            terminal.restore_draft(vec![String::from(line)]);
+            terminal.bash_warning()?;
+            return Ok(true);
+        }
+        let cwd = working_directory()?;
+        let event = object([("type", text("user_bash")), ("command", text(command)), ("excludeFromContext", Value::Bool(excluded)),
+            ("cwd", text(cwd.to_str().unwrap_or("")))]);
+        match self.with_reach(Some(terminal), queues, |extensions, host| extensions.user_bash(&event, host)) {
+            Ok(UserBash::Operations) => return Ok(false),
+            Ok(UserBash::Result(result)) => {
+                terminal.add_bash(command, excluded, result.clone())?;
+                self.desk.ran.push(record(command, excluded, result));
+            }
+            Ok(UserBash::Local) => {
+                terminal.start_bash(command, excluded)?;
+                self.desk.shell = Some(Shell::start(command, excluded, &self.settings));
+            }
+            Err(error) => terminal.status(error, StatusKind::Error)?,
+        }
+        Ok(true)
+    }
+
+    /// Shows what the running command wrote, and notes its result for the session once it ended.
+    pub fn follow_shell(&mut self, terminal: &mut Terminal) -> Result<(), &'static str> {
+        let Some(shell) = self.desk.shell.as_ref() else { return Ok(()); };
+        terminal.turn_bash();
+        let mut ended = None;
+        while let Ok(news) = shell.news.try_recv() {
+            match news {
+                News::Output(chunk) => terminal.bash_chunk(&chunk),
+                News::Ended(result) => ended = Some(result),
+            }
+        }
+        let Some(result) = ended else { return Ok(()); };
+        let Some(shell) = self.desk.shell.take() else { return Ok(()); };
+        match result {
+            Ok(result) => {
+                terminal.finish_bash(Some(result.clone()));
+                self.desk.ran.push(record(&shell.command, shell.excluded, result));
+            }
+            Err(error) => {
+                terminal.finish_bash(None);
+                terminal.status(format!("Bash command failed: {}", error), StatusKind::Error)?;
+            }
+        }
+        terminal.redraw()
+    }
+
+    /// Ends the running command, for good if the session ends.
+    pub fn end_shell(&mut self) {
+        self.desk.ran.clear();
+        let Some(shell) = self.desk.shell.take() else { return; };
+        shell.stop();
+        while let Ok(News::Output(_)) = shell.news.recv_timeout(Duration::from_secs(3)) {}
+    }
+}

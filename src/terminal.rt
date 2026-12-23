@@ -6,6 +6,7 @@ use crate::keybindings::Keybindings;
 use crate::json::{self, Value};
 use crate::highlight;
 use crate::loaded_resources::Listing;
+use crate::row_cache::{Fingerprint, RowCache};
 use crate::markdown::{self, Markdown, TextStyle};
 use crate::theme::{self, fg, Token};
 use crate::theme_sync::{Step, ThemeSync};
@@ -110,6 +111,11 @@ pub struct Terminal {
     accent: Token,
     started: Instant,
     settled: Settled,
+    cache: RefCell<RowCache>,
+    /// The commands of the user that run or ran beside the agent.
+    pending: Vec<TranscriptEntry>,
+    /// How many of them began before the queue last changed, which stands below those.
+    before_queue: usize,
     themes: ThemeSync,
     /// The version of the theme that is on the screen.
     theme_version: u64,
@@ -274,6 +280,48 @@ impl TranscriptEntry {
         })
     }
 
+    /// A number for what the entry shows, if it is worth to be remembered.
+    fn fingerprint(&self, index: usize, before: Option<&TranscriptEntry>, hidden_thinking: Option<&str>) -> Option<u64> {
+        let mut print = Fingerprint::new();
+        print.number(index as u64);
+        // An empty line keeps it apart from some of them.
+        print.number(match before {
+            None => 0,
+            Some(TranscriptEntry::Header(_)) => 1,
+            Some(TranscriptEntry::Resources(_)) => 2,
+            Some(TranscriptEntry::User(_) | TranscriptEntry::Assistant(_)) => 3,
+            Some(TranscriptEntry::Notice(_) | TranscriptEntry::SessionInfo(_) | TranscriptEntry::MarkdownPanel(..) | TranscriptEntry::ScopeNotice(_)
+                | TranscriptEntry::News { .. } | TranscriptEntry::Entry { .. }) => 4,
+            _ => 5,
+        });
+        match self {
+            TranscriptEntry::Assistant(message) => {
+                print.number(10);
+                print.value(message);
+                if let Some(label) = hidden_thinking { print.text(label); }
+            }
+            TranscriptEntry::User(text) => { print.number(11); print.text(text); }
+            TranscriptEntry::MarkdownPanel(title, text) => { print.number(12); print.text(title); print.text(text); }
+            TranscriptEntry::News { notes, full, apart } => {
+                print.number(13 + 2 * *full as u64 + *apart as u64);
+                print.text(notes);
+            }
+            TranscriptEntry::ReadTool { args, result, .. } | TranscriptEntry::WriteTool { args, result, .. } | TranscriptEntry::EditTool { args, result, .. }
+                | TranscriptEntry::SearchTool { args, result, .. } | TranscriptEntry::ShellTool { args, result, .. } | TranscriptEntry::GenericTool { args, result, .. } => {
+                print.number(20);
+                print.text(self.tool_name().unwrap_or(""));
+                print.value(args);
+                print.result(result.as_ref());
+            }
+            TranscriptEntry::Bash { command, excluded, result } => { print.number(21 + *excluded as u64); print.text(command); print.value(result); }
+            TranscriptEntry::Custom { label, body, .. } => { print.number(23); print.text(label); print.text(body); }
+            TranscriptEntry::Skill { name, body } => { print.number(24); print.text(name); print.text(body); }
+            TranscriptEntry::Summary { tokens_before, body } => { print.number(25); print.text(tokens_before.as_deref().unwrap_or("-")); print.text(body); }
+            _ => return None,
+        }
+        Some(print.finish())
+    }
+
     /// A tool call's id, arguments and result.
     fn tool(&mut self) -> Option<(&str, &mut Value, &mut Option<Value>)> {
         match self {
@@ -293,6 +341,7 @@ pub enum StatusKind {
     Links,
 }
 
+#[derive(Clone, Copy)]
 struct Transcript<'a> {
     view: &'a View,
     mcp_labels: &'a [(String, String)],
@@ -309,6 +358,7 @@ struct Transcript<'a> {
     images: Option<ImageProtocol>,
     image_width: usize,
     cell_dimensions: (u32, u32),
+    cache: &'a RefCell<RowCache>,
 }
 
 pub fn safe_text(text: &str) -> String {
@@ -634,323 +684,352 @@ impl EditorRows {
     }
 }
 
+/// Stands for thinking that is not shown.
+const HIDDEN_THINKING: &str = "Thinking...";
+
 impl Component for Transcript<'_> {
     fn render(&self, width: usize, lines: &mut Vec<String>) {
+        let label = self.view.thinking_label.as_deref().unwrap_or(HIDDEN_THINKING);
         for (index, entry) in self.entries.iter().enumerate().skip(self.first) {
             if let Some(rows) = entry.key().and_then(|key| self.view.entry(key)) {
                 lines.extend_from_slice(rows);
                 continue;
             }
-            let text = match entry {
-                TranscriptEntry::Entry { .. } => continue,
-                TranscriptEntry::Header(_) if self.view.has(Place::Header) => {
-                    lines.extend(self.view.rows(Place::Header));
-                    continue;
-                }
-                TranscriptEntry::Header(details) => {
-                    render_header(*details, self.expanded || self.unfolded, self.true_color, width, lines);
-                    continue;
-                }
-                TranscriptEntry::Notice(text) => {
-                    lines.extend(wrap::wrap(&safe_text(text).replace('\t', "   "), width));
-                    continue;
-                }
-                TranscriptEntry::Status(text, kind) => {
-                    lines.push(String::new());
-                    let (color, prefix, padding) = match kind {
-                        StatusKind::Warning => (Token::Warning, "Warning: ", 1),
-                        StatusKind::Error => (Token::Error, "Error: ", self.pad),
-                        _ => (Token::Dim, "", 1),
-                    };
-                    let styled = fg(color, &format!("{}{}", prefix, if matches!(kind, StatusKind::Links) { text.clone() } else { styled_text(text) }));
-                    Text::new(&styled, padding, 0).render(width, lines);
-                    continue;
-                }
-                TranscriptEntry::BugHint => {
-                    Text::new(&theme::muted("If this looks like a pi bug, use /bug to send a report to the developers."), self.pad, 0).render(width, lines);
-                    continue;
-                }
-                TranscriptEntry::NewSession => {
-                    lines.push(String::new());
-                    Text::new(&theme::accent("✓ New session started"), 1, 1).render(width, lines);
-                    continue;
-                }
-                TranscriptEntry::Resources(listing) => {
-                    if listing.apart { lines.push(String::new()); }
-                    for part in if self.expanded || self.unfolded { &listing.full } else { &listing.short } {
-                        Text::new(&theme::resolve_colors(part), 0, 0).render(width, lines);
-                        lines.push(String::new());
-                    }
-                    continue;
-                }
-                TranscriptEntry::ScopeNotice(text) => {
-                    Text::new(&theme::resolve_colors(text), 1, 0).render(width, lines);
-                    lines.push(String::new());
-                    continue;
-                }
-                TranscriptEntry::SessionInfo(text) => {
-                    lines.push(String::new());
-                    Text::new(&theme::resolve_colors(text), 1, 0).render(width, lines);
-                    continue;
-                }
-                TranscriptEntry::News { notes, full, apart } => {
-                    if *apart { lines.push(String::new()); }
-                    let border = theme::border(width.max(1));
-                    lines.push(border.clone());
-                    if *full {
-                        Text::new(&theme::bold(&theme::accent("What's New")), 1, 0).render(width, lines);
-                        lines.push(String::new());
-                        Markdown::new(notes, 1, 0, self.markdown).render(width, lines);
-                        lines.push(String::new());
-                    } else {
-                        let newest = crate::changelog::newest(notes).unwrap_or_else(|| String::from(crate::cli::VERSION));
-                        Text::new(&format!("Updated to v{}. Use {} to view full changelog.", newest, theme::bold("/changelog")), 1, 0).render(width, lines);
-                    }
-                    lines.push(border);
-                    continue;
-                }
-                TranscriptEntry::MarkdownPanel(title, text) => {
-                    let border = theme::border(width.max(1));
-                    lines.extend([String::new(), border.clone()]);
-                    Text::new(&theme::bold(&theme::accent(title)), 1, 0).render(width, lines);
-                    lines.push(String::new());
-                    Markdown::new(text, 1, 1, self.markdown).render(width, lines);
-                    lines.push(border);
-                    continue;
-                }
-                TranscriptEntry::Custom { label, body, .. } => {
-                    lines.push(String::new());
-                    let label = message_label(label);
-                    let label = Text::new(&label, 0, 0);
-                    let content = Markdown { style: TextStyle::Colored(Token::CustomMessageText), ..Markdown::new(body, 0, 0, self.markdown) };
-                    Box::new(vec![&label, &Spacer::new(1), &content], self.pad, 1, Some(&message_panel)).render(width, lines);
-                    continue;
-                }
-                TranscriptEntry::Skill { name, body } => {
-                    if index > 0 && !matches!(self.entries[index - 1], TranscriptEntry::Header(_) | TranscriptEntry::Resources(_)) {
-                        lines.push(String::new());
-                    }
-                    if self.expanded {
-                        let label = message_label("skill");
-                        let label = Text::new(&label, 0, 0);
-                        let source = format!("**{}**\n\n{}", name, body);
-                        let content = Markdown { style: TextStyle::Colored(Token::CustomMessageText), ..Markdown::new(&source, 0, 0, self.markdown) };
-                        Box::new(vec![&label, &content], self.pad, 1, Some(&message_panel)).render(width, lines);
-                    } else {
-                        Box::new(vec![&Text::new(&skill_row(name, ""), 0, 0)], self.pad, 1, Some(&message_panel)).render(width, lines);
-                    }
-                    continue;
-                }
-                TranscriptEntry::Bash { command, excluded, result } => {
-                    render_bash(command, *excluded, result, width, self.pad, self.expanded, lines);
-                    continue;
-                }
-                TranscriptEntry::ReadTool { args, result, .. } => {
-                    lines.push(String::new());
-                    let title = read_tool_call(args, self.expanded, self.hyperlinks);
-                    let title = Text::new(&title, 0, 0);
-                    let error = result.as_ref().is_some_and(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))));
-                    let blocks = match result.as_ref().and_then(|value| json::get(value, "content")) {
-                        Some(Value::Array(blocks)) => blocks.as_slice(),
-                        _ => &[],
-                    };
-                    let images = blocks.iter().filter(|block| field(block, "type") == Some("image"));
-                    let mut output = String::new();
-                    if self.expanded || error {
-                        let text = blocks.iter().filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n");
-                        let mut decoder = crate::bash_output::Decoder::default();
-                        output = decoder.push(text.as_bytes());
-                        output.push_str(&decoder.finish());
-                        if self.images.is_none() {
-                            for image in images.clone() {
-                                let mime = field(image, "mimeType").unwrap_or("image/unknown");
-                                let dimensions = field(image, "data").and_then(|data| terminal_image::image_dimensions(data, mime));
-                                if !output.is_empty() { output.push('\n'); }
-                                output.push_str(&terminal_image::image_fallback(mime, dimensions, None, None, false));
-                            }
-                        }
-                    }
-                    let output = safe_text(&output).replace('\t', "   ");
-                    let language = if error { None } else { highlight::language_of(tool_path_argument(args, "path").unwrap_or("")) };
-                    let output = tool_source(&output, language);
-                    let shown = if self.expanded { output.len() } else { output.len().min(10) };
-                    let hidden = output.len() - shown;
-                    let mut output = output[..shown].join("\n");
-                    if self.expanded || error {
-                        if hidden > 0 { output.push_str(&tool_views::unfold(&format!("\n... ({} more lines,", hidden))); }
-                        if let Some(note) = result.as_ref().and_then(read_limit) { output.push_str(&format!("\n{}", theme::warning(&note))); }
-                    }
-                    let blind = result.as_ref().and_then(|result| json::get(result, "details")).and_then(|details| field(details, "imageUnsupportedByModel"));
-                    if let Some(model) = blind {
-                        let folded = !self.expanded && !error;
-                        output = format!("{}{}{}", if folded { "" } else { &output }, if folded { "" } else { "\n" },
-                            theme::warning(&format!("[{} does not support images; it saw a placeholder instead]", safe_text(model))));
-                    }
-                    let gap = Spacer::new(1);
-                    let body = Text::new(&output, 0, 0);
-                    let mut children: Vec<&dyn Component> = vec![&title];
-                    if self.expanded || error || blind.is_some() {
-                        children.push(&gap);
-                        children.push(&body);
-                    }
-                    let panel = tool_views::panel(result.as_ref());
-                    Box::new(children, self.pad, 1, Some(&panel)).render(width, lines);
-                    if let Some(protocol) = self.images {
-                        for (image_index, image) in images.enumerate() {
-                            let (Some(data), Some(mime_type)) = (field(image, "data"), field(image, "mimeType")) else { continue; };
-                            let protocol = match protocol {
-                                ImageProtocol::Kitty { .. } => ImageProtocol::Kitty {
-                                    id: Some((index as u32).wrapping_mul(65537).wrapping_add(image_index as u32 + 1)),
-                                },
-                                protocol => protocol,
-                            };
-                            lines.push(String::new());
-                            terminal_image::Image { data, mime_type, dimensions: None, cell_dimensions: self.cell_dimensions,
-                                protocol: Some(protocol), max_width: self.image_width, max_height: None,
-                                filename: None, home: None, hyperlinks: false,
-                                fallback_style: Some(&|value| fg(Token::ToolOutput, value)),
-                            }.render(width, lines);
-                        }
-                    }
-                    continue;
-                }
-                TranscriptEntry::WriteTool { args, result, .. } => {
-                    let path = tool_path(tool_path_argument(args, "path"), self.hyperlinks);
-                    let mut call = format!("{} {}", tool_views::title("write"), path);
-                    match json::get(args, "content") {
-                        Some(Value::Text(content)) if !content.is_empty() => {
-                            let content = safe_text(content).replace('\r', "").replace('\t', "   ");
-                            let rows = tool_source(&content, highlight::language_of(tool_path_argument(args, "path").unwrap_or("")));
-                            let preview = if self.expanded { rows.len() } else { rows.len().min(10) };
-                            call.push_str("\n\n");
-                            for (index, row) in rows[..preview].iter().enumerate() {
-                                if index > 0 { call.push('\n'); }
-                                call.push_str(row);
-                            }
-                            if preview < rows.len() {
-                                call.push_str(&tool_views::unfold(&format!("\n... ({} more lines, {} total,", rows.len() - preview, rows.len())));
-                            }
-                        }
-                        Some(Value::Text(_) | Value::Null) | None => (),
-                        _ => call.push_str(&format!("\n\n{}", theme::error("[invalid content arg - expected string]"))),
-                    }
-                    let output = result.as_ref().filter(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))))
-                        .and_then(|value| match json::get(value, "content") {
-                            Some(Value::Array(blocks)) => Some(blocks.iter().filter(|block| field(block, "type") == Some("text"))
-                                .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n")),
-                            _ => None,
-                        }).filter(|output| !output.is_empty())
-                        .map(|output| format!("\n{}", theme::error(&safe_text(&output))));
-                    let call = Text::new(&call, 0, 0);
-                    let body = Text::new(output.as_deref().unwrap_or(""), 0, 0);
-                    lines.push(String::new());
-                    Box::new(vec![&call, &body], self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
-                    continue;
-                }
-                TranscriptEntry::SearchTool { name, args, result, .. } => {
-                    let call = search_tool_call(name, args, self.hyperlinks);
-                    let output = result.as_ref().map(|result| search_tool_output(name, result, self.expanded)).unwrap_or_default();
-                    let call = Text::new(&call, 0, 0);
-                    let body = Text::new(&output, 0, 0);
-                    lines.push(String::new());
-                    Box::new(vec![&call, &body], self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
-                    continue;
-                }
-                TranscriptEntry::ShellTool { args, result, .. } => {
-                    render_shell_tool(args, result.as_ref(), self.expanded, width, self.pad, lines);
-                    continue;
-                }
-                TranscriptEntry::GenericTool { name, args, result, .. } => {
-                    let look = tool_views::Look { expanded: self.expanded, pad: self.pad, images: self.images.is_some() };
-                    if name == "codemode" {
-                        tool_views::render_codemode(args, result.as_ref(), look, width, lines);
-                        continue;
-                    }
-                    let label = self.mcp_labels.iter().find(|(tool, _)| tool == name).map(|(_, label)| label.clone());
-                    if let Some(label) = label.or_else(|| crate::export_html::mcp_label(name)) {
-                        tool_views::render_mcp(&label, args, result.as_ref(), look, width, lines);
-                        continue;
-                    }
-                    let mut text = format!("{}\n\n{}", tool_views::title(&safe_text(name)), json::stringify_pretty(args));
-                    let output = result.as_ref().map(|result| tool_text(result, 0, self.images.is_some())).unwrap_or_default();
-                    if !output.is_empty() { text.push('\n'); text.push_str(&output); }
-                    lines.push(String::new());
-                    Box::new(vec![&Text::new(&text, 0, 0)], self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
-                    continue;
-                }
-                TranscriptEntry::EditTool { args, result, .. } => {
-                    let call = search_tool_call("edit", args, self.hyperlinks);
-                    let body = if let Some(diff) = result.as_ref().and_then(|result| json::get(result, "details"))
-                        .and_then(|details| field(details, "diff")) {
-                        render_edit_diff(diff)
-                    } else if let Some(Value::Array(blocks)) = result.as_ref()
-                        .filter(|result| matches!(json::get(result, "isError"), Some(Value::Bool(true))))
-                        .and_then(|result| json::get(result, "content")) {
-                        let error = blocks.iter().filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n");
-                        theme::error(&safe_text(&error))
-                    } else { String::new() };
-                    let call = Text::new(&call, 0, 0);
-                    let has_body = !body.is_empty();
-                    let body = Text::new(&body, 0, 0);
-                    let mut children: Vec<&dyn Component> = vec![&call];
-                    let gap = Spacer::new(1);
-                    if has_body { children.push(&gap); children.push(&body); }
-                    lines.push(String::new());
-                    Box::new(children, self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
-                    continue;
-                }
-                TranscriptEntry::Summary { .. } | TranscriptEntry::CompactedHistory(_) => {
-                    lines.push(String::new());
-                    let folded = |text: &str| format!("{}{}{}", fg(Token::CustomMessageText, text), theme::dim("ctrl+o"), fg(Token::CustomMessageText, " to expand)"));
-                    let (label, description) = match entry {
-                        TranscriptEntry::Summary { tokens_before: Some(tokens), .. } =>
-                            ("compaction", folded(&format!("Compacted from {} tokens (", tokens))),
-                        TranscriptEntry::CompactedHistory(tokens) => ("earlier messages compacted",
-                            format!("{}{}", fg(Token::CustomMessageText, &format!("Messages before this point ({} tokens) were compacted into the summary below. ", tokens)),
-                                theme::dim("/tree shows the full history."))),
-                        _ => ("branch", folded("Branch summary (")),
-                    };
-                    let label = message_label(label);
-                    let label = Text::new(&label, 0, 0);
-                    let markdown_source;
-                    let markdown;
-                    let description_text = Text::new(&description, 0, 0);
-                    let content: &dyn Component = match entry {
-                        TranscriptEntry::Summary { tokens_before, body } if self.expanded => {
-                            let title = tokens_before.as_ref().map_or_else(|| String::from("Branch Summary"),
-                                |tokens| format!("Compacted from {} tokens", tokens));
-                            markdown_source = format!("**{}**\n\n{}", title, body);
-                            markdown = Markdown { style: TextStyle::Colored(Token::CustomMessageText), ..Markdown::new(&markdown_source, 0, 0, self.markdown) };
-                            &markdown
-                        }
-                        _ => &description_text,
-                    };
-                    Box::new(vec![&label, &Spacer::new(1), content], self.pad, 1, Some(&message_panel)).render(width, lines);
-                    continue;
-                }
-                TranscriptEntry::Assistant(message) => {
-                    self.render_reply(message, width, lines);
-                    continue;
-                }
-                TranscriptEntry::User(text) => text,
+            let Some(part) = entry.fingerprint(index, index.checked_sub(1).map(|before| &self.entries[before]), self.hide_thinking.then_some(label)) else {
+                self.render_entry(index, width, lines);
+                continue;
             };
-            if text.trim().is_empty() { continue; }
-            if index > 0 && matches!(self.entries[index - 1],
-                TranscriptEntry::User(_) | TranscriptEntry::Assistant(_) | TranscriptEntry::ReadTool { .. } | TranscriptEntry::Status(_, _) |
-                TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. } | TranscriptEntry::WriteTool { .. } |
-                TranscriptEntry::CompactedHistory(_) | TranscriptEntry::Custom { .. } | TranscriptEntry::Skill { .. } |
-                TranscriptEntry::SearchTool { .. } | TranscriptEntry::ShellTool { .. } | TranscriptEntry::EditTool { .. } |
-                TranscriptEntry::GenericTool { .. } | TranscriptEntry::BugHint) {
-                lines.push(String::new());
-            }
-            let text = safe_text(text);
-            Markdown { as_written: true, style: TextStyle::Colored(Token::UserMessageText), panel: Some(Token::UserMessageBg),
-                ..Markdown::new(&text, self.pad, 1, self.markdown) }.render(width, lines);
+            if self.cache.borrow_mut().show(part, lines) { continue; }
+            let start = lines.len();
+            self.render_entry(index, width, lines);
+            self.cache.borrow_mut().keep(part, &lines[start..]);
         }
     }
 }
 
 impl Transcript<'_> {
+    /// A number for everything besides the entries that decides how they look.
+    fn look(&self, width: usize) -> u64 {
+        let mut print = Fingerprint::new();
+        let cells = self.cell_dimensions;
+        for number in [width, self.pad, self.true_color as usize, self.expanded as usize, self.unfolded as usize, self.hyperlinks as usize,
+            self.markdown.hyperlinks as usize, self.markdown.show_link_urls as usize, self.markdown.file_links as usize, self.image_width, cells.0 as usize, cells.1 as usize,
+            match self.images { None => 0, Some(ImageProtocol::Kitty { .. }) => 1, Some(_) => 2 }] { print.number(number as u64); }
+        print.number(theme::version());
+        print.text(&self.markdown.code_indent);
+        for (tool, label) in self.mcp_labels { print.text(tool); print.text(label); }
+        print.finish()
+    }
+
+    fn render_entry(&self, index: usize, width: usize, lines: &mut Vec<String>) {
+        let entry = &self.entries[index];
+        let text = match entry {
+            TranscriptEntry::Entry { .. } => return,
+            TranscriptEntry::Header(_) if self.view.has(Place::Header) => {
+                lines.extend(self.view.rows(Place::Header));
+                return;
+            }
+            TranscriptEntry::Header(details) => {
+                render_header(*details, self.expanded || self.unfolded, self.true_color, width, lines);
+                return;
+            }
+            TranscriptEntry::Notice(text) => {
+                lines.extend(wrap::wrap(&safe_text(text).replace('\t', "   "), width));
+                return;
+            }
+            TranscriptEntry::Status(text, kind) => {
+                lines.push(String::new());
+                let (color, prefix, padding) = match kind {
+                    StatusKind::Warning => (Token::Warning, "Warning: ", 1),
+                    StatusKind::Error => (Token::Error, "Error: ", self.pad),
+                    _ => (Token::Dim, "", 1),
+                };
+                let styled = fg(color, &format!("{}{}", prefix, if matches!(kind, StatusKind::Links) { text.clone() } else { styled_text(text) }));
+                Text::new(&styled, padding, 0).render(width, lines);
+                return;
+            }
+            TranscriptEntry::BugHint => {
+                Text::new(&theme::muted("If this looks like a pi bug, use /bug to send a report to the developers."), self.pad, 0).render(width, lines);
+                return;
+            }
+            TranscriptEntry::NewSession => {
+                lines.push(String::new());
+                Text::new(&theme::accent("✓ New session started"), 1, 1).render(width, lines);
+                return;
+            }
+            TranscriptEntry::Resources(listing) => {
+                if listing.apart { lines.push(String::new()); }
+                for part in if self.expanded || self.unfolded { &listing.full } else { &listing.short } {
+                    Text::new(&theme::resolve_colors(part), 0, 0).render(width, lines);
+                    lines.push(String::new());
+                }
+                return;
+            }
+            TranscriptEntry::ScopeNotice(text) => {
+                Text::new(&theme::resolve_colors(text), 1, 0).render(width, lines);
+                lines.push(String::new());
+                return;
+            }
+            TranscriptEntry::SessionInfo(text) => {
+                lines.push(String::new());
+                Text::new(&theme::resolve_colors(text), 1, 0).render(width, lines);
+                return;
+            }
+            TranscriptEntry::News { notes, full, apart } => {
+                if *apart { lines.push(String::new()); }
+                let border = theme::border(width.max(1));
+                lines.push(border.clone());
+                if *full {
+                    Text::new(&theme::bold(&theme::accent("What's New")), 1, 0).render(width, lines);
+                    lines.push(String::new());
+                    Markdown::new(notes, 1, 0, self.markdown).render(width, lines);
+                    lines.push(String::new());
+                } else {
+                    let newest = crate::changelog::newest(notes).unwrap_or_else(|| String::from(crate::cli::VERSION));
+                    Text::new(&format!("Updated to v{}. Use {} to view full changelog.", newest, theme::bold("/changelog")), 1, 0).render(width, lines);
+                }
+                lines.push(border);
+                return;
+            }
+            TranscriptEntry::MarkdownPanel(title, text) => {
+                let border = theme::border(width.max(1));
+                lines.extend([String::new(), border.clone()]);
+                Text::new(&theme::bold(&theme::accent(title)), 1, 0).render(width, lines);
+                lines.push(String::new());
+                Markdown::new(text, 1, 1, self.markdown).render(width, lines);
+                lines.push(border);
+                return;
+            }
+            TranscriptEntry::Custom { label, body, .. } => {
+                lines.push(String::new());
+                let label = message_label(label);
+                let label = Text::new(&label, 0, 0);
+                let content = Markdown { style: TextStyle::Colored(Token::CustomMessageText), ..Markdown::new(body, 0, 0, self.markdown) };
+                Box::new(vec![&label, &Spacer::new(1), &content], self.pad, 1, Some(&message_panel)).render(width, lines);
+                return;
+            }
+            TranscriptEntry::Skill { name, body } => {
+                if index > 0 && !matches!(self.entries[index - 1], TranscriptEntry::Header(_) | TranscriptEntry::Resources(_)) {
+                    lines.push(String::new());
+                }
+                if self.expanded {
+                    let label = message_label("skill");
+                    let label = Text::new(&label, 0, 0);
+                    let source = format!("**{}**\n\n{}", name, body);
+                    let content = Markdown { style: TextStyle::Colored(Token::CustomMessageText), ..Markdown::new(&source, 0, 0, self.markdown) };
+                    Box::new(vec![&label, &content], self.pad, 1, Some(&message_panel)).render(width, lines);
+                } else {
+                    Box::new(vec![&Text::new(&skill_row(name, ""), 0, 0)], self.pad, 1, Some(&message_panel)).render(width, lines);
+                }
+                return;
+            }
+            TranscriptEntry::Bash { command, excluded, result } => {
+                render_bash(command, *excluded, result, width, self.pad, self.expanded, lines);
+                return;
+            }
+            TranscriptEntry::ReadTool { args, result, .. } => {
+                lines.push(String::new());
+                let title = read_tool_call(args, self.expanded, self.hyperlinks);
+                let title = Text::new(&title, 0, 0);
+                let error = result.as_ref().is_some_and(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))));
+                let blocks = match result.as_ref().and_then(|value| json::get(value, "content")) {
+                    Some(Value::Array(blocks)) => blocks.as_slice(),
+                    _ => &[],
+                };
+                let images = blocks.iter().filter(|block| field(block, "type") == Some("image"));
+                let mut output = String::new();
+                if self.expanded || error {
+                    let text = blocks.iter().filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n");
+                    let mut decoder = crate::bash_output::Decoder::default();
+                    output = decoder.push(text.as_bytes());
+                    output.push_str(&decoder.finish());
+                    if self.images.is_none() {
+                        for image in images.clone() {
+                            let mime = field(image, "mimeType").unwrap_or("image/unknown");
+                            let dimensions = field(image, "data").and_then(|data| terminal_image::image_dimensions(data, mime));
+                            if !output.is_empty() { output.push('\n'); }
+                            output.push_str(&terminal_image::image_fallback(mime, dimensions, None, None, false));
+                        }
+                    }
+                }
+                let output = safe_text(&output).replace('\t', "   ");
+                let language = if error { None } else { highlight::language_of(tool_path_argument(args, "path").unwrap_or("")) };
+                let output = tool_source(&output, language);
+                let shown = if self.expanded { output.len() } else { output.len().min(10) };
+                let hidden = output.len() - shown;
+                let mut output = output[..shown].join("\n");
+                if self.expanded || error {
+                    if hidden > 0 { output.push_str(&tool_views::unfold(&format!("\n... ({} more lines,", hidden))); }
+                    if let Some(note) = result.as_ref().and_then(read_limit) { output.push_str(&format!("\n{}", theme::warning(&note))); }
+                }
+                let blind = result.as_ref().and_then(|result| json::get(result, "details")).and_then(|details| field(details, "imageUnsupportedByModel"));
+                if let Some(model) = blind {
+                    let folded = !self.expanded && !error;
+                    output = format!("{}{}{}", if folded { "" } else { &output }, if folded { "" } else { "\n" },
+                        theme::warning(&format!("[{} does not support images; it saw a placeholder instead]", safe_text(model))));
+                }
+                let gap = Spacer::new(1);
+                let body = Text::new(&output, 0, 0);
+                let mut children: Vec<&dyn Component> = vec![&title];
+                if self.expanded || error || blind.is_some() {
+                    children.push(&gap);
+                    children.push(&body);
+                }
+                let panel = tool_views::panel(result.as_ref());
+                Box::new(children, self.pad, 1, Some(&panel)).render(width, lines);
+                if let Some(protocol) = self.images {
+                    for (image_index, image) in images.enumerate() {
+                        let (Some(data), Some(mime_type)) = (field(image, "data"), field(image, "mimeType")) else { continue; };
+                        let protocol = match protocol {
+                            ImageProtocol::Kitty { .. } => ImageProtocol::Kitty {
+                                id: Some((index as u32).wrapping_mul(65537).wrapping_add(image_index as u32 + 1)),
+                            },
+                            protocol => protocol,
+                        };
+                        lines.push(String::new());
+                        terminal_image::Image { data, mime_type, dimensions: None, cell_dimensions: self.cell_dimensions,
+                            protocol: Some(protocol), max_width: self.image_width, max_height: None,
+                            filename: None, home: None, hyperlinks: false,
+                            fallback_style: Some(&|value| fg(Token::ToolOutput, value)),
+                        }.render(width, lines);
+                    }
+                }
+                return;
+            }
+            TranscriptEntry::WriteTool { args, result, .. } => {
+                let path = tool_path(tool_path_argument(args, "path"), self.hyperlinks);
+                let mut call = format!("{} {}", tool_views::title("write"), path);
+                match json::get(args, "content") {
+                    Some(Value::Text(content)) if !content.is_empty() => {
+                        let content = safe_text(content).replace('\r', "").replace('\t', "   ");
+                        let rows = tool_source(&content, highlight::language_of(tool_path_argument(args, "path").unwrap_or("")));
+                        let preview = if self.expanded { rows.len() } else { rows.len().min(10) };
+                        call.push_str("\n\n");
+                        for (index, row) in rows[..preview].iter().enumerate() {
+                            if index > 0 { call.push('\n'); }
+                            call.push_str(row);
+                        }
+                        if preview < rows.len() {
+                            call.push_str(&tool_views::unfold(&format!("\n... ({} more lines, {} total,", rows.len() - preview, rows.len())));
+                        }
+                    }
+                    Some(Value::Text(_) | Value::Null) | None => (),
+                    _ => call.push_str(&format!("\n\n{}", theme::error("[invalid content arg - expected string]"))),
+                }
+                let output = result.as_ref().filter(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))))
+                    .and_then(|value| match json::get(value, "content") {
+                        Some(Value::Array(blocks)) => Some(blocks.iter().filter(|block| field(block, "type") == Some("text"))
+                            .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n")),
+                        _ => None,
+                    }).filter(|output| !output.is_empty())
+                    .map(|output| format!("\n{}", theme::error(&safe_text(&output))));
+                let call = Text::new(&call, 0, 0);
+                let body = Text::new(output.as_deref().unwrap_or(""), 0, 0);
+                lines.push(String::new());
+                Box::new(vec![&call, &body], self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
+                return;
+            }
+            TranscriptEntry::SearchTool { name, args, result, .. } => {
+                let call = search_tool_call(name, args, self.hyperlinks);
+                let output = result.as_ref().map(|result| search_tool_output(name, result, self.expanded)).unwrap_or_default();
+                let call = Text::new(&call, 0, 0);
+                let body = Text::new(&output, 0, 0);
+                lines.push(String::new());
+                Box::new(vec![&call, &body], self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
+                return;
+            }
+            TranscriptEntry::ShellTool { args, result, .. } => {
+                render_shell_tool(args, result.as_ref(), self.expanded, width, self.pad, lines);
+                return;
+            }
+            TranscriptEntry::GenericTool { name, args, result, .. } => {
+                let look = tool_views::Look { expanded: self.expanded, pad: self.pad, images: self.images.is_some() };
+                if name == "codemode" {
+                    tool_views::render_codemode(args, result.as_ref(), look, width, lines);
+                    return;
+                }
+                let label = self.mcp_labels.iter().find(|(tool, _)| tool == name).map(|(_, label)| label.clone());
+                if let Some(label) = label.or_else(|| crate::export_html::mcp_label(name)) {
+                    tool_views::render_mcp(&label, args, result.as_ref(), look, width, lines);
+                    return;
+                }
+                let mut text = format!("{}\n\n{}", tool_views::title(&safe_text(name)), json::stringify_pretty(args));
+                let output = result.as_ref().map(|result| tool_text(result, 0, self.images.is_some())).unwrap_or_default();
+                if !output.is_empty() { text.push('\n'); text.push_str(&output); }
+                lines.push(String::new());
+                Box::new(vec![&Text::new(&text, 0, 0)], self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
+                return;
+            }
+            TranscriptEntry::EditTool { args, result, .. } => {
+                let call = search_tool_call("edit", args, self.hyperlinks);
+                let body = if let Some(diff) = result.as_ref().and_then(|result| json::get(result, "details"))
+                    .and_then(|details| field(details, "diff")) {
+                    render_edit_diff(diff)
+                } else if let Some(Value::Array(blocks)) = result.as_ref()
+                    .filter(|result| matches!(json::get(result, "isError"), Some(Value::Bool(true))))
+                    .and_then(|result| json::get(result, "content")) {
+                    let error = blocks.iter().filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n");
+                    theme::error(&safe_text(&error))
+                } else { String::new() };
+                let call = Text::new(&call, 0, 0);
+                let has_body = !body.is_empty();
+                let body = Text::new(&body, 0, 0);
+                let mut children: Vec<&dyn Component> = vec![&call];
+                let gap = Spacer::new(1);
+                if has_body { children.push(&gap); children.push(&body); }
+                lines.push(String::new());
+                Box::new(children, self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
+                return;
+            }
+            TranscriptEntry::Summary { .. } | TranscriptEntry::CompactedHistory(_) => {
+                lines.push(String::new());
+                let folded = |text: &str| format!("{}{}{}", fg(Token::CustomMessageText, text), theme::dim("ctrl+o"), fg(Token::CustomMessageText, " to expand)"));
+                let (label, description) = match entry {
+                    TranscriptEntry::Summary { tokens_before: Some(tokens), .. } =>
+                        ("compaction", folded(&format!("Compacted from {} tokens (", tokens))),
+                    TranscriptEntry::CompactedHistory(tokens) => ("earlier messages compacted",
+                        format!("{}{}", fg(Token::CustomMessageText, &format!("Messages before this point ({} tokens) were compacted into the summary below. ", tokens)),
+                            theme::dim("/tree shows the full history."))),
+                    _ => ("branch", folded("Branch summary (")),
+                };
+                let label = message_label(label);
+                let label = Text::new(&label, 0, 0);
+                let markdown_source;
+                let markdown;
+                let description_text = Text::new(&description, 0, 0);
+                let content: &dyn Component = match entry {
+                    TranscriptEntry::Summary { tokens_before, body } if self.expanded => {
+                        let title = tokens_before.as_ref().map_or_else(|| String::from("Branch Summary"),
+                            |tokens| format!("Compacted from {} tokens", tokens));
+                        markdown_source = format!("**{}**\n\n{}", title, body);
+                        markdown = Markdown { style: TextStyle::Colored(Token::CustomMessageText), ..Markdown::new(&markdown_source, 0, 0, self.markdown) };
+                        &markdown
+                    }
+                    _ => &description_text,
+                };
+                Box::new(vec![&label, &Spacer::new(1), content], self.pad, 1, Some(&message_panel)).render(width, lines);
+                return;
+            }
+            TranscriptEntry::Assistant(message) => {
+                self.render_reply(message, width, lines);
+                return;
+            }
+            TranscriptEntry::User(text) => text,
+        };
+        if text.trim().is_empty() { return; }
+        if index > 0 && matches!(self.entries[index - 1],
+            TranscriptEntry::User(_) | TranscriptEntry::Assistant(_) | TranscriptEntry::ReadTool { .. } | TranscriptEntry::Status(_, _) |
+            TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. } | TranscriptEntry::WriteTool { .. } |
+            TranscriptEntry::CompactedHistory(_) | TranscriptEntry::Custom { .. } | TranscriptEntry::Skill { .. } |
+            TranscriptEntry::SearchTool { .. } | TranscriptEntry::ShellTool { .. } | TranscriptEntry::EditTool { .. } |
+            TranscriptEntry::GenericTool { .. } | TranscriptEntry::BugHint) {
+            lines.push(String::new());
+        }
+        let text = safe_text(text);
+        Markdown { as_written: true, style: TextStyle::Colored(Token::UserMessageText), panel: Some(Token::UserMessageBg),
+            ..Markdown::new(&text, self.pad, 1, self.markdown) }.render(width, lines);
+    }
+
     fn render_reply(&self, message: &Value, width: usize, lines: &mut Vec<String>) {
         let blocks = match json::get(message, "content") { Some(Value::Array(blocks)) => blocks.as_slice(), _ => &[] };
         // A blank line precedes the first block and follows thinking, but only when another block comes.
@@ -976,7 +1055,7 @@ impl Transcript<'_> {
             if !spaced { lines.push(String::new()); }
             spaced = !thinking;
             if thinking && self.hide_thinking {
-                let label = self.view.thinking_label.as_deref().unwrap_or("Thinking...");
+                let label = self.view.thinking_label.as_deref().unwrap_or(HIDDEN_THINKING);
                 Text::new(&format!("\x1b[3m{}\x1b[23m", fg(Token::ThinkingText, label)), self.pad, 0).render(width, lines);
                 continue;
             }
@@ -1030,7 +1109,7 @@ impl Component for QuestionRows<'_> {
 }
 
 /// The transcript with what waits below it.
-struct Document<'a> { settled: &'a [String], transcript: Transcript<'a>, queued: &'a [String] }
+struct Document<'a> { settled: &'a [String], transcript: Transcript<'a>, pending: Transcript<'a>, later: Transcript<'a>, queued: &'a [String] }
 
 impl Component for Document<'_> {
     fn render(&self, width: usize, lines: &mut Vec<String>) {
@@ -1041,11 +1120,12 @@ impl Component for Document<'_> {
         }
         lines.extend_from_slice(self.settled);
         self.transcript.render(width, lines);
-        if self.queued.is_empty() { return; }
-        lines.push(String::new());
+        self.pending.render(width, lines);
+        if !self.queued.is_empty() { lines.push(String::new()); }
         for row in self.queued {
             TruncatedText { text: &theme::dim(row), padding_x: 1, padding_y: 0 }.render(width, lines);
         }
+        self.later.render(width, lines);
     }
 }
 
@@ -1585,7 +1665,7 @@ impl Terminal {
             autocomplete: Autocomplete::new(autocomplete_max_visible), editor_padding, inline: None,
             bindings: keybindings.clone(), printable_echo: crate::terminal_input::KittyPrintableEcho::default(), redraw_pending: false,
             cleared: None, escaped: None, hide_thinking, live: false, activity: None, queued: Vec::new(), streaming: None, retries: 0,
-            stale: false, drawn: Instant::now(), accent: Token::ThinkingOff, started: Instant::now(), settled: Settled::default(),
+            stale: false, drawn: Instant::now(), accent: Token::ThinkingOff, started: Instant::now(), settled: Settled::default(), cache: RefCell::new(RowCache::default()), pending: Vec::new(), before_queue: 0,
             themes, theme_version: 0, theme_problem: None, held: VecDeque::new(),
             program_status: Rc::new(RefCell::new(ProgramStatus {
                 supported: status_override.as_deref() == Some("1"), pending: status_pending, latest: String::new(),
@@ -1801,14 +1881,16 @@ impl Terminal {
         let (columns, rows) = terminal_dimensions(size);
         self.stale = false;
         self.drawn = Instant::now();
-        let stable = if self.live { self.streaming.unwrap_or(self.transcript.len()).min(self.transcript.len()) } else { 0 };
+        let running = self.transcript.iter().rposition(|entry| matches!(entry, TranscriptEntry::Bash { result, .. } if json::get(result, "running").is_some()));
+        let stable = if self.live { self.streaming.into_iter().chain(running).min().unwrap_or(self.transcript.len()).min(self.transcript.len()) } else { 0 };
         let mut settled = std::mem::take(&mut self.settled);
         let mut transcript = Transcript { view: &self.view, mcp_labels: &self.mcp_labels, entries: &self.transcript[..stable], first: 0, hide_thinking: self.hide_thinking,
             pad: self.output_pad, expanded: self.expanded, unfolded: self.unfolded,
             hyperlinks: self.capabilities.hyperlinks, true_color: self.capabilities.true_color,
             markdown: &self.markdown,
             images: if self.show_images { self.capabilities.images } else { None }, image_width: self.image_width,
-            cell_dimensions: self.cell_dimensions };
+            cell_dimensions: self.cell_dimensions, cache: &self.cache };
+        self.cache.borrow_mut().begin(transcript.look(columns));
         if settled.columns != columns || settled.entries > stable { settled = Settled { columns, ..Settled::default() }; }
         if settled.entries < stable {
             transcript.first = settled.entries;
@@ -1817,7 +1899,9 @@ impl Terminal {
         }
         transcript.entries = &self.transcript;
         transcript.first = stable;
-        let document = Document { settled: &settled.rows, transcript, queued: &self.queued };
+        let (before, after) = self.pending.split_at(self.before_queue.min(self.pending.len()));
+        let (pending, later) = (Transcript { entries: before, first: 0, ..transcript }, Transcript { entries: after, first: 0, ..transcript });
+        let document = Document { settled: &settled.rows, transcript, pending, later, queued: &self.queued };
         let interrupt = self.bindings.display("app.interrupt");
         let activity = self.activity.as_ref().filter(|activity| !(self.view.working_hidden && matches!(activity.kind, ActivityKind::Working)));
         // Green for a command.
@@ -1867,6 +1951,7 @@ impl Terminal {
         if show_footer { controls.add_child(own_footer.as_ref().map_or(&self.footer as &dyn Component, |footer| footer as &dyn Component)); }
         let drawn = self.tui.render(columns, rows, &document, &controls, cursor, write);
         self.settled = settled;
+        self.cache.borrow_mut().end();
         drawn
     }
 
@@ -2318,6 +2403,7 @@ impl Terminal {
 
     /// Shows what waits for the agent, from a `queue_update` event.
     pub fn show_queue(&mut self, event: &Value) {
+        self.before_queue = self.pending.len();
         self.queued.clear();
         for (key, label) in [("steering", "Steering"), ("followUp", "Follow-up")] {
             if let Some(Value::Array(messages)) = json::get(event, key) {
@@ -2350,14 +2436,30 @@ impl Terminal {
     /// Shows a command that the user started, until `finish_bash`.
     pub fn start_bash(&mut self, command: &str, excluded: bool) -> Result<(), &'static str> {
         let cancel = self.bindings.display("app.interrupt");
-        self.streaming = Some(self.transcript.len());
-        self.bash(command, excluded, Value::Object(vec![(String::from("output"), Value::Text(String::new())),
+        self.add_bash(command, excluded, Value::Object(vec![(String::from("output"), Value::Text(String::new())),
             (String::from("running"), Value::Text(format!("Running... ({} to cancel)", cancel)))]))
     }
 
+    /// Shows a command of the user. While the agent works it stands below the conversation.
+    pub fn add_bash(&mut self, command: &str, excluded: bool, result: Value) -> Result<(), &'static str> {
+        let entry = TranscriptEntry::Bash { command: String::from(command), excluded, result };
+        if self.live { self.pending.push(entry); } else { self.transcript.push(entry); }
+        self.render(None)
+    }
+
+    /// Puts the commands of the user that ran beside the agent into the conversation.
+    pub fn settle_bash(&mut self) { self.transcript.append(&mut self.pending); }
+
+    /// The command of the user that runs.
+    fn running_bash(&mut self) -> Option<&mut Value> {
+        self.pending.iter_mut().rev().chain(self.transcript.iter_mut().rev()).find_map(|entry| match entry {
+            TranscriptEntry::Bash { result, .. } if json::get(result, "running").is_some() => Some(result),
+            _ => None,
+        })
+    }
+
     pub fn bash_chunk(&mut self, chunk: &str) {
-        let index = self.streaming.unwrap_or(usize::MAX);
-        let Some(TranscriptEntry::Bash { result: Value::Object(fields), .. }) = self.transcript.get_mut(index) else { return; };
+        let Some(Value::Object(fields)) = self.running_bash() else { return; };
         if let Some((_, Value::Text(output))) = fields.iter_mut().find(|(key, _)| key == "output") {
             output.push_str(chunk);
             // Only the end is ever shown.
@@ -2370,10 +2472,26 @@ impl Terminal {
         self.stale = true;
     }
 
-    /// Takes the running command away, for its result.
-    pub fn finish_bash(&mut self) {
-        if let Some(index) = self.streaming.take().filter(|index| *index < self.transcript.len()) { self.transcript.remove(index); }
+    /// Lets the sign of the running command move.
+    pub fn turn_bash(&mut self) {
+        let frame = (self.started.elapsed().as_millis() / SPINNER_FRAME) as usize % SPINNER.len();
+        let Some(Value::Object(fields)) = self.running_bash() else { return; };
+        json::set_entry(fields, String::from("frame"), Value::Number(frame.to_string()));
+        self.stale |= self.drawn.elapsed().as_millis() >= SPINNER_FRAME;
     }
+
+    /// Notes how the running command ended, or with None that it could not run.
+    pub fn finish_bash(&mut self, result: Option<Value>) {
+        let Some(shown) = self.running_bash() else { return; };
+        match result {
+            Some(result) => *shown = result,
+            None => if let Value::Object(fields) = shown { fields.retain(|(key, _)| key == "output"); },
+        }
+        self.stale = true;
+    }
+
+    /// Draws the prompt with what is new above it.
+    pub fn redraw(&mut self) -> Result<(), &'static str> { self.draw_editor() }
 
     pub fn bash_warning(&mut self) -> Result<(), &'static str> {
         let cancel = self.bindings.display("app.interrupt");
@@ -2406,11 +2524,7 @@ impl Terminal {
             self.stale |= frame != activity.frame;
             activity.frame = frame;
         }
-        if let Some(TranscriptEntry::Bash { result: Value::Object(fields), .. }) = self.streaming.and_then(|index| self.transcript.get_mut(index)) {
-            let frame = (self.started.elapsed().as_millis() / SPINNER_FRAME) as usize % SPINNER.len();
-            json::set_entry(fields, String::from("frame"), Value::Number(frame.to_string()));
-            self.stale |= elapsed >= SPINNER_FRAME;
-        }
+        self.turn_bash();
         if self.live && !self.lost && Self::signal() == 0 && ((self.stale && elapsed >= REDRAW) || self.size != unsafe { pi_terminal_size() }) {
             self.draw_editor()?;
         }
