@@ -1,0 +1,539 @@
+#![dialect(Rust)]
+
+//! Pi's `/settings` menu.
+
+use crate::editor::{Editor, Key};
+use crate::fuzzy::FuzzyQuery;
+use crate::json::{self, Value};
+use crate::model_resolver;
+use crate::models::{self, field};
+use crate::picker::{accent, input_row, muted, text};
+use crate::select_list::{self, SelectList};
+use crate::settings::Update;
+use crate::settings_list::{Event, Item, SettingsList, Style};
+use crate::terminal::{Press, Terminal};
+use crate::tui::{Component, Text};
+use crate::unicode;
+use std::string::String;
+use std::vec::Vec;
+
+const BOOLEAN: &[&str] = &["true", "false"];
+const QUEUE: &[&str] = &["one-at-a-time", "all"];
+const TIMEOUTS: &[&str] = &["30 sec", "1 min", "2 min", "5 min", "disabled"];
+const TIMEOUT_MS: &[&str] = &["30000", "60000", "120000", "300000", "0"];
+const TRUST: &[(&str, &str)] = &[("ask", "Ask"), ("always", "Always trust"), ("never", "Never trust")];
+const CLEAR: &str = "__clear__";
+const AUTOMATIC: &str = "/";
+
+const WARNINGS: &[(&str, &str, &str, bool)] = &[
+    ("anthropicExtraUsage", "Anthropic extra usage", "Warn when Anthropic subscription auth may use paid extra usage", true),
+];
+const NOTICES: &[(&str, &str, &str, bool)] = &[
+    ("cacheMisses", "Cache misses", "Show a notice when a response re-bills a significant part of the prompt cache", false),
+    ("cacheWarming", "Cache warming", "Show the cost of cache warming requests", false),
+    ("compactionCosts", "Compaction costs", "Show the cost of compactions and branch summaries", false),
+    ("reasoningDrops", "Reasoning drops", "Show a notice when a provider drops reasoning items from a request", false),
+];
+
+/// What the menu shows besides the settings.
+pub struct Context<'a> {
+    pub settings: &'a Value,
+    pub models: &'a [&'a Value],
+    pub model: &'a Value,
+    pub themes: &'a [String],
+    /// The keys for follow-up prompts, for the next thinking level and for copying.
+    pub keys: [String; 3],
+    pub images: bool,
+    pub fullscreen: bool,
+}
+
+/// A setting that changed. `id` is that of its row and `value` what the row shows.
+pub struct Change<'a> {
+    pub id: &'a str,
+    pub value: &'a str,
+    pub update: Update,
+}
+
+type Changed<'a> = &'a mut dyn FnMut(&mut Terminal, Change<'_>) -> Result<(), &'static str>;
+
+struct Framed<'a> { inner: &'a dyn Component }
+
+impl Component for Framed<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        lines.push(border.clone());
+        self.inner.render(columns, lines);
+        lines.push(border);
+    }
+}
+
+fn title(text: &str) -> String { format!("\x1b[1m\x1b[35m{}\x1b[39m\x1b[22m", text) }
+
+fn style(style: Style, text: &str) -> String {
+    match style {
+        Style::Label(false) => String::from(text),
+        Style::Label(true) | Style::Value(true) => accent(text),
+        _ => muted(text),
+    }
+}
+
+fn list_style(style: select_list::Style, text: &str) -> String {
+    match style { select_list::Style::Selected => accent(text), _ => muted(text) }
+}
+
+/// The bytes of a key, as the lists expect it.
+fn sequence(press: Press) -> String {
+    let name = match press {
+        Press::Up => "\x1b[A",
+        Press::Down => "\x1b[B",
+        Press::Page(true) => "\x1b[5~",
+        Press::Page(false) => "\x1b[6~",
+        Press::Submit => "\r",
+        Press::Cancel | Press::Closed => "\x1b",
+        Press::Clear => "\x03",
+        Press::Edit(Key::Left) => "\x1b[D",
+        Press::Edit(Key::Right) => "\x1b[C",
+        Press::Edit(Key::Home) => "\x1b[H",
+        Press::Edit(Key::End) => "\x1b[F",
+        Press::Edit(Key::Backspace) => "\x7f",
+        Press::Edit(Key::Delete) => "\x1b[3~",
+        Press::Edit(Key::WordLeft) => "\x1bb",
+        Press::Edit(Key::WordRight) => "\x1bf",
+        Press::Edit(Key::KillStart) => "\x15",
+        Press::Edit(Key::KillEnd) => "\x0b",
+        Press::Edit(Key::KillWordLeft) => "\x17",
+        Press::Edit(Key::KillWordRight) => "\x1bd",
+        Press::Edit(Key::Yank) => "\x19",
+        Press::Edit(Key::YankPop) => "\x1by",
+        Press::Edit(Key::Undo) => "\x1f",
+        Press::Text(ch) => return String::from(ch),
+        Press::Byte(byte) if byte.is_ascii() => return String::from(byte as char),
+        Press::Control(letter) => return String::from((letter - 96) as char),
+        _ => "",
+    };
+    String::from(name)
+}
+
+struct Submenu<'a> {
+    /// Whether the heading of the automatic theme's menu stays above.
+    automatic: bool,
+    title: &'a str,
+    description: &'a str,
+    query: Option<Editor>,
+    list: SelectList<'a>,
+}
+
+impl Component for Submenu<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        if self.automatic { automatic_heading(columns, lines); }
+        Text::new(&title(self.title), 0, 0).render(columns, lines);
+        lines.push(String::new());
+        Text::new(&muted(self.description), 0, 0).render(columns, lines);
+        if let Some(query) = &self.query {
+            lines.push(String::new());
+            input_row(query, columns, lines);
+        }
+        lines.push(String::new());
+        self.list.render(columns, lines);
+        lines.push(String::new());
+        let hint = if self.query.is_some() { "  Type to filter · enter to select · escape/ctrl+c to go back" }
+            else { "  enter to select · escape/ctrl+c to go back" };
+        Text::new(&muted(hint), 0, 0).render(columns, lines);
+    }
+}
+
+struct Choice { value: String, label: String, description: String }
+
+fn choice(value: &str, label: String, description: &str) -> Choice {
+    Choice { value: String::from(value), label, description: String::from(description) }
+}
+
+fn build_list<'a>(choices: &[Choice], shown: &[usize], bounds: (usize, usize)) -> SelectList<'a> {
+    let items = shown.iter().map(|index| &choices[*index]).map(|choice| select_list::Item {
+        value: choice.value.clone(), label: choice.label.clone(), description: choice.description.clone() }).collect();
+    let mut list = SelectList::new(items, shown.len().min(10));
+    list.bounds = bounds;
+    list.paint = Some(&list_style);
+    list
+}
+
+/// Asks for one of `choices`, or returns None to go back.
+fn pick(terminal: &mut Terminal, name: &str, description: &str, choices: &[Choice], current: &str, search: bool)
+    -> Result<Option<String>, &'static str> {
+    let bounds = if search { (12, 46) } else { (12, 32) };
+    let all: Vec<usize> = (0..choices.len()).collect();
+    let mut menu = Submenu { automatic: matches!(name, "Light Theme" | "Dark Theme"), title: name, description, query: search.then(Editor::new), list: build_list(choices, &all, bounds) };
+    if let Some(index) = choices.iter().position(|choice| choice.value == current) { menu.list.select(index); }
+    loop {
+        let press = terminal.press(&Framed { inner: &menu })?;
+        match press {
+            Press::Cancel | Press::Closed => return Ok(None),
+            Press::Submit => if let Some(item) = menu.list.selected() { return Ok(Some(item.value.clone())); },
+            Press::Up | Press::Down | Press::Page(_) => { menu.list.navigate(&sequence(press)); }
+            press => if let Some(query) = menu.query.as_mut() {
+                let before = text(query);
+                press.edit(query);
+                let after = text(query);
+                if before != after {
+                    let texts: Vec<String> = choices.iter().map(|choice| format!("{} {}", choice.label, choice.description)).collect();
+                    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                    let shown = if after.is_empty() { all.clone() } else { FuzzyQuery::new(&after).filter(&texts, None) };
+                    menu.list = build_list(choices, &shown, bounds);
+                }
+            },
+        }
+    }
+}
+
+fn settings_list<'a>(items: Vec<Item<'a>>, search: bool) -> SettingsList<'a> {
+    let visible = if search { 10 } else { items.len().min(10) };
+    let mut list = SettingsList::new(items, visible, search);
+    list.cursor = "\x1b[35m→ \x1b[39m";
+    list.paint = Some(&style);
+    list
+}
+
+/// Switches that are stored together in the object `group`.
+fn toggles(terminal: &mut Terminal, id: &str, group: &str, switches: &[(&str, &str, &str, bool)], values: &mut Vec<(String, bool)>, changed: Changed<'_>)
+    -> Result<(), &'static str> {
+    let items = switches.iter().map(|(key, label, description, default)| {
+        let on = values.iter().find(|(name, _)| name == key).map_or(*default, |(_, on)| *on);
+        Item { id: *key, label: *label, description: *description, value: on.to_string(), values: BOOLEAN }
+    }).collect();
+    let mut list = settings_list(items, false);
+    loop {
+        let press = terminal.press(&Framed { inner: &list })?;
+        match list.input(&sequence(press)) {
+            Event::Cancel => return Ok(()),
+            Event::Change(key, value) => {
+                let on = value == "true";
+                values.retain(|(name, _)| name != key);
+                values.push((String::from(key), on));
+                changed(terminal, Change { id, value: &value, update: Update::Nested(String::from(group), String::from(key), Value::Bool(on)) })?;
+            }
+            _ => (),
+        }
+    }
+}
+
+fn description(level: &str) -> &'static str {
+    match level {
+        "off" => "No reasoning",
+        "minimal" => "Very brief reasoning",
+        "low" => "Light reasoning",
+        "medium" => "Moderate reasoning",
+        "high" => "Deep reasoning",
+        "xhigh" => "Extra-high reasoning",
+        _ => "Maximum reasoning",
+    }
+}
+
+/// The thinking level that each model starts with.
+fn model_levels(terminal: &mut Terminal, context: &Context<'_>, levels: &mut Vec<(String, String)>, changed: Changed<'_>) -> Result<(), &'static str> {
+    let current = model_resolver::reference(context.model);
+    let default = format!("{}/{}", field(context.settings, "defaultProvider").unwrap_or(""), field(context.settings, "defaultModel").unwrap_or(""));
+    let mut models: Vec<(String, &Value)> = context.models.iter().map(|model| (model_resolver::reference(model), *model)).collect();
+    let rank = |reference: &str| if reference == current { 0 } else if reference == default { 1 } else { 2 };
+    models.sort_by(|a, b| rank(&a.0).cmp(&rank(&b.0))
+        .then_with(|| unicode::compare(field(a.1, "provider").unwrap_or(""), field(b.1, "provider").unwrap_or(""))));
+    let preselected = if models.iter().any(|(reference, _)| *reference == current) { &current } else { &default };
+    loop {
+        let override_of = |reference: &str| levels.iter().find(|(name, _)| name == reference).map(|(_, level)| level.clone());
+        let mut choices: Vec<Choice> = models.iter().map(|(reference, model)| choice(reference,
+            format!("{} \x1b[39m{}", field(model, "id").unwrap_or(""), muted(&format!("[{}]", field(model, "provider").unwrap_or("")))),
+            &override_of(reference).unwrap_or_default())).collect();
+        if choices.is_empty() {
+            choices.push(choice("__none__", String::from("No models available"), "Log in to a provider or configure an API key first"));
+        }
+        let Some(reference) = pick(terminal, "Per-Model Thinking Level", "Step 1/2 · Select a model to configure", &choices, preselected, true)?
+            else { return Ok(()); };
+        let model = models.iter().find(|(name, _)| *name == reference).map(|(_, model)| *model);
+        let active = override_of(&reference);
+        let mut choices = Vec::new();
+        if let Some(model) = model {
+            for level in models::available_thinking_levels(Some(model), None) {
+                let mark = if active.as_deref() == Some(level) { "✓ " } else { "  " };
+                choices.push(choice(level, format!("{}{}", mark, level), description(level)));
+            }
+            if active.is_some() {
+                choices.push(choice(CLEAR, String::from("  (clear override)"),
+                    &format!("Revert to global default ({})", field(context.settings, "defaultThinkingLevel").unwrap_or("medium"))));
+            }
+        }
+        let name = model.map_or_else(|| reference.clone(),
+            |model| format!("{} [{}]", field(model, "id").unwrap_or(""), field(model, "provider").unwrap_or("")));
+        let picked = pick(terminal, &format!("Thinking Level for {}", name), "Step 2/2 · Select default thinking level for this model",
+            &choices, active.as_deref().unwrap_or(""), false)?;
+        let Some(level) = picked else { if Terminal::signal() != 0 { return Ok(()); } continue; };
+        let group = String::from("modelThinkingLevels");
+        levels.retain(|(name, _)| *name != reference);
+        let update = if level == CLEAR { Update::RemoveNested(group, reference.clone()) } else {
+            levels.push((reference.clone(), level.clone()));
+            Update::Nested(group, reference.clone(), Value::Text(level.clone()))
+        };
+        let value = format!("{}={}", reference, if level == CLEAR { "" } else { level.as_str() });
+        changed(terminal, Change { id: "model-thinking", value: &value, update })?;
+    }
+}
+
+fn overrides(levels: &[(String, String)]) -> String {
+    if levels.is_empty() { String::from("none") } else { format!("{} configured", levels.len()) }
+}
+
+/// The light and the dark theme of a setting that follows the terminal.
+fn automatic_themes(setting: &str) -> Option<(String, String)> {
+    let (light, dark) = setting.split_once('/')?;
+    let (light, dark) = (light.trim(), dark.trim());
+    (!dark.contains('/') && !light.is_empty() && !dark.is_empty()).then(|| (String::from(light), String::from(dark)))
+}
+
+fn theme_choices(themes: &[String], current: &str) -> Vec<Choice> {
+    themes.iter().map(|name| choice(name, format!("{}{}", if name == current { "✓ " } else { "  " }, name),
+        if name == "system" { "Theme created from your terminal's colors" } else { "" })).collect()
+}
+
+fn automatic_heading(columns: usize, lines: &mut Vec<String>) {
+    Text::new(&title("Automatic Theme"), 0, 0).render(columns, lines);
+    lines.push(String::new());
+    for line in ["Choose themes for terminal light and dark appearance.", "Light/dark detection requires terminal support."] {
+        Text::new(&muted(line), 0, 0).render(columns, lines);
+    }
+    lines.push(String::new());
+}
+
+struct AutomaticTheme<'a, 'b> { list: &'a SettingsList<'b> }
+
+impl Component for AutomaticTheme<'_, '_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        automatic_heading(columns, lines);
+        self.list.render(columns, lines);
+    }
+}
+
+fn theme(terminal: &mut Terminal, setting: &str, themes: &[String]) -> Result<Option<String>, &'static str> {
+    let preferred = |name: &str| if themes.iter().any(|theme| theme == name) { String::from(name) } else { String::from("system") };
+    let pair = automatic_themes(setting);
+    let mut automatic = pair.is_some();
+    let mut single = preferred(pair.as_ref().map_or(setting, |(_, dark)| dark));
+    let (mut light, mut dark) = pair.unwrap_or_else(|| (single.clone(), single.clone()));
+    loop {
+        if !automatic {
+            let mut choices = theme_choices(themes, &single);
+            choices.insert(1, choice(AUTOMATIC, String::from("  automatic"), "Use separate themes for light and dark terminal appearance"));
+            match pick(terminal, "Theme", "Select a theme, or choose automatic to follow terminal appearance.", &choices, &single, false)? {
+                Some(name) if name == AUTOMATIC => automatic = true,
+                picked => return Ok(picked),
+            }
+        }
+        let item = |id: &'static str, label: &'static str, description: &'static str, value: &str, values: &'static [&'static str]|
+            Item { id, label, description, value: String::from(value), values };
+        let mut list = settings_list(vec![
+            item("light-theme", "Light theme", "Theme to use in automatic mode when the terminal is light", &light, &[]),
+            item("dark-theme", "Dark theme", "Theme to use in automatic mode when the terminal is dark", &dark, &[]),
+            item("apply", "Apply", "Save and go back", "save and go back", &["save and go back"]),
+            item("single-mode", "Change mode", "Switch to one theme for light and dark", "switch to single theme", &["switch to single theme"]),
+        ], false);
+        while automatic {
+            let press = terminal.press(&Framed { inner: &AutomaticTheme { list: &list } })?;
+            match list.input(&sequence(press)) {
+                Event::Cancel => return Ok(None),
+                Event::Open(id) => {
+                    let (target, title, description) = if id == "light-theme" {
+                        (&mut light, "Light Theme", "Select the theme to use for light terminal appearance")
+                    } else { (&mut dark, "Dark Theme", "Select the theme to use for dark terminal appearance") };
+                    if let Some(name) = pick(terminal, title, description, &theme_choices(themes, target), target, false)? {
+                        list.update_value(id, &name);
+                        *target = name;
+                    }
+                }
+                Event::Change("apply", _) => return Ok(Some(format!("{}/{}", light, dark))),
+                Event::Change(..) => { automatic = false; single = dark.clone(); }
+                Event::None => (),
+            }
+        }
+    }
+}
+
+fn nested<'a>(settings: &'a Value, path: &str) -> Option<&'a Value> {
+    match path.split_once('.') {
+        Some((group, key)) => json::get(json::get(settings, group)?, key),
+        None => json::get(settings, path),
+    }
+}
+
+fn pairs(settings: &Value, group: &str) -> Vec<(String, Value)> {
+    match json::get(settings, group) { Some(Value::Object(fields)) => fields.clone(), _ => Vec::new() }
+}
+
+/// What an idle timeout in milliseconds is called.
+fn timeout_label(value: Option<&Value>) -> String {
+    let milliseconds = match value {
+        Some(Value::Number(number)) => number.parse::<f64>().ok(),
+        Some(Value::Text(text)) if text.trim().eq_ignore_ascii_case("disabled") => Some(0.0),
+        Some(Value::Text(text)) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }.filter(|value| value.is_finite() && *value >= 0.0).map_or(300_000, |value| value as u64);
+    match TIMEOUT_MS.iter().position(|value| *value == milliseconds.to_string()) {
+        Some(index) => String::from(TIMEOUTS[index]),
+        None => format!("{} sec", milliseconds as f64 / 1000.0),
+    }
+}
+
+/// The path of each setting that a row can change by itself, by the row's id.
+const PATHS: &[(&str, &str)] = &[
+    ("autocompact", "compaction.enabled"), ("show-images", "terminal.showImages"), ("image-width-cells", "terminal.imageWidthCells"),
+    ("auto-resize-images", "images.autoResize"), ("block-images", "images.blockImages"), ("skill-commands", "enableSkillCommands"),
+    ("show-hardware-cursor", "showHardwareCursor"), ("editor-padding", "editorPaddingX"), ("output-padding", "outputPad"),
+    ("autocomplete-max-visible", "autocompleteMaxVisible"), ("clear-on-shrink", "terminal.clearOnShrink"),
+    ("terminal-progress", "terminal.showTerminalProgress"), ("steering-mode", "steeringMode"), ("follow-up-mode", "followUpMode"),
+    ("transport", "transport"), ("share-destination", "sessionShareDestination"), ("http-idle-timeout", "httpIdleTimeoutMs"),
+    ("cache-warming-mode", "cacheWarming"), ("hide-thinking", "hideThinkingBlock"), ("mermaid-rendering", "markdown.mermaid"),
+    ("show-link-urls", "markdown.showLinkUrls"), ("collapse-changelog", "collapseChangelog"), ("quiet-startup", "quietStartup"),
+    ("default-project-trust", "defaultProjectTrust"), ("double-escape-action", "doubleEscapeAction"), ("tree-filter-mode", "treeFilterMode"),
+    ("tui-mode", "tuiMode"), ("fullscreen-exit-output", "fullscreenExitOutput"), ("fullscreen-scrollbar", "fullscreenScrollbar"),
+    ("fullscreen-copy-on-select", "fullscreenCopyOnSelect"), ("fullscreen-wheel-scroll-lines", "fullscreenWheelScrollLines"),
+    ("theme", "theme"),
+];
+
+fn stored(id: &str, value: &str) -> Value {
+    let text = |value: &str| Value::Text(String::from(value));
+    match (id, value) {
+        ("http-idle-timeout", _) => Value::Number(String::from(TIMEOUT_MS[TIMEOUTS.iter().position(|label| *label == value).unwrap_or(3)])),
+        ("default-project-trust", _) => text(TRUST.iter().find(|(_, label)| *label == value).map_or("ask", |(name, _)| *name)),
+        (_, "true" | "false") => Value::Bool(value == "true"),
+        ("theme", _) => text(value),
+        _ if value.parse::<u64>().is_ok() => Value::Number(String::from(value)),
+        _ => text(value),
+    }
+}
+
+fn update(id: &str, value: &str) -> Option<Update> {
+    let (_, path) = PATHS.iter().find(|(name, _)| *name == id)?;
+    Some(match path.split_once('.') {
+        Some((group, key)) => Update::Nested(String::from(group), String::from(key), stored(id, value)),
+        None => Update::Field(String::from(*path), stored(id, value)),
+    })
+}
+
+struct Rows<'a>(Vec<Item<'a>>);
+
+impl<'a> Rows<'a> {
+    fn add(&mut self, id: &'a str, label: &'a str, description: &'a str, value: String, values: &'a [&'a str]) {
+        self.0.push(Item { id, label, description, value, values });
+    }
+}
+
+/// Lets the user change settings until they close the menu.
+pub fn select(terminal: &mut Terminal, context: &Context<'_>, changed: Changed<'_>) -> Result<(), &'static str> {
+    let settings = context.settings;
+    let shown = |id: &str, default: &str| -> String {
+        let path = PATHS.iter().find(|(name, _)| *name == id).map_or("", |(_, path)| *path);
+        match nested(settings, path) {
+            Some(Value::Bool(value)) => value.to_string(),
+            Some(Value::Number(value)) => value.clone(),
+            Some(Value::Text(value)) => value.clone(),
+            _ => String::from(default),
+        }
+    };
+    let [follow_up, cycle, copy] = &context.keys;
+    let follow_up = format!("{} queues follow-up messages until agent stops. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.", follow_up);
+    let cycle = format!("Override the default thinking level for specific models. {} cycles in-session.", cycle);
+    let copy = format!("Automatically copy selected text in fullscreen mode; disable to copy selections with {}", copy);
+    let wheel = shown("fullscreen-wheel-scroll-lines", "auto");
+    let mut speeds = vec![1u64, 2, 3, 5, 10];
+    if let Ok(lines) = wheel.parse::<u64>() { if !speeds.contains(&lines) { speeds.push(lines); speeds.sort(); } }
+    let speeds: Vec<String> = speeds.iter().map(u64::to_string).collect();
+    let mut wheels = vec!["auto"];
+    wheels.extend(speeds.iter().map(String::as_str));
+    let cursor = if std::env::var("PI_HARDWARE_CURSOR").is_ok_and(|value| value == "1") { "true" } else { "false" };
+    let trust = shown("default-project-trust", "ask");
+    let trust = TRUST.iter().find(|(name, _)| *name == trust).map_or("Ask", |(_, label)| *label);
+    let flags = |group: &str| -> Vec<(String, bool)> { pairs(settings, group).into_iter()
+        .filter_map(|(name, value)| if let Value::Bool(on) = value { Some((name, on)) } else { None }).collect() };
+    let mut warnings = flags("warnings");
+    let mut notices = flags("notices");
+    let mut levels: Vec<(String, String)> = pairs(settings, "modelThinkingLevels").into_iter()
+        .filter_map(|(name, value)| if let Value::Text(level) = value { Some((name, level)) } else { None }).collect();
+
+    let mut rows = Rows(Vec::new());
+    rows.add("autocompact", "Auto-compact", "Automatically compact context when it gets too large", shown("autocompact", "true"), BOOLEAN);
+    if context.images {
+        rows.add("show-images", "Show images", "Render images inline in terminal", shown("show-images", "true"), BOOLEAN);
+        rows.add("image-width-cells", "Image width", "Preferred inline image width in terminal cells", shown("image-width-cells", "60"), &["60", "80", "120"]);
+    }
+    rows.add("auto-resize-images", "Auto-resize images", "Resize large images to 2000x2000 max for better model compatibility", shown("auto-resize-images", "true"), BOOLEAN);
+    rows.add("block-images", "Block images", "Prevent images from being sent to LLM providers", shown("block-images", "false"), BOOLEAN);
+    rows.add("skill-commands", "Skill commands", "Register skills as /skill:name commands", shown("skill-commands", "true"), BOOLEAN);
+    rows.add("show-hardware-cursor", "Show hardware cursor", "Use the terminal cursor instead of Pi's drawn cursor", shown("show-hardware-cursor", cursor), BOOLEAN);
+    rows.add("editor-padding", "Editor padding", "Horizontal padding for input editor (0-3)", shown("editor-padding", "0"), &["0", "1", "2", "3"]);
+    rows.add("output-padding", "Output padding", "Horizontal padding for messages, tool output, and command output", shown("output-padding", "1"), &["0", "1"]);
+    rows.add("autocomplete-max-visible", "Autocomplete max items", "Max visible items in autocomplete dropdown (3-20)",
+        shown("autocomplete-max-visible", "5"), &["3", "5", "7", "10", "15", "20"]);
+    rows.add("clear-on-shrink", "Clear on shrink", "Clear empty rows when content shrinks (may cause flicker)", shown("clear-on-shrink", "false"), BOOLEAN);
+    rows.add("terminal-progress", "Terminal progress", "Show OSC 9;4 progress indicators in the terminal tab bar", shown("terminal-progress", "false"), BOOLEAN);
+    rows.add("steering-mode", "Steering mode",
+        "Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.",
+        shown("steering-mode", "one-at-a-time"), QUEUE);
+    rows.add("follow-up-mode", "Follow-up mode", &follow_up, shown("follow-up-mode", "one-at-a-time"), QUEUE);
+    rows.add("transport", "Transport", "Preferred transport for providers that support multiple transports",
+        shown("transport", "auto"), &["sse", "websocket", "websocket-cached", "auto"]);
+    rows.add("share-destination", "Session share destination",
+        "Where to upload sessions with /share (auto prefers Radius when authenticated, otherwise GitHub Gist)",
+        shown("share-destination", "auto"), &["auto", "gist", "radius"]);
+    rows.add("http-idle-timeout", "HTTP idle timeout",
+        "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes.",
+        timeout_label(json::get(settings, "httpIdleTimeoutMs")), TIMEOUTS);
+    rows.add("cache-warming-mode", "Cache warming",
+        "off; streaming while the agent runs; idle also between runs while continuation stays profitable",
+        shown("cache-warming-mode", "idle"), &["off", "streaming", "idle"]);
+    rows.add("hide-thinking", "Hide thinking", "Hide thinking blocks in assistant responses", shown("hide-thinking", "false"), BOOLEAN);
+    rows.add("mermaid-rendering", "Mermaid diagrams", "Render Mermaid code blocks as Unicode diagrams",
+        shown("mermaid-rendering", "streaming"), &["off", "final", "streaming"]);
+    rows.add("show-link-urls", "Show link URLs", "Print link targets after link text, also when the terminal makes links clickable",
+        shown("show-link-urls", "false"), BOOLEAN);
+    rows.add("collapse-changelog", "Collapse changelog", "Show condensed changelog after updates", shown("collapse-changelog", "false"), BOOLEAN);
+    rows.add("quiet-startup", "Quiet startup", "Disable verbose printing at startup (header: keep only the startup header)",
+        shown("quiet-startup", "false"), &["true", "header", "false"]);
+    rows.add("default-project-trust", "Default project trust", "Fallback behavior when no extension or saved trust decision decides project trust",
+        String::from(trust), &["Ask", "Always trust", "Never trust"]);
+    rows.add("double-escape-action", "Double-escape action", "Action when pressing Escape twice with empty editor",
+        shown("double-escape-action", "tree"), &["tree", "fork", "none"]);
+    rows.add("tree-filter-mode", "Tree filter mode", "Default filter when opening /tree",
+        shown("tree-filter-mode", "default"), &["default", "no-tools", "user-only", "labeled-only", "all"]);
+    rows.add("warnings", "Warnings", "Enable or disable individual warnings", String::from("configure"), &[]);
+    rows.add("notices", "Notices", "Notices about cache misses, cache warming, compaction costs and dropped reasoning", String::from("configure"), &[]);
+    rows.add("model-thinking", "Default thinking level per model", &cycle, overrides(&levels), &[]);
+    rows.add("tui-mode", "TUI mode", "Interface layout; regular mode uses the terminal's normal scrollback",
+        String::from(if context.fullscreen { "fullscreen" } else { "regular" }), &["regular", "fullscreen"]);
+    rows.add("fullscreen-exit-output", "Fullscreen exit output", "Print the transcript or only a session resume hint when exiting fullscreen mode",
+        shown("fullscreen-exit-output", "transcript"), &["transcript", "resume-hint"]);
+    rows.add("fullscreen-scrollbar", "Fullscreen scrollbar", "Scrollbar behavior in fullscreen mode; has no effect in regular mode",
+        shown("fullscreen-scrollbar", "auto"), &["auto", "always", "hidden"]);
+    rows.add("fullscreen-copy-on-select", "Fullscreen copy on select", &copy, shown("fullscreen-copy-on-select", "true"), BOOLEAN);
+    rows.add("fullscreen-wheel-scroll-lines", "Fullscreen wheel scrolling",
+        "Lines per mouse-wheel event in fullscreen mode; 'auto' speeds up fast wheel spins where the terminal does not", wheel.clone(), &wheels);
+    let mut setting = shown("theme", "system");
+    rows.add("theme", "Theme", "Color theme for the interface", setting.clone(), &[]);
+
+    let mut list = settings_list(rows.0, true);
+    loop {
+        let press = terminal.press(&Framed { inner: &list })?;
+        match list.input(&sequence(press)) {
+            Event::None => (),
+            Event::Cancel => return Ok(()),
+            Event::Change(id, value) => if let Some(update) = update(id, &value) { changed(terminal, Change { id, value: &value, update })?; },
+            Event::Open("warnings") => toggles(terminal, "warnings", "warnings", WARNINGS, &mut warnings, changed)?,
+            Event::Open("notices") => toggles(terminal, "notices", "notices", NOTICES, &mut notices, changed)?,
+            Event::Open("theme") => if let Some(name) = theme(terminal, &setting, context.themes)? {
+                list.update_value("theme", &name);
+                if let Some(update) = update("theme", &name) { changed(terminal, Change { id: "theme", value: &name, update })?; }
+                setting = name;
+            },
+            Event::Open(id) => {
+                model_levels(terminal, context, &mut levels, changed)?;
+                list.update_value(id, &overrides(&levels));
+            }
+        }
+        if Terminal::signal() != 0 { return Ok(()); }
+    }
+}

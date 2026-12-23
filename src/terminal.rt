@@ -24,6 +24,7 @@ use std::vec::Vec;
 
 unsafe extern "C" {
     fn pi_terminal_start(alternate: i32) -> i32;
+    fn pi_terminal_alternate(alternate: i32) -> i32;
     fn pi_terminal_stop(connected: i32, inline_finish: *const u8, inline_len: usize);
     fn pi_terminal_signal() -> i32;
     fn pi_terminal_bound_exit(seconds: u32);
@@ -40,6 +41,9 @@ pub struct Terminal {
     fullscreen: bool,
     print_transcript_on_exit: bool,
     tui: Tui,
+    /// What the terminal's own scrollback showed before the screen changed.
+    inline: Option<Tui>,
+    editor_padding: usize,
     transcript: Vec<TranscriptEntry>,
     output_pad: usize,
     footer: Footer,
@@ -470,9 +474,12 @@ impl Component for EditorRows {
 }
 
 impl EditorRows {
-    fn layout(text: &str, offset: usize, width: usize, height: usize, viewport: &mut EditorViewport, accent: &str,
+    fn layout(text: &str, offset: usize, width: usize, padding: usize, height: usize, viewport: &mut EditorViewport, accent: &str,
               border: &dyn Fn(usize) -> String) -> (Self, (usize, usize)) {
-        let inner = width.saturating_sub(1).max(1);
+        let content = width.saturating_sub(padding * 2).max(1);
+        // The cursor may stand in the padding.
+        let inner = if padding == 0 { content.saturating_sub(1).max(1) } else { content };
+        let margin = " ".repeat(padding);
         let rows = visual_rows(text, inner);
         let cursor = rows.iter().rposition(|row| row.start <= offset).unwrap_or(0);
         let (start, end) = viewport.visible_rows(cursor, rows.len(), height);
@@ -480,9 +487,9 @@ impl EditorRows {
         let mut frame = vec![border(start)];
         let mut column = 0;
         for (index, range) in rows[start..end].iter().enumerate() {
-            let mut row = String::new();
+            let mut row = margin.clone();
             let mut position = range.start;
-            let mut cursor_byte = 0;
+            let mut cursor_byte = row.len();
             while position < range.end {
                 let next = grapheme::next(text.as_bytes(), position);
                 let cluster = &text[position..next];
@@ -1212,6 +1219,22 @@ impl Terminal {
         }
     }
 
+    /// The width of images, from the settings of the terminal.
+    fn image_width(settings: &Value) -> usize {
+        match json::get(settings, "imageWidthCells") {
+            Some(Value::Number(value)) => value.parse::<f64>().ok().filter(|width| width.is_finite())
+                .map_or(60, |width| (width.floor() as usize).max(1)),
+            _ => 60,
+        }
+    }
+
+    fn editor_padding(settings: &Value) -> usize {
+        match json::get(settings, "editorPaddingX") {
+            Some(Value::Number(value)) => value.parse::<f64>().ok().filter(|value| *value >= 0.0).map_or(0, |value| value as usize),
+            _ => 0,
+        }
+    }
+
     fn hide_thinking(settings: &Value) -> bool { matches!(json::get(settings, "hideThinkingBlock"), Some(Value::Bool(true))) }
 
     fn markdown_options(settings: &Value, hyperlinks: bool) -> markdown::Options {
@@ -1225,6 +1248,7 @@ impl Terminal {
         let progress_enabled = ProgramStatus::progress_enabled(settings);
         let mut markdown = Self::markdown_options(settings, false);
         let hide_thinking = Self::hide_thinking(settings);
+        let editor_padding = Self::editor_padding(settings);
         let settings = json::get(settings, "terminal").unwrap_or(&Value::Null);
         let hyperlinks = json::get(settings, "hyperlinks");
         let mut capabilities = terminal_image::detect_capabilities(|name| env::var(name).ok(), || {
@@ -1245,11 +1269,7 @@ impl Terminal {
             capabilities.images = None;
         }
         let show_images = !matches!(json::get(settings, "showImages"), Some(Value::Bool(false)));
-        let image_width = match json::get(settings, "imageWidthCells") {
-            Some(Value::Number(value)) => value.parse::<f64>().ok().filter(|width| width.is_finite())
-                .map_or(60, |width| (width.floor() as usize).max(1)),
-            _ => 60,
-        };
+        let image_width = Self::image_width(settings);
         if unsafe { pi_terminal_start(fullscreen as i32) } != 0 { return Err("Could not initialize terminal"); }
         let status_override = env::var("PI_PROGRAM_STATUS").ok();
         let status_pending = !matches!(status_override.as_deref(), Some("0" | "1"));
@@ -1264,7 +1284,7 @@ impl Terminal {
             keyboard_protocol: crate::terminal_input::KeyboardProtocol::start(),
             paste: None, expanded: false, lost: false,
             capabilities, show_images, markdown, image_width, cell_dimensions: (9, 18),
-            autocomplete: Autocomplete::new(autocomplete_max_visible),
+            autocomplete: Autocomplete::new(autocomplete_max_visible), editor_padding, inline: None,
             bindings: keybindings.clone(), printable_echo: crate::terminal_input::KittyPrintableEcho::default(), redraw_pending: false,
             cleared: None, escaped: None, hide_thinking, live: false, activity: None, queued: Vec::new(), streaming: None, retries: 0,
             stale: false, drawn: Instant::now(), accent: "2", started: Instant::now(), settled: Settled::default(),
@@ -1336,6 +1356,21 @@ impl Terminal {
 
     pub fn is_fullscreen(&self) -> bool { self.fullscreen }
 
+    /// Whether the terminal can show images.
+    pub fn draws_images(&self) -> bool { self.capabilities.images.is_some() }
+
+    /// Moves between the terminal's own scrollback and a screen of its own.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), &'static str> {
+        if self.fullscreen == fullscreen { return Ok(()); }
+        if unsafe { pi_terminal_alternate(fullscreen as i32) } < 0 { return Err("Could not write to terminal"); }
+        self.fullscreen = fullscreen;
+        let inline = self.inline.take().unwrap_or_else(|| Tui::new(false)
+            .preserve_inline_height(env::var("TERMUX_VERSION").is_ok_and(|value| !value.is_empty())));
+        let previous = std::mem::replace(&mut self.tui, if fullscreen { Tui::new(true) } else { inline });
+        if fullscreen { self.inline = Some(previous); }
+        Ok(())
+    }
+
     fn render(&mut self, editor: Option<(&str, usize)>) -> Result<(), &'static str> {
         if editor.is_none() && self.live { return self.draw_editor(); }
         self.render_controls(editor, None)
@@ -1370,12 +1405,14 @@ impl Terminal {
         let accent = if editor.is_some_and(|(text, _)| text.trim_start().starts_with('!')) { "32" } else { self.accent };
         let border = |hidden: usize| activity.map_or_else(|| paint(accent, &editor_border(columns, '↑', hidden)),
             |activity| activity.border(columns, hidden, &interrupt, accent));
+        let padding = self.editor_padding.min(columns.saturating_sub(1) / 2);
         let editor = editor.map(|(text, offset)| {
-            let (mut editor, (mut from_end, column)) = EditorRows::layout(text, offset, columns, rows, &mut self.editor_viewport, accent, &border);
+            let (mut editor, (mut from_end, column)) = EditorRows::layout(text, offset, columns, padding, rows, &mut self.editor_viewport, accent, &border);
             if let Some(menu) = self.autocomplete.list() {
                 let previous = editor.0.len();
-                menu.render(columns, &mut editor.0);
+                menu.render(columns.saturating_sub(padding * 2).max(1), &mut editor.0);
                 for row in &mut editor.0[previous..] {
+                    row.insert_str(0, &" ".repeat(padding));
                     let padding = columns.saturating_sub(width::visible(row));
                     row.push_str(&" ".repeat(padding));
                 }
@@ -1471,6 +1508,12 @@ impl Terminal {
         self.transcript.retain(|entry| matches!(entry, TranscriptEntry::Header(_)));
         if announce { self.transcript.push(TranscriptEntry::NewSession); }
         self.render(None)
+    }
+
+    /// Drops what isn't part of the header, so that the conversation can be shown afresh.
+    pub fn clear_conversation(&mut self) {
+        self.transcript.retain(|entry| matches!(entry, TranscriptEntry::Header(_) | TranscriptEntry::ScopeNotice(_)));
+        self.settled = Settled::default();
     }
 
     pub fn select_model(&mut self, selector: &mut ModelSelector, initial_query: &str)
@@ -1979,8 +2022,11 @@ impl Terminal {
         self.autocomplete.set_most_visible(Self::autocomplete_max_visible(settings));
         self.markdown = Self::markdown_options(settings, self.capabilities.hyperlinks);
         self.output_pad = usize::from(!matches!(json::get(settings, "outputPad"), Some(Value::Number(value)) if value == "0"));
-        self.show_images = !matches!(json::get(json::get(settings, "terminal").unwrap_or(&Value::Null),
-            "showImages"), Some(Value::Bool(false)));
+        self.editor_padding = Self::editor_padding(settings);
+        let terminal = json::get(settings, "terminal").unwrap_or(&Value::Null);
+        self.show_images = !matches!(json::get(terminal, "showImages"), Some(Value::Bool(false)));
+        self.image_width = Self::image_width(terminal);
+        self.settled = Settled::default();
         self.program_status.borrow_mut().progress_enabled = ProgramStatus::progress_enabled(settings);
     }
 

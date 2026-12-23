@@ -295,6 +295,12 @@ SCENARIOS = {
     "starting without a model": {"arguments": [], "models": None, "ready": "No models", "steps": [
         ("screen",), *after_each("hello\r", "/model\r", "\x1b", "\x1b[Z", "\x10", "/thinking\r", "\x1b", "/session\r", "/compact\r", "/new\r", "/login cerebras\r", "key\r",
                                  "/login deepseek\r", "key\r", "\x10")]},
+    "changing settings": {**BUILTIN, "steps": after_each(
+        "/settings\r", "\r", "\x1b[B", " ", "\x1b[B" * 20, "\x1b[B" * 13, "\x1b[A", "\x1b[6~", "\x1b[5~", "timeout", "\r", "\r", "\x7f", "\x15", "padding", "\r\r", "\x1b[B\r", "\x15max", "\r",
+        "\x15cache", "\r", "\r", "\x15zzz", "\r", "\x1b", "some text", "\x03", "/", "\x03", "/settings\r", "tui", "\r", "\r", "\x03")},
+    "settings with menus of their own": {**BUILTIN, "steps": after_each(
+        "/settings\r", "warn", "\r", "\r", "\x1b", "\x15notic", "\r", "\x1b[B", " ", "\x03", "\x15link", "\r", "\x15level", "\r", "\r", "\x1b[B", "\x1b", "\x1b[B", "\x1b[6~", "gpt", "\x1b[D", "\r", "\r", "\x1b",
+        "\x15theme", "\r", "\x1b[B", "\r", "\r", "\x1b", "\x1b[B\x1b[B", "\r", "\r", "\x1b[A", "\r", "\r", "\x1b", "\x1b")},
     "leaving": {"steps": [
         ("type", "some text"), ("sleep", 0.2), ("type", "\x03"), ("sleep", 0.6), ("screen",),
         ("type", "\x03"), ("sleep", 0.1), ("type", "\x03"), ("exit",),

@@ -888,7 +888,8 @@ impl LiveTransport for PrintTransport {
         let model = json::get(&self.params, "requested").cloned().unwrap_or(Value::Null);
         let options = request_options(&self.params, &self.settings, summary);
         let mut follower = Follower { transport: self, model: &model, steer, follow_up, summary, started: false, failure: None };
-        let mut message = provider::complete(&model, messages, &options, &mut follower);
+        let blocked = blocks_images(follower.transport).then(|| messages.iter().map(without_images).collect::<Vec<_>>());
+        let mut message = provider::complete(&model, blocked.as_deref().unwrap_or(messages), &options, &mut follower);
         let (started, failure) = (follower.started, follower.failure);
         if let Some(error) = failure { return Err(error); }
         set_param(&mut message, "thinkingLevel", text(field(&self.params, "thinkingLevel").unwrap_or("off")));
@@ -990,6 +991,31 @@ impl LiveTransport for PrintTransport {
         if self.json_output { write_json(&crate::agent::json_event(&event)?)?; }
         Ok(())
     }
+}
+
+fn blocks_images(transport: &PrintTransport) -> bool {
+    matches!(json::get(&transport.settings, "images").and_then(|images| json::get(images, "blockImages")), Some(Value::Bool(true)))
+}
+
+/// What is sent instead of a message with images when these are blocked.
+fn without_images(message: &Value) -> Value {
+    const BLOCKED: &str = "Image reading is disabled.";
+    let mut message = message.clone();
+    if matches!(field(&message, "role"), Some("user" | "toolResult")) {
+        if let Some(Value::Array(blocks)) = json::get(&message, "content") {
+            if blocks.iter().any(|block| field(block, "type") == Some("image")) {
+                let mut kept: Vec<Value> = Vec::new();
+                let mut blocked = false;
+                for block in blocks {
+                    let block = if field(block, "type") == Some("image") { object([("type", text("text")), ("text", text(BLOCKED))]) } else { block.clone() };
+                    let repeated = std::mem::replace(&mut blocked, field(&block, "text") == Some(BLOCKED));
+                    if !(repeated && blocked) { kept.push(block); }
+                }
+                set_param(&mut message, "content", Value::Array(kept));
+            }
+        }
+    }
+    message
 }
 
 /// Commands that end what the agent is doing.
@@ -1448,7 +1474,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         if let Some(terminal) = terminal.as_mut() {
             interactive_title(terminal, journal, &cwd)?;
             let discovered = PromptResources::discover(args, agent_dir, &cwd, trusted)?;
-            terminal.set_commands(discovered.interactive_commands(), &cwd.to_string_lossy());
+            terminal.set_commands(discovered.interactive_commands(&current_settings), &cwd.to_string_lossy());
             transport.resources = Some(discovered);
             let quiet = json::get(settings, "quietStartup");
             if args.has("--verbose") || !matches!(quiet, Some(Value::Bool(true))) {
@@ -1572,7 +1598,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         transport.settings = current_settings.clone();
                         transport.extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
                         let discovered = PromptResources::discover(args, agent_dir, &cwd, trusted)?;
-                        terminal.set_commands(discovered.interactive_commands(), &cwd.to_string_lossy());
+                        terminal.set_commands(discovered.interactive_commands(&current_settings), &cwd.to_string_lossy());
                         transport.resources = Some(discovered);
                         terminal.reload_settings(&current_settings, &read_keybindings(agent_dir));
                         default_thinking = field(&current_settings, "defaultThinkingLevel").map(String::from);
@@ -1678,6 +1704,57 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         model = selected.clone();
                         footer_model = selected;
                     }
+                    continue;
+                }
+                if command == "/settings" {
+                    // The menu starts from what is saved, which other commands may have changed since.
+                    let override_trust = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
+                        .map(|flag| flag.0 == "--approve");
+                    let reread = || Value::Object(config::load(agent_dir, &cwd, override_trust).values);
+                    let saved = reread();
+                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
+                    let keybindings = read_keybindings(agent_dir);
+                    let themes = crate::export_html::theme_names(args, agent_dir, &cwd, &cwd, trusted);
+                    let context = crate::settings_selector::Context { settings: &saved, models: &catalog.available(), model: &model, themes: &themes,
+                        keys: ["app.message.followUp", "app.thinking.cycle", "app.message.copy"].map(|action| keybindings.label(action)),
+                        images: terminal.draws_images(), fullscreen: terminal.is_fullscreen() };
+                    crate::settings_selector::select(terminal, &context, &mut |terminal, change| {
+                        config::update(agent_dir, &cwd, config::Scope::Global, vec![change.update])?;
+                        current_settings = reread();
+                        transport.settings = current_settings.clone();
+                        terminal.reload_settings(&current_settings, &keybindings);
+                        session.configure(&object([("settings", current_settings.clone())]));
+                        match change.id {
+                            "autocompact" => interactive_footer(terminal, &footer_cwd, journal, &footer_model, thinking.as_str(), &current_settings),
+                            "skill-commands" => if let Some(resources) = &transport.resources {
+                                terminal.set_commands(resources.interactive_commands(&current_settings), &cwd.to_string_lossy());
+                            },
+                            "http-idle-timeout" => terminal.status(format!("HTTP idle timeout: {}", change.value), StatusKind::Replace)?,
+                            "cache-warming-mode" => terminal.status(format!("Cache warming: {}", change.value), StatusKind::Replace)?,
+                            "notices" | "show-link-urls" => {
+                                terminal.clear_conversation();
+                                for message in journal.messages() { render_interactive_message(terminal, message, false)?; }
+                            }
+                            "tui-mode" => {
+                                terminal.set_fullscreen(change.value == "fullscreen")?;
+                                terminal.status(format!("TUI mode: {}", change.value), StatusKind::Replace)?;
+                            }
+                            "model-thinking" => {
+                                let (reference, level) = change.value.rsplit_once('=').unwrap_or((change.value, ""));
+                                if reference != model_resolver::reference(&model) { return Ok(()); }
+                                let level = if level.is_empty() { default_thinking.as_deref().unwrap_or("medium") } else { level };
+                                let level = models::thinking_level(Some(&model), None, level);
+                                if level != thinking {
+                                    journal.append_thinking_level(level)?;
+                                    set_param(&mut transport.params, "thinkingLevel", text(level));
+                                    thinking = String::from(level);
+                                    interactive_footer(terminal, &footer_cwd, journal, &footer_model, thinking.as_str(), &current_settings);
+                                }
+                            }
+                            _ => (),
+                        }
+                        Ok(())
+                    })?;
                     continue;
                 }
                 if command == "/scoped-models" {
@@ -2470,7 +2547,7 @@ fn commands(&self) -> Value {
     object([("commands", Value::Array(commands))])
 }
 
-fn interactive_commands(&self) -> Vec<crate::select_list::Item> {
+fn interactive_commands(&self, settings: &Value) -> Vec<crate::select_list::Item> {
     let item = |name: &str, description: &str| crate::select_list::Item {
         value: String::from(name), label: String::from(name), description: String::from(description),
     };
@@ -2504,6 +2581,7 @@ fn interactive_commands(&self) -> Vec<crate::select_list::Item> {
     if let Some(Value::Array(commands)) = json::get(&commands, "commands") {
         for command in commands {
             let Some(name) = field(command, "name") else { continue; };
+            if field(command, "source") == Some("skill") && matches!(json::get(settings, "enableSkillCommands"), Some(Value::Bool(false))) { continue; }
             if !items.iter().any(|item| item.value.as_str() == name) {
                 items.push(item(name, field(command, "description").unwrap_or("")));
             }

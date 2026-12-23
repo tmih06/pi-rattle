@@ -100,6 +100,13 @@ int32_t pi_terminal_start(int32_t alternate) {
     return -1;
 }
 
+int32_t pi_terminal_alternate(int32_t alternate) {
+    if (!active || fullscreen == (alternate != 0)) return 0;
+    fullscreen = alternate != 0;
+    // Each screen has keyboard modes of its own.
+    return terminal_write(fullscreen ? "\x1b[<u\x1b[?1049h\x1b[>7u" : "\x1b[<u\x1b[?1049l\x1b[>7u");
+}
+
 int32_t pi_terminal_signal(void) { return interrupted; }
 
 static volatile sig_atomic_t output_failed;
