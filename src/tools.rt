@@ -34,9 +34,10 @@ pub fn definition(name: &str) -> Option<(String, Value)> {
     Some((description, json::get(&tool, "parameters")?.clone()))
 }
 
-pub fn run(name: &str, args: &Value) -> Option<Result<Value, String>> {
+/// Runs a built-in tool. `images` are the limits for images that it reads.
+pub fn run(name: &str, args: &Value, images: Option<&crate::image::Limits>) -> Option<Result<Value, String>> {
     let result = match name {
-        "read" => read(args),
+        "read" => read(args, images),
         "write" => write(args),
         "edit" => edit(args),
         "ls" => list(args),
@@ -416,7 +417,7 @@ fn slice_offset(offset: f64, length: usize) -> usize {
     if offset < 0.0 { (length as f64 + offset).max(0.0) as usize } else { offset.min(length as f64) as usize }
 }
 
-fn read(args: &Value) -> Result<Value, String> {
+fn read(args: &Value, images: Option<&crate::image::Limits>) -> Result<Value, String> {
     let (found, failure) = find_file(required(args, "path")?, false)?;
     if let Some(failure) = failure { return Err(failure.message); }
     let failed = |error: io::Error| io_failure(&error, "read", None);
@@ -425,7 +426,14 @@ fn read(args: &Value) -> Result<Value, String> {
     (&mut file).take(4100).read_to_end(&mut bytes).map_err(failed)?;
     if let Some(mime) = crate::cli_files::image_mime(&bytes) {
         file.read_to_end(&mut bytes).map_err(failed)?;
-        return Ok(image_result(format!("Read image file {} [{}]", found.spelling, mime), mime, &bytes));
+        return Ok(match crate::image::prepare(&bytes, mime, images) {
+            Ok(prepared) => {
+                let mut note = format!("Read image file {} [{}]", found.spelling, prepared.mime);
+                for hint in &prepared.hints { note.push('\n'); note.push_str(hint); }
+                image_result(note, prepared)
+            }
+            Err(message) => read_result(format!("Read image file {} [{}]\n{}", found.spelling, mime, message), None),
+        });
     }
     let offset = wire::number(json::get(args, "offset"));
     let limit = wire::number(json::get(args, "limit"));
@@ -478,9 +486,9 @@ fn read(args: &Value) -> Result<Value, String> {
     Ok(read_result(output, None))
 }
 
-fn image_result(note: String, mime: &str, bytes: &[u8]) -> Value {
-    let mut image = vec![wire::entry("type", wire::text("image")), wire::entry("data", Value::Text(crate::base64::encode(bytes))),
-        wire::entry("mimeType", wire::text(mime))];
+fn image_result(note: String, prepared: crate::image::Prepared) -> Value {
+    let mut image = vec![wire::entry("type", wire::text("image")), wire::entry("data", Value::Text(prepared.data)),
+        wire::entry("mimeType", Value::Text(prepared.mime))];
     let mut response = result(note.clone(), None);
     if let Value::Object(fields) = &mut response {
         if let Some((_, Value::Array(content))) = fields.iter_mut().find(|(key, _)| key == "content") {

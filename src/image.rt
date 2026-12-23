@@ -1,0 +1,1694 @@
+#![dialect(Rust)]
+
+//! Decoding, turning, scaling and encoding of images. Pi does this with Photon, so the results are those of the libraries in
+//! Photon: image 0.24.9, png 0.17.14, fdeflate 0.3.6, jpeg-decoder 0.3.1 and gif 0.13.1, whose algorithms are followed here to
+//! the bit. The forward transform of JPEG is based in part on the work of the Independent JPEG Group.
+
+use crate::{json, wire};
+use crate::json::Value;
+use std::string::String;
+use std::vec::Vec;
+
+/// The most memory that Photon gives a decoded image.
+const MOST: usize = 512 * 1024 * 1024;
+
+/// An image as red, green, blue and alpha of each pixel.
+#[derive(Clone)]
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+impl Picture {
+    fn blank(width: usize, height: usize) -> Option<Self> {
+        let size = width.checked_mul(height)?.checked_mul(4)?;
+        if size == 0 || size > MOST { return None; }
+        Some(Picture { width, height, pixels: vec![0; size] })
+    }
+
+    fn set(&mut self, x: usize, y: usize, color: [u8; 4]) {
+        let at = (y * self.width + x) * 4;
+        self.pixels[at..at + 4].copy_from_slice(&color);
+    }
+}
+
+/// Decodes a PNG, JPEG, GIF, WebP or BMP file. Of an animation it is the first image.
+pub fn decode(bytes: &[u8]) -> Option<Picture> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return decode_png(bytes); }
+    if bytes.starts_with(b"\xff\xd8\xff") { return decode_jpeg(bytes); }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return decode_gif(bytes); }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { return crate::webp::decode(bytes); }
+    if bytes.starts_with(b"BM") { return decode_bmp(bytes); }
+    None
+}
+
+/// Reads numbers and bytes from the front of a file.
+pub(crate) struct Reader<'a> {
+    pub bytes: &'a [u8],
+    pub at: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self { Reader { bytes, at: 0 } }
+
+    pub fn byte(&mut self) -> Option<u8> {
+        let byte = *self.bytes.get(self.at)?;
+        self.at += 1;
+        Some(byte)
+    }
+
+    pub fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        let part = self.bytes.get(self.at..self.at.checked_add(count)?)?;
+        self.at += count;
+        Some(part)
+    }
+
+    fn big16(&mut self) -> Option<usize> { self.take(2).map(|part| usize::from(part[0]) << 8 | usize::from(part[1])) }
+
+    fn big32(&mut self) -> Option<usize> { Some(self.big16()? << 16 | self.big16()?) }
+
+    fn little16(&mut self) -> Option<usize> { self.take(2).map(|part| usize::from(part[0]) | usize::from(part[1]) << 8) }
+
+    fn little32(&mut self) -> Option<u32> { self.take(4).map(|part| u32::from_le_bytes([part[0], part[1], part[2], part[3]])) }
+}
+
+// Orientation
+
+/// The orientation that Exif data of a JPEG or WebP file gives, from 1 to 8.
+fn orientation(bytes: &[u8]) -> usize {
+    let start = if bytes.starts_with(b"\xff\xd8") { exif_of_jpeg(bytes) }
+        else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { exif_of_webp(bytes) } else { None };
+    start.and_then(|start| orientation_at(bytes, start)).filter(|value| (1..=8).contains(value)).unwrap_or(1)
+}
+
+fn orientation_at(bytes: &[u8], start: usize) -> Option<usize> {
+    let tiff = bytes.get(start..)?;
+    let little = tiff.starts_with(b"II");
+    let read16 = |at: usize| tiff.get(at..at + 2).map(|part| if little { usize::from(part[0]) | usize::from(part[1]) << 8 } else { usize::from(part[0]) << 8 | usize::from(part[1]) });
+    if tiff.len() < 8 { return None; }
+    let directory = if little { read16(6)? << 16 | read16(4)? } else { read16(4)? << 16 | read16(6)? };
+    let entries = read16(directory)?;
+    for entry in 0..entries {
+        let at = directory + 2 + entry * 12;
+        if tiff.len() < at + 12 { return None; }
+        if read16(at)? == 0x112 { return read16(at + 8); }
+    }
+    None
+}
+
+fn exif_of_jpeg(bytes: &[u8]) -> Option<usize> {
+    let mut at = 2;
+    while at + 1 < bytes.len() {
+        if bytes[at] != 0xff { return None; }
+        if bytes[at + 1] == 0xff { at += 1; continue; }
+        if bytes[at + 1] == 0xe1 && bytes.get(at + 4..at + 10)? == b"Exif\0\0" { return Some(at + 10); }
+        let size = bytes.get(at + 2..at + 4)?;
+        at += 2 + (usize::from(size[0]) << 8 | usize::from(size[1]));
+    }
+    None
+}
+
+fn exif_of_webp(bytes: &[u8]) -> Option<usize> {
+    let mut at = 12;
+    while at + 8 <= bytes.len() {
+        let size = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]) as usize;
+        let data = at + 8;
+        if &bytes[at..at + 4] == b"EXIF" {
+            let chunk = bytes.get(data..data + size)?;
+            return Some(if chunk.starts_with(b"Exif\0\0") { data + 6 } else { data });
+        }
+        at = data + size + size % 2;
+    }
+    None
+}
+
+/// Decodes and turns the way that the camera noted.
+pub fn upright(bytes: &[u8]) -> Option<Picture> {
+    let picture = decode(bytes)?;
+    let kind = orientation(bytes);
+    if kind == 1 { return Some(picture); }
+    let (width, height) = (picture.width, picture.height);
+    let mut turned = if kind < 5 { Picture::blank(width, height)? } else { Picture::blank(height, width)? };
+    for y in 0..height {
+        for x in 0..width {
+            let at = (y * width + x) * 4;
+            let color = [picture.pixels[at], picture.pixels[at + 1], picture.pixels[at + 2], picture.pixels[at + 3]];
+            let (left, top) = match kind {
+                2 => (width - 1 - x, y),
+                3 => (width - 1 - x, height - 1 - y),
+                4 => (x, height - 1 - y),
+                5 => (y, x),
+                6 => (height - 1 - y, x),
+                7 => (height - 1 - y, width - 1 - x),
+                _ => (y, width - 1 - x),
+            };
+            turned.set(left, top, color);
+        }
+    }
+    Some(turned)
+}
+
+// Scaling
+
+/// The sine up to three turns, as musl works it out: near a multiple of a right angle, by one of two polynomials.
+fn sine(x: f32) -> f32 {
+    let quarter = core::f64::consts::FRAC_PI_2;
+    let turns = (f64::from(x) / quarter).round();
+    let y = f64::from(x) - turns * quarter;
+    let z = y * y;
+    let w = z * z;
+    let turns = turns as i64;
+    let value = if turns % 2 == 0 {
+        let s = z * y;
+        (y + s * (-0.166666666416265235595 + z * 0.0083333293858894631756)) + s * w * (-0.000198393348360966317347 + z * 0.0000027183114939898219064)
+    } else {
+        ((1.0 + z * -0.499999997251031003120) + w * 0.0416666233237390631894) + (w * z) * (-0.00138867637746099294692 + z * 0.0000243904487962774090654)
+    } as f32;
+    if turns.rem_euclid(4) >= 2 { -value } else { value }
+}
+
+fn lanczos(x: f32) -> f32 {
+    let sinc = |t: f32| {
+        let angle = t * core::f32::consts::PI;
+        if t == 0.0 { 1.0 } else { sine(angle) / angle }
+    };
+    if x.abs() < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 }
+}
+
+/// Which pixels of a line of `old` make each of `new` ones, as the first and the weights.
+fn weights(old: usize, new: usize) -> Vec<(usize, Vec<f32>)> {
+    let ratio = old as f32 / new as f32;
+    let scale = if ratio < 1.0 { 1.0 } else { ratio };
+    let support = 3.0 * scale;
+    (0..new).map(|index| {
+        let center = (index as f32 + 0.5) * ratio;
+        let left = ((center - support).floor() as i64).max(0).min(old as i64 - 1);
+        let right = ((center + support).ceil() as i64).max(left + 1).min(old as i64);
+        let center = center - 0.5;
+        let mut parts: Vec<f32> = (left..right).map(|at| lanczos((at as f32 - center) / scale)).collect();
+        let mut sum = 0.0f32;
+        for part in &parts { sum += *part; }
+        for part in parts.iter_mut() { *part /= sum; }
+        (left as usize, parts)
+    }).collect()
+}
+
+/// The image at another size, with the Lanczos filter of three lobes.
+pub fn scaled(picture: &Picture, width: usize, height: usize) -> Option<Picture> {
+    if (width, height) == (picture.width, picture.height) { return Some(picture.clone()); }
+    let mut output = Picture::blank(width, height)?;
+    let stride = picture.width * 4;
+    let across = weights(picture.width, width);
+    let mut row: Vec<f32> = vec![0.0; stride];
+    for (y, (first, parts)) in weights(picture.height, height).iter().enumerate() {
+        for value in row.iter_mut() { *value = 0.0; }
+        for (index, part) in parts.iter().enumerate() {
+            let source = &picture.pixels[(first + index) * stride..(first + index + 1) * stride];
+            for (sum, value) in row.iter_mut().zip(source) { *sum += f32::from(*value) * *part; }
+        }
+        let line = &mut output.pixels[y * width * 4..(y + 1) * width * 4];
+        for ((first, parts), pixel) in across.iter().zip(line.chunks_mut(4)) {
+            let mut sums = [0.0f32; 4];
+            for (part, source) in parts.iter().zip(row[first * 4..].chunks(4)) {
+                for channel in 0..4 { sums[channel] += source[channel] * *part; }
+            }
+            for channel in 0..4 { pixel[channel] = sums[channel].max(0.0).min(255.0).round() as u8; }
+        }
+    }
+    Some(output)
+}
+
+// Checksums
+
+fn crc_table() -> Vec<u32> {
+    (0..256u32).map(|index| {
+        let mut value = index;
+        for _ in 0..8 { value = if value & 1 == 1 { 0xedb8_8320 ^ (value >> 1) } else { value >> 1 }; }
+        value
+    }).collect()
+}
+
+fn crc(table: &[u32], bytes: &[u8]) -> u32 {
+    let mut value = !0u32;
+    for byte in bytes { value = table[((value ^ u32::from(*byte)) & 255) as usize] ^ (value >> 8); }
+    !value
+}
+
+struct Adler { a: u32, b: u32 }
+
+impl Adler {
+    fn add(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(5552) {
+            for byte in part { self.a += u32::from(*byte); self.b += self.a; }
+            self.a %= 65521;
+            self.b %= 65521;
+        }
+    }
+    fn sum(&self) -> [u8; 4] { (self.b << 16 | self.a).to_be_bytes() }
+}
+
+// Deflate
+
+/// The code of each symbol from the lengths, with the first bit lowest.
+fn deflate_codes(lengths: &[u8]) -> Vec<u16> {
+    let mut codes = vec![0u16; lengths.len()];
+    let mut code = 0u32;
+    for size in 1..=15u8 {
+        code <<= 1;
+        for (symbol, length) in lengths.iter().enumerate() {
+            if *length != size { continue; }
+            codes[symbol] = (code as u16).reverse_bits() >> (16 - u32::from(size));
+            code += 1;
+        }
+    }
+    codes
+}
+
+/// A table by the next bits of the input, as symbol and length. Zero is no code.
+fn deflate_table(lengths: &[u8]) -> Vec<u16> {
+    let mut table = vec![0u16; 1 << 15];
+    for (symbol, (code, length)) in deflate_codes(lengths).iter().zip(lengths).enumerate() {
+        if *length == 0 { continue; }
+        let mut at = usize::from(*code);
+        while at < table.len() {
+            table[at] = (symbol as u16) << 4 | u16::from(*length);
+            at += 1 << *length;
+        }
+    }
+    table
+}
+
+struct Bits<'a> { input: Reader<'a>, held: u64, count: u32 }
+
+impl Bits<'_> {
+    fn fill(&mut self) {
+        while self.count <= 48 {
+            let Some(byte) = self.input.byte() else { return; };
+            self.held |= u64::from(byte) << self.count;
+            self.count += 8;
+        }
+    }
+
+    fn take(&mut self, count: u32) -> Option<usize> {
+        self.fill();
+        if self.count < count { return None; }
+        let value = self.held & ((1 << count) - 1);
+        self.held >>= count;
+        self.count -= count;
+        Some(value as usize)
+    }
+
+    fn symbol(&mut self, table: &[u16]) -> Option<usize> {
+        self.fill();
+        let entry = table[(self.held & 0x7fff) as usize];
+        let length = u32::from(entry & 15);
+        if length == 0 || length > self.count { return None; }
+        self.held >>= length;
+        self.count -= length;
+        Some(usize::from(entry >> 4))
+    }
+}
+
+/// How many bits follow a length or distance symbol, and what they are added to.
+fn length_of(symbol: usize) -> (u32, usize) {
+    match symbol {
+        257..=264 => (0, symbol - 254),
+        285 => (0, 258),
+        _ => { let extra = (symbol - 261) / 4; (extra as u32, 3 + ((4 + (symbol - 265) % 4) << extra)) }
+    }
+}
+
+fn distance_of(symbol: usize) -> (u32, usize) {
+    if symbol < 4 { return (0, symbol + 1); }
+    let extra = symbol / 2 - 1;
+    (extra as u32, 1 + ((2 + symbol % 2) << extra))
+}
+
+/// Unpacks zlib data until there are `size` bytes.
+fn inflate(bytes: &[u8], size: usize) -> Option<Vec<u8>> {
+    if bytes.len() < 2 || bytes[0] & 15 != 8 || (usize::from(bytes[0]) << 8 | usize::from(bytes[1])) % 31 != 0 || bytes[1] & 32 != 0 { return None; }
+    let mut bits = Bits { input: Reader { bytes, at: 2 }, held: 0, count: 0 };
+    let mut output: Vec<u8> = Vec::with_capacity(size);
+    loop {
+        let last = bits.take(1)? == 1;
+        let (literals, distances) = match bits.take(2)? {
+            0 => {
+                let rest = bits.count % 8;
+                bits.take(rest)?;
+                let length = bits.take(16)?;
+                if bits.take(16)? != length ^ 0xffff { return None; }
+                let mut left = length;
+                while left > 0 && bits.count > 0 { output.push(bits.take(8)? as u8); left -= 1; }
+                output.extend_from_slice(bits.input.take(left)?);
+                if last || output.len() >= size { break; }
+                continue;
+            }
+            1 => {
+                let lengths: Vec<u8> = (0..288).map(|symbol| match symbol { 0..=143 => 8, 144..=255 => 9, 256..=279 => 7, _ => 8 }).collect();
+                (deflate_table(&lengths), deflate_table(&[5; 30]))
+            }
+            2 => {
+                let (literals, distances, codes) = (bits.take(5)? + 257, bits.take(5)? + 1, bits.take(4)? + 4);
+                if literals > 286 || distances > 30 { return None; }
+                let mut lengths = [0u8; 19];
+                for symbol in &[16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15][..codes] { lengths[*symbol as usize] = bits.take(3)? as u8; }
+                let table = deflate_table(&lengths);
+                let mut lengths: Vec<u8> = Vec::new();
+                while lengths.len() < literals + distances {
+                    let (value, count) = match bits.symbol(&table)? {
+                        16 => (*lengths.last()?, 3 + bits.take(2)?),
+                        17 => (0, 3 + bits.take(3)?),
+                        18 => (0, 11 + bits.take(7)?),
+                        length => (length as u8, 1),
+                    };
+                    for _ in 0..count { lengths.push(value); }
+                }
+                if lengths.len() != literals + distances { return None; }
+                (deflate_table(&lengths[..literals]), deflate_table(&lengths[literals..]))
+            }
+            _ => return None,
+        };
+        loop {
+            let symbol = bits.symbol(&literals)?;
+            if symbol < 256 { output.push(symbol as u8); continue; }
+            if symbol == 256 { break; }
+            if symbol > 285 { return None; }
+            let (extra, base) = length_of(symbol);
+            let length = base + bits.take(extra)?;
+            let symbol = bits.symbol(&distances)?;
+            if symbol > 29 { return None; }
+            let (extra, base) = distance_of(symbol);
+            let distance = base + bits.take(extra)?;
+            if distance > output.len() { return None; }
+            let from = output.len() - distance;
+            for at in from..from + length { let byte = output[at]; output.push(byte); }
+            if output.len() > size + 65536 { break; }
+        }
+        if last || output.len() >= size { break; }
+    }
+    if output.len() < size { return None; }
+    output.truncate(size);
+    Some(output)
+}
+
+/// The lengths of the codes that all images are packed with, as length and how many symbols in a row have it.
+const CODE_LENGTHS: [(u8, u8); 35] = [(2, 1), (3, 1), (4, 1), (5, 2), (6, 2), (7, 3), (8, 5), (9, 7), (10, 9), (11, 12), (12, 171), (11, 10),
+    (10, 1), (11, 1), (10, 9), (9, 5), (8, 1), (9, 1), (8, 5), (7, 3), (6, 3), (5, 1), (4, 1), (3, 1), (12, 3), (9, 2), (11, 1), (10, 1), (11, 2),
+    (10, 1), (11, 6), (12, 1), (11, 1), (12, 11), (9, 1)];
+
+/// The start of a block with these codes, up to its last five bits.
+const BLOCK_START: [u8; 53] = [120, 1, 237, 192, 3, 160, 36, 89, 150, 198, 241, 255, 119, 238, 141, 200, 204, 167, 114, 75, 99, 174, 109, 219, 182,
+    109, 219, 182, 109, 219, 182, 109, 105, 140, 158, 150, 74, 175, 158, 50, 51, 34, 238, 249, 118, 183, 106, 122, 166, 135, 59, 107, 213];
+
+struct Packer { output: Vec<u8>, held: u64, count: u32, codes: Vec<u16>, lengths: Vec<u8>, sum: Adler }
+
+impl Packer {
+    fn new() -> Self {
+        let mut lengths = Vec::new();
+        for (length, count) in &CODE_LENGTHS { for _ in 0..*count { lengths.push(*length); } }
+        let mut packer = Packer { output: BLOCK_START.to_vec(), held: 0, count: 0, codes: deflate_codes(&lengths), lengths, sum: Adler { a: 1, b: 0 } };
+        packer.bits(15, 5);
+        packer
+    }
+
+    fn bits(&mut self, bits: u64, count: u32) {
+        self.held |= bits << self.count;
+        self.count += count;
+        while self.count >= 8 {
+            self.output.push(self.held as u8);
+            self.held >>= 8;
+            self.count -= 8;
+        }
+    }
+
+    fn symbol(&mut self, symbol: usize) {
+        let (code, length) = (self.codes[symbol], self.lengths[symbol]);
+        self.bits(u64::from(code), u32::from(length));
+    }
+
+    /// A run of zeros, as copies of the byte before. The distance is always one, which takes a single zero bit.
+    fn run(&mut self, count: usize) {
+        self.symbol(0);
+        let mut left = count - 1;
+        while left >= 258 {
+            self.symbol(285);
+            self.bits(0, 1);
+            left -= 258;
+        }
+        if left <= 4 { self.bits(0, left as u32 * u32::from(self.lengths[0])); return; }
+        let symbol = (257..=285).rev().find(|symbol| length_of(*symbol).1 <= left && (*symbol != 285 || left == 258)).unwrap_or(257);
+        let (extra, base) = length_of(symbol);
+        self.symbol(symbol);
+        self.bits((left - base) as u64, extra + 1);
+    }
+
+    /// One line, by eight bytes at a time. Only zeros at the end or start of these are taken for a run.
+    fn line(&mut self, line: &[u8]) {
+        self.sum.add(line);
+        let mut run = 0;
+        let mut chunks = line.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            let Some(first) = chunk.iter().position(|byte| *byte != 0) else { run += 8; continue; };
+            let mut start = 0;
+            if run > 0 { self.run(run + first); start = first; }
+            run = chunk.iter().rev().take_while(|byte| **byte == 0).count();
+            for byte in &chunk[start..8 - run] { self.symbol(usize::from(*byte)); }
+        }
+        if run > 0 { self.run(run); }
+        for byte in chunks.remainder() { self.symbol(usize::from(*byte)); }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.symbol(256);
+        if self.count > 0 { self.bits(0, 8 - self.count); }
+        self.output.extend_from_slice(&self.sum.sum());
+        self.output
+    }
+}
+
+// PNG
+
+fn paeth(left: u8, above: u8, corner: u8) -> u8 {
+    let (a, b, c) = (i32::from(left), i32::from(above), i32::from(corner));
+    let guess = a + b - c;
+    let (to_a, to_b, to_c) = ((guess - a).abs(), (guess - b).abs(), (guess - c).abs());
+    if to_a <= to_b && to_a <= to_c { left } else if to_b <= to_c { above } else { corner }
+}
+
+fn filtered(kind: usize, before: &[u8], line: &[u8], output: &mut [u8]) {
+    for at in 0..line.len() {
+        let (left, corner) = if at < 4 { (0, 0) } else { (line[at - 4], before[at - 4]) };
+        let above = before[at];
+        output[at] = line[at].wrapping_sub(match kind {
+            1 => left,
+            2 => above,
+            3 => ((u16::from(left) + u16::from(above)) / 2) as u8,
+            _ => paeth(left, above, corner),
+        });
+    }
+}
+
+pub fn encode_png(picture: &Picture) -> Vec<u8> {
+    let stride = picture.width * 4;
+    let mut packer = Packer::new();
+    let blank = vec![0u8; stride];
+    let mut before = &blank[..];
+    let mut lines = [vec![0u8; stride + 1], vec![0u8; stride + 1]];
+    for line in picture.pixels.chunks(stride) {
+        // The filter with the smallest sum, and of equal ones the last.
+        let (mut best, mut least) = (0, u64::MAX);
+        for kind in 1..=4 {
+            let trial = 1 - best;
+            filtered(kind, before, line, &mut lines[trial][1..]);
+            let sum: u64 = lines[trial][1..].iter().map(|byte| u64::from((*byte as i8).unsigned_abs())).sum();
+            if sum <= least { least = sum; best = trial; lines[trial][0] = kind as u8; }
+        }
+        packer.line(&lines[best]);
+        before = line;
+    }
+    let mut packed = packer.finish();
+    let raw = (stride + 1) * picture.height;
+    if packed.len() > (raw - 1) / 65535 * 65540 + raw % 65535 + 11 {
+        // Not worth it: the lines as they are.
+        let mut plain = Vec::with_capacity(raw);
+        for line in picture.pixels.chunks(stride) { plain.push(0); plain.extend_from_slice(line); }
+        let mut sum = Adler { a: 1, b: 0 };
+        sum.add(&plain);
+        packed = vec![0x78, 1];
+        let count = plain.chunks(65535).count();
+        for (index, part) in plain.chunks(65535).enumerate() {
+            packed.push(u8::from(index + 1 == count));
+            packed.extend_from_slice(&(part.len() as u16).to_le_bytes());
+            packed.extend_from_slice(&(!(part.len() as u16)).to_le_bytes());
+            packed.extend_from_slice(part);
+        }
+        packed.extend_from_slice(&sum.sum());
+    }
+    let mut header = Vec::new();
+    header.extend_from_slice(&(picture.width as u32).to_be_bytes());
+    header.extend_from_slice(&(picture.height as u32).to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let table = crc_table();
+    let mut output = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (name, data) in [(b"IHDR", &header), (b"IDAT", &packed), (b"IEND", &Vec::new())] {
+        output.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = output.len();
+        output.extend_from_slice(name);
+        output.extend_from_slice(data);
+        let sum = crc(&table, &output[start..]);
+        output.extend_from_slice(&sum.to_be_bytes());
+    }
+    output
+}
+
+struct PngHeader { width: usize, height: usize, depth: usize, color: u8, interlaced: bool }
+
+fn decode_png(bytes: &[u8]) -> Option<Picture> {
+    let table = crc_table();
+    let mut input = Reader { bytes, at: 8 };
+    let mut header: Option<PngHeader> = None;
+    let (mut palette, mut clear, mut packed): (Option<&[u8]>, Option<&[u8]>, Vec<u8>) = (None, None, Vec::new());
+    while let Some(size) = input.big32() {
+        let Some(chunk) = input.take(size + 4) else { if packed.is_empty() { return None; } break; };
+        let Some(sum) = input.big32() else { if packed.is_empty() { return None; } break; };
+        let (name, data) = (&chunk[..4], &chunk[4..]);
+        if crc(&table, chunk) as usize != sum {
+            // Data that is not needed may be damaged.
+            if name[0] & 32 != 0 { continue; }
+            return None;
+        }
+        match name {
+            b"IHDR" => {
+                if header.is_some() || size != 13 { return None; }
+                let mut fields = Reader::new(data);
+                let (width, height) = (fields.big32()?, fields.big32()?);
+                let rest = fields.take(5)?;
+                let (depth, color) = (usize::from(rest[0]), rest[1]);
+                let known = match color { 0 => matches!(depth, 1 | 2 | 4 | 8 | 16), 3 => matches!(depth, 1 | 2 | 4 | 8), 2 | 4 | 6 => matches!(depth, 8 | 16), _ => false };
+                if width == 0 || height == 0 || !known || rest[2] != 0 || rest[3] != 0 || rest[4] > 1 { return None; }
+                header = Some(PngHeader { width, height, depth, color, interlaced: rest[4] == 1 });
+            }
+            b"PLTE" => palette = Some(data),
+            b"tRNS" => clear = Some(data),
+            b"IDAT" => packed.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+    }
+    let header = header?;
+    if header.color == 3 && palette.is_none() { return None; }
+    let channels = match header.color { 0 | 3 => 1, 2 => 3, 4 => 2, _ => 4 };
+    let bits = channels * header.depth;
+    let span = (bits / 8).max(1);
+    let mut picture = Picture::blank(header.width, header.height)?;
+    // Each pass covers the pixels from a start by a step, across and down.
+    let passes: &[(usize, usize, usize, usize)] = if header.interlaced {
+        &[(0, 8, 0, 8), (4, 8, 0, 8), (0, 4, 4, 8), (2, 4, 0, 4), (0, 2, 2, 4), (1, 2, 0, 2), (0, 1, 1, 2)]
+    } else { &[(0, 1, 0, 1)] };
+    let count = |size: usize, start: usize, step: usize| (size + step - 1).saturating_sub(start) / step;
+    let sizes: Vec<(usize, usize)> = passes.iter().map(|(left, across, top, down)| {
+        let (width, height) = (count(header.width, *left, *across), count(header.height, *top, *down));
+        if width == 0 || height == 0 { (0, 0) } else { ((width * bits + 7) / 8 + 1, height) }
+    }).collect();
+    let mut data = inflate(&packed, sizes.iter().map(|(stride, height)| stride * height).sum())?;
+    let mut offset = 0;
+    for ((left, across, top, down), (stride, height)) in passes.iter().zip(&sizes) {
+        for row in 0..*height {
+            let (above, rest) = data.split_at_mut(offset + row * stride);
+            let line = &mut rest[..*stride];
+            let before = if row == 0 { None } else { Some(&above[above.len() - stride + 1..]) };
+            unfilter(line, before, span)?;
+            let line = &line[1..];
+            for column in 0..count(header.width, *left, *across) {
+                let color = png_pixel(&header, line, column, palette, clear);
+                picture.set(left + column * across, top + row * down, color);
+            }
+        }
+        offset += stride * height;
+    }
+    Some(picture)
+}
+
+fn unfilter(line: &mut [u8], before: Option<&[u8]>, span: usize) -> Option<()> {
+    let kind = line[0];
+    let line = &mut line[1..];
+    if kind > 4 { return None; }
+    for at in 0..line.len() {
+        let left = if at < span { 0 } else { line[at - span] };
+        let above = before.map_or(0, |before| before[at]);
+        let guess = match kind {
+            0 => return Some(()),
+            1 => left,
+            2 => above,
+            3 => ((u16::from(left) + u16::from(above)) / 2) as u8,
+            _ => paeth(left, above, if at < span { 0 } else { before.map_or(0, |before| before[at - span]) }),
+        };
+        line[at] = line[at].wrapping_add(guess);
+    }
+    Some(())
+}
+
+fn png_pixel(header: &PngHeader, line: &[u8], column: usize, palette: Option<&[u8]>, clear: Option<&[u8]>) -> [u8; 4] {
+    let channels = match header.color { 0 | 3 => 1, 2 => 3, 4 => 2, _ => 4 };
+    let sample = |channel: usize| -> u16 {
+        let index = column * channels + channel;
+        match header.depth {
+            8 => u16::from(line[index]),
+            16 => u16::from(line[index * 2]) << 8 | u16::from(line[index * 2 + 1]),
+            depth => u16::from(line[index * depth / 8] >> (8 - depth - index * depth % 8)) & ((1 << depth) - 1),
+        }
+    };
+    let shown = |value: u16| match header.depth {
+        8 => value as u8,
+        16 => ((u32::from(value) + 128) / 257) as u8,
+        depth => (value * (255 / ((1 << depth) - 1))) as u8,
+    };
+    let named = |channel: usize| clear.and_then(|clear| clear.get(channel * 2..channel * 2 + 2)).map(|value| {
+        let value = u16::from(value[0]) << 8 | u16::from(value[1]);
+        if header.depth == 16 { value } else { value & 255 }
+    });
+    match header.color {
+        0 => {
+            let value = sample(0);
+            [shown(value), shown(value), shown(value), if named(0) == Some(value) { 0 } else { 255 }]
+        }
+        2 => {
+            let clear = (0..3).all(|channel| named(channel) == Some(sample(channel)));
+            [shown(sample(0)), shown(sample(1)), shown(sample(2)), if clear { 0 } else { 255 }]
+        }
+        3 => {
+            let index = usize::from(sample(0));
+            let color = palette.and_then(|palette| palette.get(index * 3..index * 3 + 3)).unwrap_or(&[0, 0, 0]);
+            [color[0], color[1], color[2], clear.and_then(|clear| clear.get(index)).copied().unwrap_or(255)]
+        }
+        4 => [shown(sample(0)), shown(sample(0)), shown(sample(0)), shown(sample(1))],
+        _ => [shown(sample(0)), shown(sample(1)), shown(sample(2)), shown(sample(3))],
+    }
+}
+
+// GIF
+
+fn decode_gif(bytes: &[u8]) -> Option<Picture> {
+    let mut input = Reader { bytes, at: 6 };
+    let (width, height) = (input.little16()?, input.little16()?);
+    let flags = input.byte()?;
+    input.take(2)?;
+    let colors = |flags: u8| 3 << ((flags & 7) + 1);
+    let shared = if flags & 0x80 != 0 { Some(input.take(colors(flags))?) } else { None };
+    let mut clear = None;
+    loop {
+        match input.byte()? {
+            0x21 => {
+                let kind = input.byte()?;
+                if !matches!(kind, 0x01 | 0xf9 | 0xfe | 0xff) { return None; }
+                if kind == 0xf9 {
+                    if input.byte()? != 4 { return None; }
+                    let data = input.take(4)?;
+                    if data[0] & 1 != 0 { clear = Some(data[3]); }
+                }
+                loop {
+                    let size = usize::from(input.byte()?);
+                    if size == 0 { break; }
+                    input.take(size)?;
+                }
+            }
+            0x2c => break,
+            _ => return None,
+        }
+    }
+    let (left, top, across, down) = (input.little16()?, input.little16()?, input.little16()?, input.little16()?);
+    let flags = input.byte()?;
+    let own = if flags & 0x80 != 0 { Some(input.take(colors(flags))?) } else { None };
+    let palette = own.or(shared)?;
+    let size = u32::from(input.byte()?);
+    let mut data = Vec::new();
+    loop {
+        let Some(count) = input.byte() else { break; };
+        if count == 0 { break; }
+        let rest = &bytes[input.at.min(bytes.len())..];
+        data.extend_from_slice(&rest[..rest.len().min(usize::from(count))]);
+        if rest.len() < usize::from(count) { break; }
+        input.at += usize::from(count);
+    }
+    let total = across.checked_mul(down)?;
+    if total == 0 || total > MOST / 4 { return None; }
+    let indices = unpack_gif(&data, size, total)?;
+    let mut picture = Picture::blank(width, height)?;
+    let mut rows: Vec<usize> = Vec::with_capacity(down);
+    if flags & 0x40 != 0 {
+        for (start, step) in [(0, 8), (4, 8), (2, 4), (1, 2)] { rows.extend((start..down).step_by(step)); }
+    } else { rows.extend(0..down); }
+    for (line, row) in indices.chunks(across).zip(rows) {
+        for (column, index) in line.iter().enumerate() {
+            let (x, y) = (left + column, top + row);
+            if x >= width || y >= height { continue; }
+            let at = usize::from(*index) * 3;
+            let Some(color) = palette.get(at..at + 3) else { continue; };
+            picture.set(x, y, [color[0], color[1], color[2], if clear == Some(*index) { 0 } else { 255 }]);
+        }
+    }
+    Some(picture)
+}
+
+/// Unpacks LZW data of a GIF image until there are `total` indices.
+fn unpack_gif(data: &[u8], size: u32, total: usize) -> Option<Vec<u8>> {
+    if !(1..=11).contains(&size) { return None; }
+    let (reset, end) = (1usize << size, (1usize << size) + 1);
+    let mut output: Vec<u8> = Vec::with_capacity(total);
+    // Where the text of each code after the end code stands in the output, and how long it is.
+    let mut known: Vec<(usize, usize)> = Vec::new();
+    let (mut held, mut count, mut width) = (0u32, 0u32, size + 1);
+    let mut last: Option<(usize, usize)> = None;
+    for byte in data {
+        held |= u32::from(*byte) << count;
+        count += 8;
+        while count >= width {
+            let code = (held & ((1 << width) - 1)) as usize;
+            held >>= width;
+            count -= width;
+            if code == reset {
+                known.clear();
+                width = size + 1;
+                last = None;
+                continue;
+            }
+            if code == end { return if output.len() >= total { Some(output) } else { None }; }
+            let start = output.len();
+            if code < reset { output.push(code as u8); } else {
+                let (from, length) = match known.get(code - end - 1) {
+                    Some(text) => *text,
+                    // The text of a code that this one makes.
+                    None if code - end - 1 == known.len() && last.is_some() => last.map(|(from, length)| (from, length + 1))?,
+                    None => return None,
+                };
+                for at in from..from + length { let byte = output[at]; output.push(byte); }
+            }
+            if let Some((from, length)) = last {
+                if known.len() + end + 1 < 4096 { known.push((from, length + 1)); }
+            }
+            last = Some((start, output.len() - start));
+            if output.len() >= total { output.truncate(total); return Some(output); }
+            // The decoder is one entry behind the encoder.
+            if known.len() + end + 1 == 1 << width && width < 12 { width += 1; }
+        }
+    }
+    None
+}
+
+// BMP
+
+#[derive(Clone, Copy)]
+struct Field { shift: u32, size: u32 }
+
+impl Field {
+    fn new(mask: u32, bits: u32) -> Option<Self> {
+        if mask == 0 { return Some(Field { shift: 0, size: 0 }); }
+        let shift = mask.trailing_zeros();
+        let size = mask.count_ones();
+        if (!(mask >> shift)).trailing_zeros() != size || size + shift > bits { return None; }
+        Some(if size > 8 { Field { shift: shift + size - 8, size: 8 } } else { Field { shift, size } })
+    }
+
+    fn read(&self, data: u32) -> u8 {
+        let most = (1u32 << self.size) - 1;
+        if most == 0 { return 255; }
+        (((data >> self.shift & most) * 510 + most) / (2 * most)) as u8
+    }
+}
+
+fn decode_bmp(bytes: &[u8]) -> Option<Picture> {
+    let mut input = Reader { bytes, at: 10 };
+    let start = input.little32()? as usize;
+    let header = input.little32()? as usize;
+    let (width, mut height, planes, bits, mut kind, mut used) = if header == 12 {
+        (input.little16()? as i64, input.little16()? as i64, input.little16()?, input.little16()?, 0, 0)
+    } else {
+        if !matches!(header, 40 | 52 | 56 | 108 | 124) { return None; }
+        let (width, height) = (i64::from(input.little32()? as i32), i64::from(input.little32()? as i32));
+        let (planes, bits, kind) = (input.little16()?, input.little16()?, input.little32()?);
+        input.take(12)?;
+        let used = input.little32()? as usize;
+        input.take(4)?;
+        (width, height, planes, bits, kind, used)
+    };
+    let downward = height < 0;
+    height = height.abs();
+    if width <= 0 || height == 0 || width > 65535 || (height > 65535 && !downward) || planes != 1 || (downward && kind != 0 && kind != 3) { return None; }
+    let known = match kind { 0 => matches!(bits, 1 | 4 | 8 | 24) || header != 12 && matches!(bits, 2 | 16 | 32), 1 => bits == 8, 2 => bits == 4, 3 => bits == 16 || bits == 32, _ => false };
+    if !known { return None; }
+    let (width, height) = (width as usize, height as usize);
+    let mut fields = [Field::new(0x7c00, 16)?, Field::new(0x3e0, 16)?, Field::new(0x1f, 16)?, Field { shift: 0, size: 0 }];
+    if bits == 32 { fields = [Field::new(0xff0000, 32)?, Field::new(0xff00, 32)?, Field::new(0xff, 32)?, fields[3]]; }
+    if kind == 3 {
+        for (index, field) in fields.iter_mut().enumerate() {
+            if index == 3 && header < 56 { break; }
+            *field = Field::new(input.little32()?, bits as u32)?;
+            if index < 3 && field.size == 0 { return None; }
+        }
+        kind = 0;
+    }
+    let mut palette = vec![0u8; 256 * 4];
+    if bits <= 8 {
+        input.at = 14 + header;
+        if used == 0 { used = 1 << bits; }
+        if used > 1 << bits { return None; }
+        let size = if header == 12 { 3 } else { 4 };
+        for (entry, color) in palette.chunks_mut(4).zip(input.take(used * size)?.chunks(size)) { entry[..3].copy_from_slice(&color[..3]); }
+    }
+    let color = |index: u8| { let entry = &palette[usize::from(index) * 4..]; [entry[2], entry[1], entry[0], 255] };
+    let mut picture = Picture::blank(width, height)?;
+    input.at = start;
+    if kind != 0 { return unpack_bmp(input, picture, kind == 2, &color); }
+    let stride = (width * bits + 31) / 32 * 4;
+    for row in 0..height {
+        let line = input.take(stride)?;
+        let y = if downward { row } else { height - 1 - row };
+        for x in 0..width {
+            let pixel = match bits {
+                24 => [line[x * 3 + 2], line[x * 3 + 1], line[x * 3], 255],
+                16 | 32 => {
+                    let data = if bits == 16 { u32::from(line[x * 2]) | u32::from(line[x * 2 + 1]) << 8 } else {
+                        u32::from_le_bytes([line[x * 4], line[x * 4 + 1], line[x * 4 + 2], line[x * 4 + 3]]) };
+                    [fields[0].read(data), fields[1].read(data), fields[2].read(data), fields[3].read(data)]
+                }
+                _ => color((line[x * bits / 8] >> (8 - bits - x * bits % 8)) & ((1u16 << bits) - 1) as u8),
+            };
+            picture.set(x, y, pixel);
+        }
+    }
+    Some(picture)
+}
+
+/// Pixels that are packed in runs. What is skipped is black.
+fn unpack_bmp(mut input: Reader, mut picture: Picture, halves: bool, color: &dyn Fn(u8) -> [u8; 4]) -> Option<Picture> {
+    let (width, height) = (picture.width, picture.height);
+    for pixel in picture.pixels.chunks_mut(4) { pixel[3] = 255; }
+    let (mut x, mut row) = (0, 0);
+    while row < height {
+        let count = usize::from(input.byte()?);
+        let value = input.byte()?;
+        let index = |at: usize, value: u8| if !halves { value } else if at % 2 == 0 { value >> 4 } else { value & 15 };
+        let y = height - 1 - row;
+        if count > 0 {
+            if x + count > width { return None; }
+            for at in 0..count { picture.set(x + at, y, color(index(at, value))); }
+            x += count;
+            continue;
+        }
+        match value {
+            0 => { x = 0; row += 1; }
+            1 => return Some(picture),
+            2 => {
+                let (right, down) = (usize::from(input.byte()?), usize::from(input.byte()?));
+                x += right;
+                row += down;
+                if x > width || row >= height { return None; }
+            }
+            _ => {
+                let count = usize::from(value);
+                let size = if halves { count.div_ceil(2) } else { count };
+                let data = input.take(size + size % 2)?;
+                if x + count > width { return None; }
+                for at in 0..count { picture.set(x + at, y, color(index(at, data[if halves { at / 2 } else { at }]))); }
+                x += count;
+            }
+        }
+    }
+    Some(picture)
+}
+
+// JPEG
+
+const ZIGZAG: [u8; 64] = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63];
+
+struct Huffman {
+    values: Vec<u8>,
+    delta: [i32; 16],
+    most: [i32; 16],
+    short: Vec<(u8, u8)>,
+}
+
+impl Huffman {
+    fn new(counts: &[u8], values: &[u8]) -> Option<Self> {
+        let mut table = Huffman { values: values.to_vec(), delta: [0; 16], most: [-1; 16], short: vec![(0, 0); 256] };
+        let (mut code, mut next) = (0usize, 0usize);
+        for size in 1..=16 {
+            let count = usize::from(counts[size - 1]);
+            if count > 0 {
+                table.delta[size - 1] = next as i32 - code as i32;
+                for value in &values[next..next + count] {
+                    if code >= 1 << size { return None; }
+                    if size <= 8 { for entry in &mut table.short[code << (8 - size)..(code + 1) << (8 - size)] { *entry = (*value, size as u8); } }
+                    code += 1;
+                }
+                next += count;
+                table.most[size - 1] = code as i32 - 1;
+            }
+            code <<= 1;
+        }
+        Some(table)
+    }
+}
+
+/// The bits of a scan. A marker ends them, and zeros follow.
+struct Scan { held: u64, count: u32, marker: Option<u8> }
+
+impl Scan {
+    fn fill(&mut self, input: &mut Reader) -> Option<()> {
+        while self.count <= 56 {
+            let mut byte = 0;
+            if self.marker.is_none() {
+                byte = input.byte()?;
+                if byte == 0xff {
+                    let mut next = input.byte()?;
+                    if next != 0 {
+                        while next == 0xff { next = input.byte()?; }
+                        if next == 0 { return None; }
+                        self.marker = Some(next);
+                        continue;
+                    }
+                }
+            }
+            self.held |= u64::from(byte) << (56 - self.count);
+            self.count += 8;
+        }
+        Some(())
+    }
+
+    fn bits(&mut self, input: &mut Reader, count: u32) -> Option<i32> {
+        if count == 0 { return Some(0); }
+        if self.count < count { self.fill(input)?; }
+        let value = (self.held >> (64 - count)) as i32;
+        self.held <<= count;
+        self.count -= count;
+        Some(value)
+    }
+
+    fn symbol(&mut self, input: &mut Reader, table: &Huffman) -> Option<u8> {
+        if self.count < 16 { self.fill(input)?; }
+        let (value, size) = table.short[(self.held >> 56) as usize];
+        if size > 0 {
+            self.held <<= size;
+            self.count -= u32::from(size);
+            return Some(value);
+        }
+        for size in 9..=16 {
+            let code = (self.held >> (64 - size)) as i32;
+            if code <= table.most[size - 1] {
+                self.held <<= size;
+                self.count -= size as u32;
+                return table.values.get((code + table.delta[size - 1]) as usize).copied();
+            }
+        }
+        None
+    }
+
+    /// A number with a sign, of so many bits.
+    fn number(&mut self, input: &mut Reader, count: u32) -> Option<i16> {
+        let value = self.bits(input, count)?;
+        Some((if count > 0 && value < 1 << (count - 1) { value - (1 << count) + 1 } else { value }) as i16)
+    }
+}
+
+struct Plane {
+    id: u8,
+    across: usize,
+    down: usize,
+    table: usize,
+    width: usize,
+    height: usize,
+    blocks: (usize, usize),
+    coefficients: Vec<i16>,
+    /// The coefficients that are there in full, by bit.
+    complete: u64,
+    samples: Vec<u8>,
+}
+
+struct Band { first: usize, end: usize, high: u8, low: u8 }
+
+/// The first pass over the coefficients of one block.
+fn read_block(input: &mut Reader, scan: &mut Scan, block: &mut [i16], tables: (Option<&Huffman>, Option<&Huffman>), band: &Band,
+    skip: &mut u32, before: &mut i16) -> Option<()> {
+    if band.first == 0 {
+        let size = u32::from(scan.symbol(input, tables.0?)?);
+        if size > 11 { return None; }
+        *before = before.wrapping_add(scan.number(input, size)?);
+        block[0] = *before << band.low;
+    }
+    let mut index = band.first.max(1);
+    if index < band.end && *skip > 0 { *skip -= 1; return Some(()); }
+    while index < band.end {
+        let symbol = scan.symbol(input, tables.1?)?;
+        let (run, size) = (usize::from(symbol >> 4), u32::from(symbol & 15));
+        if size == 0 {
+            if run == 15 { index += 16; continue; }
+            *skip = (1 << run) - 1 + scan.bits(input, run as u32)? as u32;
+            break;
+        }
+        index += run;
+        if index >= band.end { break; }
+        block[usize::from(ZIGZAG[index])] = scan.number(input, size)? << band.low;
+        index += 1;
+    }
+    Some(())
+}
+
+/// A later pass, which adds one bit to each coefficient.
+fn refine_block(input: &mut Reader, scan: &mut Scan, block: &mut [i16], table: Option<&Huffman>, band: &Band, skip: &mut u32) -> Option<()> {
+    let bit = 1i16 << band.low;
+    if band.first == 0 {
+        if scan.bits(input, 1)? == 1 { block[0] |= bit; }
+        return Some(());
+    }
+    if *skip > 0 {
+        *skip -= 1;
+        refine(input, scan, block, band.first, band.end, 64, bit)?;
+        return Some(());
+    }
+    let mut index = band.first;
+    while index < band.end {
+        let symbol = scan.symbol(input, table?)?;
+        let (mut run, mut value) = (usize::from(symbol >> 4), 0);
+        match symbol & 15 {
+            0 => if run < 15 {
+                *skip = (1 << run) - 1 + scan.bits(input, run as u32)? as u32;
+                run = 64;
+            },
+            1 => value = if scan.bits(input, 1)? == 1 { bit } else { -bit },
+            _ => return None,
+        }
+        index = refine(input, scan, block, index, band.end, run, bit)?;
+        if value != 0 { block[usize::from(ZIGZAG[index])] = value; }
+        index += 1;
+    }
+    Some(())
+}
+
+/// Adds a bit to the coefficients that are not zero, until so many that are zero went by.
+fn refine(input: &mut Reader, scan: &mut Scan, block: &mut [i16], from: usize, end: usize, run: usize, bit: i16) -> Option<usize> {
+    let mut left = run;
+    for index in from..end {
+        let coefficient = &mut block[usize::from(ZIGZAG[index])];
+        if *coefficient == 0 {
+            if left == 0 { return Some(index); }
+            left -= 1;
+        } else if scan.bits(input, 1)? == 1 && *coefficient & bit == 0 {
+            *coefficient = if *coefficient > 0 { coefficient.checked_add(bit)? } else { coefficient.checked_sub(bit)? };
+        }
+    }
+    Some(end - 1)
+}
+
+/// One line or column of the inverse transform: the even and the odd part.
+fn inverse(s: [i32; 8], round: i32) -> ([i32; 4], [i32; 4]) {
+    let times = |a: i32, b: i32| a.wrapping_mul(b);
+    let sum = |a: i32, b: i32| a.wrapping_add(b);
+    let p1 = times(sum(s[2], s[6]), 2217);
+    let t2 = sum(p1, times(s[6], -7567));
+    let t3 = sum(p1, times(s[2], 3135));
+    let t0 = sum(s[0], s[4]) << 12;
+    let t1 = s[0].wrapping_sub(s[4]) << 12;
+    let x = [sum(sum(t0, t3), round), sum(sum(t1, t2), round), sum(t1.wrapping_sub(t2), round), sum(t0.wrapping_sub(t3), round)];
+    let (p3, p4) = (sum(s[7], s[3]), sum(s[5], s[1]));
+    let (p1, p2) = (sum(s[7], s[1]), sum(s[5], s[3]));
+    let p5 = times(sum(p3, p4), 4816);
+    let (p1, p2) = (sum(p5, times(p1, -3685)), sum(p5, times(p2, -10497)));
+    let (p3, p4) = (times(p3, -8034), times(p4, -1597));
+    (x, [sum(times(s[7], 1223), sum(p1, p3)), sum(times(s[5], 8410), sum(p2, p4)), sum(times(s[3], 12586), sum(p2, p3)), sum(times(s[1], 6149), sum(p1, p4))])
+}
+
+fn inverse_block(block: &[i16], table: &[u16; 64], output: &mut [u8], stride: usize) {
+    let mut held = [0i32; 64];
+    let at = |index: usize| i32::from(block[index]).wrapping_mul(i32::from(table[index]));
+    for i in 0..8 {
+        if (1..8).all(|row| block[i + row * 8] == 0) {
+            let value = at(i) << 2;
+            for row in 0..8 { held[i + row * 8] = value; }
+            continue;
+        }
+        let (x, t) = inverse([at(i), at(i + 8), at(i + 16), at(i + 24), at(i + 32), at(i + 40), at(i + 48), at(i + 56)], 512);
+        for row in 0..4 {
+            held[i + row * 8] = x[row].wrapping_add(t[3 - row]) >> 10;
+            held[i + (7 - row) * 8] = x[row].wrapping_sub(t[3 - row]) >> 10;
+        }
+    }
+    let round = 65536 + (128 << 17);
+    let shown = |value: i32| (value >> 17).max(0).min(255) as u8;
+    for (line, output) in held.chunks(8).zip(output.chunks_mut(stride)) {
+        let (x, t) = inverse([line[0], line[1], line[2], line[3], line[4], line[5], line[6], line[7]], round);
+        for column in 0..4 {
+            output[column] = shown(x[column].wrapping_add(t[3 - column]));
+            output[7 - column] = shown(x[column].wrapping_sub(t[3 - column]));
+        }
+    }
+}
+
+impl Plane {
+    fn finish(&mut self, table: &[u16; 64]) {
+        let stride = self.blocks.0 * 8;
+        self.samples = vec![0; stride * self.blocks.1 * 8];
+        for (index, block) in self.coefficients.chunks(64).enumerate() {
+            let at = index / self.blocks.0 * 8 * stride + index % self.blocks.0 * 8;
+            inverse_block(block, table, &mut self.samples[at..], stride);
+        }
+    }
+
+    /// A line of the image, stretched from the samples that are there.
+    fn line(&self, row: usize, most: (usize, usize), size: (usize, usize), output: &mut [u8]) {
+        let stride = self.blocks.0 * 8;
+        let one = |same: bool, single: usize| same || single == 1;
+        let (h1, v1) = (one(self.across == most.0, size.0), one(self.down == most.1, size.1));
+        let (h2, v2) = (self.across * 2 == most.0, self.down * 2 == most.1);
+        if !(h1 || h2) || !(v1 || v2) {
+            let start = row / (most.1 / self.down) * stride;
+            let wide = most.0 / self.across;
+            for (index, value) in self.samples[start..start + self.width].iter().enumerate() { for at in index * wide..(index + 1) * wide { output[at] = *value; } }
+            return;
+        }
+        // Of two lines, the nearer one counts three times.
+        let (near, far) = if v1 { (row, row) } else { (row / 2, if row % 2 == 0 { (row / 2).saturating_sub(1) } else { row / 2 + 1 }.min(self.height - 1)) };
+        let (near, far) = (&self.samples[near * stride..], &self.samples[far * stride..]);
+        let value = |at: usize| if v1 { u32::from(near[at]) } else { 3 * u32::from(near[at]) + u32::from(far[at]) };
+        let shift = if v1 { 0 } else { 2 };
+        let half = if v1 { 0 } else { 2 };
+        if h1 { for at in 0..size.0 { output[at] = ((value(at) + half) >> shift) as u8; } return; }
+        if self.width == 1 { output[0] = ((value(0) + half) >> shift) as u8; output[1] = output[0]; return; }
+        output[0] = ((value(0) + half) >> shift) as u8;
+        let half_both = if v1 { 2 } else { 8 };
+        for at in 1..self.width {
+            let (left, right) = (value(at - 1), value(at));
+            output[at * 2 - 1] = ((3 * left + right + half_both) >> (shift + 2)) as u8;
+            output[at * 2] = ((3 * right + left + half_both) >> (shift + 2)) as u8;
+        }
+        output[self.width * 2 - 1] = ((value(self.width - 1) + half) >> shift) as u8;
+    }
+}
+
+struct Jpeg {
+    size: (usize, usize),
+    most: (usize, usize),
+    units: (usize, usize),
+    baseline: bool,
+    progressive: bool,
+    planes: Vec<Plane>,
+}
+
+fn read_frame(data: &[u8], kind: u8) -> Option<Jpeg> {
+    let mut input = Reader::new(data);
+    if input.byte()? != 8 { return None; }
+    let (height, width, count) = (input.big16()?, input.big16()?, usize::from(input.byte()?));
+    if width == 0 || height == 0 || !matches!(count, 1 | 3 | 4) || data.len() != 6 + 3 * count { return None; }
+    let mut planes: Vec<Plane> = Vec::new();
+    for _ in 0..count {
+        let (id, factors, table) = (input.byte()?, input.byte()?, usize::from(input.byte()?));
+        let (across, down) = (usize::from(factors >> 4), usize::from(factors & 15));
+        if planes.iter().any(|plane| plane.id == id) || !(1..=4).contains(&across) || !(1..=4).contains(&down) || table > 3 { return None; }
+        planes.push(Plane { id, across, down, table, width: 0, height: 0, blocks: (0, 0), coefficients: Vec::new(), complete: 0, samples: Vec::new() });
+    }
+    let most = (planes.iter().map(|plane| plane.across).max()?, planes.iter().map(|plane| plane.down).max()?);
+    let units = (width.div_ceil(most.0 * 8), height.div_ceil(most.1 * 8));
+    if width * height * count.min(3) > MOST { return None; }
+    for plane in planes.iter_mut() {
+        if most.0 % plane.across != 0 || most.1 % plane.down != 0 { return None; }
+        plane.width = (width * plane.across).div_ceil(most.0);
+        plane.height = (height * plane.down).div_ceil(most.1);
+        plane.blocks = (units.0 * plane.across, units.1 * plane.down);
+        plane.coefficients = vec![0; plane.blocks.0 * plane.blocks.1 * 64];
+    }
+    Some(Jpeg { size: (width, height), most, units, baseline: kind == 0xc0, progressive: kind == 0xc2, planes })
+}
+
+fn decode_jpeg(bytes: &[u8]) -> Option<Picture> {
+    let mut input = Reader { bytes, at: 2 };
+    let mut tables: [Option<[u16; 64]>; 4] = [None; 4];
+    let (mut direct, mut varying): (Vec<Option<Huffman>>, Vec<Option<Huffman>>) = ((0..4).map(|_| None).collect(), (0..4).map(|_| None).collect());
+    let mut jpeg: Option<Jpeg> = None;
+    let (mut every, mut jfif, mut adobe) = (0usize, false, None);
+    let mut pending = None;
+    let mut last = 0xd8;
+    loop {
+        let marker = match pending.take() {
+            Some(marker) => marker,
+            None => next_marker(&mut input)?,
+        };
+        if marker == 0xd9 { break; }
+        if (0xd0..=0xd7).contains(&marker) {
+            if last != 0xda { return None; }
+            last = marker;
+            continue;
+        }
+        let length = input.big16()?.checked_sub(2)?;
+        let data = input.take(length)?;
+        match marker {
+            0xc0 | 0xc1 | 0xc2 => {
+                if jpeg.is_some() { return None; }
+                jpeg = Some(read_frame(data, marker)?);
+            }
+            0xc4 => {
+                let mut rest = Reader::new(data);
+                while rest.at + 17 < data.len() {
+                    let place = rest.byte()?;
+                    let index = usize::from(place & 15);
+                    if place >> 4 > 1 || index > 3 || jpeg.as_ref().is_some_and(|jpeg| jpeg.baseline) && index > 1 { return None; }
+                    let counts = rest.take(16)?;
+                    let total: usize = counts.iter().map(|count| usize::from(*count)).sum();
+                    if total == 0 || total > 256 { return None; }
+                    let table = Huffman::new(counts, rest.take(total)?)?;
+                    if place >> 4 == 0 { direct[index] = Some(table); } else { varying[index] = Some(table); }
+                }
+                if rest.at != data.len() { return None; }
+            }
+            0xdb => {
+                let mut rest = Reader::new(data);
+                while rest.at < data.len() {
+                    let place = rest.byte()?;
+                    if place >> 4 > 1 || place & 15 > 3 { return None; }
+                    let mut table = [0u16; 64];
+                    for index in &ZIGZAG {
+                        let value = if place >> 4 == 0 { usize::from(rest.byte()?) } else { rest.big16()? };
+                        if value == 0 { return None; }
+                        table[usize::from(*index)] = value as u16;
+                    }
+                    tables[usize::from(place & 15)] = Some(table);
+                }
+            }
+            0xdd => every = Reader::new(data).big16()?,
+            0xe0 => jfif = jfif || data.starts_with(b"JFIF\0"),
+            0xee if data.len() >= 12 && data.starts_with(b"Adobe\0") => {
+                if data[11] > 2 { return None; }
+                adobe = Some(data[11]);
+            }
+            0xda => pending = read_scan(&mut input, data, jpeg.as_mut()?, &tables, &direct, &varying, every)?,
+            0xe0..=0xef | 0xfe => {}
+            _ => return None,
+        }
+        last = marker;
+    }
+    let mut jpeg = jpeg?;
+    for plane in jpeg.planes.iter_mut() {
+        // What is there of an unfinished image.
+        if plane.complete != !0 && jpeg.progressive { if let Some(table) = &tables[plane.table] { plane.finish(table); } }
+        if plane.samples.is_empty() { return None; }
+    }
+    let ids: Vec<u8> = jpeg.planes.iter().map(|plane| plane.id).collect();
+    // Whether the first three are brightness and color, and not the colors themselves.
+    let converted = match (ids.len(), &ids[..]) {
+        (1, _) => false,
+        (3, [1, 2, 3]) => true,
+        (3, [82, 71, 66]) => false,
+        (3, [1, 34, 35] | [114, 103, 98]) => return None,
+        (3, _) if jfif => true,
+        (3, _) => match adobe { Some(0) => false, Some(2) => return None, _ => true },
+        _ => match adobe { None | Some(0) => false, Some(1) => return None, _ => true },
+    };
+    jpeg_picture(&jpeg, converted)
+}
+
+fn next_marker(input: &mut Reader) -> Option<u8> {
+    loop {
+        while input.byte()? != 0xff {}
+        let mut byte = input.byte()?;
+        while byte == 0xff { byte = input.byte()?; }
+        if byte != 0 { return Some(byte); }
+    }
+}
+
+/// Reads a scan and gives the marker that ended it.
+fn read_scan(input: &mut Reader, header: &[u8], jpeg: &mut Jpeg, tables: &[Option<[u16; 64]>; 4], direct: &[Option<Huffman>],
+    varying: &[Option<Huffman>], every: usize) -> Option<Option<u8>> {
+    let mut fields = Reader::new(header);
+    let count = usize::from(fields.byte()?);
+    if !(1..=4).contains(&count) || header.len() != 4 + 2 * count { return None; }
+    let mut parts: Vec<(usize, usize, usize)> = Vec::new();
+    for _ in 0..count {
+        let (id, places) = (fields.byte()?, fields.byte()?);
+        let index = jpeg.planes.iter().position(|plane| plane.id == id)?;
+        let (first, second) = (usize::from(places >> 4), usize::from(places & 15));
+        let most = if jpeg.baseline { 1 } else { 3 };
+        if parts.last().is_some_and(|part| part.0 >= index) || first > most || second > most { return None; }
+        parts.push((index, first, second));
+    }
+    if count > 1 && parts.iter().map(|part| jpeg.planes[part.0].across * jpeg.planes[part.0].down).sum::<usize>() > 10 { return None; }
+    let (first, mut end, bits) = (usize::from(fields.byte()?), usize::from(fields.byte()?), fields.byte()?);
+    let (high, low) = (bits >> 4, bits & 15);
+    if jpeg.progressive {
+        if end > 63 || first > end || first == 0 && end != 0 || first != 0 && count != 1 || high > 13 || low > 13 || high != 0 && high != low + 1 { return None; }
+    } else {
+        if end == 0 { end = 63; }
+        if first != 0 || end != 63 || bits != 0 { return None; }
+    }
+    let band = Band { first, end: end + 1, high, low };
+    for (index, first, second) in &parts {
+        if tables[jpeg.planes[*index].table].is_none() || band.first == 0 && direct[*first].is_none() || band.end > 1 && varying[*second].is_none() { return None; }
+    }
+    let units = if count > 1 { jpeg.units } else { jpeg.planes[parts[0].0].blocks };
+    let mut scan = Scan { held: 0, count: 0, marker: None };
+    let (mut skip, mut before, mut left, mut expected) = (0u32, [0i16; 4], every, 0u8);
+    for unit_y in 0..units.1 {
+        if unit_y * 8 >= jpeg.size.1 { break; }
+        for unit_x in 0..units.0 {
+            if unit_x * 8 >= jpeg.size.0 { break; }
+            if every > 0 {
+                if left == 0 {
+                    scan.fill(input)?;
+                    if scan.marker.take()? != 0xd0 + expected { return None; }
+                    (scan.held, scan.count) = (0, 0);
+                    (skip, before, left, expected) = (0, [0; 4], every, (expected + 1) % 8);
+                }
+                left -= 1;
+            }
+            for (at, (index, first, second)) in parts.iter().enumerate() {
+                let plane = &mut jpeg.planes[*index];
+                let (across, down) = if count > 1 { (plane.across, plane.down) } else { (1, 1) };
+                for y in 0..down {
+                    for x in 0..across {
+                        let start = ((unit_y * down + y) * plane.blocks.0 + unit_x * across + x) * 64;
+                        let block = &mut plane.coefficients[start..start + 64];
+                        if band.high == 0 {
+                            read_block(input, &mut scan, block, (direct[*first].as_ref(), varying[*second].as_ref()), &band, &mut skip, &mut before[at])?;
+                        } else { refine_block(input, &mut scan, block, varying[*second].as_ref(), &band, &mut skip)?; }
+                    }
+                }
+            }
+        }
+    }
+    if low == 0 {
+        for (index, _, _) in &parts {
+            let plane = &mut jpeg.planes[*index];
+            if plane.complete == !0 { continue; }
+            for at in band.first..band.end { plane.complete |= 1 << at; }
+            if plane.complete == !0 { if let Some(table) = &tables[plane.table] { plane.finish(table); } }
+        }
+    }
+    scan.fill(input)?;
+    let mut marker = scan.marker;
+    while marker.is_some_and(|marker| (0xd0..=0xd7).contains(&marker)) { marker = next_marker(input); }
+    Some(marker)
+}
+
+fn jpeg_picture(jpeg: &Jpeg, converted: bool) -> Option<Picture> {
+    let mut picture = Picture::blank(jpeg.size.0, jpeg.size.1)?;
+    let mut lines: Vec<Vec<u8>> = jpeg.planes.iter().map(|_| vec![0; jpeg.units.0 * jpeg.most.0 * 8 + 8]).collect();
+    let most = if lines.len() == 1 { (jpeg.planes[0].across, jpeg.planes[0].down) } else { jpeg.most };
+    for (row, output) in picture.pixels.chunks_mut(jpeg.size.0 * 4).enumerate() {
+        for (plane, line) in jpeg.planes.iter().zip(lines.iter_mut()) { plane.line(row, most, jpeg.size, line); }
+        for (x, pixel) in output.chunks_mut(4).enumerate() {
+            pixel[3] = 255;
+            if lines.len() == 1 { for channel in 0..3 { pixel[channel] = lines[0][x]; } continue; }
+            for channel in 0..3 { pixel[channel] = lines[channel][x]; }
+            if converted {
+                let y = i32::from(pixel[0]) * (1 << 20) + (1 << 19);
+                let (cb, cr) = (i32::from(pixel[1]) - 128, i32::from(pixel[2]) - 128);
+                let shown = |value: i32| (value >> 20).min(255).max(0) as u8;
+                pixel[0] = shown(y + 1470104 * cr);
+                pixel[1] = shown(y - 360857 * cb - 748830 * cr);
+                pixel[2] = shown(y + 1858077 * cb);
+            }
+            if lines.len() == 4 {
+                // Ink: how much of each color it leaves, and of all.
+                let left = u16::from(lines[3][x]);
+                for channel in 0..3 {
+                    let value = u16::from(pixel[channel]);
+                    pixel[channel] = (left * if converted { 255 - value } else { value } / 255) as u8;
+                }
+            }
+        }
+    }
+    Some(picture)
+}
+
+const LUMA: [u8; 64] = [16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99];
+const CHROMA: [u8; 64] = [17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99];
+const SIZES: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+const LUMA_VALUES: [u8; 162] = [1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22,
+    23, 24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105,
+    106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182,
+    183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248,
+    249, 250];
+const CHROMA_VALUES: [u8; 162] = [0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193, 9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22, 36, 52,
+    225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104,
+    105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180,
+    181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248,
+    249, 250];
+/// How many codes there are of each length, for the first coefficients and the others, of brightness and color.
+const COUNTS: [[u8; 16]; 4] = [[0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d],
+    [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0], [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77]];
+
+struct JpegWriter { output: Vec<u8>, held: u32, count: u32 }
+
+impl JpegWriter {
+    fn bits(&mut self, bits: u32, count: u32) {
+        if count == 0 { return; }
+        self.count += count;
+        self.held |= bits << (32 - self.count);
+        while self.count >= 8 {
+            let byte = (self.held >> 24) as u8;
+            self.output.push(byte);
+            if byte == 255 { self.output.push(0); }
+            self.held <<= 8;
+            self.count -= 8;
+        }
+    }
+
+    fn segment(&mut self, marker: u8, data: &[u8]) {
+        self.output.extend_from_slice(&[255, marker]);
+        self.output.extend_from_slice(&(data.len() as u16 + 2).to_be_bytes());
+        self.output.extend_from_slice(data);
+    }
+
+    fn coefficient(&mut self, run: u32, value: i32, table: &[(u32, u32)]) {
+        let size = 32 - value.unsigned_abs().leading_zeros();
+        let (code, length) = table[(run << 4 | size) as usize];
+        self.bits(code, length);
+        self.bits(if value < 0 { value - 1 } else { value } as u32 & ((1 << size) - 1), size);
+    }
+
+    fn block(&mut self, block: &[i32; 64], before: &mut i32, first: &[(u32, u32)], others: &[(u32, u32)]) {
+        self.coefficient(0, block[0] - *before, first);
+        *before = block[0];
+        let mut run = 0;
+        for index in &ZIGZAG[1..] {
+            let value = block[usize::from(*index)];
+            if value == 0 { run += 1; continue; }
+            while run > 15 { self.bits(others[0xf0].0, others[0xf0].1); run -= 16; }
+            self.coefficient(run, value, others);
+            run = 0;
+        }
+        if block[63] == 0 { self.bits(others[0].0, others[0].1); }
+    }
+}
+
+/// The code and length of each value.
+fn jpeg_codes(counts: &[u8; 16], values: &[u8]) -> Vec<(u32, u32)> {
+    let mut table = vec![(0, 0); 256];
+    let (mut code, mut values) = (0, values.iter());
+    for (size, count) in counts.iter().enumerate() {
+        for value in values.by_ref().take(usize::from(*count)) { table[usize::from(*value)] = (code, size as u32 + 1); code += 1; }
+        code <<= 1;
+    }
+    table
+}
+
+/// One line or column of the forward transform, from the eight values.
+fn forward(v: [i32; 8]) -> ([i32; 2], [i32; 2], [i32; 4]) {
+    let sums = [v[0] + v[7], v[1] + v[6], v[2] + v[5], v[3] + v[4]];
+    let [t0, t1, t2, t3] = [v[0] - v[7], v[1] - v[6], v[2] - v[5], v[3] - v[4]];
+    let (t10, t12, t11, t13) = (sums[0] + sums[3], sums[0] - sums[3], sums[1] + sums[2], sums[1] - sums[2]);
+    let z = (t12 + t13) * 4433;
+    let even = [z + t12 * 6270, z - t13 * 15137];
+    let (t12, t13) = (t0 + t2, t1 + t3);
+    let z = (t12 + t13) * 9633 + 1024;
+    let (t12, t13) = (t12 * -3196 + z, t13 * -16069 + z);
+    let (z1, z2) = ((t0 + t3) * -7373, (t1 + t2) * -20995);
+    ([t10, t11], even, [t0 * 12299 + z1 + t12, t1 * 25172 + z2 + t13, t2 * 16819 + z2 + t12, t3 * 2446 + z1 + t13])
+}
+
+fn forward_block(samples: &[u8; 64], table: &[u8; 64]) -> [i32; 64] {
+    let mut held = [0i32; 64];
+    for row in 0..8 {
+        let at = row * 8;
+        let (sums, even, odd) = forward([0, 1, 2, 3, 4, 5, 6, 7].map(|index| i32::from(samples[at + index])));
+        held[at] = (sums[0] + sums[1] - 1024) << 2;
+        held[at + 4] = (sums[0] - sums[1]) << 2;
+        held[at + 2] = (even[0] + 1024) >> 11;
+        held[at + 6] = (even[1] + 1024) >> 11;
+        for index in 0..4 { held[at + index * 2 + 1] = odd[index] >> 11; }
+    }
+    for at in 0..8 {
+        let (sums, even, odd) = forward([0, 1, 2, 3, 4, 5, 6, 7].map(|index| held[at + index * 8]));
+        held[at] = (sums[0] + 2 + sums[1]) >> 2;
+        held[at + 32] = (sums[0] + 2 - sums[1]) >> 2;
+        held[at + 16] = (even[0] + 16384) >> 15;
+        held[at + 48] = (even[1] + 16384) >> 15;
+        for index in 0..4 { held[at + index * 16 + 8] = odd[index] >> 15; }
+    }
+    for (value, step) in held.iter_mut().zip(table) { *value = ((*value / 8) as f32 / f32::from(*step)).round() as i32; }
+    held
+}
+
+pub fn encode_jpeg(picture: &Picture, quality: u32) -> Option<Vec<u8>> {
+    let (width, height) = (picture.width, picture.height);
+    if width > 65535 || height > 65535 { return None; }
+    let quality = quality.max(1).min(100);
+    let scale = if quality < 50 { 5000 / quality } else { 200 - quality * 2 };
+    let steps = [LUMA, CHROMA].map(|table| table.map(|step| ((u32::from(step) * scale + 50) / 100).max(1).min(255) as u8));
+    let mut writer = JpegWriter { output: vec![255, 0xd8], held: 0, count: 0 };
+    writer.segment(0xe0, b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0");
+    let mut frame = vec![8];
+    frame.extend_from_slice(&(height as u16).to_be_bytes());
+    frame.extend_from_slice(&(width as u16).to_be_bytes());
+    frame.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    writer.segment(0xc0, &frame);
+    for (index, table) in steps.iter().enumerate() {
+        let mut data = vec![index as u8];
+        data.extend(ZIGZAG.iter().map(|at| table[usize::from(*at)]));
+        writer.segment(0xdb, &data);
+    }
+    let values: [&[u8]; 4] = [&SIZES, &LUMA_VALUES, &SIZES, &CHROMA_VALUES];
+    for (index, place) in [0u8, 0x10, 1, 0x11].iter().enumerate() {
+        let mut data = vec![*place];
+        data.extend_from_slice(&COUNTS[index]);
+        data.extend_from_slice(values[index]);
+        writer.segment(0xc4, &data);
+    }
+    writer.segment(0xda, &[3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0]);
+    let codes: Vec<Vec<(u32, u32)>> = COUNTS.iter().zip(values).map(|(counts, values)| jpeg_codes(counts, values)).collect();
+    let mut before = [0i32; 3];
+    for top in (0..height).step_by(8) {
+        for left in (0..width).step_by(8) {
+            let mut blocks = [[0u8; 64]; 3];
+            for at in 0..64 {
+                let from = ((top + at / 8).min(height - 1) * width + (left + at % 8).min(width - 1)) * 4;
+                let (r, g, b) = (f32::from(picture.pixels[from]), f32::from(picture.pixels[from + 1]), f32::from(picture.pixels[from + 2]));
+                let part = |weight: f32| weight / 255.0;
+                blocks[0][at] = (part(76.245) * r + part(149.685) * g + part(29.07) * b) as u8;
+                blocks[1][at] = (part(-43.0185) * r - part(84.4815) * g + part(127.5) * b + 128.0) as u8;
+                blocks[2][at] = (part(127.5) * r - part(106.7685) * g - part(20.7315) * b + 128.0) as u8;
+            }
+            for (index, block) in blocks.iter().enumerate() {
+                let color = index.min(1);
+                writer.block(&forward_block(block, &steps[color]), &mut before[index], &codes[color * 2], &codes[color * 2 + 1]);
+            }
+        }
+    }
+    writer.bits(0x7f, 7);
+    writer.output.extend_from_slice(&[255, 0xd9]);
+    Some(writer.output)
+}
+
+// What Pi does with an image before it goes to a model
+
+/// The limits of a model for images.
+#[derive(Clone, Copy)]
+pub struct Limits { pub width: f64, pub height: f64, pub bytes: f64, pub quality: f64 }
+
+impl Limits {
+    pub const DEFAULT: Limits = Limits { width: 2000.0, height: 2000.0, bytes: 4.5 * 1024.0 * 1024.0, quality: 80.0 };
+}
+
+/// The limits for images that a model gets, or None if the settings keep images as they are.
+pub fn limits(resize: bool, model: Option<&Value>) -> Option<Limits> {
+    if !resize { return None; }
+    let own = model.and_then(|model| json::get(model, "inputLimits")).and_then(|limits| json::get(limits, "images")).and_then(|images| json::get(images, "resize"));
+    let part = |key: &str, usual: f64| wire::number(own.and_then(|own| json::get(own, key))).unwrap_or(usual);
+    let usual = Limits::DEFAULT;
+    Some(Limits { width: part("maxWidth", usual.width), height: part("maxHeight", usual.height), bytes: part("maxBytes", usual.bytes),
+        quality: part("jpegQuality", usual.quality) })
+}
+
+pub struct Prepared { pub data: String, pub mime: String, pub hints: Vec<String> }
+
+struct Fitted { data: String, mime: String, note: Option<String> }
+
+/// An image within the limits, or None where none can be made.
+fn fit(bytes: &[u8], mime: &str, limits: &Limits) -> Option<Fitted> {
+    let picture = upright(bytes)?;
+    let (width, height) = (picture.width as f64, picture.height as f64);
+    let size = |length: usize| (length.div_ceil(3) * 4) as f64;
+    if width <= limits.width && height <= limits.height && size(bytes.len()) < limits.bytes {
+        return Some(Fitted { data: crate::base64::encode(bytes), mime: String::from(mime), note: None });
+    }
+    let round = |value: f64| (value + 0.5).floor();
+    let (mut across, mut down) = (width, height);
+    if across > limits.width { down = round(down * limits.width / across); across = limits.width; }
+    if down > limits.height { across = round(across * limits.height / down); down = limits.height; }
+    let mut qualities: Vec<f64> = Vec::new();
+    for quality in [limits.quality, 85.0, 70.0, 55.0, 40.0] { if !qualities.contains(&quality) { qualities.push(quality); } }
+    loop {
+        let image = scaled(&picture, across as usize, down as usize)?;
+        let png = encode_png(&image);
+        let first = encode_jpeg(&image, qualities[0] as u32)?;
+        let fits = |bytes: &Vec<u8>| size(bytes.len()) < limits.bytes;
+        let smaller = size(first.len()) < size(png.len());
+        let mut found = None;
+        if smaller && fits(&first) { found = Some((first, "image/jpeg")); } else if fits(&png) { found = Some((png, "image/png")); }
+        else if fits(&first) { found = Some((first, "image/jpeg")); } else {
+            for quality in &qualities[1..] {
+                let bytes = encode_jpeg(&image, *quality as u32)?;
+                if fits(&bytes) { found = Some((bytes, "image/jpeg")); break; }
+            }
+        }
+        if let Some((bytes, mime)) = found {
+            let note = format!("[Image: original {}x{}, displayed at {}x{}. Multiply coordinates by {:.2} to map to original image.]", picture.width, picture.height,
+                across, down, width / across);
+            return Some(Fitted { data: crate::base64::encode(&bytes), mime: String::from(mime), note: Some(note) });
+        }
+        if across <= 1.0 && down <= 1.0 { return None; }
+        across = (across * 0.75).floor().max(1.0);
+        down = (down * 0.75).floor().max(1.0);
+    }
+}
+
+/// Makes an image into one that models take: other formats become PNG, and with limits it is scaled to them. An error is the text to show instead.
+pub fn prepare(bytes: &[u8], mime: &str, limits: Option<&Limits>) -> Result<Prepared, &'static str> {
+    let plain = mime.split(';').next().unwrap_or("").trim().to_lowercase();
+    let known = match plain.as_str() { "image/png" | "image/jpeg" | "image/gif" | "image/webp" => Some(plain.as_str()), "image/jpg" => Some("image/jpeg"), _ => None };
+    let converted;
+    let (bytes, kind) = match known {
+        Some(kind) => (bytes, kind),
+        None => {
+            converted = upright(bytes).map(|picture| encode_png(&picture)).ok_or("[Image omitted: could not be converted to a supported inline image format.]")?;
+            (&converted[..], "image/png")
+        }
+    };
+    let fitted = match limits {
+        Some(limits) => fit(bytes, kind, limits).ok_or("[Image omitted: could not be resized below the inline image size limit.]")?,
+        None => Fitted { data: crate::base64::encode(bytes), mime: String::from(kind), note: None },
+    };
+    let mut hints = Vec::new();
+    if known.is_none() && plain != fitted.mime { hints.push(format!("[Image converted from {} to {}.]", plain, fitted.mime)); }
+    hints.extend(fitted.note);
+    Ok(Prepared { data: fitted.data, mime: fitted.mime, hints })
+}
+
+fn prepare_block(block: &Value, limits: Option<&Limits>) -> Result<Prepared, &'static str> {
+    prepare(&crate::base64::decode_loosely(wire::field(block, "data").unwrap_or("")), wire::field(block, "mimeType").unwrap_or(""), limits)
+}
+
+fn block(prepared: &Prepared) -> Value {
+    wire::object([("type", wire::text("image")), ("data", wire::text(&prepared.data)), ("mimeType", wire::text(&prepared.mime))])
+}
+
+fn is_image(block: &Value) -> bool { wire::field(block, "type") == Some("image") }
+
+/// Prepares the images of a prompt. What was done to them follows the text.
+pub fn prepare_prompt(message: &mut Value, limits: Option<&Limits>) {
+    let Value::Object(fields) = message else { return; };
+    let Some((_, Value::Array(content))) = fields.iter_mut().find(|(key, _)| key == "content") else { return; };
+    if !content.iter().any(is_image) || content.first().and_then(|first| wire::field(first, "type")) != Some("text") { return; }
+    let (mut images, mut hints) = (Vec::new(), Vec::new());
+    for image in content.iter().filter(|block| is_image(block)) {
+        match prepare_block(image, limits) {
+            Ok(prepared) => { images.push(block(&prepared)); hints.extend(prepared.hints); }
+            Err(message) => hints.push(String::from(message)),
+        }
+    }
+    content.retain(|block| !is_image(block));
+    if !hints.is_empty() {
+        if let Some(Value::Object(first)) = content.first_mut() {
+            if let Some((_, Value::Text(text))) = first.iter_mut().find(|(key, _)| key == "text") { text.push_str(&format!("\n\n{}", hints.join("\n"))); }
+        }
+    }
+    content.extend(images);
+}
+
+/// Prepares the images of a tool's result. One that cannot be read stays as it is.
+pub fn prepare_result(result: &mut Value, limits: Option<&Limits>) {
+    let Value::Object(fields) = result else { return; };
+    let Some((_, Value::Array(content))) = fields.iter_mut().find(|(key, _)| key == "content") else { return; };
+    if !content.iter().any(is_image) { return; }
+    let mut parts = Vec::with_capacity(content.len());
+    for part in content.drain(..) {
+        let prepared = if is_image(&part) { prepare_block(&part, limits).ok() } else { None };
+        let Some(prepared) = prepared else { parts.push(part); continue; };
+        let same = wire::field(&part, "data") == Some(prepared.data.as_str()) && wire::field(&part, "mimeType") == Some(prepared.mime.as_str());
+        if same && prepared.hints.is_empty() { parts.push(part); continue; }
+        parts.push(block(&prepared));
+        if !prepared.hints.is_empty() { parts.push(wire::object([("type", wire::text("text")), ("text", Value::Text(prepared.hints.join("\n")))])); }
+    }
+    *content = parts;
+}

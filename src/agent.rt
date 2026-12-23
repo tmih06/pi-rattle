@@ -35,6 +35,7 @@ pub struct Session {
     codemode_budget: usize,
     tool_loadout: Option<Value>,
     compact_enabled: bool,
+    resize_images: bool,
     compact_reserve: u64,
     branch_reserve: u64,
     compact_keep: u64,
@@ -84,6 +85,8 @@ pub trait LiveTransport {
     fn changed_sections(&mut self) -> Option<Value>;
     /// The model if an extension chose another one.
     fn changed_model(&mut self) -> Option<Value>;
+    /// The limits for images that the model gets now.
+    fn image_limits(&self) -> Option<crate::image::Limits>;
     /// Gets the tools ready for a prompt.
     fn ready(&mut self) -> Result<(), &'static str>;
     /// Notes that the messages of the prompt are complete.
@@ -153,7 +156,7 @@ impl Session {
             configured_mcp_builtins: Vec::new(), mcp_tools: crate::mcp::DirectTools::default(),
             codemode_only: false,
             codemode_budget: 0,
-            tool_loadout: None, compact_enabled: true, compact_reserve: 16384, branch_reserve: 16_384, compact_keep: 20000, overflow_recovery_attempted: false,
+            tool_loadout: None, compact_enabled: true, resize_images: true, compact_reserve: 16384, branch_reserve: 16_384, compact_keep: 20000, overflow_recovery_attempted: false,
             compact_overrides: Vec::new(), compaction_hooks: Value::Null, message_start_hook: Value::Null, message_end_hook: Value::Null,
             before_start_hook: Value::Null, next_turn_custom: Vec::new(), queued_steer: VecDeque::new(), queued_follow_up: VecDeque::new(), routing_models: Vec::new(), prompt_preflights: 0 }
     }
@@ -308,6 +311,7 @@ impl Session {
     }
 
     pub fn apply_settings(&mut self, settings: &Value) {
+        if json::get(settings, "images").is_some() { self.resize_images = crate::settings::image_auto_resize(settings); }
         if let Some(mode) = json::get(settings, "codemode").and_then(|codemode| value_field(codemode, "mode")) {
             self.codemode_only = mode == "only";
         }
@@ -700,6 +704,7 @@ impl Session {
             &self.message_start_hook, &self.message_end_hook, &mut self.tool_loadout);
         control.prompt_preflights = Some(&mut self.prompt_preflights);
         control.routing_models = &self.routing_models;
+        control.images = crate::image::limits(self.resize_images, Some(model));
         control.steer.append(&mut self.queued_steer);
         control.follow_up.append(&mut self.queued_follow_up);
         control.transport = transport;
@@ -824,6 +829,9 @@ impl Session {
                 journal.append_thinking_level(thinking)?;
             }
         }
+        if let Some(next) = control.transport.as_mut().and_then(|transport| transport.changed_model()) { chosen = next; }
+        let limits = control.image_limits();
+        for message in current.iter_mut().filter(|message| value_field(message, "role") == Some("user")) { crate::image::prepare_prompt(message, limits.as_ref()); }
         control.start_run()?;
         if control.transport.is_some() && !control.steer.is_empty() {
             current.extend(control.take_queued(true)?);
@@ -2527,6 +2535,8 @@ fn apply_tool_result_hooks(name: &str, id: &str, parent: Option<&str>, args: &Va
               }
             }
         }
+        // Extensions can have added images, so this comes after them.
+        crate::image::prepare_result(result, control.image_limits().as_ref());
         Ok(())
 }
 
@@ -2678,6 +2688,8 @@ struct Control<'a> {
     watch_loadout: bool,
     routing_models: &'a [Value],
     prompt_preflights: Option<&'a mut usize>,
+    /// The limits for images where nothing else knows them.
+    images: Option<crate::image::Limits>,
 }
 
 impl<'a> Control<'a> {
@@ -2686,7 +2698,7 @@ impl<'a> Control<'a> {
     Self { deferred, faux, transport: None, mcp_tools: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, announced: false, leaving: VecDeque::new(), leaving_steer: false, retry_cancelled: false,
         compaction_hooks, message_start_hook, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, summary_auth: None, summary_auth_callback: None, stream_fixture: None, compacting: false, compaction_only: false, compaction_aborted: false,
         keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(),
-        passive_custom: Vec::new(), tool_replies: Vec::new(), awaited: Vec::new(), watch_loadout: false, routing_models: &[], prompt_preflights: None }
+        passive_custom: Vec::new(), tool_replies: Vec::new(), awaited: Vec::new(), watch_loadout: false, routing_models: &[], prompt_preflights: None, images: Some(crate::image::Limits::DEFAULT) }
  }
 
  /// Whether the extensions of a real session listen to an event.
@@ -2867,6 +2879,8 @@ impl<'a> Control<'a> {
     } else if !messages.is_empty() {
         self.queue_update()?;
     }
+    let limits = self.image_limits();
+    for message in messages.iter_mut().filter(|message| value_field(message, "role") == Some("user")) { crate::image::prepare_prompt(message, limits.as_ref()); }
     Ok(messages)
  }
 
@@ -2954,11 +2968,16 @@ impl<'a> Control<'a> {
  }
 
  fn run_builtin(&mut self, name: &str, id: &str, args: &Value) -> Option<Result<Value, String>> {
-    let Some(transport) = self.transport.as_mut().filter(|_| name == "bash") else { return tools::run(name, args); };
+    let Some(transport) = self.transport.as_mut().filter(|_| name == "bash") else {
+        let limits = self.image_limits();
+        return tools::run(name, args, limits.as_ref());
+    };
     let (result, aborted) = transport.run_bash(id, args, &mut self.steer, &mut self.follow_up);
     self.aborted |= aborted;
     Some(result)
  }
+
+ fn image_limits(&self) -> Option<crate::image::Limits> { self.transport.as_ref().map_or(self.images, |transport| transport.image_limits()) }
 
  fn missing_tool(&mut self, name: &str) -> Option<String> {
     self.transport.as_mut().and_then(|transport| transport.missing_tool(name))
@@ -3182,7 +3201,7 @@ impl<'a> Control<'a> {
                 let params = json::get(&reply, "params").unwrap_or(&Value::Null);
                 let name = json::get(params, "name").and_then(json::text).unwrap_or("");
                 let args = json::get(params, "arguments").unwrap_or(&Value::Null);
-                let mut result = match tools::run(name, args) {
+                let mut result = match tools::run(name, args, self.image_limits().as_ref()) {
                     Some(Ok(result)) => result,
                     Some(Err(error)) => tool_error(error.as_str(), false),
                     None => tool_error("tool not found", false),

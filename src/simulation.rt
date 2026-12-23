@@ -19,6 +19,7 @@ mod glob;
 mod grapheme;
 mod grapheme_data;
 mod http;
+mod image;
 mod json;
 mod json_errors;
 mod login_dialog;
@@ -70,6 +71,7 @@ mod tool_output;
 mod tool_paths;
 mod truncation;
 mod unicode;
+mod webp;
 mod tools;
 mod transcript;
 mod trust;
@@ -765,6 +767,16 @@ fn main() -> u8 {
                 Some(Value::Object(tool))
             }).ok_or(("PARAMS", "expected built-in tool name")),
             "json.describe" => Ok(json::text(&params).and_then(json_errors::describe).map_or(Value::Null, Value::Text)),
+            // Prepares an image for a model, for comparisons with Pi's own way.
+            "image.prepare" => {
+                let limits = image::limits(is_true(&params, "resize"), Some(&params));
+                let bytes = base64::decode_loosely(crate::models::field(&params, "data").unwrap_or(""));
+                Ok(match image::prepare(&bytes, crate::models::field(&params, "mimeType").unwrap_or(""), limits.as_ref()) {
+                    Ok(prepared) => wire::object([("ok", Value::Bool(true)), ("data", Value::Text(prepared.data)), ("mimeType", Value::Text(prepared.mime)),
+                        ("hints", Value::Array(prepared.hints.into_iter().map(Value::Text).collect()))]),
+                    Err(message) => wire::object([("ok", Value::Bool(false)), ("message", wire::text(message))]),
+                })
+            }
             // What packages/codemode says about tools, for comparisons with it.
             "codemode.discover" => {
                 let none = Value::Null;
@@ -817,7 +829,7 @@ fn main() -> u8 {
             "tool.run" => {
                 let name = json::get(&params, "name").and_then(json::text).unwrap_or("");
                 let args = json::get(&params, "arguments").unwrap_or(&Value::Null);
-                match tools::run(name, args) {
+                match tools::run(name, args, crate::image::limits(settings::image_auto_resize(&model_settings), None).as_ref()) {
                     Some(Ok(result)) => Ok(result),
                     Some(Err(error)) => {
                         tool_error = format!("tool execution failed: {}", error);

@@ -61,6 +61,8 @@ export const nativeCases = new Map([
     ["regressions/7301-stalled-availability-refresh.test.ts", ["recovers without letting the stalled refresh overwrite the newer snapshot", "does not let a stale failure overwrite newer availability error state",
         "does not let a stale provider-scoped failure overwrite a newer availability pass"]],
     ["regressions/startup-session-rebind-duplicate-subscription.test.ts", ["does not subscribe from the stale startup rebind"]],
+    ["agent-session-prompt.test.ts", ["preserves image attachments in the provider context", "uses the model selected by before_agent_start for image normalization"]],
+    ["agent-session-tool-result-images.test.ts", ["passes image settings and the current model profile to tool result normalization"]],
     ["regressions/8261-subagent-project-trust.test.ts", ["skips per-call confirmation for trusted projects", "keeps confirmation for untrusted interactive projects"]],
 ]);
 for (const [path, titles] of nativeCases) {

@@ -53,6 +53,14 @@ const files = {
     "many-matches.txt": lines(400, (n) => `match ${n}`),
     "separate-matches.txt": lines(60, (n) => (n % 7 === 0 ? `hit ${n}` : `row ${n}`)),
 };
+const samples = new URL("images/", import.meta.url);
+/** Pictures of each format, one that is damaged, and one that is too large for a model. */
+const pictures = Object.fromEntries(readdirSync(samples).map((name) => [name, readFileSync(new URL(name, samples))]));
+pictures["damaged.png"] = pictures["palette.png"].subarray(0, 60);
+pictures["large.bmp"] = Buffer.concat([pictures["plain.bmp"].subarray(0, 54), Buffer.alloc(2300 * 3 * 40, 77)]);
+pictures["large.bmp"].writeUInt32LE(pictures["large.bmp"].length, 2);
+pictures["large.bmp"].writeInt32LE(2300, 18);
+pictures["large.bmp"].writeInt32LE(40, 22);
 const latin = Buffer.from("needle caf\xe9\n", "latin1");
 
 function restore() {
@@ -63,6 +71,8 @@ function restore() {
         writeFileSync(path, content);
     }
     writeFileSync(join(directory, "latin.txt"), latin);
+    mkdirSync(join(directory, "pictures"));
+    for (const [name, content] of Object.entries(pictures)) writeFileSync(join(directory, "pictures", name), content);
     mkdirSync(join(directory, "vacant"));
     symlinkSync("nowhere", join(directory, "dangling"));
     symlinkSync("src", join(directory, "linked"));
@@ -86,6 +96,7 @@ const cases = [];
 const add = (name, ...all) => { for (const args of all) cases.push([name, args]); };
 const read = (path, offset, limit) => ({ path, ...(offset === undefined ? {} : { offset }), ...(limit === undefined ? {} : { limit }) });
 for (const path of Object.keys(files)) add("read", read(path), read(path, 2), read(path, 1, 1), read(path, 2, 2));
+for (const name of Object.keys(pictures)) add("read", read(`pictures/${name}`));
 add("read", read("many.txt", 2499), read("many.txt", 2500), read("many.txt", 2501), read("many.txt", 100, 2100), read("many.txt", 0), read("many.txt", -5, 3),
     read("numbers.txt", 10, 0), read("numbers.txt", 290, 100), read("numbers.txt", 1.5), read("numbers.txt", 5, 2.5), read("numbers.txt", 5, -3), read("numbers.txt", 400),
     read("fat.txt", 1, 1000), read("fat.txt", 700, 800), read("fat.txt", 1000), read("later-long.txt", 2, 1), read("later-long.txt", 1, 1),

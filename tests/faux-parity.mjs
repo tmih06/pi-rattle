@@ -161,14 +161,14 @@ for (const options of [{}, {
         });
         await native.request("faux.setResponses", [{ callback: 1 }]);
         const prompt = native.request("session.prompt", ["describe", {
-            images: [{ type: "image", mimeType: "image/png", data: "ZmFrZQ==" }],
+            images: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==" }],
         }]);
         const snapshot = await prompt;
         assert.equal(pending, 0);
         const [context, streamOptions, state, model] = callbackArgs;
         assert.deepEqual(context.messages.at(-1).content, [
             { type: "text", text: "describe" },
-            { type: "image", mimeType: "image/png", data: "ZmFrZQ==" },
+            { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==" },
         ]);
         assert.equal(streamOptions, null);
         assert.equal(state.callCount, 4);

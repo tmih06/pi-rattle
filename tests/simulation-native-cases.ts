@@ -7,6 +7,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { crc32, deflateSync } from "node:zlib";
 import { promisify, stripVTControlCharacters as stripAnsi } from "node:util";
 import { expect, vi } from "vitest";
 import { startRpc } from "./simulation-rpc-extension.ts";
@@ -52,6 +53,26 @@ const blocking = `export default (pi) => pi.registerTool({ name: "block", label:
         onUpdate({ content: [{ type: "text", text: "started" }], details: {} });
         signal.addEventListener("abort", () => resolve({ content: [{ type: "text", text: "tool aborted" }], details: {} }), { once: true });
     }) });`;
+
+/** A PNG of 200 by 100 pixels. */
+function picture() {
+    const chunk = (name: string, data: Buffer) => {
+        const body = Buffer.concat([Buffer.from(name), data]);
+        const ends = Buffer.alloc(8);
+        ends.writeUInt32BE(data.length, 0);
+        ends.writeUInt32BE(crc32(body), 4);
+        return Buffer.concat([ends.subarray(0, 4), body, ends.subarray(4)]);
+    };
+    const header = Buffer.from([0, 0, 0, 200, 0, 0, 0, 100, 8, 2, 0, 0, 0]);
+    const rows = Buffer.alloc(601 * 100, 90);
+    for (let row = 0; row < 100; row++) rows[row * 601] = 0;
+    return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", header), chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]).toString("base64");
+}
+
+/** Models of which `strict` takes only small images. */
+const picky = { models: [{ id: "demo", input: ["text", "image"] }, { id: "strict", input: ["text", "image"],
+    inputLimits: { images: { resize: { maxWidth: 50, maxHeight: 1000, maxBytes: 500000, jpegQuality: 70 } } } }] };
+const smaller = "[Image: original 200x100, displayed at 50x25. Multiply coordinates by 4.00 to map to original image.]";
 
 const run = promisify(execFile);
 
@@ -1089,5 +1110,39 @@ export const native = {
             expect(seen.requests).toBe(5);
             expect(parts[1]).toContain("Refreshing model catalogs…");
         });
+    },
+    // Pi's case sends four letters as an image, which only its mocked processing lets through. This one sends a picture.
+    async "preserves image attachments in the provider context"() {
+        const rpc = await start([], { models: picky });
+        const from = rpc.records.length;
+        await rpc.send({ type: "prompt", message: "describe", images: [{ type: "image", data: picture(), mimeType: "image/png" }] } as Parameters<typeof rpc.send>[0]);
+        await rpc.waitFor(({ type }) => type === "agent_settled", from);
+        expect(rpc.requests[0]!.body.messages.at(-1)).toMatchObject({ role: "user", content: [{ type: "text", text: "describe" }, { type: "image_url", image_url: { url: `data:image/png;base64,${picture()}` } }] });
+    },
+    async "uses the model selected by before_agent_start for image normalization"() {
+        const rpc = await start(`export default (pi) => pi.on("before_agent_start", async (event, ctx) => {
+            await pi.setModel(ctx.modelRegistry.find("fixture", "strict"));
+        });`, { models: picky });
+        const from = rpc.records.length;
+        await rpc.send({ type: "prompt", message: "inspect", images: [{ type: "image", data: picture(), mimeType: "image/png" }] } as Parameters<typeof rpc.send>[0]);
+        await rpc.waitFor(({ type }) => type === "agent_settled", from);
+        expect((await rpc.send({ type: "get_state" })).data?.model?.id).toBe("strict");
+        const content = (await rpc.entries()).find(({ message }) => message?.role === "user")?.message?.content as Array<{ type: string; text?: string; data?: string }>;
+        expect(content.map(({ type }) => type)).toEqual(["text", "image"]);
+        expect(content[0]!.text).toBe(`inspect\n\n${smaller}`);
+        // The model reads what the session keeps.
+        expect(JSON.stringify(rpc.requests[0]!.body)).toContain(content[1]!.data);
+        expect((rpc.requests[0]!.body as { model?: string }).model).toBe("strict");
+    },
+    async "passes image settings and the current model profile to tool result normalization"() {
+        const tool = `export default (pi) => pi.registerTool({ name: "screenshot", label: "Screenshot", description: "Return a screenshot", parameters: { type: "object", properties: {} },
+            execute: async () => ({ content: [{ type: "text", text: "captured" }, { type: "image", data: "${picture()}", mimeType: "image/png" }], details: {} }) });`;
+        for (const autoResize of [false, true]) {
+            const rpc = await start(tool, { models: { models: [{ ...picky.models[1], id: "demo" }] }, settings: { images: { autoResize } }, toolArgs: ["--no-builtin-tools"], replies: ["call:screenshot", "done"] });
+            await prompt(rpc, "take a screenshot");
+            const content = (await rpc.entries()).find(({ message }) => message?.role === "toolResult")?.message?.content as Array<{ type: string; text?: string; data?: string }>;
+            expect(content[1]!.data === picture()).toBe(!autoResize);
+            expect(content.slice(2)).toEqual(autoResize ? [{ type: "text", text: smaller }] : []);
+        }
     },
 };
