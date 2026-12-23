@@ -1774,7 +1774,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         const controller = new AbortController();
         navigation = controller;
         try {
-            const { newLeafId, oldLeafId, commonAncestorId, entriesToSummarize, history } = preparation;
+            const { newLeafId, oldLeafId, commonAncestorId, entriesToSummarize } = preparation;
             const editorText = preparation.editorText ?? undefined;
             if (options.summarize && !model) throw new Error("No model available for summarization");
             const result = await beforeTree?.({
@@ -1794,7 +1794,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                         (await stream(routedModel, context, { ...requestOptions, signal: controller.signal })).result());
                 }
                 try {
-                    summary = await native.request("session.summarizeBranch", { history, callback,
+                    summary = await native.request("session.summarizeBranch", { entries: entriesToSummarize, callback,
                         instructions: result?.customInstructions ?? options.customInstructions,
                         replaceInstructions: result?.replaceInstructions ?? options.replaceInstructions });
                 } finally {

@@ -229,19 +229,25 @@ try {
         const events = [];
         native.onEvent = (event) => events.push(event);
         native.callbacks.set(2, ({ messages }) => {
-            assert.match(messages.at(-1).content, /\[User\]: older question/);
-            assert.doesNotMatch(messages.at(-1).content, /latest question/);
+            assert.match(messages.at(-1).content[0].text, /\[User\]: older question/);
+            assert.doesNotMatch(messages.at(-1).content[0].text, /latest question/);
             return fauxAssistantMessage("automatic summary");
         });
         const latest = fauxAssistantMessage("latest answer");
         latest.usage.totalTokens = 900;
-        await native.request("faux.setResponses", [latest, { callback: 2 }]);
+        // The latest question is summarized by itself, since only its answer fits into what is kept.
+        native.callbacks.set(3, ({ messages }) => {
+            assert.match(messages.at(-1).content[0].text, /^# Conversation\n\[User\]: latest question\n\n# Instructions/);
+            return fauxAssistantMessage("start of the turn");
+        });
+        await native.request("faux.setResponses", [latest, { callback: 2 }, { callback: 3 }]);
         const result = await native.request("session.prompt", ["latest question"]);
         assert.deepEqual(events.filter(({ type }) => type.startsWith("compaction_")).map(({ type, reason }) =>
             [type, reason]), [["compaction_start", "threshold"], ["compaction_end", "threshold"]]);
-        assert.equal(result.session.entries.at(-1).summary, "automatic summary");
+        assert.equal(result.session.entries.at(-1).summary,
+            "automatic summary\n\n---\n\n**Turn Context (split turn):**\n\nstart of the turn");
         assert.equal(result.session.entries.at(-1).tokensBefore, 900);
-        assert.equal(result.messages.at(-2).content, "latest question");
+        assert.equal(result.messages.at(-1).content[0].text, "latest answer");
     }, {
         path: join(directory, "threshold.jsonl"),
         models: [{ id: "small", contextWindow: 1000 }],
@@ -264,7 +270,7 @@ try {
         assert.equal(failed.message.errorMessage, "prompt is too long");
         assert.equal(edit.replacement, null);
         assert.equal(events.find(({ type }) => type === "compaction_end").willRetry, true);
-    }, { path: overflowPath, settings: { compaction: { keepRecentTokens: 1 } } });
+    }, { path: overflowPath, settings: { compaction: { keepRecentTokens: 5 } } });
     const recovered = SessionManager.open(overflowPath).buildSessionProjection().messages;
     assert.equal(recovered.some(({ errorMessage }) => errorMessage === "prompt is too long"), false);
     assert.equal(recovered.at(-1).content[0].text, "retried answer");
@@ -272,7 +278,7 @@ try {
         await addTurn(native, "old request", "old answer");
         const turn = await addTurn(native, "recent request", "recent answer");
         await native.request("session.applySettings", {
-            compaction: { keepRecentTokens: 1 },
+            compaction: { keepRecentTokens: 5 },
             retry: { maxRetries: 1, baseDelayMs: 200 },
         });
         const events = [];
@@ -284,8 +290,8 @@ try {
         const { models: [current] } = await native.request("models.snapshot");
         await native.request("models.registerProvider", { provider: current.provider, config: { authCallback: 4 } });
         native.callbacks.set(3, ({ messages }, options, _state, model) => {
-            assert.match(messages.at(-1).content, /Keep track of decisions/);
-            assert.match(messages.at(-1).content, /old request/);
+            assert.match(messages.at(-1).content[0].text, /Keep track of decisions/);
+            assert.match(messages.at(-1).content[0].text, /old request/);
             assert.equal(model.baseUrl, "https://enterprise.invalid/v1");
             assert.equal(options.apiKey, "fixture-key");
             assert.deepEqual(options.env, { REGION: "fixture" });
@@ -336,7 +342,7 @@ try {
         ]);
         assert.equal(events.at(-1).aborted, true);
     }, { path: join(directory, "abort-summary.jsonl"), settings: {
-        compaction: { keepRecentTokens: 1 }, retry: { baseDelayMs: 30_000 },
+        compaction: { keepRecentTokens: 5 }, retry: { baseDelayMs: 30_000 },
     } });
 } finally {
     rmSync(directory, { recursive: true, force: true });

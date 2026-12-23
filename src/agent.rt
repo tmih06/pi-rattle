@@ -7,6 +7,7 @@ use crate::faux::Provider;
 use crate::json::{self, Value};
 use crate::models::field as value_field;
 use crate::session_file::{self, Journal};
+use crate::summaries::{self, Files, Preparation};
 use crate::tools;
 use std::collections::VecDeque;
 use std::io;
@@ -33,6 +34,7 @@ pub struct Session {
     tool_loadout: Option<Value>,
     compact_enabled: bool,
     compact_reserve: u64,
+    branch_reserve: u64,
     compact_keep: u64,
     compact_overrides: Vec<(String, Value)>,
     overflow_recovery_attempted: bool,
@@ -99,7 +101,7 @@ impl Session {
             configured_mcp_builtins: Vec::new(), mcp_tools: crate::mcp::DirectTools::default(),
             codemode_only: false,
             codemode_budget: 0,
-            tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, overflow_recovery_attempted: false,
+            tool_loadout: None, compact_enabled: true, compact_reserve: 16384, branch_reserve: 16_384, compact_keep: 20000, overflow_recovery_attempted: false,
             compact_overrides: Vec::new(), compaction_hooks: Value::Null, message_start_hook: Value::Null, message_end_hook: Value::Null,
             before_start_hook: Value::Null, next_turn_custom: Vec::new(), queued_steer: VecDeque::new(), queued_follow_up: VecDeque::new(), routing_models: Vec::new(), prompt_preflights: 0 }
     }
@@ -260,6 +262,7 @@ impl Session {
         if let Some(codemode) = json::get(settings, "codemode") {
             self.codemode_budget = setting(codemode, "inlineBudget", self.codemode_budget as u64) as usize;
         }
+        if let Some(summary) = json::get(settings, "branchSummary") { self.branch_reserve = setting(summary, "reserveTokens", self.branch_reserve); }
         if let Some(compaction) = json::get(settings, "compaction") {
             if let Some(Value::Bool(enabled)) = json::get(compaction, "enabled") { self.compact_enabled = *enabled; }
             self.compact_reserve = setting(compaction, "reserveTokens", self.compact_reserve);
@@ -431,13 +434,9 @@ impl Session {
                      deferred: &'a mut VecDeque<Value>, instructions: Option<&str>, reason: &str, will_retry: bool,
                      params: &Value, auth: Option<&Value>, stream_fixture: &'a mut StreamFixture<'a>) -> Result<Value, String> {
         let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, model, self.compact_reserve, self.compact_keep);
-        let preparation = if value_field(model, "api") == Some("pi-virtual") {
-            journal.prepare_routed_compaction(keep)
-        } else { journal.prepare_compaction(keep) };
-        let Some((keep_from, history, split)) = preparation else {
+        let Some(preparation) = journal.prepare_compaction(keep) else {
             return if reason == "manual" { Err(String::from("Nothing to compact (session too small)")) } else { Ok(Value::Null) };
         };
-        let tokens = self.messages.iter().map(session_file::estimate).sum();
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_start_hook, &self.message_end_hook, &mut self.tool_loadout);
         control.compaction_only = true;
@@ -448,8 +447,8 @@ impl Session {
         control.summary_auth_callback = json::get(params, "authCallback").cloned();
         control.stream_fixture = Some(stream_fixture);
         control.compaction_aborted = matches!(json::get(params, "aborted"), Some(Value::Bool(true)));
-        let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, reason, instructions, &self.retry,
-            (split, self.compact_enabled, reserve, keep), will_retry, &mut control)?;
+        let result = generate_compaction(journal, model, &preparation, reason, instructions, &self.retry,
+            (self.compact_enabled, reserve, keep), will_retry, &mut control)?;
         let result = match result {
             Ok(result) => result,
             Err(error) if reason == "manual" => return Err(error),
@@ -467,27 +466,14 @@ impl Session {
                             deferred: &mut VecDeque<Value>, auth: Option<&Value>,
                             stream: Option<&mut dyn FnMut(&Value, &mut VecDeque<Value>) -> Result<Value, &'static str>>)
                             -> Result<Value, &'static str> {
-        let history = json::get(params, "history").and_then(|value| match value {
-            Value::Array(messages) => Some(messages), _ => None,
-        }).ok_or("expected branch history")?;
-        let mut conversation = String::from("<conversation>\n");
-        for message in history {
-            let speaker = match json::get(message, "role").and_then(json::text) {
-                Some("user") => "[User]: ", Some("assistant") => "[Assistant]: ",
-                Some("custom") => "[Custom]: ", _ => continue,
-            };
-            conversation.push_str(speaker);
-            conversation.push_str(message_text(message).as_str());
-            conversation.push_str("\n\n");
+        let Some(Value::Array(entries)) = json::get(params, "entries") else { return Err("expected branch entries"); };
+        let budget = setting(model, "contextWindow", 128_000).saturating_sub(self.branch_reserve);
+        let (messages, files) = summaries::branch_messages(&entries.iter().collect::<Vec<_>>(), budget);
+        if messages.is_empty() {
+            return Ok(object([("summary", text("No content to summarize")), ("fromHook", Value::Bool(false)), ("details", Files::default().details())]));
         }
-        conversation.push_str("</conversation>\n\n");
-        let instructions = json::get(params, "instructions").and_then(json::text).filter(|text| !text.is_empty());
-        if !matches!(json::get(params, "replaceInstructions"), Some(Value::Bool(true))) || instructions.is_none() {
-            conversation.push_str("Create a structured summary of this conversation branch for context when returning later. Include the goal, constraints and preferences, progress, key decisions, and next steps. Preserve exact file paths, function names, and error messages.");
-            if instructions.is_some() { conversation.push_str("\n\nAdditional focus: "); }
-        }
-        if let Some(instructions) = instructions { conversation.push_str(instructions); }
-        let message = user_message(conversation.as_str(), Some(&object([("textBlock", Value::Bool(true))])));
+        let message = summary_request(&summaries::branch_prompt(&messages, value_field(params, "instructions"),
+            matches!(json::get(params, "replaceInstructions"), Some(Value::Bool(true)))));
         let response = if let Some(stream) = stream {
             let request = object([("model", model.clone()),
                 ("context", object([("messages", Value::Array(vec![message]))]))]);
@@ -496,14 +482,36 @@ impl Session {
         } else {
             self.summarize_branch_faux(params, model, faux, deferred, auth, message)?
         };
-        if matches!(json::get(&response, "stopReason").and_then(json::text), Some("error" | "aborted" | "length")) {
+        if matches!(&response, Value::Null) { return Ok(Value::Null); }
+        if value_field(&response, "stopReason") == Some("aborted") || summary_failure(&response, "Branch summarization").is_some() {
             return Err("Branch summarization failed");
         }
-        if matches!(&response, Value::Null) { return Ok(Value::Null); }
-        let mut fields = vec![(String::from("summary"), Value::Text(message_text(&response))),
-            (String::from("fromHook"), Value::Bool(false))];
-        if let Some(usage) = json::get(&response, "usage") { fields.push((String::from("usage"), usage.clone())); }
-        Ok(Value::Object(fields))
+        Ok(branch_summary(&response, &files))
+    }
+
+    /// Asks the model for a summary of `entries`. `None` means that the user stopped it.
+    pub fn live_branch_summary(&mut self, entries: &[&Value], model: &Value, instructions: Option<&str>, transport: &mut dyn LiveTransport)
+        -> Result<Option<Value>, String> {
+        let budget = setting(model, "contextWindow", 128_000).saturating_sub(self.branch_reserve);
+        let (messages, files) = summaries::branch_messages(entries, budget);
+        if messages.is_empty() {
+            return Ok(Some(object([("summary", text("No content to summarize")), ("fromHook", Value::Bool(false)), ("details", Files::default().details())])));
+        }
+        let prompt = summary_request(&summaries::branch_prompt(&messages, instructions, false));
+        let mut faux = Provider::new();
+        let mut deferred = VecDeque::new();
+        let mut control = Control::new(&mut deferred, &mut faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
+            &self.message_start_hook, &self.message_end_hook, &mut self.tool_loadout);
+        (control.steer, control.follow_up) = transport.take_pending();
+        control.transport = Some(transport);
+        control.compacting = true;
+        let response = compaction_response(model, prompt, None, &self.retry, &mut control);
+        let stopped = control.compaction_cancelled();
+        control.transport.as_mut().unwrap().restore_pending(std::mem::take(&mut control.steer), std::mem::take(&mut control.follow_up));
+        let response = response??;
+        if stopped || value_field(&response, "stopReason") == Some("aborted") { return Ok(None); }
+        if let Some(error) = summary_failure(&response, "Branch summarization") { return Err(error); }
+        Ok(Some(branch_summary(&response, &files)))
     }
 
     fn summarize_branch_faux(&mut self, params: &Value, model: &Value, faux: &mut Provider,
@@ -535,7 +543,7 @@ impl Session {
     pub fn live_compact(&mut self, journal: &mut Journal, model: &Value, instructions: Option<&str>,
                         transport: &mut dyn LiveTransport) -> Result<Value, String> {
         let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, model, self.compact_reserve, self.compact_keep);
-        let Some((keep_from, history, split)) = journal.prepare_compaction(keep) else {
+        let Some(preparation) = journal.prepare_compaction(keep) else {
             let error = if journal.leaf_entry().and_then(|entry| json::get(entry, "type")).and_then(json::text) == Some("compaction") {
                 "Already compacted"
             } else { "Nothing to compact (session too small)" };
@@ -545,15 +553,14 @@ impl Session {
                 ("errorMessage", Value::Text(format!("Compaction failed: {}", error)))]))?;
             return Err(String::from(error));
         };
-        let tokens = journal.projected_context_tokens();
         let mut faux = Provider::new();
         let mut deferred = VecDeque::new();
         let mut control = Control::new(&mut deferred, &mut faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
             &self.message_start_hook, &self.message_end_hook, &mut self.tool_loadout);
         (control.steer, control.follow_up) = transport.take_pending();
         control.transport = Some(transport);
-        let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "manual", instructions, &self.retry,
-            (split, self.compact_enabled, reserve, keep), false, &mut control);
+        let result = generate_compaction(journal, model, &preparation, "manual", instructions, &self.retry,
+            (self.compact_enabled, reserve, keep), false, &mut control);
         control.transport.as_mut().unwrap().restore_pending(std::mem::take(&mut control.steer), std::mem::take(&mut control.follow_up));
         let result = result??;
         self.messages = journal.messages();
@@ -661,10 +668,10 @@ impl Session {
                 let tokens = estimate_context(self.messages.iter().rev(), cutoff).unwrap_or(0);
                 let window = setting(model, "contextWindow", 0);
                 if recovered || (window > 0 && tokens > window.saturating_sub(reserve)) {
-                    if let Some((keep_from, history, split)) = journal.prepare_compaction(keep) {
+                    if let Some(preparation) = journal.prepare_compaction(keep) {
                         let reason = if recovered { "overflow" } else { "threshold" };
-                        if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, reason, None, &self.retry,
-                            (split, self.compact_enabled, reserve, keep), recovered, &mut control)?.is_ok() {
+                        if generate_compaction(journal, model, &preparation, reason, None, &self.retry,
+                            (self.compact_enabled, reserve, keep), recovered, &mut control)?.is_ok() {
                             self.messages = journal.messages();
                         }
                     }
@@ -801,10 +808,9 @@ impl Session {
                     journal.append(&self.messages[previous..])?;
                     journal.append(&current)?;
                     previous = self.messages.len().saturating_add(current.len());
-                    if let Some((keep_from, history, split)) = journal.prepare_compaction(routed_keep) {
-                        let tokens = estimate_context(self.messages.iter().chain(current.iter()).rev(), 0).unwrap_or(0);
-                        if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry,
-                            (split, self.compact_enabled, routed_reserve, routed_keep), false, &mut control)?.is_ok() {
+                    if let Some(preparation) = journal.prepare_compaction(routed_keep) {
+                        if generate_compaction(journal, model, &preparation, "threshold", None, &self.retry,
+                            (self.compact_enabled, routed_reserve, routed_keep), false, &mut control)?.is_ok() {
                             self.messages = journal.messages();
                             previous = self.messages.len();
                             run_start = run_start.min(previous);
@@ -916,9 +922,9 @@ impl Session {
                         self.messages.append(&mut additions);
                         journal.append(&self.messages[previous..])?;
                         previous = self.messages.len();
-                        if let Some((keep_from, history, split)) = journal.prepare_compaction(keep) {
-                            if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "threshold", None, &self.retry,
-                                (split, self.compact_enabled, reserve, keep), false, &mut control)?.is_ok() {
+                        if let Some(preparation) = journal.prepare_compaction(keep) {
+                            if generate_compaction(journal, model, &preparation, "threshold", None, &self.retry,
+                                (self.compact_enabled, reserve, keep), false, &mut control)?.is_ok() {
                                 self.messages = journal.messages();
                                 previous = self.messages.len();
                                 run_start = run_start.min(previous);
@@ -955,10 +961,9 @@ impl Session {
                     self.messages.append(&mut additions);
                     journal.append(&self.messages[previous..])?;
                     previous = self.messages.len();
-                    let tokens = self.messages.iter().map(session_file::estimate).sum();
                     let preparation = if stop == "length" {
                         journal.omit_last_truncated_attempt(&routed)?;
-                        journal.prepare_length_recovery(keep)
+                        journal.prepare_compaction(keep)
                     } else {
                         let preparation = journal.prepare_compaction(keep);
                         if preparation.is_some() {
@@ -974,9 +979,9 @@ impl Session {
                         run_start = run_start.min(previous);
                         recovered = true;
                     }
-                    if let Some((keep_from, history, split)) = preparation {
-                        let retry = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "overflow", None, &self.retry,
-                            (split, self.compact_enabled, reserve, keep), true, &mut control)?;
+                    if let Some(preparation) = preparation {
+                        let retry = generate_compaction(journal, model, &preparation, "overflow", None, &self.retry,
+                            (self.compact_enabled, reserve, keep), true, &mut control)?;
                         self.messages = journal.messages();
                         previous = self.messages.len();
                         if retry.is_ok() && !control.aborted {
@@ -1113,13 +1118,13 @@ impl Session {
                 let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, &last_model, reserve, keep);
                 let reserve = if virtual_request { physical_reserve(window, reserve) } else { reserve };
                 if let Some(tokens) = threshold_tokens(&self.messages, &last_model, reserve, journal.last_compaction_time()) {
-                    if let Some((keep_from, history, split)) = journal.prepare_compaction(keep) {
+                    if let Some(preparation) = journal.prepare_compaction(keep) {
                         let filled = self.messages.iter().rev().find(|message| value_field(message, "role") == Some("assistant"))
                             .and_then(|message| json::get(message, "usage"))
                             .is_some_and(|usage| setting(usage, "input", 0).saturating_add(setting(usage, "cacheRead", 0)) > window);
                         let reason = if filled { "overflow" } else { "threshold" };
-                        if generate_compaction(journal, model, keep_from.as_str(), &history, tokens, reason, None, &self.retry,
-                            (split, self.compact_enabled, reserve, keep), false, &mut control)?.is_ok() {
+                        if generate_compaction(journal, model, &preparation, reason, None, &self.retry,
+                            (self.compact_enabled, reserve, keep), false, &mut control)?.is_ok() {
                             self.messages = journal.messages();
                         }
                     }
@@ -1216,36 +1221,32 @@ fn estimate_context<'a>(messages: impl Iterator<Item = &'a Value>, cutoff: u64) 
     Some(total)
 }
 
-fn generate_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
-                       reason: &str, instructions: Option<&str>, retry: &Retry, settings: (bool, bool, u64, u64),
+fn generate_compaction(journal: &mut Journal, model: &Value, preparation: &Preparation,
+                       reason: &str, instructions: Option<&str>, retry: &Retry, settings: (bool, u64, u64),
                        will_retry: bool, control: &mut Control<'_>) -> Result<Result<Value, String>, &'static str> {
     control.compacting = true;
-    let result = compact_with_hooks(journal, model, keep_from, history, tokens, reason, instructions, retry, settings, will_retry, control);
+    let result = compact_with_hooks(journal, model, preparation, reason, instructions, retry, settings, will_retry, control);
     control.compacting = false;
     control.compaction_aborted = false;
     result
 }
 
-fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], tokens: u64,
-                      reason: &str, instructions: Option<&str>, retry: &Retry, settings: (bool, bool, u64, u64),
+fn compact_with_hooks(journal: &mut Journal, model: &Value, preparation: &Preparation,
+                      reason: &str, instructions: Option<&str>, retry: &Retry, settings: (bool, u64, u64),
                       will_retry: bool, control: &mut Control<'_>) -> Result<Result<Value, String>, &'static str> {
     control.emit(object([("type", text("compaction_start")), ("reason", text(reason))]))?;
-    let (split, enabled, reserve, keep) = settings;
-    let routed = value_field(model, "api") == Some("pi-virtual");
-    let (history, prefix) = if split && routed {
-        history.split_at(history.iter().rposition(|message| matches!(value_field(message, "role"),
-            Some("user" | "bashExecution" | "custom" | "branchSummary" | "compactionSummary"))).unwrap_or(0))
-    } else { (history, &[][..]) };
+    let (enabled, reserve, keep) = settings;
+    let tokens = preparation.tokens;
     let before = if control.compaction_cancelled() || json::get(control.compaction_hooks, "session_before_compact").is_none() {
         Ok(Value::Null)
     } else {
         let event = object([("type", text("session_before_compact")), ("reason", text(reason)),
             ("willRetry", Value::Bool(will_retry)), ("branchEntries", journal.branch_values()),
             ("customInstructions", instructions.map(text).unwrap_or(Value::Null)),
-            ("preparation", object([("firstKeptEntryId", text(keep_from)), ("tokensBefore", number(tokens)),
-                ("messagesToSummarize", Value::Array(if split && !routed { Vec::new() } else { history.to_vec() })),
-                ("turnPrefixMessages", Value::Array(if split && !routed { history.to_vec() } else { prefix.to_vec() })),
-                ("isSplitTurn", Value::Bool(split)), ("settings", object([("enabled", Value::Bool(enabled)),
+            ("preparation", object([("firstKeptEntryId", text(&preparation.keep_from)), ("tokensBefore", number(tokens)),
+                ("messagesToSummarize", Value::Array(preparation.messages.clone())), ("turnPrefixMessages", Value::Array(preparation.turn.clone())),
+                ("previousSummary", preparation.previous.as_deref().map(text).unwrap_or(Value::Null)),
+                ("isSplitTurn", Value::Bool(preparation.split)), ("settings", object([("enabled", Value::Bool(enabled)),
                     ("reserveTokens", number(reserve)), ("keepRecentTokens", number(keep))]))]))]);
         control.compaction_hook("session_before_compact", event)
     };
@@ -1266,7 +1267,7 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, his
         };
         (saved.map_err(String::from), false)
     } else {
-        summarize_compaction(journal, model, keep_from, history, prefix, tokens, reason, instructions, retry, control)?
+        summarize_compaction(journal, model, preparation, reason, instructions, retry, control)?
     };
     let mut fields = vec![(String::from("type"), text("compaction_end")), (String::from("reason"), text(reason)),
         (String::from("aborted"), Value::Bool(aborted))];
@@ -1312,7 +1313,7 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, his
     Ok(completed)
 }
 
-fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], prefix: &[Value], tokens: u64,
+fn summarize_compaction(journal: &mut Journal, model: &Value, preparation: &Preparation,
                         reason: &str, instructions: Option<&str>, retry: &Retry,
                         control: &mut Control<'_>) -> Result<(Result<Value, String>, bool), &'static str> {
     if let Some(callback @ Value::Number(_)) = control.summary_auth_callback.clone() {
@@ -1322,40 +1323,38 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
         if let Some(error) = value_field(&reply, "error") { return Ok((Err(String::from(error)), false)); }
         control.summary_auth = json::get(&reply, "auth").filter(|auth| matches!(auth, Value::Object(_))).cloned();
     }
-    let custom_stream = matches!(control.summary_callback, Some(Value::Number(_)));
-    let live = control.transport.is_some();
-    let first = if history.is_empty() { prefix } else { history };
-    let prompt = compaction_prompt(first, history.is_empty(), custom_stream, live, instructions);
+    let split = preparation.split && !preparation.turn.is_empty();
+    let mut prompts = Vec::new();
+    if !split || !preparation.messages.is_empty() {
+        prompts.push((summaries::history_prompt(&preparation.messages, preparation.previous.as_deref(), instructions), false));
+    }
+    if split { prompts.push((summaries::turn_prompt(&preparation.turn, instructions), true)); }
+    let mut prompts: Vec<(Value, bool)> = prompts.into_iter().map(|(prompt, turn)| (summary_request(&prompt), turn)).collect();
     let routed_model;
     let model = if json::get(model, "api").and_then(json::text) == Some("pi-virtual") && !control.compaction_cancelled() {
         let route = control.route_model(model, journal.thinking_level().unwrap_or("off"), "direct",
-            std::slice::from_ref(&prompt), &Value::Null, None)?;
+            std::slice::from_ref(&prompts[0].0), &Value::Null, None)?;
         if control.compaction_cancelled() { return Ok((Err(String::from("Compaction cancelled")), true)); }
         let Some(physical) = json::get(&route, "model") else { return Ok((Err(String::from("Virtual model summarization routing failed")), false)); };
         routed_model = physical.clone();
         control.reasoning = json::get(&route, "thinkingLevel").cloned();
         &routed_model
     } else { model };
-    let mut summary = String::from("No prior history.");
+    let mut summary = String::from(preparation.previous.as_deref().unwrap_or("No prior history."));
     let mut usage = None;
-    for (prompt, turn_prefix) in [(Some(prompt), history.is_empty()), (
-        if !history.is_empty() && !prefix.is_empty() { Some(compaction_prompt(prefix, true, custom_stream, live, instructions)) } else { None }, true,
-    )] {
-        let Some(prompt) = prompt else { continue; };
-        let response = compaction_response(model, prompt, reason, retry, control)?;
+    for (prompt, turn_prefix) in prompts.drain(..) {
+        let label = if turn_prefix { "Turn prefix summarization" } else { "Summarization" };
+        let response = compaction_response(model, prompt, Some(reason), retry, control)?;
         let stop = response.as_ref().ok().and_then(|message| value_field(message, "stopReason"));
         if control.compaction_cancelled() || stop == Some("aborted") {
             return Ok((Err(String::from("Compaction cancelled")), true));
         }
         let response = match response {
-            Ok(response) if stop == Some("stop") => response,
-            _ if stop == Some("length") => return Ok((Err(String::from("generation hit the token cap and the summary is incomplete")), false)),
-            Ok(response) => return Ok((Err(String::from(json::get(&response, "errorMessage").or_else(|| json::get(&response, "callbackError"))
-                .and_then(json::text).unwrap_or("summarization failed"))), false)),
-            Err(_) => return Ok((Err(String::from("summarization failed")), false)),
+            Ok(response) => response,
+            Err(error) => return Ok((Err(format!("{} failed: {}", label, error)), false)),
         };
-        let generated = message_text(&response);
-        if generated.is_empty() { return Ok((Err(String::from("summary is empty")), false)); }
+        if let Some(error) = summary_failure(&response, label) { return Ok((Err(error), false)); }
+        let generated = summaries::text_blocks(&response, "\n");
         if turn_prefix {
             summary.push_str("\n\n---\n\n**Turn Context (split turn):**\n\n");
             summary.push_str(generated.as_str());
@@ -1367,11 +1366,32 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
             });
         }
     }
-    let details = if live { Some(object([("readFiles", Value::Array(Vec::new())),
-        ("modifiedFiles", Value::Array(Vec::new()))])) } else { None };
-    Ok((journal.append_generated_compaction(summary.as_str(), keep_from, tokens, details.as_ref(), usage.as_ref(), false)
-        .map_err(String::from), false))
+    preparation.files.append(&mut summary);
+    Ok((journal.append_generated_compaction(summary.as_str(), &preparation.keep_from, preparation.tokens, Some(&preparation.files.details()),
+        usage.as_ref(), false).map_err(String::from), false))
 }
+
+/// The summary of a branch as a session stores it.
+fn branch_summary(response: &Value, files: &Files) -> Value {
+    let mut fields = vec![(String::from("summary"), Value::Text(summaries::branch_summary(&summaries::text_blocks(response, "\n"), files))),
+        (String::from("fromHook"), Value::Bool(false)), (String::from("details"), files.details())];
+    if let Some(usage) = json::get(response, "usage") { fields.push((String::from("usage"), usage.clone())); }
+    Value::Object(fields)
+}
+
+/// Why a summary can't be used, if so.
+fn summary_failure(response: &Value, label: &str) -> Option<String> {
+    if let Some(thrown) = value_field(response, "callbackError") { return Some(String::from(thrown)); }
+    match value_field(response, "stopReason") {
+        Some("error") => Some(format!("{} failed: {}", label,
+            value_field(response, "errorMessage").filter(|error| !error.is_empty()).unwrap_or("Unknown error"))),
+        Some("length") => Some(format!("{} failed: generation hit the token cap and the summary is incomplete", label)),
+        _ => matches!(json::get(response, "content"), Some(Value::Array(blocks)) if blocks.iter().any(|block| value_field(block, "type") == Some("toolCall")))
+            .then(|| format!("{} attempted to call a tool", label)),
+    }
+}
+
+fn summary_request(prompt: &str) -> Value { user_message(prompt, Some(&object([("textBlock", Value::Bool(true))]))) }
 
 pub fn combine_usage(previous: Value, next: &Value) -> Value {
     fn add_fields(fields: &mut Vec<(String, Value)>, next: &Value) {
@@ -1401,37 +1421,8 @@ pub fn combine_usage(previous: Value, next: &Value) -> Value {
     Value::Object(fields)
 }
 
-fn compaction_prompt(history: &[Value], turn_prefix: bool, custom_stream: bool, live: bool, instructions: Option<&str>) -> Value {
-    let mut conversation = String::from(if custom_stream { "<conversation>\n# Conversation\n" } else { "<conversation>\n" });
-    for message in history {
-        let speaker = match json::get(message, "role").and_then(json::text) {
-            Some("user") => "[User]: ",
-            Some("assistant") => "[Assistant]: ",
-            Some("toolResult") => "[Tool result]: ",
-            _ => continue,
-        };
-        let content = message_text(message);
-        if !content.is_empty() {
-            conversation.push_str(speaker);
-            conversation.push_str(content.as_str());
-            conversation.push_str("\n\n");
-        }
-    }
-    if live && conversation.ends_with("\n\n") { conversation.pop(); }
-    if turn_prefix {
-        conversation.push_str("</conversation>\n\nSummarize the beginning of the current turn so another LLM can continue from the retained messages. Include the original request, progress, and context needed to understand the rest of the turn.");
-    } else {
-        conversation.push_str("</conversation>\n\nThe messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.");
-        if live { conversation.push_str(SUMMARY_FORMAT); }
-    }
-    if let Some(instructions) = instructions {
-        conversation.push_str(if live { "\n\nAdditional focus: " } else { "\n\nAdditional instructions: " });
-        conversation.push_str(instructions);
-    }
-    user_message(conversation.as_str(), Some(&object([("textBlock", Value::Bool(custom_stream || live))])))
-}
-
-fn compaction_response(model: &Value, prompt: Value, reason: &str, retry: &Retry, control: &mut Control<'_>)
+/// Asks for a summary, for a compaction if there is a reason for one and otherwise for a branch.
+fn compaction_response(model: &Value, prompt: Value, reason: Option<&str>, retry: &Retry, control: &mut Control<'_>)
                        -> Result<Result<Value, &'static str>, &'static str> {
     let live = control.transport.is_some();
     let mut attempt = 0;
@@ -1441,11 +1432,11 @@ fn compaction_response(model: &Value, prompt: Value, reason: &str, retry: &Retry
         let response = match control.summary_callback.clone() {
             Some(Value::Number(callback)) => {
                 let system = object([("role", text("system")), ("timestamp", number(0)),
-                    ("content", text(SUMMARY_SYSTEM))]);
+                    ("content", text(summaries::SYSTEM))]);
                 run_callback(&callback, model, vec![system, prompt.clone()], control.faux.calls(), control)
             }
             _ if live => {
-                let system = object([("role", text("system")), ("timestamp", number(0)), ("content", text(SUMMARY_SYSTEM))]);
+                let system = object([("role", text("system")), ("timestamp", number(0)), ("content", text(summaries::SYSTEM))]);
                 let result = control.transport.as_mut().unwrap().complete(&[system, prompt.clone()], &mut control.steer, &mut control.follow_up, true)
                     .map(|(message, _)| message);
                 if result.as_ref().ok().is_some_and(|assistant| json::get(assistant, "stopReason").and_then(json::text) == Some("aborted")) {
@@ -1464,17 +1455,15 @@ fn compaction_response(model: &Value, prompt: Value, reason: &str, retry: &Retry
         control.emit_delay(object([("type", text("summarization_retry_scheduled")), ("attempt", number(attempt)),
             ("maxAttempts", number(retry.attempts)), ("delayMs", number(delay)), ("errorMessage", text(error))]), delay)?;
         if control.compaction_cancelled() { break response; }
-        control.emit(object([("type", text("summarization_retry_attempt_start")),
-            ("source", text("compaction")), ("reason", text(reason))]))?;
+        let mut event = vec![(String::from("type"), text("summarization_retry_attempt_start")),
+            (String::from("source"), text(if reason.is_some() { "compaction" } else { "branchSummary" }))];
+        if let Some(reason) = reason { event.push((String::from("reason"), text(reason))); }
+        control.emit(Value::Object(event))?;
         delay = delay.saturating_mul(2).min(retry.max_delay);
     };
     if attempt > 0 { control.emit(object([("type", text("summarization_retry_finished"))]))?; }
     Ok(response)
 }
-
-const SUMMARY_SYSTEM: &str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
-
-const SUMMARY_FORMAT: &str = "\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages.";
 
 pub fn message_text(message: &Value) -> String {
     match json::get(message, "content") {

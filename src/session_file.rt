@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use crate::json::{self, Value};
+use crate::summaries::{Files, Preparation};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -577,11 +578,10 @@ impl Journal {
         let old_leaf = self.leaf_id();
         let no_op = json::text(&new_leaf) == Some(id) && json::text(&old_leaf) == Some(id);
         let abandoned = &old_path[shared..];
-        let history = Self::project_branch_messages(abandoned).into_iter().map(|(_, message)| message).collect();
         Some(object([
             ("oldLeafId", old_leaf), ("newLeafId", new_leaf), ("commonAncestorId", common),
             ("entriesToSummarize", Value::Array(abandoned.iter().map(|entry| (*entry).clone()).collect())),
-            ("history", Value::Array(history)), ("editorText", editor_text.map(Value::Text).unwrap_or(Value::Null)),
+            ("editorText", editor_text.map(Value::Text).unwrap_or(Value::Null)),
             ("noOp", Value::Bool(no_op)),
         ]))
     }
@@ -909,10 +909,7 @@ impl Journal {
         if let Some(index) = compacted {
             let entry = branch[index];
             if let Some(system) = json::get(entry, "systemMessage") { messages.push((index, system.clone())); }
-            messages.push((index, object([("role", text("compactionSummary")),
-                ("summary", json::get(entry, "summary").cloned().unwrap_or(text(""))),
-                ("tokensBefore", json::get(entry, "tokensBefore").cloned().unwrap_or(number(0))),
-                ("timestamp", json::get(entry, "createdAtMs").cloned().unwrap_or(number(0)))])));
+            messages.push((index, compaction_message(entry)));
         }
         for (index, entry) in branch.iter().enumerate().skip(first_kept) {
             if let Some(message) = visible_message(entry, &edits) {
@@ -1053,73 +1050,68 @@ impl Journal {
         }
     }
 
-    pub fn prepare_compaction(&self, keep_tokens: u64) -> Option<(String, Vec<Value>, bool)> {
-        self.prepare_compaction_cut(keep_tokens, false, false)
-    }
-
-    pub fn prepare_routed_compaction(&self, keep_tokens: u64) -> Option<(String, Vec<Value>, bool)> {
-        self.prepare_compaction_cut(keep_tokens, false, true)
-    }
-
-    pub fn prepare_length_recovery(&self, keep_tokens: u64) -> Option<(String, Vec<Value>, bool)> {
-        self.prepare_compaction_cut(keep_tokens, true, false)
-    }
-
-    fn prepare_compaction_cut(&self, keep_tokens: u64, length_recovery: bool, routed: bool) -> Option<(String, Vec<Value>, bool)> {
+    /// Finds what to compact so that about `keep_tokens` of the newest messages stay.
+    pub fn prepare_compaction(&self, keep_tokens: u64) -> Option<Preparation> {
+        const STARTS: [&str; 5] = ["user", "bashExecution", "custom", "branchSummary", "compactionSummary"];
         let branch = self.branch_entries();
         if field(branch.last()?, "type") == Some("compaction") { return None; }
-        let start = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"))
-            .map(|index| {
+        let compacted = branch.iter().rposition(|entry| field(entry, "type") == Some("compaction"));
+        // The entries in the context that follow the last compaction.
+        let entries: Vec<&Value> = match compacted {
+            Some(index) => {
                 let kept = field(branch[index], "firstKeptEntryId");
-                branch.iter().position(|entry| field(entry, "id") == kept).unwrap_or(index)
-            }).unwrap_or(0);
-        let edits = context_edits(&branch[start..]);
-        let visible: Vec<Option<Value>> = branch[start..].iter().map(|entry| visible_message(entry, &edits)).collect();
-        let role = |index: usize| visible[index - start].as_ref().and_then(|message| field(message, "role"));
-        let candidates: Vec<usize> = (start..branch.len()).filter(|&index| match role(index) {
-            Some("user") => true,
-            Some("assistant" | "bashExecution" | "custom" | "branchSummary" | "compactionSummary") => length_recovery || routed,
-            _ => false,
-        }).collect();
-        let mut cut = *candidates.first()?;
-        let mut count = 0u64;
-        for (offset, message) in visible.iter().enumerate().rev() {
-            let tokens = message.as_ref().map_or(0, estimate);
-            if tokens == 0 { continue; }
-            count = count.saturating_add(tokens);
-            if count >= keep_tokens && (routed || length_recovery || role(start + offset) == Some("user")) {
-                cut = candidates.iter().copied().find(|&candidate| candidate >= start + offset)
-                    .unwrap_or(*candidates.last()?);
-                break;
+                branch[..index].iter().skip_while(|entry| field(entry, "id") != kept)
+                    .filter(|entry| json::get(entry, "message").and_then(|message| field(message, "role")) != Some("system"))
+                    .chain(&branch[index + 1..]).copied().collect()
             }
+            None => branch.clone(),
+        };
+        let edits = context_edits(&entries);
+        let visible: Vec<Option<Value>> = entries.iter().map(|entry| visible_message(entry, &edits)).collect();
+        let role = |index: usize| visible[index].as_ref().and_then(|message| field(message, "role"));
+        let starts = |index: usize| role(index).is_some_and(|role| STARTS.contains(&role));
+        let candidates: Vec<usize> = (0..entries.len()).filter(|&index| starts(index) || role(index) == Some("assistant")).collect();
+        let mut cut = candidates.first().copied().unwrap_or(0);
+        if !candidates.is_empty() {
+            let mut count = 0u64;
+            let mut exceeded = false;
+            for (index, message) in visible.iter().enumerate().rev() {
+                count = count.saturating_add(message.as_ref().map_or(0, estimate));
+                if message.is_some() && count >= keep_tokens && count != 0 {
+                    exceeded = true;
+                    cut = candidates.iter().copied().find(|&candidate| candidate >= index).unwrap_or(*candidates.last()?);
+                    break;
+                }
+            }
+            // An attempt that was dropped after the last input isn't in the context. A cut may move past it,
+            // but not past input that was never sent.
+            let nothing = HashMap::new();
+            let shows = |index: usize| field(entries[index], "type") == Some("compaction") || visible_message(entries[index], &nothing).is_some();
+            let omitted = |index: usize| shows(index) && visible[index].is_none();
+            let suffix = cut + 1..entries.len();
+            let replaced = suffix.clone().any(|index| field(entries[index], "type") == Some("context_edit")
+                && !matches!(json::get(entries[index], "replacement"), Some(Value::Null))
+                && !suffix.clone().any(|other| omitted(other) && field(entries[other], "id") == field(entries[index], "targetId")));
+            let attempt = |index: usize| json::get(entries[index], "message").and_then(|message| field(message, "role")) == Some("assistant");
+            if exceeded && !replaced && suffix.clone().any(|index| attempt(index) && omitted(index))
+                && suffix.clone().all(|index| field(entries[index], "type") != Some("compaction") && (!shows(index) || omitted(index))) {
+                cut += 1;
+            }
+            while cut > 0 && field(entries[cut - 1], "type") != Some("compaction") && visible[cut - 1].is_none() { cut -= 1; }
         }
-        let original_cut = cut;
-        let suffix = &branch[cut + 1..];
-        let omitted = |entry: &Value| field(entry, "id").and_then(|id| edits.get(id)).is_some_and(|value| matches!(value, Value::Null));
-        if count >= keep_tokens && suffix.iter().any(|entry| {
-            field(entry, "type") == Some("message") &&
-                json::get(entry, "message").and_then(|message| field(message, "role")) == Some("assistant") && omitted(entry)
-        }) && suffix.iter().all(|entry| match field(entry, "type") {
-            Some("compaction") => false,
-            Some("context_edit") => matches!(json::get(entry, "replacement"), Some(Value::Null)),
-            _ => visible_message(entry, &edits).is_none(),
-        }) {
-            cut += 1;
-        }
-        while length_recovery && cut > start && field(branch[cut - 1], "type") != Some("compaction") && visible[cut - 1 - start].is_none() {
-            cut -= 1;
-        }
-        if !length_recovery && !(start..cut).any(|index| role(index).is_some_and(|role| role != "system")) {
-            cut = (cut + 1..branch.len()).find(|&index| role(index) == Some("assistant"))?;
-        }
-        let split = if routed || length_recovery {
-            !matches!(role(cut), Some("user" | "bashExecution" | "custom" | "branchSummary" | "compactionSummary"))
-                && (start..cut).any(|index| matches!(role(index), Some("user" | "bashExecution" | "custom" | "branchSummary" | "compactionSummary")))
-        } else { cut != original_cut };
-        let messages: Vec<Value> = branch[start..cut].iter().filter_map(|entry| visible_message(entry, &edits))
-            .filter(|message| field(message, "role") != Some("system")).collect();
-        if messages.is_empty() { return None; }
-        Some((String::from(field(branch[cut], "id")?), messages, split))
+        let turn = if candidates.is_empty() || starts(cut) { None } else { (0..=cut).rev().find(|&index| starts(index)) };
+        let keep_from = String::from(field(entries.get(cut)?, "id")?);
+        let messages = |range: std::ops::Range<usize>| -> Vec<Value> {
+            visible[range].iter().flatten().filter(|message| field(message, "role") != Some("system")).cloned().collect()
+        };
+        let history = messages(0..turn.unwrap_or(cut));
+        let turn_messages = turn.map_or_else(Vec::new, |turn| messages(turn..cut));
+        if history.is_empty() && turn_messages.is_empty() { return None; }
+        let mut files = Files::default();
+        if let Some(index) = compacted { files.summary(branch[index]); }
+        for message in history.iter().chain(&turn_messages) { files.message(message); }
+        Some(Preparation { keep_from, messages: history, turn: turn_messages, split: turn.is_some(), tokens: self.projected_context_tokens(),
+            previous: compacted.and_then(|index| field(branch[index], "summary")).map(String::from), files })
     }
 
     pub fn leaf_id(&self) -> Value {
@@ -1242,6 +1234,21 @@ fn visible_message(entry: &Value, edits: &HashMap<&str, &Value>) -> Option<Value
         }
     }
     Some(message)
+}
+
+/// The messages that a summary of a branch is made from, with their entries. Tool results aren't among them.
+pub fn branch_summary_messages<'a>(entries: &[&'a Value]) -> Vec<(&'a Value, Value)> {
+    let edits = context_edits(entries);
+    entries.iter().filter_map(|&entry| {
+        let message = if field(entry, "type") == Some("compaction") { compaction_message(entry) } else { visible_message(entry, &edits)? };
+        (field(&message, "role") != Some("toolResult")).then_some((entry, message))
+    }).collect()
+}
+
+fn compaction_message(entry: &Value) -> Value {
+    object([("role", text("compactionSummary")), ("summary", json::get(entry, "summary").cloned().unwrap_or(text(""))),
+        ("tokensBefore", json::get(entry, "tokensBefore").cloned().unwrap_or(number(0))),
+        ("timestamp", json::get(entry, "createdAtMs").cloned().unwrap_or(number(0)))])
 }
 
 pub fn entry_messages(entry: &Value) -> Value {
