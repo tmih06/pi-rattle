@@ -63,6 +63,8 @@ The harness is not a drop-in shim for every test: some cases spy on methods, ins
 
 The runner redirects the imports of `createFindToolDefinition` in regressions 3302, 3303, and 12066 to `simulation-find.ts`. It preserves the original assertions and their filesystem fixtures, and requires a completed native `tool.run` for each passing case.
 
-Plain extension tools declared by test fixtures use the native loadout and tool dispatch. TypeScript supplies the tool declarations and executes the fixture callbacks; the native runner applies loadout changes before the next provider turn. This does not cover production extension loading, nested tool orchestration, MCP, or codemode.
+Plain extension tools declared by test fixtures use the native loadout and tool dispatch. TypeScript supplies the tool declarations and executes the fixture callbacks; the native runner applies loadout changes before the next provider turn. This does not cover production extension loading, nested tool orchestration, or extension-registered MCP servers. Codemode scripts and their nested calls run natively.
+
+The shutdown regressions 5080 and 5724 mock Node's streams, so the runner replaces their bodies. The replacements drive the release binary in a PTY through `simulation-interactive-shutdown.py`, which closes the terminal or makes single terminal calls fail (`simulation-lost-tty.c`), and assert the same outcomes: exit code, one cleanup, one crash record and the 5 second bound. The two cases about Node's uncaught exceptions and listener counts have no native counterpart and still fail.
 
 Start with one prompt/stream/settlement case, then FIFO response factories and tool callbacks, then queues, retries and abort, followed by sessions, compaction, extensions, MCP, and codemode. Each batch adds its case mappings and runs both the original baseline and the candidate checks. Parity claims require all mapped assertions to pass, not just agreement on final text.
