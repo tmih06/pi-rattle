@@ -19,6 +19,8 @@ import time
 import urllib.parse
 import urllib.request
 
+from pty_screen import rendered_screen
+
 
 class Provider(http.server.BaseHTTPRequestHandler):
     prompts = []
@@ -251,20 +253,25 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
                 start = len(output)
                 os.write(master, b"\x1b[?7uheo\x1b[1;1D\x1b[120;1:3u\x1b[108u\x1b[108;1:2u\x1b[13u")
                 read_until(b"fixture reply", start)
+                idle_frame()
                 start = len(output)
                 os.write(master, b"two\x1b[13;2ulines\x1b[13u")
                 read_until(b"fixture reply", start)
+                idle_frame()
                 os.write(master, b"\x1b[100;5u")
             elif editor_keys:
                 start = len(output)
                 os.write(master, b"heo\x1b[Dll\r")
                 read_until(b"fixture reply", start)
+                idle_frame()
                 start = len(output)
                 os.write(master, b"abc\x01\x0b\x19\x1f\x1f\x05\nworld\r")
                 read_until(b"fixture reply", start)
+                idle_frame()
                 start = len(output)
                 os.write(master, b"one\ntwo\x1b[AX\x1b[1;1BY\r")
                 read_until(b"fixture reply", start)
+                idle_frame()
                 os.write(master, b"\x04")
             elif verify_redraw:
                 read_until(b"\x1b[?2026l")
@@ -288,9 +295,11 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
                 os.write(master, b"hexx\x7f\x7fllo\r")
             if not editor_keys and not kitty:
                 read_until(b"fixture reply", start)
+                idle_frame()
                 first_end = len(output)
                 os.write(master, b"\x1b[200~two\nlines\x1b[201~\r")
                 read_until(b"fixture reply", first_end)
+                idle_frame()
                 os.write(master, b"\x04")
         read_until(b"\x1b[?2004l")
         assert child.wait(timeout=10) == (128 + exit_signal if exit_signal is not None else 0), output
@@ -315,53 +324,6 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
 
 root = pathlib.Path(__file__).resolve().parents[1]
 candidate = pathlib.Path(os.environ.get("PI_CANDIDATE", root / "build/pi")).resolve()
-
-
-def rendered_screen(transcript, pi_root, rows=28):
-    return subprocess.check_output(
-        ["node", "-e", """
-const { Terminal } = require(require.resolve("@xterm/headless", {paths: [process.argv[1]]}));
-const terminal = new Terminal({cols: 100, rows: Number(process.argv[2]), allowProposedApi: true});
-const chunks = [];
-process.stdin.on("data", chunk => chunks.push(chunk));
-process.stdin.on("end", () => terminal.write(Buffer.concat(chunks), () => {
-    const buffer = terminal.buffer.active;
-    const cell = buffer.getNullCell();
-    const rows = [];
-    for (let row = 0; row < terminal.rows; row++) {
-        const line = buffer.getLine(buffer.viewportY + row);
-        const styles = [];
-        let previous = "";
-        for (let col = 0; col < terminal.cols; col++) {
-            const c = line?.getCell(col, cell);
-            const color = (mode, value) => mode === 0 ? "default" : `${mode}:${value.toString(16)}`;
-            const style = c && [
-                c.isFgDefault() ? "default" : color(c.isFgRGB() ? 2 : 1, c.getFgColor()),
-                c.isBgDefault() ? "default" : color(c.isBgRGB() ? 2 : 1, c.getBgColor()),
-                c.isBold() ? "bold" : "",
-                c.isDim() ? "dim" : "",
-                c.isItalic() ? "italic" : "",
-                c.isUnderline() ? `underline=${c.getUnderlineStyle()}` : "",
-                c.isUnderline() ? `underline-color=${color(c.getUnderlineColorMode(), c.getUnderlineColor())}` : "",
-                c.isBlink() ? "blink" : "",
-                c.isInverse() ? "inverse" : "",
-                c.isInvisible() ? "invisible" : "",
-                c.isStrikethrough() ? "strikethrough" : "",
-                c.isOverline() ? "overline" : "",
-            ].filter(Boolean).join(" ");
-            if (style !== previous) {
-                if (col !== 0 || style !== "default default") styles.push(`${col + 1}:${style}`);
-                previous = style;
-            }
-        }
-        const text = line?.translateToString(true) ?? "";
-        rows.push(styles.length ? `${JSON.stringify(text)} [${styles.join("; ")}]` : text);
-    }
-    console.log(rows.join("\\n"));
-    terminal.dispose();
-}));
-""", str(pi_root / "packages/tui"), str(rows)], input=transcript, text=False,
-    ).decode().splitlines(keepends=True)
 
 
 def export_snapshot(path):
@@ -842,6 +804,9 @@ try:
                  (b"/copy\r", b"Copied last agent message to clipboard")], ["hello"]),
                 ("quit command", [b"hello\r"], ["hello"]),
             ]
+            # PI_PTY_PART=2/4 compares only the second quarter of the scenarios, so that parts can run side by side.
+            part, parts = map(int, os.environ.get("PI_PTY_PART", "1/1").split("/"))
+            scenarios = scenarios[part - 1::parts]
             for mode in ["regular", "fullscreen"]:
                 for scenario, keys, prompts in scenarios:
                     scenario_rows = 100 if scenario == "hotkeys command" else 28

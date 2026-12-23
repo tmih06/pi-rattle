@@ -8,7 +8,7 @@ use crate::json::{self, Value};
 use crate::provider::Listener;
 use crate::reply::{Kind, Reply, Step};
 use crate::session_file::{self, Journal, SessionMatch};
-use crate::terminal::{group_tokens, safe_text, ProgramStatus, StatusKind, Terminal};
+use crate::terminal::{Action, group_tokens, safe_text, ProgramStatus, StatusKind, Terminal};
 use crate::{context_files, models, provider, settings as config, skill_resources, storage, tools};
 use core::cell::RefCell;
 use std::{env, fs, io};
@@ -424,7 +424,20 @@ struct PrintTransport {
     json_output: bool,
     rpc: Option<RpcInput>,
     interactive: bool,
-    interactive_messages: Vec<Value>,
+    /// The terminal while the agent works.
+    screen: Option<Terminal>,
+    /// Prompts typed while nothing took them.
+    waiting: (VecDeque<Value>, VecDeque<Value>),
+    /// What was asked for during a run and has to wait for its end.
+    deferred: VecDeque<Action>,
+    resources: Option<PromptResources>,
+    /// The messages that the last compaction kept.
+    kept: Vec<Value>,
+    /// The session as far as the running agent got, for the footer, with the directory and the model to show there.
+    ledger: Option<(Journal, String, Value)>,
+    retrying: bool,
+    compacting: bool,
+    leaving: bool,
     interactive_shell_times: Vec<(String, Instant)>,
     program_status: Option<Rc<RefCell<ProgramStatus>>>,
     status_session_name: String,
@@ -649,7 +662,7 @@ impl LiveTransport for PrintTransport {
     fn take_pending(&mut self) -> (VecDeque<Value>, VecDeque<Value>) {
         match self.rpc.as_mut() {
             Some(rpc) => (std::mem::take(&mut rpc.steer), std::mem::take(&mut rpc.follow_up)),
-            None => (VecDeque::new(), VecDeque::new()),
+            None => std::mem::take(&mut self.waiting),
         }
     }
 
@@ -657,7 +670,60 @@ impl LiveTransport for PrintTransport {
         if let Some(rpc) = self.rpc.as_mut() {
             rpc.steer = steer;
             rpc.follow_up = follow_up;
+        } else { self.waiting = (steer, follow_up); }
+    }
+
+    fn compacted(&mut self, journal: &Journal) {
+        let Some((ledger, _, _)) = self.ledger.as_mut() else { return; };
+        *ledger = journal.copy();
+        self.kept = journal.messages();
+    }
+
+    fn run_bash(&mut self, id: &str, args: &Value, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>)
+        -> (Result<Value, String>, bool) {
+        let settings = self.settings.clone();
+        let mut session = Vec::new();
+        let model = json::get(&self.params, "requested").cloned().unwrap_or(Value::Null);
+        for (name, value) in [("PI_SESSION_ID", field(&self.params, "sessionId")), ("PI_SESSION_FILE", field(&self.params, "sessionFile")),
+            ("PI_PROVIDER", field(&model, "provider")), ("PI_MODEL", field(&model, "id")),
+            ("PI_REASONING_LEVEL", field(&self.params, "thinkingLevel"))] {
+            if let Some(value) = value.filter(|value| !value.is_empty()) { session.push((name, String::from(value))); }
         }
+        let (mut aborted, mut failure) = (false, None);
+        let transport = RefCell::new(self);
+        let started = Instant::now();
+        let shown = RefCell::new((object([("toolCallId", text(id)), ("content", Value::Array(Vec::new()))]), 0));
+        let show = |transport: &mut PrintTransport| {
+            let mut shown = shown.borrow_mut();
+            let millis = started.elapsed().as_millis();
+            shown.1 = millis / 1000;
+            set_param(&mut shown.0, "elapsedMs", Value::Number(millis.to_string()));
+            if let Some(screen) = transport.screen.as_mut() { let _ = screen.tool_update(shown.0.clone()); }
+        };
+        let mut on_update = |partial: Value| {
+            let mut transport = transport.borrow_mut();
+            if transport.json_output {
+                let _ = write_json(&object([("type", text("tool_execution_update")), ("toolCallId", text(id)), ("toolName", text("bash")),
+                    ("args", args.clone()), ("partialResult", partial.clone())]));
+            }
+            if transport.screen.is_none() { return; }
+            for key in ["content", "details"] {
+                if let Some(value) = json::get(&partial, key) { set_param(&mut shown.borrow_mut().0, key, value.clone()); }
+            }
+            show(&mut transport);
+        };
+        let mut should_cancel = || {
+            let mut transport = transport.borrow_mut();
+            if started.elapsed().as_millis() / 1000 != shown.borrow().1 { show(&mut transport); }
+            match transport.listen(steer, follow_up, false) {
+                Ok((stopped, _)) => aborted |= stopped,
+                Err(error) => failure = Some(error),
+            }
+            aborted || failure.is_some()
+        };
+        let result = tools::bash(args, tools::Shell { settings: Some(&settings), session, on_update: Some(&mut on_update),
+            should_cancel: Some(&mut should_cancel) });
+        (failure.map_or(result, |error| Err(String::from(error))), aborted)
     }
 
     fn declared_tools(&self) -> Vec<Value> { self.tools.clone() }
@@ -676,27 +742,23 @@ impl LiveTransport for PrintTransport {
 
     fn wait_retry(&mut self, delay: u64, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>)
         -> Result<(bool, bool), &'static str> {
-        let duration = Duration::from_millis(delay);
-        let Some(rpc) = self.rpc.as_mut() else {
-            if self.interactive {
-                let start = Instant::now();
-                while start.elapsed() < duration {
-                    if Terminal::signal() != 0 { return Ok((true, false)); }
-                    std::thread::sleep(Duration::from_millis(10).min(duration.saturating_sub(start.elapsed())));
-                }
-                return Ok((false, false));
-            }
-            std::thread::sleep(duration);
+        if self.rpc.is_none() && !self.interactive {
+            std::thread::sleep(Duration::from_millis(delay));
             return Ok((false, false));
-        };
-        let start = Instant::now();
-        loop {
-            let (aborted, cancelled) = rpc.poll(steer, follow_up, true)?;
-            if aborted || cancelled { return Ok((aborted, cancelled)); }
-            let elapsed = start.elapsed().as_millis();
-            if elapsed >= delay as u128 { return Ok((false, false)); }
-            std::thread::sleep(Duration::from_millis((delay - elapsed as u64).min(10)));
         }
+        let start = Instant::now();
+        self.retrying = true;
+        let result = loop {
+            match self.listen(steer, follow_up, true) {
+                Ok((false, false)) => (),
+                ended => break ended,
+            }
+            let elapsed = start.elapsed().as_millis();
+            if elapsed >= delay as u128 { break Ok((false, false)); }
+            std::thread::sleep(Duration::from_millis((delay - elapsed as u64).min(10)));
+        };
+        self.retrying = false;
+        result
     }
 
     fn event(&mut self, event: Value) -> Result<(), &'static str> {
@@ -763,27 +825,156 @@ impl LiveTransport for PrintTransport {
             }
         }
         if field(&event, "type") == Some("message_end") {
-            if self.interactive {
-                if let Some(message) = json::get(&event, "message").filter(|message|
-                    matches!(field(message, "role"), Some("assistant" | "toolResult"))) {
-                    let mut message = message.clone();
-                    if let Some(id) = field(&message, "toolCallId") {
-                        if let Some(index) = self.interactive_shell_times.iter().position(|(key, _)| key == id) {
-                            let (_, start) = self.interactive_shell_times.swap_remove(index);
-                            set_param(&mut message, "durationMs", Value::Number(start.elapsed().as_millis().to_string()));
-                        }
-                    }
-                    self.interactive_messages.push(message);
-                }
-            }
             if let Some(Value::Object(state)) = self.rpc.as_mut().and_then(|rpc| rpc.state.as_mut()) {
                 if let Some((_, Value::Number(count))) = state.iter_mut().find(|(name, _)| name.as_str() == "messageCount") {
                     *count = count.as_str().parse::<usize>().unwrap_or(0).saturating_add(1).to_string();
                 }
             }
         }
+        if self.screen.is_some() { self.show(&event)?; }
         if self.json_output { write_json(&crate::agent::json_event(&event)?)?; }
         Ok(())
+    }
+}
+
+/// Commands that end what the agent is doing.
+const ENDING_COMMANDS: [&str; 5] = ["/new", "/quit", "/compact", "/clone", "/import"];
+
+impl PrintTransport {
+    fn set_session(&mut self, journal: &Journal) {
+        set_param(&mut self.params, "sessionId", text(journal.id()));
+        set_param(&mut self.params, "sessionFile", text(journal.path().to_str().unwrap_or("")));
+    }
+
+    /// Shows an event of the running agent.
+    fn show(&mut self, event: &Value) -> Result<(), &'static str> {
+        let Some(screen) = self.screen.as_mut() else { return Ok(()); };
+        if let (Some((ledger, cwd, model)), Some("message_end" | "compaction_end")) = (self.ledger.as_mut(), field(event, "type")) {
+            if let Some(message) = json::get(event, "message") { ledger.append(std::slice::from_ref(message))?; }
+            interactive_footer(screen, cwd, ledger, model, field(&self.params, "thinkingLevel").unwrap_or("off"), &self.settings);
+        }
+        let count = |key: &str| footer_number::<u64>(event, key).unwrap_or(0);
+        match field(event, "type") {
+            Some("turn_start") => screen.working(),
+            Some("agent_end") => screen.resting(),
+            Some("queue_update") => screen.show_queue(event),
+            Some("message_start") => {
+                let Some(message) = json::get(event, "message") else { return Ok(()); };
+                match field(message, "role") {
+                    Some("assistant") => { screen.next_message(); screen.update_reply(message.clone()); }
+                    Some("user" | "custom") => {
+                        screen.next_message();
+                        render_interactive_message(screen, message.clone(), false)?;
+                    }
+                    _ => (),
+                }
+            }
+            Some("message_end") => {
+                let Some(message) = json::get(event, "message").filter(|message| matches!(field(message, "role"), Some("assistant" | "toolResult")))
+                    else { return Ok(()); };
+                let mut message = message.clone();
+                if let Some(id) = field(&message, "toolCallId") {
+                    if let Some(index) = self.interactive_shell_times.iter().position(|(key, _)| key == id) {
+                        let (_, start) = self.interactive_shell_times.swap_remove(index);
+                        set_param(&mut message, "durationMs", Value::Number(start.elapsed().as_millis().to_string()));
+                    }
+                }
+                render_interactive_message(screen, message, false)?;
+            }
+            Some("auto_retry_start") => screen.retrying(count("attempt"), count("maxAttempts"), count("delayMs")),
+            Some("auto_retry_end") => {
+                screen.settle_retries();
+                if matches!(json::get(event, "success"), Some(Value::Bool(false))) {
+                    screen.status(format!("Retry failed after {} attempts: {}", count("attempt"),
+                        field(event, "finalError").filter(|error| !error.is_empty()).unwrap_or("Unknown error")), StatusKind::Error)?;
+                }
+            }
+            Some("compaction_start") => {
+                self.compacting = true;
+                screen.compacting(field(event, "reason"));
+            }
+            Some("summarization_retry_scheduled") => {
+                screen.status(String::from(field(event, "errorMessage").unwrap_or("Unknown error")), StatusKind::Error)?;
+                screen.retrying(count("attempt"), count("maxAttempts"), count("delayMs"));
+            }
+            Some("summarization_retry_attempt_start") => screen.compacting(field(event, "reason")),
+            Some("compaction_end") => {
+                self.compacting = false;
+                screen.settle_retries();
+                screen.resting();
+                let manual = field(event, "reason") == Some("manual");
+                if let Some(result) = json::get(event, "result") {
+                    let tokens = footer_number::<u64>(result, "tokensBefore").unwrap_or(0);
+                    screen.start_compacted_history(tokens);
+                    for message in std::mem::take(&mut self.kept) {
+                        screen.next_message();
+                        if field(&message, "role") != Some("compactionSummary") { render_interactive_message(screen, message, false)?; }
+                    }
+                    screen.end_compacted_history(tokens, field(result, "summary").unwrap_or(""))?;
+                } else if matches!(json::get(event, "aborted"), Some(Value::Bool(true))) {
+                    if manual { screen.status(String::from("Compaction cancelled"), StatusKind::Error)?; }
+                    else { screen.status(String::from("Auto-compaction cancelled"), StatusKind::Replace)?; }
+                } else if let Some(error) = field(event, "errorMessage") {
+                    screen.status(String::from(error), StatusKind::Error)?;
+                }
+            }
+            _ => (),
+        }
+        screen.poll_redraw()
+    }
+
+    /// Takes in what the user sent while the agent works: whether to end the run, and whether to end only the wait
+    /// before a retry.
+    fn listen(&mut self, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>, retry: bool) -> Result<(bool, bool), &'static str> {
+        if let Some(rpc) = self.rpc.as_mut() { return rpc.poll(steer, follow_up, retry); }
+        if !self.interactive { return Ok((false, false)); }
+        loop {
+            let Some(screen) = self.screen.as_mut() else { return Ok((Terminal::signal() != 0, false)); };
+            let action = screen.poll()?;
+            if Terminal::signal() != 0 || screen.lost() { return Ok((true, false)); }
+            let Some(action) = action else { return Ok((self.leaving, false)); };
+            let queued = |steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>| -> Vec<String> {
+                steer.drain(..).chain(follow_up.drain(..)).map(|message| crate::agent::message_text(&message)).collect()
+            };
+            match action {
+                Action::Interrupt if self.retrying => return Ok((false, true)),
+                Action::Interrupt if self.compacting => return Ok((true, false)),
+                Action::Interrupt => {
+                    let texts = queued(steer, follow_up);
+                    if !texts.is_empty() { screen.restore_draft(texts); }
+                    screen.show_queue(&Value::Null);
+                    return Ok((true, false));
+                }
+                Action::Dequeue => {
+                    screen.restored(queued(steer, follow_up))?;
+                    screen.show_queue(&Value::Null);
+                }
+                Action::Exit => {
+                    self.leaving = true;
+                    return Ok((true, false));
+                }
+                Action::Line(line) | Action::FollowUp(line) if line.trim().is_empty() => (),
+                Action::Line(ref line) | Action::FollowUp(ref line) => {
+                    let line = line.trim();
+                    let prompt = match &self.resources { Some(resources) => resources.expand(line)?, None => String::from(line) };
+                    let command = line.split_whitespace().next().unwrap_or("");
+                    if line.starts_with('!') || (prompt == line && screen.knows_command(command)) {
+                        self.deferred.push_back(Action::Line(String::from(line)));
+                        if ENDING_COMMANDS.contains(&command) { return Ok((true, false)); }
+                        continue;
+                    }
+                    let message = crate::agent::user_message(prompt.as_str(), Some(&object([("textBlock", Value::Bool(true))])));
+                    if matches!(action, Action::FollowUp(_)) { follow_up.push_back(message); } else { steer.push_back(message); }
+                    screen.show_queue(&crate::agent::queue_event(steer, follow_up));
+                    if self.compacting { screen.status(String::from("Queued message for after compaction"), StatusKind::Replace)?; }
+                }
+                Action::ToggleThinking => {
+                    screen.toggle_thinking()?;
+                    self.deferred.push_back(Action::ToggleThinking);
+                }
+                action => self.deferred.push_back(action),
+            }
+        }
     }
 }
 
@@ -807,7 +998,13 @@ impl Listener for Follower<'_> {
     }
 
     fn step(&mut self, step: Step, reply: &Reply) {
-        if self.summary || !self.transport.json_output { return; }
+        if self.summary { return; }
+        if let Some(screen) = self.transport.screen.as_mut() {
+            let mut message = reply.head(self.model);
+            set_param(&mut message, "content", Value::Array(reply.blocks.iter().map(|block| block.value(false)).collect()));
+            screen.update_reply(message);
+        }
+        if !self.transport.json_output { return; }
         let update = |name: &str, index: usize| {
             let kind = match reply.blocks[index].kind { Kind::Text => "text", Kind::Thinking => "thinking", Kind::Tool => "toolcall" };
             vec![(String::from("type"), Value::Text(format!("{}_{}", kind, name))),
@@ -841,15 +1038,15 @@ impl Listener for Follower<'_> {
     }
 
     fn keep_going(&mut self) -> bool {
-        if self.failure.is_some() || (self.transport.interactive && Terminal::signal() != 0) { return false; }
+        if self.failure.is_some() { return false; }
         if let Some(status) = &self.transport.program_status {
             if let Err(error) = status.borrow_mut().refresh_progress() {
                 self.failure = Some(error);
                 return false;
             }
         }
-        match self.transport.rpc.as_mut().map(|rpc| rpc.poll(self.steer, self.follow_up, false)).transpose() {
-            Ok(result) => !result.is_some_and(|(aborted, _)| aborted),
+        match self.transport.listen(self.steer, self.follow_up, false) {
+            Ok((aborted, _)) => !aborted,
             Err(error) => {
                 self.failure = Some(error);
                 false
@@ -884,7 +1081,8 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     let codemode_only = json::get(settings, "codemode").and_then(|codemode| field(codemode, "mode")) == Some("only");
     let transport = PrintTransport { params, settings: settings.clone(), tools: Vec::new(), mcp_tools, codemode_only, extensions: Extensions::default(),
         extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false,
-        interactive_messages: Vec::new(), interactive_shell_times: Vec::new(), manual_compaction: false,
+        screen: None, waiting: Default::default(), deferred: VecDeque::new(), resources: None, kept: Vec::new(), ledger: None,
+        retrying: false, compacting: false, leaving: false, interactive_shell_times: Vec::new(), manual_compaction: false,
         program_status: None, status_session_name: String::new(), status_error: None, status_running: false };
     Ok((session, model, transport))
 }
@@ -997,6 +1195,57 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
     Ok(sections)
 }
 
+/// Runs the agent with the terminal in its hands.
+fn with_screen<T>(terminal: &mut Option<Terminal>, transport: &mut PrintTransport, run: impl FnOnce(&mut PrintTransport) -> T)
+    -> Result<T, &'static str> {
+    if let Some(terminal) = terminal.as_mut() { terminal.begin_run()?; }
+    transport.screen = terminal.take();
+    let result = run(transport);
+    *terminal = transport.screen.take();
+    transport.compacting = false;
+    if let Some(terminal) = terminal.as_mut() { terminal.end_run(); }
+    Ok(result)
+}
+
+/// Runs a command that the user typed, showing its output as it comes.
+fn run_user_bash(terminal: &mut Terminal, extensions: &Extensions, deferred: &mut VecDeque<Action>, leaving: &mut bool, command: &str,
+                 excluded: bool, settings: &Value, cwd: &PathBuf, source: crate::extensions::UserBash) -> Result<Result<Value, String>, &'static str> {
+    terminal.begin_run()?;
+    terminal.start_bash(command, excluded)?;
+    let mut failure = None;
+    let result = {
+        let screen = RefCell::new(&mut *terminal);
+        let mut on_chunk = |chunk: &str| screen.borrow_mut().bash_chunk(chunk);
+        let mut cancelled = false;
+        let mut cancel = || {
+            let mut screen = screen.borrow_mut();
+            while !cancelled {
+                match screen.poll() {
+                    Ok(None) => break,
+                    Ok(Some(Action::Interrupt)) => cancelled = true,
+                    Ok(Some(Action::Exit)) => { *leaving = true; cancelled = true; }
+                    Ok(Some(Action::Line(line) | Action::FollowUp(line))) if line.trim().is_empty() => (),
+                    Ok(Some(Action::Line(line) | Action::FollowUp(line))) if line.trim_start().starts_with('!') => {
+                        screen.restore_draft(vec![line]);
+                        failure = screen.bash_warning().err();
+                    }
+                    Ok(Some(action)) => deferred.push_back(action),
+                    Err(error) => { failure = Some(error); cancelled = true; }
+                }
+            }
+            cancelled || Terminal::signal() != 0 || screen.lost()
+        };
+        match source {
+            crate::extensions::UserBash::Operations(index) => extensions.run_bash_operations(index, command, cwd.to_str().unwrap_or(""),
+                &mut |chunk| on_chunk(chunk), &mut cancel),
+            _ => tools::run_session_bash(command, settings, Some(&mut on_chunk), Some(&mut cancel)),
+        }
+    };
+    terminal.finish_bash();
+    terminal.end_run();
+    failure.map_or(Ok(result), Err)
+}
+
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompts: &[&str], images: Vec<Value>, json_output: bool,
              journal: Option<&mut Journal>, mut trusted: bool,
              interactive: Option<(Terminal, Value, Option<(crate::program_resume::Reporter, PathBuf)>)>,
@@ -1022,7 +1271,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             &mut memory
         }
     };
-    set_param(&mut transport.params, "sessionId", text(journal.id()));
+    transport.set_session(journal);
     if json_output { write_json(journal.header())?; }
     extension_session_event(&transport.extensions, journal, "session_start", if opened.is_some() { "resume" } else { "startup" },
         opened.as_ref().and_then(|switch| switch.previous.as_deref()), json_output)?;
@@ -1035,15 +1284,15 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     let footer_cwd = if terminal.is_some() { interactive_footer_cwd(&cwd, journal) } else { String::new() };
     let mut current_settings = settings.clone();
     let state = (|| {
-        let mut resources = None;
         let mut state = Value::Null;
+        let mut failed = false;
         let mut images = images;
         let mut initial = prompts.iter();
         if let Some(terminal) = terminal.as_mut() {
             interactive_title(terminal, journal, &cwd)?;
             let discovered = PromptResources::discover(args, agent_dir, &cwd, trusted)?;
             terminal.set_slash_commands(discovered.interactive_commands());
-            resources = Some(discovered);
+            transport.resources = Some(discovered);
             let quiet = json::get(settings, "quietStartup");
             if args.has("--verbose") || !matches!(quiet, Some(Value::Bool(true))) {
                 let details = args.has("--verbose") || json::text(quiet.unwrap_or(&Value::Null)) != Some("header");
@@ -1071,12 +1320,68 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 if let Some(sequence) = resume.update(next) { terminal.write(&sequence)?; }
             }
             let owned;
-            let prompt = if let Some(&prompt) = initial.next() {
+            let mut cycled = false;
+            // Prompts that came too late for the last run, which a failure leaves for the next one.
+            let late = if failed { None } else { transport.waiting.0.pop_front().or_else(|| transport.waiting.1.pop_front()) };
+            let action = if transport.leaving { break } else { transport.deferred.pop_front() };
+            let prompt = if let Some(message) = late {
+                if let Some(action) = action { transport.deferred.push_front(action); }
+                owned = crate::agent::message_text(&message);
+                owned.as_str()
+            } else if let Some(&prompt) = initial.next().filter(|_| action.is_none()) {
                 prompt
             } else if let Some(terminal) = terminal.as_mut() {
                 interactive_footer(terminal, &footer_cwd, journal, &footer_model, thinking.as_str(), settings);
-                let Some(input) = terminal.input()? else { break; };
-                owned = input;
+                terminal.show_queue(&crate::agent::queue_event(&transport.waiting.0, &transport.waiting.1));
+                let deferred = action.is_some();
+                let action = match action { Some(action) => Some(action), None => terminal.input()? };
+                let command = match action {
+                    Some(Action::Line(line) | Action::FollowUp(line)) => line,
+                    Some(Action::Command(command)) => String::from(command),
+                    Some(Action::Interrupt) => {
+                        if !terminal.escape_twice()? { continue; }
+                        match field(settings, "doubleEscapeAction") {
+                            Some("none") => continue,
+                            Some("fork") => String::from("/fork"),
+                            _ => String::from("/tree"),
+                        }
+                    }
+                    Some(Action::Dequeue) => {
+                        let texts: Vec<String> = transport.waiting.0.drain(..).chain(transport.waiting.1.drain(..))
+                            .map(|message| crate::agent::message_text(&message)).collect();
+                        terminal.restored(texts)?;
+                        continue;
+                    }
+                    Some(Action::CycleThinking) => {
+                        let levels = models::available_thinking_levels(Some(&model), None);
+                        if levels.len() < 2 {
+                            terminal.status(String::from("Current model does not support thinking"), StatusKind::Replace)?;
+                            continue;
+                        }
+                        let index = levels.iter().position(|level| *level == thinking).map_or(0, |index| index + 1);
+                        format!("/thinking {}", levels[index % levels.len()])
+                    }
+                    Some(Action::ToggleThinking) => {
+                        if !deferred { terminal.toggle_thinking()?; }
+                        config::update(agent_dir, &cwd, config::Scope::Global,
+                            vec![config::Update::Field(String::from("hideThinkingBlock"), Value::Bool(terminal.hide_thinking))])?;
+                        continue;
+                    }
+                    Some(Action::CycleModel(forward)) => {
+                        let available = rpc_models(agent_dir, &footer_model, &transport.params, journal.id())?;
+                        if available.len() < 2 {
+                            terminal.status(String::from("Only one model available"), StatusKind::Replace)?;
+                            continue;
+                        }
+                        let index = available.iter().position(|(_, candidate)|
+                            crate::model_selector::same_model(candidate, Some(&footer_model))).unwrap_or(0);
+                        let index = if forward { index + 1 } else { index + available.len() - 1 } % available.len();
+                        cycled = true;
+                        format!("/model {}/{}", field(&available[index].1, "provider").unwrap_or(""), field(&available[index].1, "id").unwrap_or(""))
+                    }
+                    Some(Action::Exit) | None => break,
+                };
+                owned = command;
                 owned.as_str()
             } else { break; };
             if terminal.is_some() {
@@ -1100,7 +1405,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         transport.extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
                         let discovered = PromptResources::discover(args, agent_dir, &cwd, trusted)?;
                         terminal.set_slash_commands(discovered.interactive_commands());
-                        resources = Some(discovered);
+                        transport.resources = Some(discovered);
                         terminal.reload_settings(&current_settings, &read_keybindings(agent_dir));
                         default_thinking = String::from(field(&current_settings, "defaultThinkingLevel").unwrap_or("medium"));
                         default_model = object([("provider", text(field(&current_settings, "defaultProvider").unwrap_or(""))),
@@ -1136,13 +1441,10 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                             }
                         };
                         journal.append_boundary(&actions)?;
-                        let mut cancel = || Terminal::signal() != 0;
                         let result = match supplied {
                             crate::extensions::UserBash::Result(result) => Ok(result),
-                            crate::extensions::UserBash::Local =>
-                                tools::run_session_bash(shell_command, settings, None, Some(&mut cancel)),
-                            crate::extensions::UserBash::Operations(index) => transport.extensions.run_bash_operations(index,
-                                shell_command, cwd.as_path().to_str().unwrap_or(""), &mut |_| (), &mut cancel),
+                            source => run_user_bash(terminal, &transport.extensions, &mut transport.deferred, &mut transport.leaving,
+                                shell_command, excluded, settings, &cwd, source)?,
                         };
                         match result {
                             Ok(result) => {
@@ -1197,36 +1499,13 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         set_param(&mut params, "thinkingLevel", text(next_thinking));
                         transport.params = params;
                         sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
-                        terminal.status(if persist { format!("Default model: {}/{}", provider, id) }
+                        terminal.status(if cycled {
+                                let suffix = if thinking == "off" { String::new() } else { format!(" (thinking: {})", thinking) };
+                                format!("Switched to {}{}", field(&selected, "name").unwrap_or(id), suffix)
+                            } else if persist { format!("Default model: {}/{}", provider, id) }
                             else { format!("Model: {}", id) }, StatusKind::Replace)?;
                         model = selected.clone();
                         footer_model = selected;
-                    }
-                    continue;
-                }
-                if command == "/compact" || command.starts_with("/compact ") {
-                    transport.status_session_name = String::from(journal.name().unwrap_or(""));
-                    transport.manual_compaction = true;
-                    let result = session.live_compact(journal, &model, command.strip_prefix("/compact ").map(str::trim),
-                        &mut transport);
-                    transport.manual_compaction = false;
-                    match result {
-                        Ok(result) => {
-                            let tokens = footer_number::<u64>(&result, "tokensBefore").unwrap_or(0);
-                            interactive_footer(terminal, &footer_cwd, journal, &footer_model, thinking.as_str(), settings);
-                            terminal.start_compacted_history(tokens);
-                            for message in journal.messages() {
-                                if field(&message, "role") != Some("compactionSummary") {
-                                    render_interactive_message(terminal, message, false)?;
-                                }
-                            }
-                            terminal.end_compacted_history(tokens, field(&result, "summary").unwrap_or(""))?;
-                        }
-                        Err(error) => {
-                            let error = if error.as_str() == "Compaction cancelled" { error }
-                                else { format!("Compaction failed: {}", error) };
-                            terminal.status(error, StatusKind::Error)?;
-                        }
                     }
                     continue;
                 }
@@ -1443,7 +1722,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         let target = next.path().as_path().to_str().filter(|path| !path.is_empty());
                         extension_session_event(&transport.extensions, journal, "session_shutdown", "fork", target, false)?;
                         *journal = next;
-                        set_param(&mut transport.params, "sessionId", text(journal.id()));
+                        transport.set_session(journal);
                         extension_session_event(&transport.extensions, journal, "session_start", "fork", previous.as_deref(), false)?;
                         session.restore(journal.messages());
                         sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
@@ -1487,6 +1766,18 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     }
                     continue;
                 }
+            }
+            let command = prompt.trim();
+            if terminal.is_some() && (command == "/compact" || command.starts_with("/compact ")) {
+                transport.status_session_name = String::from(journal.name().unwrap_or(""));
+                transport.manual_compaction = true;
+                transport.ledger = Some((journal.copy(), footer_cwd.clone(), footer_model.clone()));
+                // Its events show how it ended.
+                let _ = with_screen(&mut terminal, &mut transport, |transport| session.live_compact(journal, &model,
+                    command.strip_prefix("/compact ").map(str::trim), transport))?;
+                transport.manual_compaction = false;
+                failed = false;
+                continue;
             }
             if let Some(terminal) = terminal.as_mut().filter(|_| !args.has("--no-mcp")) {
                 let mut words = prompt.split_whitespace();
@@ -1534,7 +1825,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 transport.extensions.command(prompt, &mut new_session)?
             };
             if replaced {
-                set_param(&mut transport.params, "sessionId", text(journal.id()));
+                transport.set_session(journal);
                 if let Some(terminal) = terminal.as_mut() {
                     interactive_title(terminal, journal, &cwd)?;
                     terminal.new_session(builtin_new)?;
@@ -1545,22 +1836,18 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 continue;
             }
             let prompt = if prompt.starts_with('/') {
-                if resources.is_none() { resources = Some(PromptResources::discover(args, agent_dir, &cwd, trusted)?); }
-                resources.as_ref().unwrap().expand(prompt)?
+                if transport.resources.is_none() { transport.resources = Some(PromptResources::discover(args, agent_dir, &cwd, trusted)?); }
+                transport.resources.as_ref().unwrap().expand(prompt)?
             } else { String::from(prompt) };
-            if let Some(terminal) = terminal.as_mut() { terminal.message(prompt.as_str(), true)?; }
             if terminal.is_some() {
                 transport.status_session_name = String::from(journal.name().unwrap_or(""));
+                transport.ledger = Some((journal.copy(), footer_cwd.clone(), footer_model.clone()));
             }
             let options = object([("textBlock", Value::Bool(true)), ("systemSections", sections.clone()),
                 ("images", Value::Array(std::mem::take(&mut images)))]);
-            state = session.live_prompt(&Value::Array(vec![Value::Text(prompt), options]),
-                &model, thinking.as_str(), &mut transport, Some(&mut *journal))?;
-            if let Some(terminal) = terminal.as_mut() {
-                for message in transport.interactive_messages.drain(..) {
-                    render_interactive_message(terminal, message, false)?;
-                }
-            }
+            state = with_screen(&mut terminal, &mut transport, |transport| session.live_prompt(
+                &Value::Array(vec![Value::Text(prompt), options]), &model, thinking.as_str(), transport, Some(&mut *journal)))??;
+            failed = session.messages().last().is_some_and(|message| field(message, "stopReason") == Some("error"));
         }
         Ok(state)
     })();
@@ -1629,7 +1916,7 @@ fn render_interactive_message(terminal: &mut Terminal, message: Value, populate_
         Some("user") => {
             let content = crate::agent::message_text(&message);
             if populate_history { terminal.add_history(content.as_str()); }
-            terminal.message(content.as_str(), true)
+            terminal.user_message(content.as_str())
         }
         _ => Ok(()),
     }
@@ -1795,7 +2082,7 @@ fn interactive_footer(terminal: &mut Terminal, cwd: &str, journal: &Journal, mod
         if thinking != "off" { name.push_str(thinking); }
     }
     let cwd = if let Some(name) = journal.name() { format!("{} • {}", cwd, name) } else { String::from(cwd) };
-    terminal.set_footer(cwd, parts.join(" "), name);
+    terminal.set_footer(cwd, parts.join(" "), name, thinking);
 }
 
 fn read_keybindings(agent_dir: &PathBuf) -> crate::keybindings::Keybindings {
@@ -1838,14 +2125,7 @@ fn interactive_hotkeys(bindings: &crate::keybindings::Keybindings) -> String {
         markdown.push_str(&format!("**{}**\n| Key | Action |\n|-----|--------|\n", title));
         for (actions, description) in *rows {
             let displays: Vec<_> = actions.iter().map(|action| {
-                let raw = bindings.keys(action).join("/");
-                let mut display = String::new();
-                let mut capitalize = true;
-                for ch in raw.chars() {
-                    display.push(if capitalize { ch.to_ascii_uppercase() } else { ch });
-                    capitalize = matches!(ch, '/' | '+');
-                }
-                format!("`{}`", display)
+                format!("`{}`", bindings.label(action))
             }).collect();
             markdown.push_str(&format!("| {} | {} |\n", displays.join(" / "), description));
         }

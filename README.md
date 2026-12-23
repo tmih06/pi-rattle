@@ -16,7 +16,7 @@ This repository contains a Linux x86-64 Rattle port in progress of the Pi coding
 
 Native prompt templates and skill commands can be invoked in print and RPC modes. Discovery respects project trust and explicit resource flags.
 
-The initial interactive terminal mode accepts prompts, supports backspace and bracketed paste, and displays provider replies. It restores terminal modes on orderly exit and SIGTERM. It does not yet implement Pi's differential TUI renderer, full editor or screen parity.
+Interactive mode shows replies, thinking, tool calls and command output while they arrive. Enter queues a prompt for the running agent, Alt+Enter one for after the run, Alt+Up takes queued prompts back, and Escape ends the run, a retry, a compaction or a `!` command. Shift+Tab, Ctrl+P and Ctrl+T change the thinking level, the model and the display of thinking. `python3 tests/interactive-live.py` puts Pi and the port through the same runs and compares their screens while they go on; `PI_PTY_DIFFERENTIAL=1 python3 tests/interactive-pty.py` does so for finished screens (`PI_PTY_PART=1/4` runs a quarter of them). Not there yet: Markdown lists and nested blocks as Pi draws them, `/settings`, `/tree`, `/scoped-models`, `/login`, `/share`, `/bug`, pasting images, the external editor and suspending. Prompts typed during a `!` command wait for its end, where Pi sends them at once.
 
 Release RPC also supports importing version 3 JSONL sessions without overwriting existing files. Session switches and imports can explicitly override a missing working directory.
 

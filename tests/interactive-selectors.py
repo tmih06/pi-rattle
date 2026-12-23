@@ -110,6 +110,7 @@ def main():
         pi.read("Rename Session")
         pi.send("Garden plan\r")
         pi.read("Garden plan")
+        pi.settle()
         assert json.loads(first.read_text().splitlines()[-1])["name"] == "Garden plan"
         pi.settle()
         pi.send("\x04")

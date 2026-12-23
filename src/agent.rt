@@ -61,6 +61,11 @@ pub trait LiveTransport {
     fn tool_parameters(&self, name: &str) -> Option<Value>;
     /// The arguments after the tool's own preparation, if it has any.
     fn prepare_arguments(&mut self, name: &str, args: &Value) -> Result<Option<Value>, String>;
+    /// Runs the bash tool. The flag says whether the user ended the run meanwhile.
+    fn run_bash(&mut self, id: &str, args: &Value, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>)
+        -> (Result<Value, String>, bool);
+    /// The session after a compaction, before its end is announced.
+    fn compacted(&mut self, journal: &Journal);
     fn nested_tool_catalog(&self) -> Vec<Value>;
     fn nested_mcp_namespaces(&self) -> Vec<Value>;
     fn execute_nested_mcp(&mut self, name: &str, args: &Value) -> Option<Result<Value, String>>;
@@ -1278,6 +1283,7 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, his
                 }
             }
             fields.push((String::from("result"), result.clone()));
+            if let Some(transport) = control.transport.as_mut() { transport.compacted(journal); }
         }
         Err(error) => {
             let mut event = vec![(String::from("type"), text("session_compact_failed")),
@@ -1962,7 +1968,7 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
             Some(result)
         } else { Some(crate::mcp::DirectTools::default().search_and_load(args)) }
     } else if builtin {
-        tools::run(name, args)
+        control.run_builtin(name, id, args)
     } else {
         control.mcp_tools.as_mut().and_then(|tools| tools.call(name, args)).or_else(|| {
             control.transport.as_mut().map(|transport| transport.execute_tool(name, id, args)
@@ -2104,7 +2110,7 @@ fn call_nested_tool(name: &str, id: &str, args: &Value, native: &[Value], nested
     let fixture = registered == Some(false) || matches!(control.fixture_tools(), Some(Value::Array(tools))
         if tools.iter().any(|tool| value_field(tool, "name") == Some(name)));
     let result = if builtin {
-        tools::run(name, &args)
+        control.run_builtin(name, id, &args)
     } else if fixture {
         let call = object([("type", text("toolCall")), ("name", text(name)), ("id", text(id)), ("arguments", args)]);
         write_frame(object([("kind", text("tool")), ("callback", text(id)), ("toolCall", call.clone())])).map_err(String::from)?;
@@ -2221,9 +2227,8 @@ fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Optio
         let (mut result, mut is_error) = match result {
             Some(result) => (result.clone(), matches!(json::get(result, "isError"), Some(Value::Bool(true)))),
             None => {
-                let error = if control.aborted { "Operation aborted" } else {
-                    reply.as_ref().and_then(|reply| json::get(reply, "error")).and_then(json::text).unwrap_or("Tool failed")
-                };
+                let error = reply.as_ref().and_then(|reply| json::get(reply, "error")).and_then(json::text)
+                    .unwrap_or(if control.aborted { "Operation aborted" } else { "Tool failed" });
                 (tool_error(error, false), true)
             }
         };
@@ -2631,6 +2636,13 @@ impl<'a> Control<'a> {
 
  fn wait(&mut self, callback: Option<&Value>) -> Result<Option<Value>, &'static str> {
     self.wait_with_boundary(callback, None)
+ }
+
+ fn run_builtin(&mut self, name: &str, id: &str, args: &Value) -> Option<Result<Value, String>> {
+    let Some(transport) = self.transport.as_mut().filter(|_| name == "bash") else { return tools::run(name, args); };
+    let (result, aborted) = transport.run_bash(id, args, &mut self.steer, &mut self.follow_up);
+    self.aborted |= aborted;
+    Some(result)
  }
 
  fn registry(&self) -> Option<Registry<'_>> { self.tool_loadout.as_ref().and_then(Registry::new) }

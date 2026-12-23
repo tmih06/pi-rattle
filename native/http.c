@@ -16,16 +16,6 @@ struct stream {
     void *context;
 };
 
-static int transfer_progress(void *context, curl_off_t download_total, curl_off_t downloaded,
-                             curl_off_t upload_total, curl_off_t uploaded) {
-    (void)download_total;
-    (void)downloaded;
-    (void)upload_total;
-    (void)uploaded;
-    struct stream *stream = context;
-    return stream->keep_going(stream->context) ? 0 : 1;
-}
-
 static size_t write_chunk(char *bytes, size_t size, size_t count, void *context) {
     struct stream *stream = context;
     size_t length = size * count;
@@ -39,6 +29,32 @@ static CURLcode curl_initialization;
 
 static void initialize_curl(void) {
     curl_initialization = curl_global_init(CURL_GLOBAL_DEFAULT);
+}
+
+// Like curl_easy_perform, but asks often enough whether to go on that the caller can keep a screen moving meanwhile.
+static CURLcode perform(CURL *curl, struct stream *stream) {
+    CURLM *multi = curl_multi_init();
+    if (!multi) return CURLE_OUT_OF_MEMORY;
+    CURLcode result = CURLE_OK;
+    int running = 1;
+    CURLMcode state = curl_multi_add_handle(multi, curl);
+    while (state == CURLM_OK) {
+        state = curl_multi_perform(multi, &running);
+        if (state != CURLM_OK || !running) break;
+        if (!stream->keep_going(stream->context)) {
+            result = CURLE_ABORTED_BY_CALLBACK;
+            break;
+        }
+        state = curl_multi_poll(multi, NULL, 0, 20, NULL);
+    }
+    if (state != CURLM_OK) result = state == CURLM_OUT_OF_MEMORY ? CURLE_OUT_OF_MEMORY : CURLE_FAILED_INIT;
+    int left = 0;
+    for (CURLMsg *message; (message = curl_multi_info_read(multi, &left));) {
+        if (message->msg == CURLMSG_DONE && result == CURLE_OK) result = message->data.result;
+    }
+    curl_multi_remove_handle(multi, curl);
+    curl_multi_cleanup(multi);
+    return result;
 }
 
 static int32_t request(const char *url, size_t url_length, const char *body, size_t body_length,
@@ -126,11 +142,8 @@ static int32_t request(const char *url, size_t url_length, const char *body, siz
         SET(CURLOPT_HEADERFUNCTION, write_chunk);
         SET(CURLOPT_HEADERDATA, &header_receiver);
     }
-    SET(CURLOPT_NOPROGRESS, 0L);
-    SET(CURLOPT_XFERINFOFUNCTION, transfer_progress);
-    SET(CURLOPT_XFERINFODATA, &receiver);
 #undef SET
-    result = curl_easy_perform(curl);
+    result = perform(curl, &receiver);
     if (result == CURLE_OK) result = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
     else curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
 done:

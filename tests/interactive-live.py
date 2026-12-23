@@ -1,0 +1,295 @@
+"""Drives Pi and the port through runs that are watched while they happen, and compares their screens."""
+
+import difflib
+import http.server
+import json
+import os
+import pathlib
+import pty
+import queue
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+
+from pty_screen import rendered_screen
+
+root = pathlib.Path(__file__).resolve().parent.parent
+candidate = pathlib.Path(os.environ.get("PI_CANDIDATE", root / "build/pi")).resolve()
+pi_root = pathlib.Path(os.environ.get("PI_ROOT", root.parent / "pi")).resolve()
+ROWS = 34
+END = object()
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Provider)
+        self.requests = queue.Queue()
+        self.chunks = queue.Queue()
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    """Streams what the scenario puts in `chunks`, up to END. A number is the status of a refusal."""
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.put([message_text(message) for message in request["messages"] if message["role"] == "user"])
+        chunk = self.server.chunks.get(timeout=30)
+        if isinstance(chunk, int):
+            body = json.dumps({"error": {"message": "overloaded"}}).encode()
+            self.send_response(chunk)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        try:
+            while chunk is not END:
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                self.wfile.flush()
+                chunk = self.server.chunks.get(timeout=30)
+            self.wfile.write(b"data: [DONE]\n\n")
+        except (BrokenPipeError, ConnectionResetError, queue.Empty):
+            pass
+
+    def log_message(self, *_args):
+        pass
+
+
+def message_text(message):
+    content = message["content"]
+    return content if isinstance(content, str) else "".join(block.get("text", "") for block in content)
+
+
+def delta(finish=None, **fields):
+    return {"id": "live", "choices": [{"index": 0, "delta": fields, "finish_reason": finish}]}
+
+
+def bash_call(command):
+    return delta(tool_calls=[{"index": 0, "id": "call", "type": "function",
+                              "function": {"name": "bash", "arguments": json.dumps({"command": command})}}])
+
+
+class Screen:
+    """A running program with a terminal around it."""
+
+    def __init__(self, command, scenario, directory):
+        self.server = Server()
+        self.name = "Pi" if command[0] == "node" else "Rattle"
+        agent = directory / "agent"
+        agent.mkdir(parents=True)
+        project = directory / "project"
+        project.mkdir()
+        models = [{"id": "demo", "reasoning": True}, {"id": "other", "name": "Other model"}]
+        (agent / "models.json").write_text(json.dumps({"providers": {"fixture": {
+            "baseUrl": f"http://127.0.0.1:{self.server.server_port}/v1", "api": "openai-completions", "apiKey": "key",
+            "models": models}}}))
+        (agent / "settings.json").write_text(json.dumps({"quietStartup": True, **scenario.get("settings", {})}))
+        self.agent = agent
+        env = {key: value for key, value in os.environ.items() if not key.startswith("AWS_")}
+        env.update(TERM="xterm-256color", NO_COLOR="1", PI_OFFLINE="1", PI_CODING_AGENT_DIR=str(agent), HOME=str(directory),
+                   SHELL="/bin/bash", PI_PACKAGE_DIR=str(pi_root / "packages/coding-agent"))
+        self.master, slave = pty.openpty()
+        termios.tcsetwinsize(slave, (ROWS, 100))
+        self.child = subprocess.Popen([*command, "--model", "fixture/demo", "--no-extensions", "--no-mcp", "--no-session",
+                                       "--tui-mode", "regular"], stdin=slave, stdout=slave, stderr=slave, cwd=project, env=env)
+        os.close(slave)
+        self.output = bytearray()
+        self.wait("demo")
+        # Pi takes prompts only once its startup is over, which shows nothing.
+        self.pump(1.5)
+
+    def pump(self, seconds):
+        deadline = time.monotonic() + seconds
+        while (left := deadline - time.monotonic()) > 0:
+            if not select.select([self.master], [], [], left)[0]:
+                return
+            try:
+                self.output.extend(os.read(self.master, 65536))
+            except OSError:
+                return
+
+    def wait(self, wanted, timeout=12):
+        """Waits until the text is on the screen."""
+        deadline = time.monotonic() + timeout
+        start = getattr(self, "seen", 0)
+        while wanted.encode() not in self.output[start:]:
+            assert time.monotonic() < deadline, f"{self.name}: {wanted!r} not shown:\n" + "".join(self.rows())
+            assert self.child.poll() is None, f"{self.name} exited before {wanted!r}: {self.output[-2000:]!r}"
+            self.pump(0.05)
+
+    def rows(self):
+        return rendered_screen(bytes(self.output), pi_root, ROWS)
+
+    def snapshot(self):
+        self.pump(0.4)
+        self.seen = len(self.output)
+        rows = []
+        for row in self.rows():
+            row = re.sub("[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]", "*", row)
+            row = re.sub(r"\b\d+(\.\d+)?s\b", "Ns", row)
+            row = re.sub(r'^("?)~/project', r"\1PROJECT", row)
+            rows.append(row)
+        return rows
+
+    def run(self, steps):
+        frames = []
+        for step in steps:
+            kind, *values = step
+            if kind == "type":
+                os.write(self.master, values[0].encode())
+            elif kind == "feed":
+                for chunk in values:
+                    self.server.chunks.put(chunk)
+            elif kind == "request":
+                # The prompts that the next request carries.
+                assert self.server.requests.get(timeout=10) == values[0], (self.name, values)
+            elif kind == "wait":
+                self.wait(values[0])
+            elif kind == "sleep":
+                self.pump(values[0])
+            elif kind == "screen":
+                frames.append(self.snapshot())
+            elif kind == "exit":
+                deadline = time.monotonic() + 8
+                while self.child.poll() is None and time.monotonic() < deadline:
+                    self.pump(0.05)
+                assert self.child.poll() == 0, f"{self.name} did not exit:\n" + "".join(self.rows())
+        return frames
+
+    def close(self):
+        if self.child.poll() is None:
+            self.child.send_signal(signal.SIGTERM)
+            self.pump(1)
+            try:
+                self.child.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+        os.close(self.master)
+        self.server.shutdown()
+
+
+ANSWER = ("feed", delta(content="All done."), delta("stop"), END)
+SCENARIOS = {
+    "reply as it arrives": {"steps": [
+        ("type", "hello\r"), ("request", ["hello"]), ("wait", "Working"), ("screen",),
+        ("feed", delta(role="assistant", reasoning_content="Let me **think**")), ("wait", "think"), ("screen",),
+        ("feed", delta(content="# Title\n\nFirst part")), ("wait", "First part"), ("screen",),
+        ("feed", delta(content=" and `more`.\n\nLast item"), delta("stop"), END), ("wait", "item"), ("screen",),
+    ]},
+    "thinking blocks hidden": {"steps": [
+        ("type", "\x14"), ("wait", "Thinking blocks: hidden"), ("screen",),
+        ("type", "hello\r"), ("request", ["hello"]),
+        ("feed", delta(role="assistant", reasoning_content="secret thought")), ("wait", "Thinking..."), ("screen",),
+        ("type", "\x14"), ("wait", "secret thought"), ("screen",), ANSWER, ("wait", "All done"), ("screen",),
+    ]},
+    "queued prompts": {"steps": [
+        ("type", "hello\r"), ("request", ["hello"]), ("feed", delta(role="assistant", content="Looking")), ("wait", "Looking"),
+        ("type", "steer this way\r"), ("wait", "Steering:"), ("type", "and then this\x1b\r"), ("wait", "Follow-up:"), ("screen",),
+        ("type", "draft\x1b[1;3A"), ("wait", "Restored 2"), ("screen",),
+        ("type", "\x03"), ("sleep", 0.6), ("type", "steer again\r"), ("wait", "Steering:"),
+        ("type", "after that\x1b\r"), ("wait", "Follow-up:"),
+        ("feed", delta(content=" done."), delta("stop"), END), ("request", ["hello", "steer again"]), ("sleep", 0.3), ("screen",),
+        ANSWER, ("request", ["hello", "steer again", "after that"]), ANSWER, ("sleep", 0.5), ("screen",),
+        ("type", "\x1b[1;3A"), ("wait", "No queued"), ("screen",),
+    ]},
+    "interrupted reply": {"steps": [
+        ("type", "hello\r"), ("request", ["hello"]), ("feed", delta(role="assistant", content="Half an ans")), ("wait", "Half an ans"),
+        ("type", "next\r"), ("wait", "Steering:"), ("type", "\x1b"), ("wait", "Operation aborted"), ("screen",),
+        ("type", " prompt\r"), ("feed", END), ("request", ["hello", "next prompt"]), ANSWER, ("wait", "All done"), ("screen",),
+    ]},
+    "tool output as it arrives": {"steps": [
+        ("type", "run it\r"), ("request", ["run it"]),
+        ("feed", bash_call("echo first; sleep 1; echo second; sleep 1; echo third"), delta("tool_calls"), END),
+        ("wait", "first"), ("screen",), ("wait", "second"), ("screen",), ("request", ["run it"]), ("screen",),
+        ANSWER, ("wait", "All done"), ("screen",),
+    ]},
+    "interrupted tool": {"steps": [
+        ("type", "run it\r"), ("request", ["run it"]),
+        ("feed", bash_call("echo first; sleep 30"), delta("tool_calls"), END), ("wait", "first"),
+        ("sleep", 0.5), ("type", "\x1b"), ("wait", "aborted"), ("sleep", 0.3), ("screen",),
+    ]},
+    "user's command": {"steps": [
+        ("type", "!echo first; sleep 1; echo second; sleep 30\r"), ("wait", "first"), ("screen",),
+        ("wait", "second"), ("screen",), ("type", "\x1b"), ("wait", "cancelled"), ("screen",),
+        ("type", "!echo half"), ("sleep", 0.2), ("type", "\x1b"), ("sleep", 0.6), ("screen",),
+    ]},
+    "retry": {"settings": {"retry": {"baseDelayMs": 1500}}, "steps": [
+        ("type", "hello\r"), ("request", ["hello"]), ("feed", 529), ("wait", "Retrying"), ("screen",),
+        ("request", ["hello"]), ("sleep", 0.3), ("screen",), ANSWER, ("wait", "All done"), ("screen",),
+    ]},
+    "retry given up": {"settings": {"retry": {"baseDelayMs": 20000}}, "steps": [
+        ("type", "hello\r"), ("request", ["hello"]), ("feed", 529), ("wait", "Retrying"),
+        ("type", "\x1b"), ("wait", "Retry"), ("sleep", 0.4), ("screen",),
+    ]},
+    "compaction": {"settings": {"compaction": {"keepRecentTokens": 1}}, "steps": [
+        ("type", "hello\r"), ("request", ["hello"]), ANSWER, ("wait", "All done"), ("sleep", 0.3),
+        ("type", "again\r"), ("request", ["hello", "again"]), ANSWER, ("sleep", 0.5),
+        ("type", "/compact\r"), ("wait", "Compacting"), ("screen",), ("type", "\x1b"), ("wait", "cancelled"), ("screen",),
+    ]},
+    "thinking level and model keys": {"steps": [
+        ("type", "\x1b[Z"), ("wait", "Thinking level"), ("screen",), ("type", "\x1b[Z"), ("sleep", 0.3), ("screen",),
+        ("type", "\x10"), ("wait", "Switched to"), ("screen",), ("type", "\x1b[Z"), ("wait", "does not support"), ("screen",),
+    ]},
+    "leaving": {"steps": [
+        ("type", "some text"), ("sleep", 0.2), ("type", "\x03"), ("sleep", 0.6), ("screen",),
+        ("type", "\x03"), ("sleep", 0.1), ("type", "\x03"), ("exit",),
+    ]},
+    "leaving during a run": {"steps": [
+        ("type", "hello\r"), ("request", ["hello"]), ("feed", delta(role="assistant", content="Half")), ("wait", "Half"),
+        ("type", "\x04"), ("exit",),
+    ]},
+}
+
+
+def compare(name):
+    scenario = SCENARIOS[name]
+    results = []
+    with tempfile.TemporaryDirectory(prefix="pi-live-") as directory:
+        for index, command in enumerate((["node", str(pi_root / "packages/coding-agent/dist/cli.js")], [str(candidate)])):
+            screen = Screen(command, scenario, pathlib.Path(directory, str(index)))
+            try:
+                results.append(screen.run(scenario["steps"]))
+            finally:
+                screen.close()
+    return "".join("".join(difflib.unified_diff(left, right, fromfile=f"Pi ({name}, screen {index})",
+                                                tofile=f"Rattle ({name}, screen {index})"))
+                   for index, (left, right) in enumerate(zip(*results, strict=True), 1))
+
+
+def main():
+    names = sys.argv[1:] or list(SCENARIOS)
+    failed = False
+    gate = threading.Semaphore(4)
+    lines = {}
+
+    def work(name):
+        with gate:
+            try:
+                difference = compare(name)
+            except Exception as error:
+                difference = f"{type(error).__name__}: {error}\n"
+            lines[name] = difference
+
+    workers = [threading.Thread(target=work, args=(name,)) for name in names]
+    for worker in workers:
+        worker.start()
+    for name, worker in zip(names, workers):
+        worker.join()
+        print(f"Live screens differ: {name}\n{lines[name]}" if lines[name] else f"Live screens matched: {name}")
+        failed |= bool(lines[name])
+    sys.exit(failed)
+
+
+if __name__ == "__main__":
+    main()
