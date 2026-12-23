@@ -153,7 +153,7 @@ try {
         assert.equal(summarized.result.summary, "fixture checkpoint");
         assert.equal(summarized.calls, 1);
         assert.deepEqual(summarized.result.details, { source: "fixture" });
-        assert.equal(summarized.session.entries.at(-1).fromExtension, true);
+        assert.equal(summarized.session.entries.at(-1).fromHook, true);
         assert.equal(summarized.session.messages.at(-1).content[0].text, "retained answer");
         assert.equal(summarized.result.estimatedTokensAfter,
             summarized.session.messages.reduce((total, message) => total + estimateTokens(message), 0));

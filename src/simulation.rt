@@ -6,10 +6,14 @@ mod cli;
 mod cli_files;
 mod base64;
 mod codemode;
+mod color;
 mod context_files;
 mod credentials;
+mod export_html;
 mod faux;
 mod fuzzy;
+mod grapheme;
+mod grapheme_data;
 mod http;
 mod json;
 mod login_dialog;
@@ -30,6 +34,8 @@ mod system_prompt;
 mod tools;
 mod transcript;
 mod trust;
+mod width;
+mod wrap;
 
 use json::Value;
 use models::field;
@@ -289,6 +295,10 @@ fn main() -> u8 {
                 session.set_message_end_hook(params);
                 Ok(Value::Null)
             }
+            "extension.setMessageStartHook" => {
+                session.set_message_start_hook(params);
+                Ok(Value::Null)
+            }
             "extension.setBeforeStartHook" => {
                 session.set_before_start_hook(params);
                 Ok(Value::Null)
@@ -473,6 +483,12 @@ fn main() -> u8 {
             "session.getSessionStats" => journal.as_ref().map(|journal| {
                 journal.stats(journal.id(), journal.path().to_str(), selected_model.as_ref().unwrap_or(&Value::Null))
             }).ok_or(("SESSION", "no open session file")),
+            "session.exportToHtml" => (|| {
+                let journal = journal.as_ref().ok_or("no open session file")?;
+                let cwd = std::env::current_dir().map_err(|_| "Could not read working directory")?;
+                let args = cli::Args::parse(&[])?;
+                export_html::write(journal, &args, &cwd, &cwd, &cwd, false, &model_settings, field(&params, "path")).map(Value::Text)
+            })().map_err(|message| ("SESSION", message)),
             "session.buildSessionProjection" => journal.as_ref().map(session_file::Journal::projection)
                 .ok_or(("SESSION", "no open session file")),
             "session.beginPromptPreflight" if navigation => Err(("BUSY", agent::PROMPT_COMPACTION_BUSY)),
@@ -513,6 +529,11 @@ fn main() -> u8 {
                 let journal = journal.as_mut().ok_or("no open session file")?;
                 let id = field(&params, "entryId").ok_or("expected session entry ID")?;
                 journal.append_custom_message(id, &params)?;
+                Ok(journal.state())
+            })().map_err(|message| ("SESSION", message)),
+            "session.appendUsage" => (|| {
+                let journal = journal.as_mut().ok_or("no open session file")?;
+                journal.append_usage(field(&params, "entryId").ok_or("expected session entry ID")?, &params)?;
                 Ok(journal.state())
             })().map_err(|message| ("SESSION", message)),
             "session.appendInfo" | "session.setSessionName" => (|| {
@@ -595,6 +616,7 @@ fn main() -> u8 {
             "session.abortCustomBash" | "session.isCustomBashRunning" =>
                 session_custom_bash(method, &params, &mut bash_runs, journal.as_mut(), &mut session)
                     .map_err(|message| ("SESSION", message)),
+            "session.queueAgentMessage" => session.queue_message(&params).map_err(|message| ("PARAMS", message)),
             "session.addCustom" => session.add_custom(&params, journal.as_mut())
                 .map_err(|message| ("SESSION", message)),
             "session.summarize" | "session.autoCompact" => {
@@ -607,7 +629,11 @@ fn main() -> u8 {
                         let provider = field(model, "provider").unwrap_or("");
                         let custom = matches!(json::get(&params, "callback"), Some(Value::Number(_)));
                         let registry = registry.as_ref().unwrap();
-                        match resolve_model_auth(registry, provider, &Value::Null, &mut deferred) {
+                        // A caller-supplied resolver runs inside the compaction, where it can be cancelled.
+                        let delegated = matches!(json::get(&params, "authCallback"), Some(Value::Number(_)));
+                        let resolved = if delegated { Ok(Value::Null) }
+                            else { resolve_model_auth(registry, provider, &Value::Null, &mut deferred) };
+                        match resolved {
                             Err(message) => Err(("AUTH", message)),
                             Ok(resolution) => {
                                 let mut auth = json::get(&resolution, "auth").cloned().filter(|auth| json::get(auth, "headers").is_some() ||
@@ -615,7 +641,7 @@ fn main() -> u8 {
                                 if let (Some(Value::Object(fields)), Some(env)) = (&mut auth, json::get(&resolution, "env")) {
                                     json::set_entry(fields, String::from("env"), env.clone());
                                 }
-                                if auth.is_none() && !custom && !configured_auth {
+                                if auth.is_none() && !custom && !delegated && !configured_auth {
                                     Err(("AUTH", "No API key found"))
                                 } else {
                                     let request_model = models::model_with_auth(model, auth.as_ref());
@@ -856,6 +882,9 @@ fn summarize_faux_branch(session: &mut agent::Session, params: &Value, model: &V
 }
 
 fn stream_fixture(registry: &models::Registry, params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+    if let Some(request) = json::get(params, "resolveAuth") {
+        return resolve_model_auth(registry, field(request, "provider").ok_or("expected provider ID")?, request, deferred);
+    }
     registry.stream_fixture(params, |provider, request| resolve_model_auth(registry, provider, request, deferred))
         .and_then(|(callback, args)| fixture_callback(&callback, "callback", args, deferred))
 }

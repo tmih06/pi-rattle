@@ -81,7 +81,8 @@ export class NativeSimulation {
                     request.reject(new Error(code === "BUSY" ? message : `Native ${code}: ${message}`));
                 } else {
                     if (request.method === "tool.run" || request.method === "bash.custom" || request.method === "cli.parse" || request.method === "settings.providerRetry" || request.method === "settings.memory.reload" || request.method === "extensions.loadInline" || request.method.startsWith("resources.") || request.method.startsWith("settings.disk.") || request.method === "text.splitBom" || request.method.startsWith("find.") || (request.method.startsWith("session.") &&
-                        request.method !== "session.open" && request.method !== "session.applySettings")) this.operations++;
+                        request.method !== "session.open" && request.method !== "session.applySettings" &&
+                        !request.setup)) this.operations++;
                     if (request.method === "models.getProviderAuthStatus" || request.method === "models.renderSelector" ||
                         request.method === "login.render" || request.method === "models.scopedOrderInput" ||
                         request.method.startsWith("transcript.")) this.operations++;
@@ -159,7 +160,12 @@ export class NativeSimulation {
         this.#pending.clear();
     }
 
-    request(method, params = null) {
+    // Setup requests answer no assertion, so they do not count as native operations.
+    setup(method, params) {
+        return this.request(method, params, true);
+    }
+
+    request(method, params = null, setup = false) {
         if (this.#fault) return Promise.reject(this.#fault);
         const id = ++this.#next;
         const line = JSON.stringify({ id, method, params }) + "\n";
@@ -168,7 +174,7 @@ export class NativeSimulation {
                 this.#fail(new Error(`Native simulation timed out: ${method}`));
                 this.#child.kill("SIGKILL");
             }, 3000);
-            this.#pending.set(id, { method, resolve, reject, timer });
+            this.#pending.set(id, { method, resolve, reject, timer, setup });
             this.#child.stdin.write(line);
             if (method === "session.abort") {
                 for (const controller of this.#toolSignals.values()) controller.abort();

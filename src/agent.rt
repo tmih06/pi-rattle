@@ -34,9 +34,12 @@ pub struct Session {
     compact_overrides: Vec<(String, Value)>,
     overflow_recovery_attempted: bool,
     compaction_hooks: Value,
+    message_start_hook: Value,
     message_end_hook: Value,
     before_start_hook: Value,
     next_turn_custom: Vec<Value>,
+    queued_steer: VecDeque<Value>,
+    queued_follow_up: VecDeque<Value>,
     routing_models: Vec<Value>,
     pub prompt_preflights: usize,
 }
@@ -79,8 +82,8 @@ impl Session {
             configured_mcp_builtins: Vec::new(), mcp_tools: crate::mcp::DirectTools::default(),
             codemode_only: false,
             tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, overflow_recovery_attempted: false,
-            compact_overrides: Vec::new(), compaction_hooks: Value::Null, message_end_hook: Value::Null,
-            before_start_hook: Value::Null, next_turn_custom: Vec::new(), routing_models: Vec::new(), prompt_preflights: 0 }
+            compact_overrides: Vec::new(), compaction_hooks: Value::Null, message_start_hook: Value::Null, message_end_hook: Value::Null,
+            before_start_hook: Value::Null, next_turn_custom: Vec::new(), queued_steer: VecDeque::new(), queued_follow_up: VecDeque::new(), routing_models: Vec::new(), prompt_preflights: 0 }
     }
 
     pub fn set_routing_models(&mut self, catalog: Value) {
@@ -169,6 +172,24 @@ impl Session {
         Ok(object([("all", Value::Array(all)), ("active", Value::Array(active)), ("callable", Value::Array(callable)),
             ("modelTools", model_tools), ("warning", warning.map(text).unwrap_or(Value::Null)),
             ("schemaWarning", self.mcp_tools.schema_warning().map(Value::Text).unwrap_or(Value::Null))]))
+    }
+
+    /// Queues a message on the idle agent; the next run or compaction continuation delivers it.
+    pub fn queue_message(&mut self, params: &Value) -> Result<Value, &'static str> {
+        let message @ Value::Object(_) = json::get(params, "message").ok_or("expected queued message")? else {
+            return Err("expected queued message");
+        };
+        let queue = match value_field(params, "queue") {
+            Some("steer") => &mut self.queued_steer,
+            Some("followUp") => &mut self.queued_follow_up,
+            _ => return Err("expected message queue"),
+        };
+        queue.push_back(message.clone());
+        Ok(number((self.queued_steer.len() + self.queued_follow_up.len()) as u64))
+    }
+
+    pub fn set_message_start_hook(&mut self, callback: Value) {
+        self.message_start_hook = callback;
     }
 
     pub fn set_message_end_hook(&mut self, callback: Value) {
@@ -389,12 +410,13 @@ impl Session {
         };
         let tokens = self.messages.iter().map(session_file::estimate).sum();
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
-            &self.message_end_hook, &mut self.tool_loadout);
+            &self.message_start_hook, &self.message_end_hook, &mut self.tool_loadout);
         control.compaction_only = true;
         control.prompt_preflights = Some(&mut self.prompt_preflights);
         control.routing_models = &self.routing_models;
         control.summary_callback = json::get(params, "callback").cloned();
         control.summary_auth = auth.cloned();
+        control.summary_auth_callback = json::get(params, "authCallback").cloned();
         control.stream_fixture = Some(stream_fixture);
         control.compaction_aborted = matches!(json::get(params, "aborted"), Some(Value::Bool(true)));
         let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, reason, instructions, &self.retry,
@@ -404,7 +426,8 @@ impl Session {
             Err(error) if reason == "manual" => return Err(error),
             Err(_) => Value::Null,
         };
-        let retry = will_retry && !matches!(&result, Value::Null);
+        let queued = reason != "manual" && !(self.queued_steer.is_empty() && self.queued_follow_up.is_empty());
+        let retry = (will_retry || queued) && !matches!(&result, Value::Null);
         self.messages = journal.messages();
         Ok(object([("result", result), ("session", journal.state()), ("lastAssistantText", Self::last_assistant_text(&self.messages)),
             ("calls", number(control.faux.calls() as u64)), ("pending", number(control.faux.pending() as u64)),
@@ -459,7 +482,7 @@ impl Session {
                              -> Result<Value, &'static str> {
         let mut loadout = None;
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all,
-            &self.compaction_hooks, &self.message_end_hook, &mut loadout);
+            &self.compaction_hooks, &self.message_start_hook, &self.message_end_hook, &mut loadout);
         control.compaction_only = true;
         control.prompt_preflights = Some(&mut self.prompt_preflights);
         control.summary_auth = auth.cloned();
@@ -496,7 +519,7 @@ impl Session {
         let mut faux = Provider::new();
         let mut deferred = VecDeque::new();
         let mut control = Control::new(&mut deferred, &mut faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
-            &self.message_end_hook, &mut self.tool_loadout);
+            &self.message_start_hook, &self.message_end_hook, &mut self.tool_loadout);
         (control.steer, control.follow_up) = transport.take_pending();
         control.transport = Some(transport);
         let result = generate_compaction(journal, model, keep_from.as_str(), &history, tokens, "manual", instructions, &self.retry,
@@ -583,9 +606,11 @@ impl Session {
         }
         let mut next_turn_position = current.len();
         let mut control = Control::new(deferred, faux, &mut self.steering_all, &mut self.follow_up_all, &self.compaction_hooks,
-            &self.message_end_hook, &mut self.tool_loadout);
+            &self.message_start_hook, &self.message_end_hook, &mut self.tool_loadout);
         control.prompt_preflights = Some(&mut self.prompt_preflights);
         control.routing_models = &self.routing_models;
+        control.steer.append(&mut self.queued_steer);
+        control.follow_up.append(&mut self.queued_follow_up);
         control.transport = transport;
         control.mcp_tools = Some(&mut self.mcp_tools);
         if mcp_startup_timed_out {
@@ -689,7 +714,7 @@ impl Session {
             }
             for message in &mut current {
                 if json::get(message, "role").and_then(json::text) == Some("user") { recovered = false; }
-                control.emit_message("message_start", message)?;
+                control.open_message(message)?;
                 control.close_message(message)?;
                 additions.push(message.clone());
             }
@@ -1035,7 +1060,7 @@ impl Session {
                 let window = setting(&last_model, "contextWindow", 0);
                 let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, &last_model, reserve, keep);
                 let reserve = if virtual_request { physical_reserve(window, reserve) } else { reserve };
-                if let Some(tokens) = threshold_tokens(&self.messages, &last_model, reserve) {
+                if let Some(tokens) = threshold_tokens(&self.messages, &last_model, reserve, journal.last_compaction_time()) {
                     if let Some((keep_from, history, split)) = journal.prepare_compaction(keep) {
                         let filled = self.messages.iter().rev().find(|message| value_field(message, "role") == Some("assistant"))
                             .and_then(|message| json::get(message, "usage"))
@@ -1099,9 +1124,11 @@ fn compaction_tokens(entry: Option<&Value>, reserve: u64, keep: u64) -> (u64, u6
         .unwrap_or((reserve, keep))
 }
 
-fn threshold_tokens(messages: &[Value], model: &Value, reserve: u64) -> Option<u64> {
+/// A response older than the latest compaction describes the context from before it, so its usage says nothing now.
+fn threshold_tokens(messages: &[Value], model: &Value, reserve: u64, compacted: u64) -> Option<u64> {
     let assistant = messages.iter().rev().find(|message| json::get(message, "role").and_then(json::text) == Some("assistant"))?;
-    if json::get(assistant, "stopReason").and_then(json::text) != Some("stop") { return None; }
+    if json::get(assistant, "stopReason").and_then(json::text) != Some("stop") ||
+        (compacted > 0 && setting(assistant, "timestamp", u64::MAX) <= compacted) { return None; }
     let tokens = usage_tokens(assistant);
     let tokens = if tokens > 0 { tokens } else { messages.iter().map(session_file::estimate).sum() };
     let window = setting(model, "contextWindow", 0);
@@ -1198,7 +1225,7 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, his
                 if let Some(entry) = journal.leaf_entry() {
                     let event = object([("type", text("session_compact")), ("reason", text(reason)),
                         ("willRetry", Value::Bool(will_retry)), ("compactionEntry", entry.clone()),
-                        ("fromExtension", Value::Bool(matches!(json::get(entry, "fromExtension"), Some(Value::Bool(true))))),
+                        ("fromExtension", Value::Bool(matches!(json::get(entry, "fromHook"), Some(Value::Bool(true))))),
                         ("session", journal.state())]);
                     control.compaction_hook("session_compact", event)?;
                 }
@@ -1235,6 +1262,13 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, keep_from: &str, his
 fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, history: &[Value], prefix: &[Value], tokens: u64,
                         reason: &str, instructions: Option<&str>, retry: &Retry,
                         control: &mut Control<'_>) -> Result<(Result<Value, String>, bool), &'static str> {
+    if let Some(callback @ Value::Number(_)) = control.summary_auth_callback.clone() {
+        let reply = control.extension_hook(callback, object([("provider", json::get(model, "provider").cloned().unwrap_or(Value::Null)),
+            ("id", json::get(model, "id").cloned().unwrap_or(Value::Null))]))?;
+        if control.compaction_cancelled() { return Ok((Err(String::from("Compaction cancelled")), true)); }
+        if let Some(error) = value_field(&reply, "error") { return Ok((Err(String::from(error)), false)); }
+        control.summary_auth = json::get(&reply, "auth").filter(|auth| matches!(auth, Value::Object(_))).cloned();
+    }
     let custom_stream = matches!(control.summary_callback, Some(Value::Number(_)));
     let live = control.transport.is_some();
     let first = if history.is_empty() { prefix } else { history };
@@ -1541,7 +1575,7 @@ fn is_system(message: &Value) -> bool {
     json::get(message, "role").and_then(json::text) == Some("system")
 }
 
-fn replay_system(messages: &[Value]) -> Option<Value> {
+pub fn replay_system(messages: &[Value]) -> Option<Value> {
     let mut content = Vec::new();
     let mut sections = Vec::new();
     let mut tools = Vec::new();
@@ -1974,7 +2008,7 @@ fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Optio
             if let Some(value) = json::get(&result, key) { fields.push((String::from(key), value.clone())); }
         }
         let mut message = Value::Object(fields);
-        control.emit_message("message_start", &message)?;
+        control.open_message(&message)?;
         control.close_message(&mut message)?;
         Ok((message, terminate))
 }
@@ -2012,7 +2046,7 @@ fn apply_tool_result_hooks(name: &str, id: &str, args: &Value, result: &mut Valu
 
 fn stream_assistant(mut assistant: Value, control: &mut Control<'_>) -> Result<Value, &'static str> {
     if control.aborted {
-        control.emit_message("message_start", &assistant)?;
+        control.open_message(&assistant)?;
         return Ok(assistant);
     }
     let (deltas, stream_usage) = if control.transport.is_some() {
@@ -2037,7 +2071,7 @@ fn stream_assistant(mut assistant: Value, control: &mut Control<'_>) -> Result<V
     }
     json::set_entry(&mut fields, String::from("stopReason"), text("pending"));
     json::set_entry(&mut fields, String::from("content"), Value::Array(Vec::new()));
-    control.emit_message("message_start", &Value::Object(fields.clone()))?;
+    control.open_message(&Value::Object(fields.clone()))?;
     if stream_usage.is_some() {
         if let Some(usage) = json::get(&assistant, "usage") { json::set_entry(&mut fields, String::from("usage"), usage.clone()); }
     }
@@ -2158,12 +2192,14 @@ struct Control<'a> {
     aborted: bool,
     retry_cancelled: bool,
     compaction_hooks: &'a Value,
+    message_start_hook: &'a Value,
     message_end_hook: &'a Value,
     tool_loadout: &'a mut Option<Value>,
     run_system_prompt: Option<String>,
     reasoning: Option<Value>,
     summary_callback: Option<Value>,
     summary_auth: Option<Value>,
+    summary_auth_callback: Option<Value>,
     stream_fixture: Option<&'a mut StreamFixture<'a>>,
     compacting: bool,
     compaction_only: bool,
@@ -2180,9 +2216,9 @@ struct Control<'a> {
 
 impl<'a> Control<'a> {
  fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
-        compaction_hooks: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
+        compaction_hooks: &'a Value, message_start_hook: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
     Self { deferred, faux, transport: None, mcp_tools: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
-        compaction_hooks, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, summary_auth: None, stream_fixture: None, compacting: false, compaction_only: false, compaction_aborted: false,
+        compaction_hooks, message_start_hook, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, summary_auth: None, summary_auth_callback: None, stream_fixture: None, compacting: false, compaction_only: false, compaction_aborted: false,
         keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(),
         passive_custom: Vec::new(), tool_replies: Vec::new(), routing_models: &[], prompt_preflights: None }
  }
@@ -2323,9 +2359,22 @@ impl<'a> Control<'a> {
     self.emit(object([("type", text(kind)), ("message", message.clone())]))
  }
 
+ /// Extensions see a message start before the session's own subscribers do.
+ fn open_message(&mut self, message: &Value) -> Result<(), &'static str> {
+    if !self.aborted {
+        if let Value::Array(callbacks) = self.message_start_hook.clone() {
+            for callback in callbacks {
+                self.extension_hook(callback, object([("type", text("message_start")), ("message", message.clone())]))?;
+                if self.aborted { break; }
+            }
+        }
+    }
+    self.emit_message("message_start", message)
+ }
+
  fn close_message(&mut self, message: &mut Value) -> Result<(), &'static str> {
     let mut replaced = false;
-    if !self.aborted && !is_system(message) {
+    if !self.aborted {
         if let Value::Array(callbacks) = self.message_end_hook.clone() {
             for callback in callbacks {
                 let result = self.extension_hook(callback, object([("type", text("message_end")), ("message", message.clone())]))?;
@@ -2444,6 +2493,11 @@ impl<'a> Control<'a> {
                 } else {
                     self.stream_fixture.as_mut().unwrap()(params, self.deferred)
                 };
+                respond(id, result)?;
+            }
+            Some("models.getAuth") if self.stream_fixture.is_some() => {
+                let request = object([("resolveAuth", json::get(&reply, "params").cloned().unwrap_or(Value::Null))]);
+                let result = self.stream_fixture.as_mut().unwrap()(&request, self.deferred);
                 respond(id, result)?;
             }
             Some("faux.setResponses" | "faux.appendResponses") => {

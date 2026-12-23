@@ -14,7 +14,10 @@ describe("regression #5596: missing configured theme export", () => {
         expect(existsSync(outputPath)).toBe(true);
         expect(JSON.parse(readFileSync(join(agent, "settings.json"), "utf8")).theme).toBe("missing-theme");
         const html = readFileSync(outputPath, "utf8");
-        expect(html).toContain("background:#18181e");
-        expect(html).toContain("<pre>hello</pre>");
+        expect(html).toContain("--exportPageBg: rgb(0, 0, 0);");
+        const data = /<script id="session-data" type="application\/json">([^<]*)<\/script>/.exec(html)?.[1] ?? "";
+        const session = JSON.parse(Buffer.from(data, "base64").toString("utf8"));
+        expect(session.entries.findLast(({ type }: { type: string }) => type === "message").message)
+            .toMatchObject({ role: "assistant", content: [{ type: "text", text: "hello" }] });
     });
 });

@@ -2,6 +2,7 @@ import { createAssistantMessageEventStream, getCurrentSystemMessage, validateToo
 import { runToolCall } from "@earendil-works/pi-agent-core";
 import type { AgentToolCall, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -10,7 +11,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionBindings, PromptOptions } from "../../src/core/agent-session.ts";
 import type { BashResult } from "../../src/core/bash-executor.ts";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
-import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent, SessionCompactFailedEvent, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
+import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionToolContext, MessageEndEvent, MessageEndEventResult, MessageStartEvent, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent, SessionCompactFailedEvent, SessionShutdownEvent, SessionStartEvent, ToolLoadout } from "../../src/core/extensions/types.ts";
 import type { ExtensionCommandContext, ExtensionError, InputEvent, InputEventResult, McpServersChangeEvent, PendingNamespace, ToolCallEvent, ToolCallEventResult, ToolRendererResolver, ToolRenderers, ToolResultEvent, ToolResultEventResult, TurnStartEvent } from "../../src/core/extensions/types.ts";
 import type { AgentSettledEvent, SessionBeforeTreeEvent, SessionBeforeTreeResult, SessionTreeEvent } from "../../src/core/extensions/types.ts";
 import type { AgentBeforeSettleEvent, AgentEndEvent, AgentStartEvent, CustomMessageEntryDraft, SessionBoundaryDraft, TurnEndEvent, TurnEndEventResult } from "../../src/core/extensions/types.ts";
@@ -71,6 +72,8 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         sequentialTools: options.tools?.filter((tool) => tool.executionMode === "sequential").map((tool) => tool.name),
     });
     const resources = options.resourceLoader;
+    // The session's own loader: reading extensions, skills and prompts again is what a reload does.
+    const defaultLoader = { reload: async () => { await installExtensions(true); } };
     const fixtureExtensions = resources?.getExtensions();
     if (fixtureExtensions?.extensions.length || fixtureExtensions?.errors.length) {
         const kinds = ["resourceLoader", "sessionManager"] as const;
@@ -78,10 +81,11 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
     }
     const sessionPath = join(tempDir, "session.jsonl");
     const fixture = options.sessionManager;
-    if (fixture) {
-        writeFileSync(sessionPath, [fixture.getHeader(), ...fixture.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+    function writeFixture(manager: NonNullable<typeof fixture>) {
+        writeFileSync(sessionPath, [manager.getHeader(), ...manager.getEntries()].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
             { mode: 0o600 });
     }
+    if (fixture) writeFixture(fixture);
     let journal = await native.request("session.open", { path: sessionPath, ...(fixture && { leafId: fixture.getLeafId() }) });
     let nativeMcpTools: {
         all: ReturnType<Harness["session"]["getAllTools"]>; active: string[]; callable: string[];
@@ -95,6 +99,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         });
     type SessionEntry = ReturnType<Harness["sessionManager"]["getEntries"]>[number];
     const pendingEntries = new Map<string, SessionEntry>();
+    const pendingAppends = new Map<string, [string, unknown]>();
     let pendingLeaf: { id: string | null } | undefined;
     const entries = () => [...journal.entries, ...pendingEntries.values()];
     const leafId = () => pendingLeaf ? pendingLeaf.id : journal.leafId;
@@ -115,14 +120,30 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         do { id = randomUUID().replaceAll("-", "").slice(0, 8); }
         while (pendingEntries.has(id) || journal.entries.some((entry: SessionEntry) => entry.id === id));
         pendingEntries.set(id, makeEntry({ id, parentId: leafId(), timestamp: new Date().toISOString() }));
+        pendingAppends.set(id, [method, { entryId: id, ...params }]);
         const leaf = pendingLeaf = { id };
         write = write.then(async () => {
             journal = await native.request(method, { entryId: id, ...params });
             pendingEntries.delete(id);
+            pendingAppends.delete(id);
             if (pendingLeaf === leaf) pendingLeaf = undefined;
         });
         void write.catch(() => {});
         return id;
+    }
+    /** Replays appends that are still in flight into a second native journal, for callers that need the context synchronously. */
+    function projectPendingEntries() {
+        const directory = mkdtempSync(join(tempDir, "projection-"));
+        const path = join(directory, "session.jsonl");
+        writeFileSync(path, [journal.header, ...journal.entries].map((entry) => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+        const requests: [string, unknown][] = [["hello", 1], ["init", { authPath: join(directory, "auth.json") }],
+            ["session.open", { path, leafId: journal.leafId }], ...pendingAppends.values()];
+        const { stdout } = spawnSync(process.env.PI_RATTLE_SIMULATION!, [], { cwd: directory, encoding: "utf8",
+            input: requests.map(([method, params], id) => JSON.stringify({ id, method, params }) + "\n").join("") });
+        const replies = stdout.trim().split("\n").map((line) => JSON.parse(line));
+        const failed = replies.find(({ error }) => error);
+        if (failed || replies.length !== requests.length) throw new Error(`Native projection failed: ${failed?.error.message ?? stdout}`);
+        return replies.at(-1).result;
     }
     type Model = Harness["models"][number];
     type ProviderConfig = Parameters<Harness["session"]["modelRuntime"]["registerProvider"]>[1];
@@ -241,7 +262,8 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         },
         async getAuth(target: string | Model, options?: { signal?: AbortSignal; apiKey?: string; env?: Record<string, string>; minOAuthValidityMs?: number }) {
             options?.signal?.throwIfAborted();
-            await write;
+            // Writes queued while a compaction resolves its auth run after it, so waiting for them here would never end.
+            if (!resolvingAuth) await write;
             options?.signal?.throwIfAborted();
             const model = typeof target === "string" ? undefined : target;
             return (await native.request("models.getAuth", {
@@ -250,12 +272,15 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 apiKey: options?.apiKey, env: options?.env, minOAuthValidityMs: options?.minOAuthValidityMs,
             })) ?? undefined;
         },
+        async settleCredentialWrites() { await write; },
         async refresh(options?: { signal?: AbortSignal }) {
             await write;
             if (!options?.signal?.aborted) catalog = await native.request("models.reload");
             return { aborted: options?.signal?.aborted ?? false, errors: new Map() };
         },
     };
+    let resolvingAuth = false;
+    const nativeGetAuth = modelRuntime.getAuth;
     let model: Model | undefined = (journal.model && findModel(journal.model.provider, journal.model.modelId)) || models[0];
     let thinkingLevel: ThinkingLevel = journal.thinkingLevel;
     let modelSettings = { ...options.settings };
@@ -454,7 +479,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             tool.promptGuidelines ? [[name, tool.promptGuidelines]] : [])),
     });
     let basePromptOptions = buildPromptOptions();
-    function applyToolLoadout() {
+    function applyToolLoadout(setup = false) {
         const loadout = getToolLoadout();
         activeToolNames = loadout.declared.map(({ name }) => name);
         hiddenDeclarations = new Set();
@@ -482,7 +507,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             turnStart: turnStartCallback, turnEnd: turnEndCallback, beforeSettle: beforeSettleCallback,
             agentStart: agentStartCallback, agentEnd: agentEndCallback, context: contextCallbacks, routeModel: routeModelCallback, prepareRequest: prepareRequestCallback };
         write = write.then(async () => {
-            const modelTools = await native.request("session.setToolLoadout", params);
+            const modelTools = await (setup ? native.setup("session.setToolLoadout", params) : native.request("session.setToolLoadout", params));
             if (options.nativeCodemode && modelTools) {
                 declaredTools = declaredTools.map((tool) => ({
                     ...tool, description: modelTools.find(({ name }: { name: string }) => name === tool.name)?.description ?? tool.description,
@@ -593,6 +618,11 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         void result.catch(() => {});
         return result;
     }
+    function queueAgentMessage(queue: "steer" | "followUp", message: Harness["session"]["messages"][number]) {
+        const params = { queue, message: structuredClone(message) };
+        write = write.then(async () => { pendingMessageCount = await native.request("session.queueAgentMessage", params); });
+        void write.catch(() => {});
+    }
     const agent = {
         streamFunction: undefined as Harness["session"]["agent"]["streamFunction"] | undefined,
         get prepareRequest() { return prepareRequest; },
@@ -611,6 +641,8 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             applyToolLoadout();
         },
         hasQueuedMessages: () => pendingMessageCount > 0,
+        steer: (message: Harness["session"]["messages"][number]) => queueAgentMessage("steer", message),
+        followUp: (message: Harness["session"]["messages"][number]) => queueAgentMessage("followUp", message),
         subscribe(listener: (event: Harness["events"][number]) => void) {
             listeners.add(listener);
             return () => { listeners.delete(listener); };
@@ -653,6 +685,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
     let steering: readonly string[] = [];
     let followUp: readonly string[] = [];
     let pendingMessageCount = 0;
+    let runSettled: Promise<void> | undefined;
     let onStarted: (() => void) | undefined;
     const faux = { state: { callCount: 0 } };
     let onSessionName: (event: { type: "session_info_changed"; name: string | undefined }) => void = () => {};
@@ -744,6 +777,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         const compactedHandlers = new Set<Handler<SessionCompactEvent, void>>();
         const compactFailedHandlers = new Set<Handler<SessionCompactFailedEvent, void>>();
         const messageHandlers = new Set<MessageHandler>();
+        const messageStarts = new Set<Handler<MessageStartEvent, void>>();
         const startHandlers = new Set<StartHandler>();
         const toolCalls = new Set<ToolCallHandler>();
         const toolResults = new Set<ToolResultHandler>();
@@ -897,6 +931,10 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                     }
                 });
             },
+            appendUsage(record: Parameters<ExtensionAPI["appendUsage"]>[0]) {
+                const fields = structuredClone(record);
+                appendEntry("session.appendUsage", (base) => ({ ...base, ...fields, type: "usage" }), fields);
+            },
             getMcpServers: () => [...mcpServers.values()],
             sendUserMessage(content: Parameters<ExtensionAPI["sendUserMessage"]>[0], options?: Parameters<ExtensionAPI["sendUserMessage"]>[1]) {
                 const delivery = session.sendUserMessage(content, options).catch((error) => reportExtensionError("sendUserMessage", error));
@@ -935,7 +973,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 void entry.ready.then(finish, finish);
             },
             getPendingNamespaces: () => [...pendingNamespaces.values()],
-            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void> | Handler<InputEvent, InputEventResult> | Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult> | Handler<SessionTreeEvent, void> | Handler<AgentSettledEvent, void> | Handler<ModelSelectEvent, void> | Handler<SessionCompactEvent, void> | Handler<SessionCompactFailedEvent, void>) {
+            on(event: string, handler: CompactHandler | MessageHandler | StartHandler | ToolCallHandler | ToolResultHandler | Handler<SessionStartEvent, void> | Handler<SessionShutdownEvent, void> | Handler<TurnStartEvent, void> | Handler<McpServersChangeEvent, void> | Handler<InputEvent, InputEventResult> | Handler<SessionBeforeTreeEvent, SessionBeforeTreeResult> | Handler<SessionTreeEvent, void> | Handler<AgentSettledEvent, void> | Handler<ModelSelectEvent, void> | Handler<SessionCompactEvent, void> | Handler<SessionCompactFailedEvent, void> | Handler<MessageStartEvent, void>) {
                 if (event === "model_select") {
                     const id = ++nextCallback;
                     const callback = handler as Handler<ModelSelectEvent, void>;
@@ -973,6 +1011,11 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                     const registered = handler as Handler<SessionCompactFailedEvent, void>;
                     compactFailedHandlers.add(registered);
                     return () => { compactFailedHandlers.delete(registered); };
+                }
+                if (event === "message_start") {
+                    const registered = handler as Handler<MessageStartEvent, void>;
+                    messageStarts.add(registered);
+                    return () => { messageStarts.delete(registered); };
                 }
                 if (event === "message_end") {
                     messageHandlers.add(handler as MessageHandler);
@@ -1374,6 +1417,17 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         if (Object.keys(compactionHooks).length || reloading) {
             await native.request("extension.setCompactionHooks", compactionHooks);
         }
+        if (messageStarts.size > 0 || reloading) {
+            await native.request("extension.setMessageStartHook", [...messageStarts].map((handler) => {
+                const id = ++nextCallback;
+                native.callbacks.set(id, async (event: MessageStartEvent) => {
+                    try { await handler(event, hookContext); }
+                    catch (error) { reportExtensionError(event.type, error); }
+                    return null;
+                });
+                return id;
+            }));
+        }
         if (messageHandlers.size > 0) {
             const ids = [...messageHandlers].map((handler) => {
                 const id = ++nextCallback;
@@ -1433,6 +1487,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         }
     }
     await installExtensions();
+    if (!options.tools && !options.nativeMcpServers && !options.nativeCodemode && !bridgedTools) applyToolLoadout(true);
     await write;
     function enqueue(method: string, responses: Parameters<Harness["setResponses"]>[0]) {
         const steps = responses.map((response) => {
@@ -1497,7 +1552,15 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 isStreaming = true;
                 onStarted = () => options?.preflightResult?.("started");
             }
+            const run = Promise.withResolvers<void>();
+            const queued = runSettled !== undefined;
+            if (!queued) runSettled = run.promise;
+            const finish = () => {
+                if (!queued) runSettled = undefined;
+                run.resolve();
+            };
             const snapshot = await native.request("session.prompt", [input, { ...options, textBlock: true, customMessage }]).catch((error) => {
+                finish();
                 if (onStarted) {
                     onStarted = undefined;
                     isStreaming = false;
@@ -1508,11 +1571,13 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 throw error;
             });
             if (snapshot.queued) {
+                finish();
                 options?.preflightResult?.("queued");
                 return "queued";
             }
             messages = snapshot.messages;
             journal = snapshot.session;
+            finish();
             if (nativeMcpTools) nativeMcpTools = await native.request("session.restoreMcpToolLoads");
             hasPendingBashMessages = false;
             await write;
@@ -1550,11 +1615,23 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 }
             });
         }
+        // A replaced getAuth is the test's own resolver, so the native compaction asks it for the request auth.
+        const authCallback = modelRuntime.getAuth === nativeGetAuth ? undefined : ++nextCallback;
+        if (authCallback !== undefined) native.callbacks.set(authCallback, async ({ provider, id }) => {
+            resolvingAuth = true;
+            try {
+                return { auth: (await modelRuntime.getAuth(findModel(provider, id) ?? provider, { signal: controller.signal })) ?? null };
+            } catch (error) {
+                return { error: error instanceof Error ? error.message : String(error) };
+            } finally {
+                resolvingAuth = false;
+            }
+        });
         let run: Promise<any> | undefined;
         try {
             await write;
             if (!automatic && isStreaming) await native.request("session.abort");
-            const params = { ...automatic, instructions, callback, aborted: controller.signal.aborted };
+            const params = { ...automatic, instructions, callback, authCallback, aborted: controller.signal.aborted };
             run = native.request(automatic ? "session.autoCompact" : "session.summarize", params);
             compactionRun = run;
             const snapshot = await run;
@@ -1573,6 +1650,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             throw error;
         } finally {
             if (callback !== undefined) native.callbacks.delete(callback);
+            if (authCallback !== undefined) native.callbacks.delete(authCallback);
             if (standaloneCompaction === controller) standaloneCompaction = undefined;
             if (compactionRun === run) compactionRun = undefined;
         }
@@ -1785,9 +1863,18 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 await prompt(text, promptOptions);
             };
             if (key === "messages") return messages;
-            if (key === "resourceLoader" && resources) return resources;
+            if (key === "resourceLoader") return resources ?? defaultLoader;
             if (key === "agent") return agent;
             if (key === "modelRuntime") return modelRuntime;
+            if (key === "exportToHtml") return async (output?: string) => {
+                await write;
+                // The test may have appended to the manager it passed in, which the native journal copied when it opened.
+                if (fixture && fixture.getEntries().length > journal.entries.length) {
+                    writeFixture(fixture);
+                    journal = await native.request("session.open", { path: sessionPath, leafId: fixture.getLeafId() });
+                }
+                return native.request("session.exportToHtml", { path: output });
+            };
             if (key === "getSessionStats") return async () => {
                 await write;
                 return native.request("session.getSessionStats");
@@ -1834,7 +1921,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 for (const { callback } of commands.splice(0)) native.callbacks.delete(callback);
                 mcpServers.clear();
                 reportedMcpServers.clear();
-                await installExtensions(true);
+                await (resources ? installExtensions(true) : defaultLoader.reload());
                 if (extensionBindings) {
                     await options?.beforeSessionStart?.();
                     await emitLifecycle({ type: "session_start", reason: "reload" });
@@ -1902,8 +1989,10 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 void native.request("session.abortCompaction").catch(() => {});
                 compactionSignal?.abort();
             };
+            if (key === "dispose") return () => { listeners.clear(); };
             if (key === "abort") return async () => {
                 const pendingCompaction = compactionRun;
+                const activeRun = runSettled;
                 const abort = native.request("session.abort");
                 navigation?.abort();
                 standaloneCompaction?.abort();
@@ -1911,6 +2000,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 compactionSignal?.abort();
                 await abort;
                 await pendingCompaction?.catch(() => {});
+                await activeRun;
             };
             if (key === "subscribe") return (listener: (event: Harness["events"][number]) => void) => {
                 listeners.add(listener);
@@ -2022,9 +2112,12 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 void write.catch(() => {});
             },
             buildSessionContext: () => {
+                if ([...pendingEntries.values()].some((entry) => entry.type !== "message")) {
+                    const { messages, thinkingLevel, model } = projectPendingEntries();
+                    return { messages, thinkingLevel, model };
+                }
                 const pendingMessages = [...pendingEntries.values()].map((entry) => {
-                    if (entry.type !== "message") throw new Error("Unsupported native simulation: synchronous context projection with pending journal metadata");
-                    return entry.message;
+                    return (entry as Extract<SessionEntry, { type: "message" }>).message;
                 });
                 return { messages: [...journal.messages, ...pendingMessages], thinkingLevel: journal.thinkingLevel, model: journal.model };
             },

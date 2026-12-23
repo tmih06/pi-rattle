@@ -362,6 +362,7 @@ sed -i -e 's|from "../../src/extensions/codemode/execute.ts"|from "./simulation-
     -e 's/^\s*readCodemodeStore(/            await readCodemodeStore(/' \
     -e '1i import { runSessionless } from "./simulation-codemode-store.ts";' "$codemode"
 cp "$root/tests/simulation-codemode-store.ts" "$suite"
+sed -i 's/= harness.session.getSessionStats();/= await harness.session.getSessionStats();/' "$suite/agent-session-extension-usage.test.ts"
 sed -i '/it("manually compacts using an extension-provided summary"/,/^[[:space:]]*it("/{ s/= harness.session.getSessionStats();/= await harness.session.getSessionStats();/; }' \
     "$suite/agent-session-compaction.test.ts"
 runtime="$suite/agent-session-runtime.test.ts"

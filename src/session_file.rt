@@ -163,6 +163,8 @@ pub struct Journal {
 impl Journal {
     pub fn header(&self) -> &Value { &self.header }
 
+    pub fn entries(&self) -> &[Value] { &self.entries }
+
     pub fn in_memory(id: &str) -> Result<Journal, &'static str> {
         let mut journal = Journal::new(None, PathBuf::new(), ephemeral_header(id)?);
         journal.persistent = false;
@@ -601,6 +603,19 @@ impl Journal {
         self.write_entry("session_info", vec![(String::from("name"), Value::Text(sanitize_name(name)))], now(), String::from(id))
     }
 
+    /// Records model-attributed usage that takes no part in the model context.
+    pub fn append_usage(&mut self, id: &str, draft: &Value) -> Result<(), &'static str> {
+        if id.is_empty() || self.by_id.contains_key(id) { return Err("invalid or duplicate session entry ID"); }
+        let mut fields = Vec::new();
+        for name in ["kind", "provider", "model"] {
+            fields.push((String::from(name), text(field(draft, name).ok_or("expected usage attribution")?)));
+        }
+        let usage @ Value::Object(_) = json::get(draft, "usage").ok_or("expected usage")? else { return Err("expected usage"); };
+        fields.push((String::from("usage"), usage.clone()));
+        if let Some(note) = field(draft, "note").filter(|note| !note.is_empty()) { fields.push((String::from("note"), text(note))); }
+        self.write_entry("usage", fields, now(), String::from(id))
+    }
+
     pub fn append_label(&mut self, id: &str, target: &str, label: Option<&str>) -> Result<(), &'static str> {
         if !self.by_id.contains_key(target) { return Err("session entry not found"); }
         if id.is_empty() || self.by_id.contains_key(id) { return Err("invalid or duplicate session entry ID"); }
@@ -770,10 +785,10 @@ impl Journal {
     pub fn last_compaction_time(&self) -> u64 {
         let branch = self.branch_entries();
         branch.iter().rev().find(|entry| field(entry, "type") == Some("compaction"))
-            .and_then(|entry| json::get(entry, "createdAtMs"))
-            .and_then(|value| match value {
-                Value::Number(value) => value.as_str().parse::<u64>().ok(),
-                _ => None,
+            .and_then(|entry| match json::get(entry, "createdAtMs") {
+                Some(Value::Number(value)) => value.as_str().parse::<u64>().ok(),
+                // Pi's own session files only carry the ISO timestamp.
+                _ => field(entry, "timestamp").and_then(parse_timestamp),
             }).unwrap_or(0)
     }
 
@@ -1003,15 +1018,19 @@ impl Journal {
 
     pub fn append_compaction(&mut self, summary: &str, first_kept: Option<Value>, tokens_before: u64,
                          details: Option<&Value>, usage: Option<&Value>, from_extension: bool, id: Option<&str>) -> Result<(), &'static str> {
-        let system = self.messages().into_iter().rev().find(|message| field(message, "role") == Some("system"));
         let millis = now();
+        // The checkpoint carries every prompt section and tool declared so far, not only the latest patch.
+        let system = crate::agent::replay_system(&self.messages()).map(|mut system| {
+            if let Value::Object(fields) = &mut system { json::set_entry(fields, String::from("timestamp"), number(millis)); }
+            system
+        });
         let mut fields = vec![(String::from("summary"), text(summary)), (String::from("tokensBefore"), number(tokens_before)),
             (String::from("createdAtMs"), number(millis))];
         if let Some(first_kept) = first_kept { fields.push((String::from("firstKeptEntryId"), first_kept)); }
         if let Some(system) = system { fields.push((String::from("systemMessage"), system)); }
         if let Some(details) = details { fields.push((String::from("details"), details.clone())); }
         if let Some(usage) = usage { fields.push((String::from("usage"), usage.clone())); }
-        if from_extension { fields.push((String::from("fromExtension"), Value::Bool(true))); }
+        if from_extension { fields.push((String::from("fromHook"), Value::Bool(true))); }
         match id {
             Some(id) if id.is_empty() || self.by_id.contains_key(id) => Err("invalid or duplicate session entry ID"),
             Some(id) => self.write_entry("compaction", fields, millis, String::from(id)),
@@ -1088,7 +1107,7 @@ impl Journal {
         Some((String::from(field(branch[cut], "id")?), messages, split))
     }
 
-    fn leaf_id(&self) -> Value {
+    pub fn leaf_id(&self) -> Value {
         self.leaf_entry().and_then(|entry| json::get(entry, "id")).cloned().unwrap_or(Value::Null)
     }
 
@@ -1288,6 +1307,20 @@ pub fn ephemeral_header(id: &str) -> Result<Value, &'static str> {
 }
 
 pub fn current_timestamp() -> Result<Value, &'static str> { timestamp(now()) }
+
+/// Milliseconds since the epoch of a `YYYY-MM-DDTHH:MM:SS.mmmZ` timestamp.
+fn parse_timestamp(value: &str) -> Option<u64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 24 || bytes[10] != b'T' || bytes[23] != b'Z' { return None; }
+    let part = |start: usize, end: usize| value.get(start..end).and_then(|part| part.parse::<u64>().ok());
+    let (year, month, day) = (part(0, 4)?, part(5, 7)?, part(8, 10)?);
+    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) { return None; }
+    // Days from the civil date, counting years from March so that the leap day comes last.
+    let (year, month) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day - 1 - 719468;
+    let seconds = days * 86400 + part(11, 13)? * 3600 + part(14, 16)? * 60 + part(17, 19)?;
+    Some(seconds * 1000 + part(20, 23)?)
+}
 
 fn timestamp(millis: u64) -> Result<Value, &'static str> {
     let mut bytes = [0u8; 25];

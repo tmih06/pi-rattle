@@ -1191,16 +1191,16 @@ try {
         writeFile(join(explicitThemes, "explicit.json"), customTheme("#778899")),
     ]);
     const exportTheme = async (expected, ...extra) => {
-        const outputPath = join(work, `theme-${expected.slice(1)}.html`);
+        const outputPath = join(work, `theme-${expected.replace(/\W+/g, "")}.html`);
         const { stdout } = await execute(candidate, [...modelArgs, "--mode", "rpc", "--session", sessionPath,
             "--no-extensions", ...extra], options, JSON.stringify({ type: "export_html", outputPath }) + "\n");
         const exported = stdout.trim().split("\n").map(JSON.parse).find(({ command }) => command === "export_html");
         assert.equal(exported?.data?.path, outputPath);
-        assert.match(await readFile(outputPath, "utf8"), new RegExp(`background:${expected}`));
+        assert.ok((await readFile(outputPath, "utf8")).includes(`--exportPageBg: ${expected};`));
     };
     await exportTheme("#112233", "--no-approve");
     await exportTheme("#445566", "--approve");
-    await exportTheme("#18181e", "--approve", "--no-themes");
+    await exportTheme("rgb(0, 0, 0)", "--approve", "--no-themes");
     await exportTheme("#778899", "--approve", "--no-themes", "--theme", "explicit-themes");
     console.log("Native theme export: declared names, trust, explicit paths, and fallback passed");
     const exportSource = await readFile(sessionPath, "utf8");
@@ -1210,7 +1210,9 @@ try {
         const actual = await execute(candidate, cliExportArgs, options);
         assert.deepEqual(actual, expected);
         const html = await readFile(join(work, output[0] ?? "pi-session-resume.html"), "utf8");
-        assert.match(html, /<article><strong>user<\/strong><pre>previous prompt<\/pre>/);
+        const data = /<script id="session-data" type="application\/json">([^<]*)<\/script>/.exec(html)?.[1] ?? "";
+        const exported = JSON.parse(Buffer.from(data, "base64").toString("utf8"));
+        assert.ok(exported.entries.some(({ message }) => message?.role === "user" && JSON.stringify(message.content).includes("previous prompt")));
     }
     await assert.rejects(execute(candidate, ["--export", "missing.jsonl"], options), {
         code: 1, stderr: `Error: File not found: ${join(work, "missing.jsonl")}\n`,

@@ -4,6 +4,48 @@ function certify(file, method, titles) {
     cases.set(file, { method, titles: titles && new Set(titles) });
 }
 
+const covered = [];
+
+/** Credits single cases of a suite whose other cases rest on different native methods. */
+function cover(file, method, titles) {
+    covered.push({ file, method, titles: new Set(titles) });
+}
+
+cover("agent-session-compaction.test.ts", "session.prompt", [
+    "stops after one compact-and-retry when a second response is also truncated",
+    "compacts successful overflow responses without retrying",
+]);
+cover("agent-session-compaction.test.ts", ["session.queueAgentMessage", "session.autoCompact"], [
+    "resumes after threshold compaction when only agent-level queued messages exist",
+]);
+cover("agent-session-compaction.test.ts", ["session.prompt", "session.appendMessage", "session.appendCompaction"], [
+    "checkpoints the replayed system state and folds summarized and retained system patches into it",
+]);
+cover("agent-session-compaction-model-overrides.test.ts", "session.summarize", [
+    "captures model identity before awaiting summarization auth",
+]);
+cover("agent-session-boundaries.test.ts", "session.prompt", ["dispatches actionable turn_end for synthetic run failures"]);
+cover("agent-session-extension-usage.test.ts", ["session.prompt", "session.appendUsage", "session.getSessionStats"], [
+    "counts extension usage of any kind in session stats and the per-model breakdown",
+]);
+cover("agent-session-retry-events.test.ts", ["extension.setMessageStartHook", "extension.setMessageEndHook", "session.prompt"], [
+    "emits extension events before public event subscribers",
+]);
+cover("1717-2113-agent-session-event-settlement.test.ts", "session.prompt", [
+    "runs tool_call handlers after the assistant tool-use message is settled in the session",
+]);
+cover("9124-runtime-dispose-tool-settlement.test.ts", ["session.prompt", "session.abort"], [
+    "persists the aborted tool turn before disconnecting the session",
+]);
+cover("9340-9777-auto-compaction-cancellation.test.ts", ["session.autoCompact", "session.abort"], [
+    "cancels summarization authentication",
+]);
+cover("9340-9777-auto-compaction-cancellation.test.ts", "session.autoCompact", [
+    "reports matching error text as a failure",
+    "reports an unrelated AbortError as a failure",
+]);
+cover("10285-mcp-tool-renderers.test.ts", "session.exportToHtml", ["renders them in HTML exports too"]);
+
 certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prompt"], [
     "declares directly exposed MCP tools to the model",
     "reaches a direct MCP tool whose parameter names providers reject from codemode, and says so",
@@ -572,6 +614,8 @@ export function nativeEvidence(file, title) {
     if (file === "agent-session-mcp-oauth.test.ts" && title === "uses credentials from pi mcp login on the next turn") {
         return ["cli.mcpLogin", "rpc.prompt", "rpc.get_messages"];
     }
+    const single = covered.find((entry) => entry.file === file && entry.titles.has(title));
+    if (single) return single.method;
     const rule = cases.get(file);
     return rule && (!rule.titles || rule.titles.has(title)) ? rule.method : undefined;
 }
