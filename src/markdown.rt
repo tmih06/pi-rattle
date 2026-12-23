@@ -1,598 +1,434 @@
 #![dialect(Rust)]
 
-use crate::tui::{Component, Text};
-use crate::{width, wrap};
+// Markdown as terminal rows, after Pi's own component and in the colors of its system theme.
+
+use crate::highlight::{self, decorate, paint, BLUE, BOLD, GREEN, ITALIC, MUTED, STRIKE, UNDERLINE, VIOLET, YELLOW};
+use crate::markdown_lexer::{self as lexer, Cell, Item, Kind, Token};
+use crate::terminal_image;
+use crate::tui::Component;
+use crate::{latex, tool_paths, width, wrap};
+use std::path::PathBuf;
 use std::string::String;
 use std::vec::Vec;
+
+/// How text looks that has no style of its own.
+#[derive(Clone, Copy)]
+pub enum TextStyle {
+    Plain,
+    Muted,
+    Thinking,
+}
+
+/// What the settings and the terminal decide for all Markdown.
+pub struct Options {
+    /// Whether the terminal opens links.
+    pub hyperlinks: bool,
+    pub show_link_urls: bool,
+    /// What each line of code starts with.
+    pub code_indent: String,
+    /// Whether a link can name a file, seen from the working directory.
+    pub file_links: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options { hyperlinks: false, show_link_urls: false, code_indent: String::from("  "), file_links: false }
+    }
+}
 
 pub struct Markdown<'a> {
     pub text: &'a str,
     pub padding_x: usize,
     pub padding_y: usize,
-    pub preserve_escapes: bool,
-    pub text_style: &'a str,
-    pub hyperlinks: bool,
-    pub show_link_urls: bool,
+    pub style: TextStyle,
+    /// Whether escapes and the marks of lists stay as they were written.
+    pub as_written: bool,
+    pub options: &'a Options,
+}
+
+#[derive(Clone, Copy)]
+enum Context {
+    Base(TextStyle),
+    Heading(usize),
+    Quote,
+}
+
+impl Context {
+    fn apply(self, text: &str) -> String {
+        match self {
+            Context::Base(TextStyle::Plain) | Context::Quote => String::from(text),
+            Context::Base(TextStyle::Muted) => paint(text, MUTED),
+            Context::Base(TextStyle::Thinking) => decorate(&paint(text, MUTED), ITALIC),
+            Context::Heading(1) => paint(&decorate(&decorate(text, UNDERLINE), BOLD), YELLOW),
+            Context::Heading(_) => paint(&decorate(text, BOLD), YELLOW),
+        }
+    }
+
+    fn apply_lines(self, text: &str) -> String { text.split('\n').map(|line| self.apply(line)).collect::<Vec<_>>().join("\n") }
+
+    /// What turns the style on again after another one ended.
+    fn prefix(self) -> &'static str {
+        match self {
+            Context::Base(TextStyle::Plain) => "",
+            Context::Base(TextStyle::Muted) => "\x1b[39m\x1b[2m",
+            Context::Base(TextStyle::Thinking) => "\x1b[3m\x1b[39m\x1b[2m",
+            Context::Heading(1) => "\x1b[33m\x1b[1m\x1b[4m",
+            Context::Heading(_) => "\x1b[33m\x1b[1m",
+            Context::Quote => "\x1b[39m\x1b[2m\x1b[3m",
+        }
+    }
+}
+
+fn trim(text: &str) -> &str { text.trim_matches(|character: char| character != '\u{85}' && (character.is_whitespace() || character == '\u{feff}')) }
+
+fn without_comments(html: &str) -> String {
+    let mut kept = String::new();
+    let mut rest = html;
+    while let Some((before, comment)) = rest.split_once("<!--") {
+        kept.push_str(before);
+        rest = comment.split_once("-->").map_or("", |(_, after)| after);
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// Takes off the start of a closing fence, so that a block does not shrink when the rest of it comes.
+fn trim_partial_fence(tokens: &mut Vec<Token>) {
+    let Some(token) = tokens.last_mut() else { return; };
+    match &mut token.kind {
+        Kind::List { items, .. } => if let Some(item) = items.last_mut() { trim_partial_fence(&mut item.tokens); },
+        Kind::Quote => trim_partial_fence(&mut token.tokens),
+        Kind::Code { .. } => {
+            let Some(mark) = token.raw.first().copied().filter(|mark| matches!(*mark, 96 | 126)) else { return; };
+            let fence = token.raw.iter().take_while(|unit| **unit == mark).count();
+            let last = lexer::lines(&token.raw).last().map_or(0, |line| if line.iter().all(|unit| *unit == mark) { line.len() } else { 0 });
+            if fence < 3 || last == 0 || last >= fence { return; }
+            token.text.truncate(token.text.len().saturating_sub(last));
+            if token.text.last() == Some(&10) { token.text.pop(); }
+        }
+        _ => (),
+    }
+}
+
+/// Takes out blocks that are only comments, with the blank line that would be too many.
+fn remove_comments(tokens: &mut Vec<Token>) {
+    let is_space = |token: Option<&Token>| token.is_some_and(|token| matches!(token.kind, Kind::Space));
+    let mut index = tokens.len();
+    while index > 0 {
+        index -= 1;
+        let token = &mut tokens[index];
+        match &mut token.kind {
+            Kind::List { items, .. } => for item in items { remove_comments(&mut item.tokens); },
+            Kind::Quote => remove_comments(&mut token.tokens),
+            Kind::Html if trim(&without_comments(&lexer::narrow(&token.raw))).is_empty() => {
+                tokens.remove(index);
+                if is_space(tokens.get(index)) && (index == 0 || is_space(tokens.get(index - 1))) { tokens.remove(index); }
+                else if index > 0 && index == tokens.len() && is_space(tokens.get(index - 1)) {
+                    index -= 1;
+                    tokens.remove(index);
+                }
+            }
+            _ => (),
+        }
+    }
 }
 
 impl<'a> Markdown<'a> {
-    pub fn new(text: &'a str, padding_x: usize, padding_y: usize) -> Self {
-        Self { text, padding_x, padding_y, preserve_escapes: false, text_style: "", hyperlinks: false,
-            show_link_urls: false }
+    pub fn new(text: &'a str, padding_x: usize, padding_y: usize, options: &'a Options) -> Self {
+        Self { text, padding_x, padding_y, style: TextStyle::Plain, as_written: false, options }
     }
+
+    /// The address that a link opens, if there is one.
+    fn address(&self, href: &str) -> Option<String> {
+        let scheme = href.split_once(':').map_or("", |(scheme, _)| scheme);
+        if ["http", "https", "mailto", "file"].iter().any(|known| scheme.eq_ignore_ascii_case(known)) { return Some(String::from(href)); }
+        if !self.options.file_links { return None; }
+        // A line number can follow the name of a file.
+        let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        let mut path = href;
+        if let Some((file, line)) = href.rsplit_once("#L") {
+            let (first, last) = line.split_once('-').map_or((line, None), |(first, last)| (first, Some(last)));
+            if digits(first) && last.is_none_or(|last| digits(last.strip_prefix('L').unwrap_or(last))) { path = file; }
+        }
+        for _ in 0..2 {
+            if path.len() != href.len() && href[path.len()..].starts_with('#') { break; }
+            if let Some((file, _)) = path.rsplit_once(':').filter(|(_, line)| digits(line)) { path = file; } else { break; }
+        }
+        if path.is_empty() { return None; }
+        let path = tool_paths::place(path).ok()?;
+        if PathBuf::from(path.as_str()).exists() { Some(terminal_image::file_url(&path)) } else { None }
+    }
+
+    fn block(&self, token: &Token, columns: usize, next: Option<&Token>, context: Context) -> Vec<String> {
+        let mut rows = Vec::new();
+        let mut gap = next.is_some_and(|next| !matches!(next.kind, Kind::Space));
+        match &token.kind {
+            Kind::Heading(level) => {
+                let heading = Context::Heading(*level);
+                let mut row = if *level >= 3 { heading.apply(&format!("{} ", "#".repeat(*level))) } else { String::new() };
+                row.push_str(&self.spans(&token.tokens, heading));
+                rows.push(row);
+            }
+            Kind::Paragraph => {
+                rows.push(self.spans(&token.tokens, context));
+                gap &= !next.is_some_and(|next| matches!(next.kind, Kind::List { .. }));
+            }
+            Kind::FormulaBlock(pending) => {
+                let raw = lexer::narrow(&token.raw);
+                // One that is too wide cannot be wrapped.
+                let shown = if *pending { None } else { latex::render(&lexer::narrow(&token.text), true) }
+                    .filter(|shown| shown.split('\n').all(|row| width::visible(row) <= columns));
+                rows.extend(shown.as_ref().map_or(trim(&raw), |shown| shown.as_str()).split('\n').map(|row| context.apply(row)));
+            }
+            Kind::Code { language } => {
+                rows.push(paint(&format!("```{}", language), MUTED));
+                for row in highlight::highlight(&lexer::narrow(&token.text), language) {
+                    rows.push(format!("{}{}", self.options.code_indent, row));
+                }
+                rows.push(paint("```", MUTED));
+            }
+            Kind::List { start, loose, items } => {
+                self.list(*start, *loose, items, 0, columns, context, &mut rows);
+                gap = false;
+            }
+            Kind::Table { header, rows: body } => self.table(token, header, body, columns, context, &mut rows),
+            Kind::Quote if columns < 3 => {
+                self.blocks(&token.tokens, columns, context, &mut rows);
+                gap = false;
+            }
+            Kind::Quote => {
+                let mut quoted = Vec::new();
+                self.blocks(&token.tokens, columns - 2, Context::Quote, &mut quoted);
+                while quoted.last().is_some_and(|row| row.is_empty()) { quoted.pop(); }
+                for row in quoted {
+                    let row = paint(&decorate(&row, ITALIC), MUTED);
+                    rows.extend(wrap::wrap(&row, columns - 2).into_iter().map(|row| format!("{}{}", paint("│ ", MUTED), row)));
+                }
+            }
+            Kind::Rule => rows.push(paint(&"─".repeat(columns.min(80)), MUTED)),
+            Kind::Html => {
+                rows.push(context.apply(trim(&without_comments(&lexer::narrow(&token.raw)))));
+                gap = false;
+            }
+            Kind::Space => {
+                rows.push(String::new());
+                gap = false;
+            }
+            Kind::Definition => gap = false,
+            _ => {
+                rows.push(self.spans(std::slice::from_ref(token), context));
+                gap = false;
+            }
+        }
+        if gap { rows.push(String::new()); }
+        rows
+    }
+
+    fn blocks(&self, tokens: &[Token], columns: usize, context: Context, rows: &mut Vec<String>) {
+        for (index, token) in tokens.iter().enumerate() { rows.extend(self.block(token, columns, tokens.get(index + 1), context)); }
+    }
+
+    fn spans(&self, tokens: &[Token], context: Context) -> String {
+        let prefix = context.prefix();
+        let mut shown = String::new();
+        // A comment goes with one of the spaces around it.
+        let mut drop_space = false;
+        for (index, token) in tokens.iter().enumerate() {
+            let dropping = std::mem::take(&mut drop_space);
+            let text = lexer::narrow(&token.text);
+            match &token.kind {
+                Kind::Formula(pending) => {
+                    let formula = if *pending { None } else { latex::render(&text, false) };
+                    shown.push_str(&context.apply_lines(&formula.unwrap_or_else(|| lexer::narrow(&token.raw))));
+                }
+                Kind::Escape if self.as_written => shown.push_str(&context.apply_lines(&lexer::narrow(&token.raw))),
+                Kind::Text if !token.tokens.is_empty() => shown.push_str(&self.spans(&token.tokens, context)),
+                Kind::Text if dropping => shown.push_str(&context.apply_lines(text.trim_start_matches([' ', '\t']))),
+                Kind::Paragraph => shown.push_str(&self.spans(&token.tokens, context)),
+                Kind::Strong | Kind::Emphasis | Kind::Strike => {
+                    let style = match token.kind { Kind::Strong => BOLD, Kind::Emphasis => ITALIC, _ => STRIKE };
+                    shown.push_str(&decorate(&self.spans(&token.tokens, context), style));
+                    shown.push_str(prefix);
+                }
+                Kind::CodeSpan => {
+                    shown.push_str(&paint(&text, VIOLET));
+                    shown.push_str(prefix);
+                }
+                Kind::Link(href) => {
+                    let label = self.spans(&token.tokens, context);
+                    let address = self.address(href);
+                    let clickable = address.is_some() && self.options.hyperlinks;
+                    match address {
+                        Some(address) => {
+                            let label = paint(&decorate(&label, UNDERLINE), BLUE);
+                            shown.push_str(&if clickable { terminal_image::hyperlink(&label, &address) } else { label });
+                        }
+                        None => shown.push_str(&label),
+                    }
+                    if (!clickable || self.options.show_link_urls) && text != *href && href.strip_prefix("mailto:") != Some(text.as_str()) {
+                        shown.push_str(&paint(&format!(" ({})", href), MUTED));
+                    }
+                    shown.push_str(prefix);
+                }
+                Kind::Break => shown.push('\n'),
+                Kind::Html => {
+                    let raw = lexer::narrow(&token.raw);
+                    if raw.starts_with("<!--") {
+                        drop_space = index == 0 || matches!(tokens[index - 1].raw.last(), Some(&(32 | 9)));
+                    } else { shown.push_str(&context.apply_lines(&raw)); }
+                }
+                _ => shown.push_str(&context.apply_lines(&text)),
+            }
+        }
+        while !prefix.is_empty() && shown.ends_with(prefix) { shown.truncate(shown.len() - prefix.len()); }
+        shown
+    }
+
+    fn list(&self, start: Option<u64>, loose: bool, items: &[Item], depth: usize, columns: usize, context: Context, rows: &mut Vec<String>) {
+        let indent = "    ".repeat(depth);
+        for (index, item) in items.iter().enumerate() {
+            let mut marker = start.map_or(String::from("- "), |start| format!("{}. ", start + index as u64));
+            if self.as_written {
+                let raw = lexer::narrow(&item.raw);
+                let raw = raw.trim_start_matches(' ');
+                let digits = raw.bytes().take_while(|byte| byte.is_ascii_digit()).count();
+                // A number needs something after it, but another mark does not.
+                if start.is_none() || raw[digits + 1..].starts_with([' ', '\t']) { marker = format!("{} ", &raw[..digits + 1]); }
+            }
+            if item.task { marker.push_str(if item.checked { "[x] " } else { "[ ] " }); }
+            let taken = indent.len() + width::visible(&marker);
+            let first = format!("{}{}{}", indent, paint(&marker, VIOLET), if let Context::Quote = context { context.prefix() } else { "" });
+            let item_columns = columns.saturating_sub(taken).max(1);
+            let mut started = false;
+            for token in &item.tokens {
+                if let Kind::List { start, loose, items } = &token.kind {
+                    self.list(*start, *loose, items, depth + 1, columns, context, rows);
+                    started = true;
+                    continue;
+                }
+                for row in self.block(token, item_columns, None, context) {
+                    for row in wrap::wrap(&row, item_columns) {
+                        rows.push(if started { format!("{}{}", " ".repeat(taken), row) } else { format!("{}{}", first, row) });
+                        started = true;
+                    }
+                }
+            }
+            if !started { rows.push(first); }
+            if loose && index + 1 < items.len() { rows.push(String::new()); }
+        }
+    }
+
+    fn table(&self, token: &Token, header: &[Cell], body: &[Vec<Cell>], available: usize, context: Context, rows: &mut Vec<String>) {
+        let count = header.len();
+        if available < 4 * count + 1 {
+            rows.extend(wrap::wrap(&lexer::narrow(&token.raw), available));
+            return;
+        }
+        let budget = available - 3 * count - 1;
+        let shown = |cells: &[Cell]| -> Vec<String> { cells.iter().map(|cell| self.spans(&cell.tokens, context)).collect() };
+        let header = shown(header);
+        let body: Vec<Vec<String>> = body.iter().map(|row| shown(row)).collect();
+        let mut natural = vec![0; count];
+        let mut words = vec![1; count];
+        for row in std::iter::once(&header).chain(&body) {
+            for (column, cell) in row.iter().enumerate() {
+                natural[column] = natural[column].max(width::visible(cell));
+                let longest = cell.split(char::is_whitespace).map(width::visible).max().unwrap_or(0);
+                words[column] = words[column].max(longest.min(30));
+            }
+        }
+        let widths = column_widths(&natural, &words, budget);
+        let border = |start: &str, middle: &str, end: &str| {
+            let cells: Vec<_> = widths.iter().map(|width| "─".repeat(*width)).collect();
+            format!("{}{}{}", start, cells.join(middle), end)
+        };
+        let prefix = if let Context::Quote = context { context.prefix() } else { "" };
+        let push_row = |cells: &[String], bold: bool, rows: &mut Vec<String>| {
+            let cells: Vec<Vec<String>> = cells.iter().zip(&widths).map(|(cell, width)| wrap::wrap(cell, (*width).max(1))).collect();
+            for line in 0..cells.iter().map(|cell| cell.len()).max().unwrap_or(0) {
+                let parts: Vec<String> = cells.iter().zip(&widths).map(|(cell, width)| {
+                    let mut part = String::new();
+                    if let Some(text) = cell.get(line) {
+                        part.push_str(text);
+                        // Every style ends here, or the borders would have it too.
+                        if line + 1 < cell.len() { part.push_str("\x1b[22;23;24;25;27;28;29;39m"); }
+                        part.push_str(prefix);
+                    }
+                    part.push_str(&" ".repeat(width.saturating_sub(width::visible(&part))));
+                    if bold { decorate(&part, BOLD) } else { part }
+                }).collect();
+                rows.push(format!("│ {} │", parts.join(" │ ")));
+            }
+        };
+        let separator = border("├─", "─┼─", "─┤");
+        rows.push(border("┌─", "─┬─", "─┐"));
+        push_row(&header, true, rows);
+        rows.push(separator.clone());
+        for (index, row) in body.iter().enumerate() {
+            if index > 0 { rows.push(separator.clone()); }
+            push_row(row, false, rows);
+        }
+        rows.push(border("└─", "─┴─", "─┘"));
+    }
+}
+
+/// Shares out columns by weight, and returns how many are left over.
+fn share(widths: &mut [usize], weights: &[usize], spare: usize) -> usize {
+    let total: usize = weights.iter().sum();
+    let mut left = spare;
+    for (width, weight) in widths.iter_mut().zip(weights) {
+        let share = if total == 0 { 0 } else { (*weight as f64 / total as f64 * spare as f64) as usize };
+        *width += share;
+        left = left.saturating_sub(share);
+    }
+    left
+}
+
+fn column_widths(natural: &[usize], words: &[usize], budget: usize) -> Vec<usize> {
+    let mut widths = words.to_vec();
+    if words.iter().sum::<usize>() > budget {
+        let weights: Vec<usize> = words.iter().map(|word| word - 1).collect();
+        widths.fill(1);
+        let left = share(&mut widths, &weights, budget - words.len());
+        for width in widths.iter_mut().take(left) { *width += 1; }
+    }
+    if natural.iter().sum::<usize>() <= budget {
+        return natural.iter().zip(&widths).map(|(natural, minimum)| *natural.max(minimum)).collect();
+    }
+    let weights: Vec<usize> = natural.iter().zip(&widths).map(|(natural, minimum)| natural.saturating_sub(*minimum)).collect();
+    let spare = budget.saturating_sub(widths.iter().sum::<usize>());
+    let mut left = share(&mut widths, &weights, spare);
+    while left > 0 {
+        let before = left;
+        for (width, natural) in widths.iter_mut().zip(natural) {
+            if left > 0 && *width < *natural {
+                *width += 1;
+                left -= 1;
+            }
+        }
+        if left == before { break; }
+    }
+    widths
 }
 
 impl Component for Markdown<'_> {
     fn render(&self, width: usize, output: &mut Vec<String>) {
-        let content_width = width.saturating_sub(self.padding_x.saturating_mul(2)).max(1);
+        let columns = width.saturating_sub(self.padding_x.saturating_mul(2)).max(1);
         let source: String = self.text.chars().filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control()).collect();
-        let source = source.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "   ");
-        let source = source.trim_matches('\n');
+        if trim(&source).is_empty() { return; }
+        let mut tokens = lexer::lex(&source.replace('\t', "   "));
+        trim_partial_fence(&mut tokens);
+        remove_comments(&mut tokens);
         let mut rows = Vec::new();
-        let mut pending_space = false;
-        let mut previous_block = false;
-        let mut previous_paragraph = false;
-        let mut active_fence: Option<(u8, usize, usize)> = None;
-        let mut lines = source.split('\n').peekable();
-        while let Some(mut line) = lines.next() {
-            let continuing_paragraph = std::mem::take(&mut previous_paragraph);
-            if let Some((byte, length, body_start)) = active_fence {
-                let trimmed = line.trim_start();
-                let count = trimmed.as_bytes().iter().take_while(|&&c| c == byte).count();
-                let closing = count >= length && trimmed[count..].trim().is_empty();
-                let partial = count > 0 && count < length && count == line.len() && lines.peek().is_none();
-                if closing || partial {
-                    if body_start == rows.len() { rows.push(String::new()); }
-                    rows.push(String::from("\x1b[2m```\x1b[22m"));
-                    active_fence = None;
-                    previous_block = true;
-                } else {
-                    rows.push(format!("  \x1b[32m{}\x1b[39m", line));
-                }
-                continue;
-            }
-            let mut removed_comment = false;
-            while let Some(mut comment) = line.trim_start().strip_prefix("<!--") {
-                removed_comment = true;
-                loop {
-                    if let Some((_, after)) = comment.split_once("-->") {
-                        line = after.trim_start();
-                        break;
-                    }
-                    let Some(next) = lines.next() else {
-                        line = "";
-                        break;
-                    };
-                    comment = next;
-                }
-            }
-            if removed_comment && line.is_empty() { continue; }
-            let trimmed = line.trim_start();
-            if trimmed.is_empty() {
-                pending_space = true;
-                continue;
-            }
-            let first = trimmed.as_bytes()[0];
-            let run = trimmed.as_bytes().iter().take_while(|&&c| c == first).count();
-            let heading = first == b'#' && run <= 6 &&
-                trimmed.as_bytes().get(run).is_none_or(|&c| c == b' ');
-            let fence = fence_opener(trimmed);
-            let divider = matches!(first, b'-' | b'*' | b'_') &&
-                trimmed.bytes().filter(|&c| c == first).count() >= 3 &&
-                trimmed.bytes().all(|c| c == first || c == b' ');
-            let quote = quote_content(line);
-            let table = !heading && fence.is_none() && !divider && quote.is_none()
-                && lines.peek().is_some_and(|delimiter| table_delimiter(line, delimiter));
-            let setext = if (!continuing_paragraph || pending_space) && !table && !table_row_break(line) {
-                setext_heading(lines.clone())
-            } else { None };
-            if !rows.is_empty() && (pending_space || previous_block || heading || fence.is_some() || divider || quote.is_some() || table || setext.is_some()) {
-                rows.push(String::new());
-            }
-            pending_space = false;
-            previous_block = heading || divider;
-            if table {
-                let delimiter = lines.next().unwrap();
-                let mut raw = vec![line, delimiter];
-                let mut cells = vec![table_cells(line)];
-                while let Some(&next) = lines.peek() {
-                    if table_row_break(next) { break; }
-                    raw.push(next);
-                    let mut row = table_cells(next);
-                    row.resize(cells[0].len(), "");
-                    cells.push(row);
-                    lines.next();
-                }
-                if content_width < cells[0].len() * 4 + 1 {
-                    rows.extend(raw.iter().map(|line| String::from(*line)));
-                } else {
-                    render_table(self, &cells, content_width, &mut rows);
-                }
-                previous_block = true;
-            } else if let Some(quote) = quote {
-                let mut quoted = String::from(quote.trim());
-                while let Some(next) = lines.peek().and_then(|line| quote_content(line)) {
-                    let next = next.trim();
-                    let comment = next.strip_prefix("<!--").and_then(|body| body.split_once("-->"))
-                        .is_some_and(|(_, trailing)| trailing.trim().is_empty());
-                    if !comment && !(next.is_empty() && quoted.ends_with(' ')) {
-                        quoted.push(' ');
-                        quoted.push_str(next);
-                    }
-                    lines.next();
-                }
-                let mut body = quoted.as_str();
-                let mut levels = 1;
-                while let Some(inner) = quote_content(body) {
-                    levels += 1;
-                    body = inner;
-                }
-                let borders = levels.min(content_width.saturating_sub(1) / 2);
-                let style = "\x1b[2m\x1b[3m";
-                let body = inline(body, style, self, 0);
-                if borders == 0 {
-                    rows.push(body);
-                } else {
-                    let styled = format!("{}{}\x1b[0m", style, body);
-                    let border = format!("\x1b[2m│ \x1b[22m{}{}", style, "│ ".repeat(borders - 1));
-                    rows.extend(wrap::wrap(&styled, content_width - 2 * borders).into_iter()
-                        .map(|line| format!("{}{}\x1b[0m", border, line)));
-                }
-                previous_block = true;
-            } else if let Some((level, continuation)) = setext {
-                let mut body = String::from(trimmed);
-                for next in lines.by_ref().take(continuation) {
-                    body.push('\n');
-                    body.push_str(next);
-                }
-                lines.next();
-                render_heading(self, level, body.trim_end(), &mut rows);
-                previous_block = true;
-            } else if heading {
-                let body = trimmed[run..].trim_end();
-                let bare = body.trim_end_matches('#');
-                let body = if bare.len() != body.len() && bare.ends_with(' ') { bare.trim() } else { body.trim() };
-                if body.is_empty() && run < 3 { continue; }
-                render_heading(self, run, body, &mut rows);
-            } else if let Some((marker, len, lang)) = fence {
-                rows.push(format!("\x1b[2m```{}\x1b[22m", lang));
-                active_fence = Some((marker, len, rows.len()));
-            } else if divider {
-                rows.push(format!("\x1b[2m{}\x1b[22m", "─".repeat(content_width.min(80))));
-            } else {
-                previous_paragraph = !table_row_break(line);
-                let body = inline(line.trim_end(), self.text_style, self, 0);
-                if self.text_style.is_empty() || body.is_empty() {
-                    rows.push(body);
-                } else {
-                    rows.push(format!("{}{}\x1b[0m", self.text_style, body));
-                }
-            }
+        self.blocks(&tokens, columns, Context::Base(self.style), &mut rows);
+        let margin = " ".repeat(self.padding_x);
+        let blank = " ".repeat(width);
+        output.resize(output.len() + self.padding_y, blank.clone());
+        for row in rows.iter().flat_map(|row| wrap::wrap(row, columns)) {
+            let row = format!("{}{}{}", margin, row, margin);
+            let padding = " ".repeat(width.saturating_sub(width::visible(&row)));
+            output.push(row + &padding);
         }
-        if let Some((_, _, body_start)) = active_fence {
-            if body_start == rows.len() { rows.push(String::new()); }
-            rows.push(String::from("\x1b[2m```\x1b[22m"));
-        }
-        Text::new(&rows.join("\n"), self.padding_x, self.padding_y).render(width, output);
+        output.resize(output.len() + self.padding_y, blank);
     }
-}
-
-fn setext_heading<'a>(lines: impl Iterator<Item = &'a str>) -> Option<(usize, usize)> {
-    let mut lines = lines.peekable();
-    let mut continuation = 0;
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim_start_matches(' ');
-        if line.len() - trimmed.len() <= 3 {
-            let marker = trimmed.trim_end_matches(' ');
-            if !marker.is_empty() {
-                if marker.bytes().all(|byte| byte == b'=') { return Some((1, continuation)); }
-                if marker.bytes().all(|byte| byte == b'-') { return Some((2, continuation)); }
-            }
-        }
-        if table_row_break(line) || lines.peek().is_some_and(|next| table_delimiter(line, next)) {
-            break;
-        }
-        continuation += 1;
-    }
-    None
-}
-
-fn render_heading(markdown: &Markdown<'_>, level: usize, body: &str, rows: &mut Vec<String>) {
-    let style = if level == 1 { "\x1b[33m\x1b[1m\x1b[4m" } else { "\x1b[33m\x1b[1m" };
-    let prefix = if level >= 3 { format!("{} ", "#".repeat(level)) } else { String::new() };
-    for line in inline(body, style, markdown, 0).split('\n') {
-        rows.push(format!("{}{}{}\x1b[0m", style, prefix, line));
-    }
-}
-
-fn table_cells(line: &str) -> Vec<&str> {
-    let line = line.trim().trim_start_matches('|');
-    let line = if line.ends_with("\\|") { line } else { line.strip_suffix('|').unwrap_or(line) };
-    let mut cells = Vec::new();
-    let mut start = 0;
-    let mut escaped = false;
-    for (index, byte) in line.bytes().enumerate() {
-        if byte == b'|' && !escaped {
-            cells.push(line[start..index].trim());
-            start = index + 1;
-        }
-        escaped = byte == b'\\' && !escaped;
-    }
-    cells.push(line[start..].trim());
-    cells
-}
-
-fn table_delimiter(header: &str, delimiter: &str) -> bool {
-    let trimmed = delimiter.trim();
-    if delimiter.len() - delimiter.trim_start_matches(' ').len() > 3 { return false; }
-    if !trimmed.contains('|') && !trimmed.contains(':') { return false; }
-    let columns = table_cells(delimiter);
-    columns.len() == table_cells(header).len() && columns.iter().all(|column| {
-        let dashes = column.strip_prefix(':').unwrap_or(column);
-        let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
-        !dashes.is_empty() && dashes.bytes().all(|byte| byte == b'-')
-    })
-}
-
-fn fence_opener(line: &str) -> Option<(u8, usize, &str)> {
-    let marker = *line.as_bytes().first()?;
-    if !matches!(marker, b'`' | b'~') { return None; }
-    let len = line.bytes().take_while(|&byte| byte == marker).count();
-    let info = line[len..].trim();
-    (len >= 3 && (marker != b'`' || !info.contains('`'))).then_some((marker, len, info))
-}
-
-fn table_row_break(line: &str) -> bool {
-    let trimmed = line.trim_start_matches(' ');
-    let trimmed = trimmed.trim_end();
-    if trimmed.is_empty() || line.len() - line.trim_start_matches(' ').len() > 3 ||
-        trimmed.starts_with(['\t', '>']) || table_html_block(trimmed) ||
-        fence_opener(trimmed).is_some() { return true; }
-    let first = trimmed.as_bytes()[0];
-    let run = trimmed.bytes().take_while(|&byte| byte == first).count();
-    (first == b'#' && run <= 6 && (run == trimmed.len() ||
-        trimmed.as_bytes()[run].is_ascii_whitespace())) ||
-        (matches!(first, b'-' | b'*' | b'_') &&
-            trimmed.bytes().filter(|&byte| byte == first).count() >= 3 &&
-            trimmed.bytes().all(|byte| byte == first || byte == b' ' || byte == b'\t')) ||
-        ["- ", "* ", "+ ", "1. ", "1) ", "-\t", "*\t", "+\t", "1.\t", "1)\t"].iter()
-            .any(|marker| trimmed.starts_with(*marker))
-}
-
-fn table_html_block(text: &str) -> bool {
-    let Some(tag) = text.strip_prefix('<') else { return false; };
-    if tag.starts_with("!--") { return true; }
-    let closing = tag.starts_with('/');
-    let tag = tag.strip_prefix('/').unwrap_or(tag);
-    let end = tag.bytes().take_while(u8::is_ascii_alphanumeric).count();
-    let name = tag[..end].to_ascii_lowercase();
-    if !closing && matches!(name.as_str(), "script" | "pre" | "style" | "textarea") { return true; }
-    if !tag[end..].starts_with([' ', '>']) && !tag[end..].starts_with("/>") { return false; }
-    matches!(name.as_str(), "address" | "article" | "aside" | "base" | "basefont" | "blockquote" |
-        "body" | "caption" | "center" | "col" | "colgroup" | "dd" | "details" | "dialog" | "dir" |
-        "div" | "dl" | "dt" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "frame" |
-        "frameset" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "header" | "hr" | "html" |
-        "iframe" | "legend" | "li" | "link" | "main" | "menu" | "menuitem" | "meta" | "nav" |
-        "noframes" | "ol" | "optgroup" | "option" | "p" | "param" | "search" | "section" | "summary" |
-        "table" | "tbody" | "td" | "tfoot" | "th" | "thead" | "title" | "tr" | "track" | "ul")
-}
-
-fn distribute(widths: &mut [usize], weights: &[usize], spare: usize) -> usize {
-    let total: usize = weights.iter().sum();
-    if total == 0 { return spare; }
-    let mut leftover = spare;
-    for (width, weight) in widths.iter_mut().zip(weights) {
-        let share = spare * weight / total;
-        *width += share;
-        leftover -= share;
-    }
-    leftover
-}
-
-fn render_table(markdown: &Markdown<'_>, cells: &[Vec<&str>], available: usize, rows: &mut Vec<String>) {
-    let count = cells[0].len();
-    let budget = available - (3 * count + 1);
-    let mut natural = vec![1; count];
-    let mut minimum = vec![1; count];
-    let styled: Vec<Vec<String>> = cells.iter().map(|row| row.iter().enumerate().map(|(index, text)| {
-        let text = inline(text, markdown.text_style, markdown, 0);
-        natural[index] = natural[index].max(width::visible(&text));
-        let longest = text.split_whitespace().map(width::visible).max().unwrap_or(0);
-        minimum[index] = minimum[index].max(longest.min(30));
-        text
-    }).collect()).collect();
-    if minimum.iter().sum::<usize>() > budget {
-        let weights: Vec<_> = minimum.iter().map(|value| value - 1).collect();
-        minimum.fill(1);
-        let leftover = distribute(&mut minimum, &weights, budget - count);
-        for width in minimum.iter_mut().take(leftover) { *width += 1; }
-    }
-    let widths = if natural.iter().sum::<usize>() <= budget {
-        natural
-    } else {
-        let weights: Vec<_> = natural.iter().zip(&minimum).map(|(natural, minimum)| natural.saturating_sub(*minimum)).collect();
-        let spare = budget - minimum.iter().sum::<usize>();
-        let mut leftover = distribute(&mut minimum, &weights, spare);
-        while leftover != 0 {
-            let before = leftover;
-            for (width, limit) in minimum.iter_mut().zip(&natural) {
-                if *width < *limit {
-                    *width += 1;
-                    leftover -= 1;
-                    if leftover == 0 { break; }
-                }
-            }
-            if leftover == before { break; }
-        }
-        minimum
-    };
-    let border = |start: &str, junction: &str, end: &str| {
-        let segments: Vec<_> = widths.iter().map(|width| "─".repeat(*width + 2)).collect();
-        format!("{}{}{}", start, segments.join(junction), end)
-    };
-    rows.push(border("┌", "┬", "┐"));
-    let middle = border("├", "┼", "┤");
-    for (index, row) in styled.iter().enumerate() {
-        if index > 0 { rows.push(middle.clone()); }
-        let fragments: Vec<_> = row.iter().zip(&widths).map(|(cell, width)| wrap::wrap(cell, *width)).collect();
-        for line in 0..fragments.iter().map(Vec::len).max().unwrap_or(1).max(1) {
-            let mut row = String::from("│ ");
-            for (column, fragments) in fragments.iter().enumerate() {
-                if column > 0 { row.push_str(" │ "); }
-                let fragment = fragments.get(line).map_or("", |value| value.as_str());
-                if index == 0 { row.push_str("\x1b[1m"); }
-                row.push_str(fragment);
-                if line + 1 < fragments.len() { row.push_str("\x1b[22;23;24;25;27;28;29;39m"); }
-                row.push_str(markdown.text_style);
-                row.push_str(&" ".repeat(widths[column].saturating_sub(width::visible(fragment))));
-                if index == 0 { row.push_str("\x1b[22m"); }
-            }
-            row.push_str(" │");
-            rows.push(row);
-        }
-    }
-    if styled.len() == 1 { rows.push(middle); }
-    rows.push(border("└", "┴", "┘"));
-}
-
-fn quote_content(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 { return None; }
-    let body = trimmed.strip_prefix('>')?;
-    Some(body.strip_prefix(' ').unwrap_or(body))
-}
-
-fn inline(text: &str, style: &str, markdown: &Markdown<'_>, depth: u8) -> String {
-    if depth == 16 { return String::from(text); }
-    let mut rendered = String::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        if let Some(escaped) = rest.strip_prefix('\\') {
-            if let Some(ch) = escaped.chars().next().filter(|ch| ch.is_ascii_punctuation()) {
-                if markdown.preserve_escapes { rendered.push('\\'); }
-                rendered.push(ch);
-                rest = &escaped[ch.len_utf8()..];
-                continue;
-            }
-        }
-        if let Some(comment) = rest.strip_prefix("<!--") {
-            if let Some((_, after)) = comment.split_once("-->") {
-                rest = if rendered.is_empty() || rendered.ends_with(' ') { after.trim_start_matches(' ') } else { after };
-                continue;
-            }
-        }
-        let link = if rest.starts_with('[') && !rendered.ends_with('!') {
-            explicit_link(rest).map(|(label, href, after)| (label, href, after, false))
-        } else {
-            angle_link(rest).map(|(url, after)| (url, url, after, true))
-        };
-        let bare = link.is_none().then(|| bare_link(rest)).flatten();
-        let www_href = bare.filter(|(url, _)| url.starts_with("www."))
-            .map(|(url, _)| format!("http://{}", url));
-        let link = link.or_else(|| bare.map(|(url, after)| (url, www_href.as_deref().unwrap_or(url), after, true)));
-        let at_word_start = text.as_bytes()[..text.len() - rest.len()].last()
-            .is_none_or(|&byte| !email_local_byte(byte));
-        let email = if link.is_some() { None } else if let Some(angle) = rest.strip_prefix('<') {
-            angle.split_once('>').filter(|(address, _)| angle_email(address))
-        } else if at_word_start {
-            bare_email(rest)
-        } else { None };
-        let email_href = email.map(|(address, _)| format!("mailto:{}", address));
-        let link = link.or_else(|| email.map(|(address, after)|
-            (address, email_href.as_deref().unwrap(), after, true)));
-        if let Some((label, href, after, literal)) = link {
-            let openable = link_scheme(href);
-            let clickable = openable && markdown.hyperlinks;
-            let label_style = if openable { format!("{}\x1b[34m\x1b[4m", style) } else { String::from(style) };
-            let label_text = if literal { String::from(label) } else { inline(label, &label_style, markdown, depth + 1) };
-            let styled = if openable { format!("\x1b[34m\x1b[4m{}\x1b[24m\x1b[39m", label_text) } else { label_text };
-            if clickable {
-                rendered.push_str(&crate::terminal_image::hyperlink(&styled, href));
-            } else {
-                rendered.push_str(&styled);
-            }
-            if (!clickable || markdown.show_link_urls) && label != href && href.strip_prefix("mailto:") != Some(label)
-                && www_href.is_none() {
-                rendered.push_str(&format!("\x1b[2m ({})\x1b[22m", href));
-            }
-            rendered.push_str(style);
-            rest = after;
-            continue;
-        }
-        let first = rest.as_bytes()[0];
-        if matches!(first, b'`' | b'*' | b'_' | b'~') {
-            let run = rest.as_bytes().iter().take_while(|&&c| c == first).count();
-            let count = if first == b'`' { run } else { run.min(2) };
-            let marker = &rest[..count];
-            let body = &rest[count..];
-            let delimited = match first {
-                b'`' => code_span(body, run),
-                b'~' if run == 2 => strikethrough(body),
-                b'~' => None,
-                _ => body.split_once(marker),
-            };
-            if let Some((content, after)) = delimited {
-                if !content.is_empty() && (matches!(first, b'`' | b'~') || content.trim() == content) {
-                    if first == b'`' {
-                        let code = if content.starts_with(' ') && content.ends_with(' ') && !content.trim().is_empty() {
-                            &content[1..content.len() - 1]
-                        } else { content };
-                        rendered.push_str("\x1b[0m\x1b[35m");
-                        rendered.push_str(code);
-                    } else {
-                        let decoration = if first == b'~' { "\x1b[9m" }
-                            else if count == 2 { "\x1b[1m" } else { "\x1b[3m" };
-                        rendered.push_str(decoration);
-                        let nested = format!("{}{}", style, decoration);
-                        rendered.push_str(&inline(content, &nested, markdown, depth + 1));
-                    }
-                    rendered.push_str("\x1b[0m");
-                    rendered.push_str(style);
-                    rest = after;
-                    continue;
-                }
-            }
-            rendered.push_str(&rest[..run]);
-            rest = &rest[run..];
-            continue;
-        }
-        let ch = rest.chars().next().unwrap();
-        rendered.push(ch);
-        rest = &rest[ch.len_utf8()..];
-    }
-    rendered
-}
-
-fn code_span(body: &str, delimiter: usize) -> Option<(&str, &str)> {
-    let mut offset = 0;
-    while let Some(start) = body[offset..].find('`') {
-        let start = offset + start;
-        let run = body[start..].bytes().take_while(|&byte| byte == b'`').count();
-        if run == delimiter { return Some((&body[..start], &body[start + run..])); }
-        offset = start + run;
-    }
-    None
-}
-
-fn strikethrough(body: &str) -> Option<(&str, &str)> {
-    if body.chars().next().is_none_or(|ch| ch.is_whitespace() || ch == '~') { return None; }
-    let mut escaped = false;
-    let mut can_close = false;
-    for (index, ch) in body.char_indices() {
-        if escaped {
-            escaped = false;
-            can_close = true;
-        } else if ch == '\\' {
-            escaped = true;
-            can_close = false;
-        } else {
-            if can_close && ch == '~' {
-                if let Some(after) = body[index..].strip_prefix("~~").filter(|tail| !tail.starts_with('~')) {
-                    return Some((&body[..index], after));
-                }
-            }
-            can_close = !ch.is_whitespace() && ch != '~';
-        }
-    }
-    None
-}
-
-fn link_scheme(url: &str) -> bool {
-    url.split_once(':').is_some_and(|(scheme, _)|
-        ["http", "https", "mailto", "file"].iter().any(|candidate| scheme.eq_ignore_ascii_case(candidate)))
-}
-
-fn angle_link(text: &str) -> Option<(&str, &str)> {
-    let (url, after) = text.strip_prefix('<')?.split_once('>')?;
-    (link_scheme(url) && !url.chars().any(|ch| ch.is_whitespace() || ch == '<')).then_some((url, after))
-}
-
-fn email_local_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-')
-}
-
-fn angle_email(address: &str) -> bool {
-    let Some((local, domain)) = address.split_once('@') else { return false; };
-    !local.is_empty() && local.bytes().all(|byte| email_local_byte(byte) ||
-        b"!#$%&'*/=?`{|}~".contains(&byte)) && domain.contains('.') &&
-        domain.split('.').all(|label| label.len() <= 63 &&
-            label.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) &&
-            label.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric) &&
-            label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
-}
-
-fn bare_email(text: &str) -> Option<(&str, &str)> {
-    let local = text.bytes().take_while(|&byte| email_local_byte(byte)).count();
-    if local == 0 || text.as_bytes().get(local) != Some(&b'@') { return None; }
-    let domain_start = local + 1;
-    let domain_byte = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
-    let first_label = text[domain_start..].bytes().take_while(|&byte| domain_byte(byte)).count();
-    if first_label == 0 { return None; }
-    let mut start = domain_start + first_label;
-    let mut end = None;
-    while text.as_bytes().get(start) == Some(&b'.') {
-        start += 1;
-        let length = text[start..].bytes().take_while(|&byte| domain_byte(byte)).count();
-        if length == 0 { break; }
-        let label = &text.as_bytes()[start..start + length];
-        if let Some(last) = label.iter().enumerate().rposition(|(index, byte)|
-            byte.is_ascii_alphanumeric() && !matches!(label.get(index + 1), Some(b'-' | b'_'))) {
-            end = Some(start + last + 1);
-        }
-        if !label.last().is_some_and(u8::is_ascii_alphanumeric) { break; }
-        start += length;
-    }
-    end.map(|end| text.split_at(end))
-}
-
-fn bare_link(text: &str) -> Option<(&str, &str)> {
-    let prefix_len = if text.starts_with("www.") { 4 } else {
-        ["https://", "http://", "ftp://"].iter().find(|prefix|
-            text.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix)))?.len()
-    };
-    let body = &text[prefix_len..];
-    if !body.as_bytes().first().is_some_and(|&byte| byte.is_ascii_alphanumeric() || byte == b'-') {
-        return None;
-    }
-    let boundary = body.find(|ch: char| ch.is_whitespace() || ch == '<' ||
-        "·—‘’“”…、。〃〈〉《》「」『』【】〔〕〖〗〘〙〚〛〜〝〞〟〰〽゠・﹅﹆！（），．：；？［］｛｝｡｢｣､･𖿢".contains(ch))
-        .unwrap_or(body.len());
-    let body = &body[..boundary];
-    let mut end = 0;
-    let mut offset = 0;
-    while offset < body.len() {
-        let remaining = &body[offset..];
-        let ch = remaining.chars().next().unwrap();
-        match ch {
-            '(' => {
-                let Some(close) = remaining.find(')') else { break; };
-                offset += close + 1;
-                end = offset;
-            }
-            '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '\'' | '"' | '~' | ')' => offset += 1,
-            '&' if remaining.strip_prefix('&').and_then(|value| value.strip_suffix(';'))
-                .is_some_and(|entity| !entity.is_empty() && entity.bytes().all(|byte| byte.is_ascii_alphanumeric())) => break,
-            _ => {
-                offset += ch.len_utf8();
-                end = offset;
-            }
-        }
-    }
-    (end != 0).then(|| text.split_at(prefix_len + end))
-}
-
-fn explicit_link(text: &str) -> Option<(&str, &str, &str)> {
-    let (label, destination) = text[1..].split_once("](")?;
-    if label.contains('[') || label.contains(']') { return None; }
-    let mut nesting = 0;
-    for (index, ch) in destination.char_indices() {
-        match ch {
-            '(' => nesting += 1,
-            ')' if nesting == 0 => return Some((label, &destination[..index], &destination[index + 1..])),
-            ')' => nesting -= 1,
-            ch if ch.is_whitespace() => return None,
-            _ => (),
-        }
-    }
-    None
 }

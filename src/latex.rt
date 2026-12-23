@@ -1,0 +1,714 @@
+#![dialect(Rust)]
+
+// Formulas as Unicode text, after Pi's own renderer. What it does not know stays as it was written.
+
+use crate::json::{self, Value};
+use crate::width;
+use std::string::String;
+use std::thread_local;
+use std::vec::Vec;
+
+thread_local! {
+    static SYMBOLS: Value = json::parse(include_str!("latex_symbols.json")).unwrap_or(Value::Null);
+}
+
+fn symbol(table: &str, name: &str) -> Option<String> {
+    SYMBOLS.with(|symbols| Some(String::from(json::text(json::get(json::get(symbols, table)?, name)?)?)))
+}
+
+fn listed(list: &str, name: &str) -> bool {
+    SYMBOLS.with(|symbols| matches!(json::get(symbols, list),
+        Some(Value::Array(names)) if names.iter().any(|listed| json::text(listed) == Some(name))))
+}
+
+/// Groups inside each other, beyond which a formula stays as it is.
+const DEEPEST: usize = 100;
+
+const LAYOUT_START: char = '\u{f0000}';
+const LAYOUT_END: char = '\u{f0001}';
+const PROTECTED_SPACE: char = '\u{f0002}';
+const OPERATOR_START: char = '\u{f0004}';
+const OPERATOR_END: char = '\u{f0005}';
+const NEGATIVE_SPACE: &str = "\0";
+
+enum Node {
+    Fraction { numerator: String, denominator: String },
+    Operator { operator: String, lower: Option<String>, upper: Option<String> },
+    Script { lower: Option<String>, upper: Option<String> },
+    Matrix { lines: Vec<String>, baseline: usize },
+}
+
+struct Layout { lines: Vec<String>, width: usize, baseline: usize }
+
+fn is_space(character: char) -> bool { character != '\u{85}' && (character.is_whitespace() || character == '\u{feff}') }
+
+fn trim(text: &str) -> &str { text.trim_matches(is_space) }
+
+fn trim_end(text: &str) -> &str { text.trim_end_matches(is_space) }
+
+fn length(text: &str) -> usize { text.chars().count() }
+
+fn is_word(text: &str) -> bool { !text.is_empty() && text.chars().all(|character| character.is_alphanumeric() || character == '.') }
+
+fn normalize_script(text: &str) -> String {
+    let mut normalized = String::new();
+    let mut joined = false;
+    for character in trim(text).chars() {
+        if matches!(character, '=' | '+' | '-') {
+            normalized.truncate(trim_end(&normalized).len());
+            joined = true;
+        } else if is_space(character) && joined { continue; } else { joined = false; }
+        normalized.push(character);
+    }
+    normalized
+}
+
+fn unicode_script(text: &str, lower: bool) -> Option<String> {
+    let mut script = String::new();
+    for character in normalize_script(text).chars() {
+        script.push_str(&symbol(if lower { "subscripts" } else { "superscripts" }, &String::from(character))?);
+    }
+    Some(script)
+}
+
+fn format_script(text: &str, lower: bool) -> String {
+    if let Some(script) = unicode_script(text, lower) { return script; }
+    let text = normalize_script(text);
+    let mark = if lower { '_' } else { '^' };
+    let bare = length(&text) == 1 || lower && text.chars().all(|character| character.is_ascii_alphabetic());
+    if bare { format!("{}{}", mark, text) } else { format!("{}({})", mark, text) }
+}
+
+fn grouped(text: &str, simple: bool) -> String { if simple { String::from(text) } else { format!("({})", text) } }
+
+fn format_fraction(numerator: &str, denominator: &str) -> String {
+    let (numerator, denominator) = (trim(numerator), trim(denominator));
+    let number = !denominator.is_empty() && denominator.chars().all(|character| character.is_numeric() || character == '.');
+    format!("{}/{}", grouped(numerator, is_word(numerator)), grouped(denominator, number || length(denominator) == 1))
+}
+
+fn format_root(value: &str, sign: &str) -> String { format!("{}{}", sign, grouped(trim(value), is_word(trim(value)))) }
+
+fn normalize(text: &str) -> String {
+    // A space on the sides of a named operator, where a value is next to it.
+    let mut spaced = String::new();
+    let mut previous = None;
+    for character in text.chars() {
+        if character != OPERATOR_START { spaced.push(character); }
+        else if previous.is_some_and(|other: char| other.is_alphanumeric() || matches!(other, ')' | ']' | '}' | LAYOUT_END)) { spaced.push(' '); }
+        previous = Some(character);
+    }
+    let mut output = String::new();
+    let mut characters = spaced.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character != OPERATOR_END { output.push(character); }
+        else if characters.peek().is_some_and(|next| next.is_alphanumeric() || matches!(*next, '√' | LAYOUT_START)) { output.push(' '); }
+    }
+    let lines: Vec<String> = output.split('\n').map(|line| {
+        let mut collapsed = String::new();
+        for character in line.chars() {
+            let blank = matches!(character, ' ' | '\t');
+            if !blank { collapsed.push(character); } else if !collapsed.ends_with(' ') { collapsed.push(' '); }
+        }
+        String::from(trim(&collapsed))
+    }).collect();
+    let last = lines.len() - 1;
+    let kept: Vec<String> = lines.into_iter().enumerate().filter(|(index, line)| !line.is_empty() || *index > 0 && *index < last)
+        .map(|(_, line)| line).collect();
+    String::from(trim(&kept.join("\n")))
+}
+
+fn pad(line: &str, width: usize, centered: bool) -> String {
+    let padding = width.saturating_sub(width::visible(line));
+    let left = if centered { padding / 2 } else { 0 };
+    format!("{}{}{}", " ".repeat(left), line, " ".repeat(padding - left))
+}
+
+fn widest(lines: &[String]) -> usize { lines.iter().map(|line| width::visible(line)).max().unwrap_or(0) }
+
+fn join_layouts(layouts: &[Layout]) -> Layout {
+    let baseline = layouts.iter().map(|layout| layout.baseline).max().unwrap_or(0);
+    let below = layouts.iter().map(|layout| layout.lines.len() - layout.baseline - 1).max().unwrap_or(0);
+    let lines = (0..=baseline + below).map(|row| {
+        let mut line = String::new();
+        for layout in layouts {
+            let source = (row + layout.baseline).checked_sub(baseline).and_then(|row| layout.lines.get(row));
+            line.push_str(&pad(source.map_or("", |line| line.as_str()), layout.width, false));
+        }
+        String::from(trim_end(&line))
+    }).collect();
+    Layout { lines, width: layouts.iter().map(|layout| layout.width).sum(), baseline }
+}
+
+fn text_layout(text: String) -> Layout { Layout { width: width::visible(&text), lines: vec![text], baseline: 0 } }
+
+/// The next node in a line, as where its mark starts and ends and its number.
+fn next_mark(line: &str, from: usize) -> Option<(usize, usize, usize)> {
+    let start = from + line[from..].find(LAYOUT_START)?;
+    let number = start + LAYOUT_START.len_utf8();
+    let end = number + line[number..].find(LAYOUT_END)?;
+    Some((start, end + LAYOUT_END.len_utf8(), line[number..end].parse::<usize>().ok()?))
+}
+
+fn node_layout(node: &Node, nodes: &[Node]) -> Layout {
+    match node {
+        Node::Fraction { numerator, denominator } => {
+            let (numerator, denominator) = (layout(numerator, nodes), layout(denominator, nodes));
+            let content = numerator.width.max(denominator.width).max(1);
+            let mut lines: Vec<String> = numerator.lines.iter().map(|line| pad(line, content + 2, true)).collect();
+            lines.push(format!(" {} ", "─".repeat(content)));
+            lines.extend(denominator.lines.iter().map(|line| pad(line, content + 2, true)));
+            Layout { lines, width: content + 2, baseline: numerator.lines.len() }
+        }
+        Node::Operator { operator, lower, upper } => {
+            let rows = [upper.as_ref(), Some(operator), lower.as_ref()];
+            let content = rows.iter().flatten().map(|row| width::visible(row)).max().unwrap_or(0);
+            let lines = rows.iter().flatten().map(|row| format!("{} ", pad(row, content, true))).collect();
+            Layout { lines, width: content + 1, baseline: if upper.is_some() { 1 } else { 0 } }
+        }
+        Node::Script { lower, upper } => {
+            let upper = upper.as_ref().map(|text| layout(text, nodes));
+            let lower = lower.as_ref().map(|text| layout(text, nodes));
+            let width = upper.iter().chain(lower.iter()).map(|layout| layout.width).max().unwrap_or(0);
+            let mut lines = Vec::new();
+            for layout in upper.iter() { lines.extend(layout.lines.iter().map(|line| pad(line, width, false))); }
+            let baseline = lines.len();
+            lines.push(" ".repeat(width));
+            for layout in lower.iter() { lines.extend(layout.lines.iter().map(|line| pad(line, width, false))); }
+            Layout { lines, width, baseline }
+        }
+        Node::Matrix { lines, baseline } => {
+            let width = widest(lines);
+            Layout { lines: lines.iter().map(|line| pad(line, width, false)).collect(), width, baseline: *baseline }
+        }
+    }
+}
+
+fn layout(source: &str, nodes: &[Node]) -> Layout {
+    let mut lines: Vec<String> = Vec::new();
+    let mut baseline = 0;
+    for line in source.split('\n') {
+        let mut layouts = Vec::new();
+        let (mut position, mut searched) = (0, 0);
+        // Whether something came before, and whether that keeps its distance.
+        let mut previous: Option<bool> = None;
+        while let Some((start, end, number)) = next_mark(line, searched) {
+            searched = end;
+            let Some(node) = nodes.get(number) else { continue; };
+            let matrix = matches!(node, Node::Matrix { .. });
+            if start > position {
+                let between = &line[position..start];
+                let leading = previous == Some(true) && between.starts_with(is_space);
+                let trailing = matrix && between.ends_with(is_space);
+                let trimmed = trim_end(if previous.is_some() { between.trim_start_matches(is_space) } else { between });
+                let text = if trimmed.is_empty() { String::from(if leading || trailing { " " } else { "" }) } else {
+                    format!("{}{}{}", if leading { " " } else { "" }, trimmed, if trailing { " " } else { "" })
+                };
+                layouts.push(text_layout(text));
+            }
+            layouts.push(node_layout(node, nodes));
+            position = end;
+            previous = Some(matrix);
+        }
+        if position < line.len() {
+            let rest = &line[position..];
+            let trimmed = if previous.is_some() { rest.trim_start_matches(is_space) } else { rest };
+            let leading = previous == Some(true) && rest.starts_with(is_space);
+            layouts.push(text_layout(format!("{}{}", if leading { " " } else { "" }, trimmed)));
+        }
+        let joined = join_layouts(&layouts);
+        if lines.is_empty() { baseline = joined.baseline; }
+        lines.extend(joined.lines);
+    }
+    Layout { width: widest(&lines), lines, baseline }
+}
+
+struct Parser {
+    source: Vec<char>,
+    nodes: Vec<Node>,
+    /// Whether the formula has lines of its own.
+    display: bool,
+    position: usize,
+    supported: bool,
+    stacked: bool,
+    script_depth: usize,
+    depth: usize,
+}
+
+impl Parser {
+    fn new(source: Vec<char>, nodes: Vec<Node>, display: bool, depth: usize) -> Parser {
+        Parser { source, nodes, display, position: 0, supported: true, stacked: true, script_depth: 0, depth }
+    }
+
+    fn render(&mut self) -> Option<String> {
+        let rendered = self.sequence(None);
+        if self.supported && self.position == self.source.len() { Some(normalize(&rendered)) } else { None }
+    }
+
+    fn peek(&self) -> Option<char> { self.source.get(self.position).copied() }
+
+    fn unsupported(&mut self) -> String {
+        self.supported = false;
+        String::new()
+    }
+
+    fn mark(&mut self, node: Node) -> String {
+        self.nodes.push(node);
+        format!("{}{}{}", LAYOUT_START, self.nodes.len() - 1, LAYOUT_END)
+    }
+
+    fn skip_spaces(&mut self) { while self.peek().is_some_and(is_space) { self.position += 1; } }
+
+    fn skip_blanks(&mut self) { while matches!(self.peek(), Some(' ' | '\t')) { self.position += 1; } }
+
+    fn sequence(&mut self, end: Option<char>) -> String {
+        self.depth += 1;
+        if self.depth > DEEPEST { return self.unsupported(); }
+        let mut result = String::new();
+        while let Some(character) = self.peek() {
+            if end == Some(character) {
+                self.position += 1;
+                self.depth -= 1;
+                return result;
+            }
+            match character {
+                '}' => {
+                    self.supported = false;
+                    self.depth -= 1;
+                    return result;
+                }
+                '{' => {
+                    self.position += 1;
+                    result.push_str(&self.sequence(Some('}')));
+                    // What is left cannot be shown any more.
+                    if self.depth > DEEPEST { return result; }
+                }
+                '\\' => {
+                    let command = self.command();
+                    if self.depth > DEEPEST { return result; }
+                    if command == NEGATIVE_SPACE {
+                        result.truncate(trim_end(&result).len());
+                        if result.ends_with(OPERATOR_END) { result.pop(); }
+                    } else { result.push_str(&command); }
+                }
+                '^' | '_' => {
+                    self.position += 1;
+                    result.truncate(trim_end(&result).len());
+                    let script = self.scripts(character);
+                    if self.depth > DEEPEST { return result; }
+                    let operator = result.ends_with(OPERATOR_END);
+                    if operator { result.pop(); }
+                    result.push_str(&script);
+                    if operator { result.push(OPERATOR_END); }
+                }
+                '=' | '<' | '>' => {
+                    result.truncate(trim_end(&result).len());
+                    result.push_str(&format!(" {} ", character));
+                    self.position += 1;
+                }
+                '&' => self.position += 1,
+                '~' => {
+                    self.position += 1;
+                    result.push(' ');
+                }
+                _ if is_space(character) => {
+                    self.skip_spaces();
+                    result.push(' ');
+                }
+                _ => {
+                    self.position += 1;
+                    // A full stop goes with the last row of a matrix.
+                    if character == '.' && result.ends_with(LAYOUT_END) {
+                        let mark = result.rfind(LAYOUT_START).and_then(|start| next_mark(&result, start));
+                        if let Some(Node::Matrix { lines, .. }) = mark.and_then(|(_, _, number)| self.nodes.get_mut(number)) {
+                            if let Some(line) = lines.last_mut() { line.push(character); }
+                            continue;
+                        }
+                    }
+                    result.push(character);
+                }
+            }
+        }
+        if end.is_some() { self.supported = false; }
+        self.depth -= 1;
+        result
+    }
+
+    fn script(&mut self) -> String {
+        self.script_depth += 1;
+        let script = self.argument(false);
+        self.script_depth -= 1;
+        script
+    }
+
+    fn scripts(&mut self, first: char) -> String {
+        let one = self.script();
+        let start = self.position;
+        self.skip_spaces();
+        let mut two = None;
+        if self.peek().is_some_and(|next| matches!(next, '^' | '_') && next != first) {
+            self.position += 1;
+            two = Some(self.script());
+        } else { self.position = start; }
+        let shown = [Some((one, first == '_')), two.map(|text| (text, first != '_'))];
+        let shown = || shown.iter().flatten();
+        let laid_out = self.display
+            && shown().all(|(text, _)| !text.contains('/') && (text.contains(LAYOUT_START) || length(text) <= 1 ||
+                text.contains(|character: char| character.is_ascii_uppercase() || matches!(character, '*' | '∗'))))
+            && (self.script_depth > 0 || shown().any(|(text, lower)| unicode_script(text, *lower).is_none()));
+        if !laid_out { return shown().map(|(text, lower)| format_script(text, *lower)).collect(); }
+        let part = |wanted: bool| shown().find(|(_, lower)| *lower == wanted).map(|(text, _)| normalize(text));
+        let node = Node::Script { lower: part(true), upper: part(false) };
+        self.mark(node)
+    }
+
+    fn command(&mut self) -> String {
+        self.position += 1;
+        let Some(first) = self.peek() else { return self.unsupported(); };
+        if matches!(first, '\n' | '\r') {
+            self.position += 1;
+            if first == '\r' && self.peek() == Some('\n') { self.position += 1; }
+            return String::from(" ");
+        }
+        let start = self.position;
+        self.position += 1;
+        if first.is_ascii_alphabetic() {
+            while self.peek().is_some_and(|character| character.is_ascii_alphabetic()) { self.position += 1; }
+        }
+        let command: String = self.source[start..self.position].iter().collect();
+        let command = command.as_str();
+        if command == "\\" { return String::from("\n"); }
+        if listed("spaces", command) { return String::from(" "); }
+        if listed("negative_spaces", command) { return String::from(NEGATIVE_SPACE); }
+        if listed("font_switches", command) {
+            self.skip_spaces();
+            return String::new();
+        }
+        if listed("ignored", command) { return String::new(); }
+        if matches!(command, "{" | "}" | "$" | "%" | "#" | "_" | "&") { return String::from(command); }
+        if command == "|" { return String::from("‖"); }
+        if command == "not" {
+            let value = self.argument(false);
+            let value = trim(&value);
+            if let Some(negated) = symbol("negated", value) { return format!(" {} ", negated); }
+            let mut characters = value.chars();
+            let Some(first) = characters.next() else { return self.unsupported(); };
+            return format!(" {}\u{338}{} ", first, characters.as_str());
+        }
+        if listed("limit_operators", command) { return self.operator(command, true, true, true); }
+        if let Some(shown) = symbol("symbols", command) {
+            if listed("display_limits", command) { return self.operator(&shown, false, true, false); }
+            let spaced = matches!(command, "cdot" | "times") || listed("relations", command);
+            return if spaced { format!(" {} ", shown) } else { shown };
+        }
+        if listed("named_operators", command) { return format!("{}{}{}", OPERATOR_START, command, OPERATOR_END); }
+        if listed("sizes", command) { return String::new(); }
+        if let Some(accent) = symbol("accents", command) {
+            let value = self.argument(true);
+            return if length(&value) == 1 { format!("{}{}", value, accent) } else { format!("{}({})", command, value) };
+        }
+        match command {
+            "left" | "middle" | "right" => {
+                if self.peek() == Some('.') { self.position += 1; }
+                String::new()
+            }
+            "frac" | "dfrac" | "tfrac" => {
+                let stacked = self.display && self.stacked && command != "tfrac";
+                let numerator = self.argument(!stacked);
+                let denominator = self.argument(!stacked);
+                if !stacked { return format_fraction(&numerator, &denominator); }
+                self.mark(Node::Fraction { numerator: normalize(&numerator), denominator: normalize(&denominator) })
+            }
+            "sqrt" => {
+                let degree = self.optional_argument();
+                let value = self.argument(true);
+                match degree.as_ref().map(|degree| trim(degree)) {
+                    None | Some("2") => format_root(&value, "√"),
+                    Some("3") => format_root(&value, "∛"),
+                    Some("4") => format_root(&value, "∜"),
+                    Some(degree) => format!("{}{}", format_script(degree, false), format_root(&value, "√")),
+                }
+            }
+            "boxed" | "fbox" => format!("[{}]", trim(&self.argument(true))),
+            "binom" | "dbinom" | "tbinom" => {
+                let upper = self.argument(true);
+                format!("({} choose {})", upper, self.argument(true))
+            }
+            "mathbb" => self.argument(true).chars().map(|character| {
+                let character = String::from(character);
+                symbol("blackboard", &character).unwrap_or(character)
+            }).collect(),
+            "operatorname" => {
+                let starred = self.peek() == Some('*');
+                if starred { self.position += 1; }
+                let operator = normalize(&self.argument(true));
+                self.operator(&operator, true, starred, true)
+            }
+            "mod" | "bmod" => String::from(" mod "),
+            "pmod" => format!(" (mod {})", trim(&self.argument(true))),
+            "pod" => format!(" ({})", trim(&self.argument(true))),
+            "overset" | "stackrel" | "underset" => {
+                let script = self.argument(true);
+                let value = self.argument(true);
+                format!("{}{}", trim(&value), format_script(&script, command == "underset"))
+            }
+            "begin" => self.environment(),
+            _ if listed("wrappers", command) => {
+                let value = self.argument(true);
+                if command.starts_with("text") || command == "mbox" { value } else { String::from(trim(&value)) }
+            }
+            _ => self.unsupported(),
+        }
+    }
+
+    /// An operator with what it goes from and to, which can be above and below it.
+    fn operator(&mut self, operator: &str, bracket: bool, mut limits: bool, spaced: bool) -> String {
+        let start = self.position;
+        self.skip_blanks();
+        let rest = &self.source[self.position..];
+        let modifier = ["\\limits", "\\nolimits"].into_iter().find(|name| {
+            let count = name.len();
+            rest.len() >= count && name.chars().zip(rest).all(|(one, other)| one == *other) &&
+                !rest.get(count).is_some_and(|next| next.is_ascii_alphabetic())
+        });
+        match modifier {
+            Some(name) => {
+                limits = name == "\\limits";
+                self.position += name.len();
+            }
+            None => self.position = start,
+        }
+        let mut lower: Option<String> = None;
+        let mut upper: Option<String> = None;
+        loop {
+            let start = self.position;
+            self.skip_blanks();
+            let Some(mark) = self.peek().filter(|mark| matches!(*mark, '_' | '^')) else {
+                self.position = start;
+                break;
+            };
+            self.position += 1;
+            let value = normalize(&self.argument(false)).replace(' ', "");
+            let script = if mark == '_' { &mut lower } else { &mut upper };
+            if script.is_some() { self.supported = false; }
+            *script = Some(value);
+        }
+        if self.display && limits && (lower.is_some() || upper.is_some()) {
+            return self.mark(Node::Operator { operator: String::from(operator), lower, upper });
+        }
+        let mut rendered = String::from(operator);
+        if let Some(lower) = lower {
+            rendered.push_str(&if bracket { format!("[{}]", lower) } else { format_script(&lower, true) });
+        }
+        if let Some(upper) = upper { rendered.push_str(&format_script(&upper, false)); }
+        if spaced { format!(" {} ", rendered) } else { rendered }
+    }
+
+    fn argument(&mut self, stacked: bool) -> String {
+        self.depth += 1;
+        if self.depth > DEEPEST { return self.unsupported(); }
+        let outer = self.stacked;
+        self.stacked = outer && stacked;
+        self.skip_spaces();
+        let value = match self.peek() {
+            None => self.unsupported(),
+            Some('{') => {
+                self.position += 1;
+                self.sequence(Some('}'))
+            }
+            Some('\\') => self.command(),
+            Some(character) => {
+                self.position += 1;
+                String::from(character)
+            }
+        };
+        self.stacked = outer;
+        if self.depth <= DEEPEST { self.depth -= 1; }
+        value
+    }
+
+    fn optional_argument(&mut self) -> Option<String> {
+        self.skip_blanks();
+        if self.peek() != Some('[') { return None; }
+        let start = self.position + 1;
+        let Some(length) = self.source[start..].iter().position(|character| *character == ']') else {
+            self.supported = false;
+            return None;
+        };
+        self.position = start + length + 1;
+        let value = self.source[start..start + length].to_vec();
+        Some(self.nested(value, true))
+    }
+
+    fn raw_group(&mut self) -> Option<String> {
+        self.skip_blanks();
+        if self.peek() == Some('{') {
+            self.position += 1;
+            let start = self.position;
+            let mut depth = 1;
+            while let Some(character) = self.peek() {
+                match character {
+                    '\\' => self.position += 1,
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => (),
+                }
+                self.position += 1;
+                if depth == 0 { return Some(self.source[start..self.position - 1].iter().collect()); }
+            }
+        }
+        self.supported = false;
+        None
+    }
+
+    fn environment(&mut self) -> String {
+        let Some(name) = self.raw_group().filter(|name| !name.is_empty()) else { return String::new(); };
+        let end: Vec<char> = format!("\\end{{{}}}", name).chars().collect();
+        let rest = &self.source[self.position.min(self.source.len())..];
+        let Some(length) = rest.windows(end.len()).position(|window| window == end.as_slice()) else { return self.unsupported(); };
+        let mut body: Vec<char> = rest[..length].to_vec();
+        self.position += length + end.len();
+        let name = name.as_str();
+        let paired = matches!(name, "alignedat" | "alignat" | "alignat*");
+        if paired || name == "array" {
+            // The number or the kinds of the columns.
+            let start = body.iter().position(|character| !is_space(*character)).unwrap_or(0);
+            if body.get(start) == Some(&'{') {
+                if let Some(end) = body.iter().position(|character| *character == '}') { body.drain(..=end); }
+            }
+        }
+        match name {
+            "equation" | "equation*" | "displaymath" => String::from(trim(&self.nested(body, true))),
+            "aligned" | "align" | "align*" | "alignedat" | "alignat" | "alignat*" | "gather" | "gathered" | "multline" |
+                "multline*" | "split" => {
+                let mut rows = Vec::new();
+                for row in environment_rows(&body) {
+                    let mut source = Vec::new();
+                    for (index, cell) in row.split(|character| *character == '&').enumerate() {
+                        if paired && index > 0 && index % 2 == 0 { source.push(' '); }
+                        source.extend_from_slice(cell);
+                    }
+                    let row = self.nested(source, true);
+                    if !trim(&row).is_empty() { rows.push(String::from(trim(&row))); }
+                }
+                rows.join("\n")
+            }
+            "cases" | "cases*" => self.cases(&body),
+            "array" | "matrix" | "smallmatrix" | "pmatrix" | "bmatrix" | "Bmatrix" | "vmatrix" | "Vmatrix" => self.matrix(name, &body),
+            _ => self.unsupported(),
+        }
+    }
+
+    /// The cells of an environment, without its empty rows.
+    fn cells(&mut self, body: &[char]) -> Vec<Vec<String>> {
+        let mut rows = Vec::new();
+        for row in environment_rows(body) {
+            let cells: Vec<String> = row.split(|character| *character == '&')
+                .map(|cell| String::from(trim(&self.nested(cell.to_vec(), false)))).collect();
+            if cells.iter().any(|cell| !cell.is_empty()) { rows.push(cells); }
+        }
+        rows
+    }
+
+    fn cases(&mut self, body: &[char]) -> String {
+        let value = |row: &[String]| {
+            let trimmed = trim_end(&row[0]);
+            String::from(trimmed.strip_suffix(',').unwrap_or(&row[0]))
+        };
+        let rows = self.cells(body);
+        let width = rows.iter().map(|row| width::visible(&value(row))).max().unwrap_or(0);
+        let mut contents: Vec<Option<String>> = rows.iter().map(|row| {
+            let value = value(row);
+            let Some(condition) = row.get(1).filter(|condition| !condition.is_empty()) else { return Some(value); };
+            let lower = condition.to_ascii_lowercase();
+            let worded = ["if", "when", "for", "otherwise"].iter().any(|word| lower.strip_prefix(word).is_some_and(|rest|
+                !rest.starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_')));
+            let padding = PROTECTED_SPACE.to_string().repeat(width - width::visible(&value));
+            Some(format!("{}{}{}{}", value, padding, if worded { " " } else { " if " }, condition))
+        }).collect();
+        if contents.len() <= 1 { return contents.pop().flatten().map_or(String::new(), |content| format!("⎧ {}", content)); }
+        let baseline = contents.len() / 2;
+        if contents.len() % 2 == 0 { contents.insert(baseline, None); }
+        let last = contents.len() - 1;
+        let lines = contents.into_iter().enumerate().map(|(index, content)| {
+            let brace = if index == 0 { "⎧" } else if index == last { "⎩" } else { "⎨" };
+            content.map_or(String::from(brace), |content| format!("{} {}", brace, content))
+        }).collect();
+        self.mark(Node::Matrix { lines, baseline })
+    }
+
+    fn matrix(&mut self, name: &str, body: &[char]) -> String {
+        let rows = self.cells(body);
+        let count = rows.iter().map(|row| row.len()).max().unwrap_or(0);
+        let cell = |row: &Vec<String>, column: usize| row.get(column).cloned().unwrap_or_default();
+        let widths: Vec<usize> = (0..count).map(|column|
+            rows.iter().map(|row| width::visible(&cell(row, column))).max().unwrap_or(0)).collect();
+        let last = rows.len().saturating_sub(1);
+        let sides = match name {
+            "pmatrix" => ["⎛", "⎞", "⎜", "⎟", "⎝", "⎠"],
+            "bmatrix" => ["⎡", "⎤", "⎢", "⎥", "⎣", "⎦"],
+            "Bmatrix" => ["⎧", "⎫", "⎨", "⎬", "⎩", "⎭"],
+            "vmatrix" => ["│"; 6],
+            "Vmatrix" => ["║"; 6],
+            _ => [""; 6],
+        };
+        let mut lines: Vec<String> = rows.iter().enumerate().map(|(index, row)| {
+            let cells: Vec<String> = widths.iter().enumerate().map(|(column, width)| {
+                let cell = cell(row, column);
+                let padding = PROTECTED_SPACE.to_string().repeat(width - width::visible(&cell));
+                format!("{}{}", cell, padding)
+            }).collect();
+            let row = cells.join(" │ ");
+            if sides[0].is_empty() { return row; }
+            let side = if index == 0 { 0 } else if index == last { 4 } else { 2 };
+            format!("{} {} {}", sides[side], row, sides[side + 1])
+        }).collect();
+        if lines.len() <= 1 { return lines.pop().unwrap_or_default(); }
+        self.mark(Node::Matrix { lines, baseline: 0 })
+    }
+
+    fn nested(&mut self, source: Vec<char>, stacked: bool) -> String {
+        let nodes = std::mem::take(&mut self.nodes);
+        let mut parser = Parser::new(source, nodes, self.display && stacked, self.depth);
+        let rendered = parser.render();
+        self.nodes = std::mem::take(&mut parser.nodes);
+        if rendered.is_none() { self.supported = false; }
+        rendered.unwrap_or_default()
+    }
+}
+
+fn environment_rows(body: &[char]) -> Vec<Vec<char>> {
+    let mut rows = vec![Vec::new()];
+    let mut index = 0;
+    while index < body.len() {
+        if body[index] != '\\' || body.get(index + 1) != Some(&'\\') {
+            rows.last_mut().unwrap().push(body[index]);
+            index += 1;
+            continue;
+        }
+        index += 2;
+        // The distance to the next row.
+        if body.get(index) == Some(&'[') {
+            let end = body[index..].iter().position(|character| matches!(*character, ']' | '\n'));
+            if let Some(end) = end.filter(|end| body[index + *end] == ']') { index += end + 1; }
+        }
+        rows.push(Vec::new());
+    }
+    rows
+}
+
+/// A formula as text, or None if it has something that cannot be shown. With `display`, it can take several lines.
+pub fn render(source: &str, display: bool) -> Option<String> {
+    let mut parser = Parser::new(source.chars().collect(), Vec::new(), display, 0);
+    let rendered = parser.render()?;
+    let unprotect = |text: &str| text.replace(PROTECTED_SPACE, " ");
+    if parser.nodes.is_empty() { return Some(unprotect(&rendered)); }
+    let lines = layout(&rendered, &parser.nodes).lines;
+    let indentation = lines.iter().filter(|line| !trim(line).is_empty())
+        .map(|line| line.chars().take_while(|character| is_space(*character)).count()).min().unwrap_or(usize::MAX);
+    let lines: Vec<String> = lines.iter().map(|line| {
+        let line: String = line.chars().skip(indentation).collect();
+        String::from(trim_end(&line))
+    }).collect();
+    Some(unprotect(trim_end(&lines.join("\n"))))
+}

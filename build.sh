@@ -68,6 +68,11 @@ link_native() {
     "${CC:-cc}" -std=c11 -O3 "${sanitizer_flags[@]}" -D_GNU_SOURCE -Wall -Wextra -Werror -isystem "$quickjs" "${extension_flags[@]}" \
         -c native/extensions.c -o "$work/extensions.o"
     quickjs_objects+=("$work/extensions.o")
+    "${CC:-cc}" -std=c11 -O3 "${sanitizer_flags[@]}" -D_GNU_SOURCE -Wall -Wextra -Werror -isystem "$quickjs" \
+        -c native/regex.c -o "$work/regex.o"
+    "${CC:-cc}" -std=c11 -O3 "${sanitizer_flags[@]}" -D_GNU_SOURCE -Wall -Wextra -Werror -isystem "$quickjs" \
+        -c native/highlight.c -o "$work/highlight.o"
+    quickjs_objects+=("$work/regex.o" "$work/highlight.o")
     libs+=(-lcrypto -lm -ldl -pthread)
     "${CC:-cc}" -c "${asset_flags[@]}" native/executables.S -o "$work/executables.o"
     "${CC:-cc}" -std=c11 -O3 "${sanitizer_flags[@]}" -Wall -Wextra -Werror "${curl_cflags[@]}" "${yaml_cflags[@]}" \

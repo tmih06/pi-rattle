@@ -20,6 +20,10 @@ mod http;
 mod json;
 mod json_errors;
 mod login_dialog;
+mod highlight;
+mod latex;
+mod markdown;
+mod markdown_lexer;
 mod mcp;
 mod model_selector;
 mod models;
@@ -39,6 +43,8 @@ mod reply;
 mod sse;
 mod storage;
 mod system_prompt;
+mod terminal_image;
+mod tui;
 mod tool_arguments;
 mod edits;
 mod regex;
@@ -802,6 +808,7 @@ fn main() -> u8 {
                 custom_find(&params, &mut deferred).map_err(|message| ("TOOL", message))
             }
             "bash.custom" => custom_bash(&params).map_err(|message| ("TOOL", message)),
+            "markdown.render" => Ok(render_markdown(&params)),
             _ => Err(("UNSUPPORTED", method)),
         };
         let mut reply = Vec::new();
@@ -827,6 +834,28 @@ fn journal_model(journal: &session_file::Journal, registry: &models::Registry) -
 }
 
 fn simulation_text(value: &str) -> Value { Value::Text(String::from(value)) }
+
+/// The rows of Markdown, or of a formula or source code in it.
+fn render_markdown(params: &Value) -> Value {
+    let text = field(params, "text").unwrap_or("");
+    let rows = |rows: Vec<String>| Value::Array(rows.into_iter().map(Value::Text).collect());
+    if let Some(language) = field(params, "language") { return rows(highlight::highlight(text, language)); }
+    if let Some(display) = json::get(params, "display") {
+        return latex::render(text, matches!(display, Value::Bool(true))).map_or(Value::Null, Value::Text);
+    }
+    let count = |name: &str| match json::get(params, name) { Some(Value::Number(count)) => count.parse().unwrap_or(0), _ => 0 };
+    let options = markdown::Options { hyperlinks: is_true(params, "hyperlinks"), show_link_urls: is_true(params, "showLinkUrls"),
+        ..markdown::Options::default() };
+    let style = match field(params, "style") {
+        Some("muted") => markdown::TextStyle::Muted,
+        Some("thinking") => markdown::TextStyle::Thinking,
+        _ => markdown::TextStyle::Plain,
+    };
+    let mut lines = Vec::new();
+    tui::Component::render(&markdown::Markdown { style, as_written: is_true(params, "asWritten"),
+        ..markdown::Markdown::new(text, count("paddingX"), count("paddingY"), &options) }, count("width"), &mut lines);
+    rows(lines)
+}
 
 fn login_request(dialog: &mut login_dialog::LoginDialog, method: &str, params: &Value) -> Result<Value, &'static str> {
     match method {

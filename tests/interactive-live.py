@@ -185,7 +185,7 @@ SCENARIOS = {
         ("type", "hello\r"), ("request", ["hello"]), ("wait", "Working"), ("screen",),
         ("feed", delta(role="assistant", reasoning_content="Let me **think**")), ("wait", "think"), ("screen",),
         ("feed", delta(content="# Title\n\nFirst part")), ("wait", "First part"), ("screen",),
-        ("feed", delta(content=" and `more`.\n\nLast item"), delta("stop"), END), ("wait", "item"), ("screen",),
+        ("feed", delta(content=" and `more`.\n\n1. one\n   - [x] two\n\n```js\nconst a = 'b'; // c\n```\n\nSee $x^2 \\le y$, last item"), delta("stop"), END), ("wait", "item"), ("screen",),
     ]},
     "thinking blocks hidden": {"steps": [
         ("type", "\x14"), ("wait", "Thinking blocks: hidden"), ("screen",),

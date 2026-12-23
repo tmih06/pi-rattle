@@ -18,9 +18,9 @@ The table records file-level status, not the number of native assertions. “Par
 | input | Partial — `input_layout` and `input_set_value` cover viewport rendering and prefill editing; the styled model selector scenario exercises undo after typing into a prefilled search |
 | keybindings | 7/7 — `keybinding_cases`; configurable dispatch is wired for prompt-history actions only |
 | keys | Partial — Kitty keypad printable codes in `kitty_keypad_cases`; keypad editing and submission in `tests/interactive-pty.py` |
-| latex | Unmapped |
+| latex | Every formula of the upstream cases renders the same — `tests/markdown-parity.mjs` |
 | layout | Partial — `text_and_box_layout` |
-| markdown | Partial — `markdown_cases` (including both strikethrough cases and the width-bounded nested blockquote), `markdown_table_cases` (including pipe-free single-column rows and delimiters after an orphan math opener), `markdown_streamed_fences`, `markdown_html_comments` (five upstream comment cases, including blockquotes and lists), `markdown_angle_autolinks`, `markdown_bare_urls`, `markdown_email_autolinks`, and `markdown_show_link_urls`; styled scenarios in `tests/interactive-pty.py` |
+| markdown | Every upstream text renders the same at its width — `tests/markdown-parity.mjs`; caching, collection and image rows are not mapped |
 | mouse-components | Unmapped |
 | native-clipboard-linux | Unmapped in unit suite |
 | native-module-path | Unmapped |

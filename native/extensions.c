@@ -1126,31 +1126,3 @@ int32_t pi_unicode_normalize(const uint32_t *text, int32_t length, int32_t form,
 }
 
 void pi_unicode_free(uint32_t *text) { free(text); }
-
-/* Whether `text` matches the JavaScript regular expression `pattern`: 1, 0, or -1 when the pattern is invalid. Without
-   `flags` it is read as a JSON Schema pattern, with the `u` flag if that is possible. */
-int pi_regex_test(const char *pattern, size_t pattern_size, const char *flags, const char *text, size_t text_size) {
-    static JSContext *ctx;
-    static JSValue test;
-    if (!ctx) {
-        static const char source[] =
-            "(() => { const known = new Map(); return (pattern, flags, text) => {"
-            " const key = flags + '/' + pattern; let regex = known.get(key);"
-            " if (!regex) { if (flags) regex = new RegExp(pattern, flags);"
-            " else try { regex = new RegExp(pattern, 'u'); } catch { regex = new RegExp(pattern); }"
-            " known.set(key, regex); }"
-            " return regex.test(text); }; })()";
-        JSRuntime *runtime = JS_NewRuntime();
-        if (!runtime) return -1;
-        ctx = JS_NewContext(runtime);
-        if (!ctx) { JS_FreeRuntime(runtime); return -1; }
-        test = JS_Eval(ctx, source, sizeof(source) - 1, "regex", JS_EVAL_TYPE_GLOBAL);
-    }
-    JSValue args[] = {JS_NewStringLen(ctx, pattern, pattern_size), JS_NewString(ctx, flags), JS_NewStringLen(ctx, text, text_size)};
-    JSValue result = JS_Call(ctx, test, JS_UNDEFINED, 3, args);
-    int matches = JS_IsException(result) ? -1 : JS_ToBool(ctx, result);
-    if (matches < 0) JS_FreeValue(ctx, JS_GetException(ctx));
-    JS_FreeValue(ctx, result);
-    for (size_t i = 0; i < 3; i++) JS_FreeValue(ctx, args[i]);
-    return matches;
-}
