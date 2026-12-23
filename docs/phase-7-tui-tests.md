@@ -41,7 +41,7 @@ The table records file-level status, not the number of native assertions. “Par
 | stdin-buffer | Partial — `bracketed_paste_buffer` covers complete and fragmented paste payloads, newlines, and Unicode; `kitty_printable_echo_cases` covers duplicate Kitty printable input; `interrupted_terminal_color_replies` covers canceled and interrupted OSC color replies. Paste, Kitty echo, and OSC recovery are also exercised in `tests/interactive-pty.py` |
 | suspend-signal | Unmapped |
 | tab-width | 6/6 — `tab_width_cases`, `grapheme_slice_cases` |
-| terminal-colors | 6/6 — `terminal_color_reports`, `terminal_color_queries`; delayed-fragment handling also exercised in `tests/interactive-pty.py`. Color queries are not yet requested by the interactive theme logic. |
+| terminal-colors | 6/6 — `terminal_color_reports`, `terminal_color_queries`; delayed-fragment handling also exercised in `tests/interactive-pty.py`. |
 | terminal-image | Partial — `terminal_images`, `terminal_image_sizing`, `terminal_capabilities`, `terminal_image_dimensions`, `terminal_image_fallback` |
 | terminal | Partial — four timeout tests, Kitty/modifyOtherKeys negotiation and control-safe title formatting in `tests/tui-editor.rt`; configured fragmented input, dimension fallback, program-status and keyboard negotiation, progress clearing, and session title updates in `tests/interactive-pty.py` |
 | text | 1/1 — `text_cache_identity` |

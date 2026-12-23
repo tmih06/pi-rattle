@@ -3,6 +3,7 @@
 use crate::cli::Args;
 use crate::color;
 use crate::json::{self, Value};
+use crate::theme;
 use crate::models::field;
 use crate::session_file::Journal;
 use std::{fs, env};
@@ -132,6 +133,10 @@ fn page_theme(user: &Value, name: &str) -> Result<Theme, &'static str> {
         colors.push((token.clone(), value.and_then(concrete).unwrap_or_else(|| String::from(default))));
     }
     colors.append(&mut unset);
+    // The terminal may have told its own colors, and what other themes leave to it are these.
+    for (token, value) in theme::page_colors(name).unwrap_or_default() {
+        if let Some(color) = colors.iter_mut().find(|(name, _)| name == token) { color.1 = value; }
+    }
     let base = colors.iter().find(|(key, _)| key == "userMessageBg").and_then(|(_, value)| color::parse(value)).unwrap_or((52, 53, 65));
     let (page, card, info) = derived(base);
     let explicit = |key: &str, derived: String| {
@@ -299,36 +304,6 @@ fn find_theme(path: &Path, name: &str) -> Option<Value> {
     let mut files: Vec<_> = fs::read_dir(path).ok()?.flatten().map(|entry| entry.path()).collect();
     files.sort();
     files.iter().find_map(|path| read_theme(path.as_path(), name))
-}
-
-/// The names of the themes to choose from, Pi's default first.
-pub fn theme_names(args: &Args<'_>, agent: &PathBuf, cwd: &PathBuf, base: &PathBuf, trusted: bool) -> Vec<String> {
-    let mut paths = Vec::new();
-    for path in args.flags.iter().filter(|flag| flag.0 == "--theme").filter_map(|flag| flag.1) {
-        match path.strip_prefix("~/") {
-            Some(relative) => paths.extend(env::home_dir().map(|home| home.join(relative))),
-            None => paths.push(base.join(path)),
-        }
-    }
-    if !args.has("--no-themes") {
-        if trusted { paths.push(cwd.join(".pi").join("themes")); }
-        paths.push(agent.join("themes"));
-    }
-    let mut names = vec![String::from("dark"), String::from("light")];
-    for path in paths {
-        let files: Vec<PathBuf> = match fs::read_dir(&path) {
-            Ok(files) => files.flatten().map(|entry| entry.path()).collect(),
-            Err(_) => vec![path],
-        };
-        for file in files.iter().filter(|file| file.extension().and_then(|ext| ext.to_str()) == Some("json")) {
-            let Some(theme) = fs::read_to_string(file).ok().and_then(|text| json::parse(text.trim_start_matches('\u{feff}')).ok()) else { continue; };
-            let Some(name) = field(&theme, "name").filter(|name| *name != "system" && !name.contains('/')) else { continue; };
-            if matches!(json::get(&theme, "colors"), Some(Value::Object(_))) && !names.iter().any(|known| known == name) { names.push(String::from(name)); }
-        }
-    }
-    names.sort_by(|a, b| crate::unicode::compare(a, b));
-    names.insert(0, String::from("system"));
-    names
 }
 
 fn user_theme(args: &Args<'_>, agent: &PathBuf, cwd: &PathBuf, base: &PathBuf, trusted: bool, name: &str) -> Value {

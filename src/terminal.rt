@@ -7,6 +7,8 @@ use crate::json::{self, Value};
 use crate::highlight;
 use crate::loaded_resources::Listing;
 use crate::markdown::{self, Markdown, TextStyle};
+use crate::theme::{self, fg, Token};
+use crate::theme_sync::{Step, ThemeSync};
 use crate::model_selector::ModelSelector;
 use crate::models::field;
 use crate::program_status;
@@ -17,6 +19,7 @@ use crate::extension_view::{Place, Request, View};
 use crate::tui::{editor_border, Box, Component, Container, EditorViewport, Input, Spacer, Text, TruncatedText, Tui};
 use crate::{tool_views, width, wrap};
 use core::cell::RefCell;
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -104,9 +107,16 @@ pub struct Terminal {
     stale: bool,
     drawn: Instant,
     /// The color of the prompt's borders, which tells the thinking level.
-    accent: &'static str,
+    accent: Token,
     started: Instant,
     settled: Settled,
+    themes: ThemeSync,
+    /// The version of the theme that is on the screen.
+    theme_version: u64,
+    /// What is wrong with the theme that is set.
+    pub theme_problem: Option<String>,
+    /// Keys that came while the terminal was asked for its colors.
+    held: VecDeque<u8>,
 }
 
 /// What a key asks for.
@@ -222,6 +232,8 @@ enum TranscriptEntry {
     /// Part of the header, so the space comes after it.
     ScopeNotice(String),
     MarkdownPanel(&'static str, String),
+    /// What is new since the last start, in full or in one line.
+    News { notes: String, full: bool, apart: bool },
     User(String),
     Assistant(Value),
     ReadTool { id: String, args: Value, result: Option<Value> },
@@ -304,10 +316,27 @@ pub fn safe_text(text: &str) -> String {
 }
 
 /// The lines that a file tool shows, without the empty ones at the end.
+/// Like `safe_text`, but keeps colors and other styles.
+fn styled_text(text: &str) -> String {
+    let mut shown = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("\x1b[") {
+        shown.push_str(&safe_text(before));
+        let end = after.bytes().take_while(|byte| byte.is_ascii_digit() || matches!(byte, b';' | b':')).count();
+        rest = after;
+        if after[end..].starts_with('m') {
+            shown.push_str(&format!("\x1b[{}", &after[..=end]));
+            rest = &after[end + 1..];
+        }
+    }
+    shown.push_str(&safe_text(rest));
+    shown
+}
+
 fn tool_source(source: &str, language: Option<&str>) -> Vec<String> {
     let mut rows = match language {
         Some(language) => highlight::highlight(source, language),
-        None => source.trim_end_matches('\n').split('\n').map(|row| format!("\x1b[2m{}\x1b[22m", row)).collect(),
+        None => source.trim_end_matches('\n').split('\n').map(|row| fg(Token::ToolOutput, row)).collect(),
     };
     while rows.last().is_some_and(|row| row.is_empty()) { rows.pop(); }
     rows
@@ -373,47 +402,51 @@ fn render_header(details: bool, expanded: bool, true_color: bool, width: usize, 
     } else {
         ("\x1b[38;5;174;48;5;67m", "\x1b[38;5;174m", "\x1b[38;5;67m", "\x1b[38;5;179m")
     };
+    let (faint, quiet) = (theme::start(Token::Dim), theme::start(Token::Muted));
+    let (faint, quiet) = (faint.as_str(), quiet.as_str());
     lines.push(String::new());
-    header_row(&[(" ", ""), ("▀", top), ("▀█", coral), ("  ", ""), ("v1.10.0", "\x1b[2m")], width, lines);
-    let hints = if expanded { "escape to interrupt" }
-        else { "escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more" };
-    header_row(&[(" ", ""), ("█▀", blue), (" ", ""), ("█", yellow), (" ", ""), (hints, "\x1b[2m")], width, lines);
+    header_row(&[(" ", ""), ("▀", top), ("▀█", coral), ("  ", ""), ("v1.10.0", faint)], width, lines);
+    let mut row = vec![(" ", ""), ("█▀", blue), (" ", ""), ("█", yellow), (" ", "")];
+    if expanded { row.extend([("escape", faint), (" to interrupt", quiet)]); } else {
+        row.extend([("escape", faint), (" interrupt · ", quiet), ("ctrl+c/ctrl+d", faint), (" clear/exit · ", quiet), ("/", faint),
+            (" commands · ", quiet), ("!", faint), (" bash · ", quiet), ("ctrl+o", faint), (" more", quiet)]);
+    }
+    header_row(&row, width, lines);
     if expanded {
-        for hint in ["ctrl+c to clear", "ctrl+c twice to exit", "ctrl+d to exit (empty)", "ctrl+z to suspend",
-            "ctrl+k to delete to end", "shift+tab to cycle thinking level", "ctrl+p/shift+ctrl+p to cycle models",
-            "ctrl+l to select model", "ctrl+o to expand tools", "ctrl+t to expand thinking",
-            "ctrl+g for external editor", "/ for commands", "! to run bash", "!! to run bash (no context)",
-            "alt+enter to queue follow-up", "alt+up to edit all queued messages",
-            "ctrl+v to paste files on macOS, images, or text", "drop files to attach"] {
-            header_row(&[(" ", ""), (hint, "\x1b[2m")], width, lines);
+        for (key, action) in [("ctrl+c", " to clear"), ("ctrl+c twice", " to exit"), ("ctrl+d", " to exit (empty)"), ("ctrl+z", " to suspend"),
+            ("ctrl+k", " to delete to end"), ("shift+tab", " to cycle thinking level"), ("ctrl+p/shift+ctrl+p", " to cycle models"),
+            ("ctrl+l", " to select model"), ("ctrl+o", " to expand tools"), ("ctrl+t", " to expand thinking"),
+            ("ctrl+g", " for external editor"), ("/", " for commands"), ("!", " to run bash"), ("!!", " to run bash (no context)"),
+            ("alt+enter", " to queue follow-up"), ("alt+up", " to edit all queued messages"),
+            ("ctrl+v", " to paste files on macOS, images, or text"), ("drop files", " to attach")] {
+            header_row(&[(" ", ""), (key, faint), (action, quiet)], width, lines);
         }
     } else {
         let hint = if details { "Press ctrl+o to show full startup help and loaded resources." }
             else { "Press ctrl+o to show full startup help." };
-        header_row(&[(" ", ""), (hint, "\x1b[2m")], width, lines);
+        header_row(&[(" ", ""), (hint, faint)], width, lines);
     }
     header_row(&[], width, lines);
-    header_row(&[(" ", ""), ("Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.", "\x1b[2m")], width, lines);
+    header_row(&[(" ", ""), ("Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.", faint)], width, lines);
     lines.push(String::new());
 }
 
 impl Component for Footer {
     fn render(&self, width: usize, lines: &mut Vec<String>) {
         if self.cwd.is_empty() { return; }
-        let path = width::truncate(&format!("\x1b[2m{}", self.cwd), width, "\x1b[2m...", false);
+        let path = width::truncate(&theme::dim(&self.cwd), width, &theme::dim("..."), false);
         lines.push(path);
-        let mut stats = width::truncate(self.stats.as_str(), width, "...", false);
+        let mut stats = width::truncate(&theme::resolve_colors(&self.stats), width, "...", false);
         let left = width::visible(stats.as_str());
         let full = self.show_provider.then(|| format!("({}) {}", self.provider, self.model)).filter(|full| left + 2 + width::visible(full) <= width);
         let model = width::truncate(full.as_ref().unwrap_or(&self.model).as_str(), width.saturating_sub(left + 2), "", false);
-        if !model.is_empty() {
-            for _ in 0..width.saturating_sub(left + width::visible(&model)) { stats.push(' '); }
-            stats.push_str(&model);
-        }
-        lines.push(format!("\x1b[2m{}", stats));
+        // A color inside of them ends the dimness, but not that of the model.
+        stats = theme::dim(&stats);
+        if !model.is_empty() { stats.push_str(&theme::dim(&format!("{}{}", " ".repeat(width.saturating_sub(left + width::visible(&model))), model))); }
+        lines.push(stats);
         if !self.statuses.is_empty() {
             let statuses = self.statuses.replace(['\r', '\n', '\t'], " ").split(' ').filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
-            lines.push(width::truncate(&statuses, width, "\x1b[2m...\x1b[22m", false));
+            lines.push(width::truncate(&statuses, width, &theme::dim("..."), false));
         }
     }
 }
@@ -433,7 +466,7 @@ impl Component for ModelRows<'_> {
                 else { Text::new(row.as_str(), 0, 0).render(columns, lines); }
             }
         }
-        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        let border = theme::border(columns);
         lines.extend([border.clone(), String::new()]);
         let mut rows = Vec::new();
         self.selector.render_hint(&mut rows);
@@ -445,7 +478,7 @@ impl Component for ModelRows<'_> {
         self.selector.render_items(&mut rows);
         render_rows(&rows, columns, lines);
         lines.push(String::new());
-        Text::new("\x1b[2m  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel\x1b[22m", 0, 0).render(columns, lines);
+        Text::new(&theme::dim("  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel"), 0, 0).render(columns, lines);
         lines.push(border);
     }
 }
@@ -457,7 +490,7 @@ struct ThinkingRows<'a> {
 
 impl Component for ThinkingRows<'_> {
     fn render(&self, columns: usize, lines: &mut Vec<String>) {
-        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        let border = theme::border(columns);
         lines.extend([border.clone(), String::new()]);
         Text::new("Thinking Level", 0, 0).render(columns, lines);
         lines.push(String::new());
@@ -467,7 +500,7 @@ impl Component for ThinkingRows<'_> {
         lines.push(String::new());
         self.list.render(columns, lines);
         lines.push(String::new());
-        Text::new("\x1b[2m  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel\x1b[22m", 0, 0).render(columns, lines);
+        Text::new(&theme::dim("  Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel"), 0, 0).render(columns, lines);
         lines.push(border);
     }
 }
@@ -482,30 +515,29 @@ struct TrustRows<'a> {
 
 impl Component for TrustRows<'_> {
     fn render(&self, columns: usize, lines: &mut Vec<String>) {
-        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        let border = theme::border(columns);
         lines.extend([border.clone(), String::new()]);
-        Text::new("\x1b[35m\x1b[1mProject trust\x1b[22;39m", 1, 0).render(columns, lines);
+        Text::new(&theme::title("Project trust"), 1, 0).render(columns, lines);
         let decision = self.saved.map_or_else(|| String::from("none"), |(path, trusted)| {
             format!("{} ({}{})", trust_label(*trusted), if path != self.cwd { "inherited from " } else { "" },
                 safe_text(path.to_str().unwrap_or("")))
         });
         let cwd = safe_text(self.cwd.to_str().unwrap_or(""));
-        Text::new(&format!("\x1b[2m{}\x1b[22m", cwd), 1, 0).render(columns, lines);
+        Text::new(&theme::muted(&cwd), 1, 0).render(columns, lines);
         lines.push(String::new());
-        Text::new(&format!("\x1b[2mSaved decision: {}\x1b[22m\n\x1b[2mCurrent session: {}\x1b[22m",
-            decision, trust_label(self.trusted)), 1, 0).render(columns, lines);
+        Text::new(&format!("{}\n{}", theme::muted(&format!("Saved decision: {}", decision)),
+            theme::muted(&format!("Current session: {}", trust_label(self.trusted)))), 1, 0).render(columns, lines);
         lines.push(String::new());
         for (index, (label, path, trusted)) in self.options.iter().enumerate() {
             let current = if self.saved.is_some_and(|(saved_path, decision)| saved_path == *path && decision == trusted) {
-                "\x1b[35m✓ \x1b[39m"
-            } else { "  " };
-            let row = if index == self.index { format!("\x1b[35m→ \x1b[39m{}\x1b[35m{}\x1b[39m", current, label) }
-                else { format!("  {}{}", current, label) };
+                theme::accent("✓ ")
+            } else { String::from("  ") };
+            let row = if index == self.index { format!("{}{}{}", theme::accent("→ "), current, theme::accent(label)) }
+                else { format!("  {}{}", current, fg(Token::Text, label)) };
             Text::new(&row, 1, 0).render(columns, lines);
         }
         lines.push(String::new());
-        Text::new("\x1b[2m↑↓ navigate\x1b[22m  \x1b[2menter save\x1b[22m  \x1b[2mescape/ctrl+c cancel\x1b[22m",
-            1, 0).render(columns, lines);
+        Text::new(&format!("{}  {}  {}", theme::hint("↑↓", "navigate"), theme::hint("enter", "save"), theme::hint("escape/ctrl+c", "cancel")), 1, 0).render(columns, lines);
         lines.extend([String::new(), border]);
     }
 }
@@ -529,10 +561,10 @@ struct ForkRows<'a> {
 
 impl Component for ForkRows<'_> {
     fn render(&self, columns: usize, lines: &mut Vec<String>) {
-        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        let border = theme::border(columns);
         lines.push(String::new());
-        Text::new("\x1b[1mFork from Message\x1b[22m", 1, 0).render(columns, lines);
-        Text::new("\x1b[2mSelect a user message to copy the active path up to that point into a new session\x1b[22m",
+        Text::new(&theme::bold("Fork from Message"), 1, 0).render(columns, lines);
+        Text::new(&theme::muted("Select a user message to copy the active path up to that point into a new session"),
             1, 0).render(columns, lines);
         lines.extend([String::new(), border.clone(), String::new()]);
         let start = self.index.saturating_sub(5).min(self.messages.len().saturating_sub(10));
@@ -541,13 +573,13 @@ impl Component for ForkRows<'_> {
             let body = safe_text(self.messages[index].1).replace('\n', " ");
             let body = width::truncate(body.trim(), columns.saturating_sub(2), "…", false);
             lines.push(if index == self.index {
-                format!("\x1b[35m› \x1b[39m\x1b[1m{}\x1b[22m", body)
+                format!("{}{}", theme::accent("› "), theme::bold(&body))
             } else { format!("  {}", body) });
-            lines.push(format!("\x1b[2m  Message {} of {}\x1b[22m", index + 1, self.messages.len()));
+            lines.push(theme::muted(&format!("  Message {} of {}", index + 1, self.messages.len())));
             lines.push(String::new());
         }
         if self.messages.len() > 10 {
-            lines.push(format!("\x1b[2m  ({}/{})\x1b[22m", self.index + 1, self.messages.len()));
+            lines.push(theme::muted(&format!("  ({}/{})", self.index + 1, self.messages.len())));
         }
         lines.extend([String::new(), border]);
     }
@@ -560,8 +592,8 @@ impl Component for EditorRows {
 }
 
 impl EditorRows {
-    fn layout(text: &str, offset: usize, width: usize, padding: usize, height: usize, viewport: &mut EditorViewport, accent: &str,
-              border: &dyn Fn(usize) -> String) -> (Self, (usize, usize)) {
+    fn layout(text: &str, offset: usize, width: usize, padding: usize, height: usize, viewport: &mut EditorViewport,
+              border: &dyn Fn(char, usize) -> String) -> (Self, (usize, usize)) {
         let content = width.saturating_sub(padding * 2).max(1);
         // The cursor may stand in the padding.
         let inner = if padding == 0 { content.saturating_sub(1).max(1) } else { content };
@@ -569,8 +601,7 @@ impl EditorRows {
         let rows = visual_rows(text, inner);
         let cursor = rows.iter().rposition(|row| row.start <= offset).unwrap_or(0);
         let (start, end) = viewport.visible_rows(cursor, rows.len(), height);
-        let bottom = editor_border(width, '↓', rows.len() - end);
-        let mut frame = vec![border(start)];
+        let mut frame = vec![border('↑', start)];
         let mut column = 0;
         for (index, range) in rows[start..end].iter().enumerate() {
             let mut row = margin.clone();
@@ -598,7 +629,7 @@ impl EditorRows {
             }
             frame.push(row);
         }
-        frame.push(paint(accent, &bottom));
+        frame.push(border('↓', rows.len() - end));
         (Self(frame), (end - cursor, (column + 1).min(width)))
     }
 }
@@ -626,46 +657,62 @@ impl Component for Transcript<'_> {
                 }
                 TranscriptEntry::Status(text, kind) => {
                     lines.push(String::new());
-                    let (style, prefix, padding) = match kind {
-                        StatusKind::Warning => ("\x1b[33m", "Warning: ", 1),
-                        StatusKind::Error => ("\x1b[31m", "Error: ", self.pad),
-                        _ => ("\x1b[2m", "", 1),
+                    let (color, prefix, padding) = match kind {
+                        StatusKind::Warning => (Token::Warning, "Warning: ", 1),
+                        StatusKind::Error => (Token::Error, "Error: ", self.pad),
+                        _ => (Token::Dim, "", 1),
                     };
-                    let styled = format!("{}{}{}\x1b[0m", style, prefix, if matches!(kind, StatusKind::Links) { text.clone() } else { safe_text(text) });
+                    let styled = fg(color, &format!("{}{}", prefix, if matches!(kind, StatusKind::Links) { text.clone() } else { styled_text(text) }));
                     Text::new(&styled, padding, 0).render(width, lines);
                     continue;
                 }
                 TranscriptEntry::BugHint => {
-                    Text::new("\x1b[2mIf this looks like a pi bug, use /bug to send a report to the developers.\x1b[22m", self.pad, 0).render(width, lines);
+                    Text::new(&theme::muted("If this looks like a pi bug, use /bug to send a report to the developers."), self.pad, 0).render(width, lines);
                     continue;
                 }
                 TranscriptEntry::NewSession => {
                     lines.push(String::new());
-                    Text::new("\x1b[35m✓ New session started\x1b[39m", 1, 1).render(width, lines);
+                    Text::new(&theme::accent("✓ New session started"), 1, 1).render(width, lines);
                     continue;
                 }
                 TranscriptEntry::Resources(listing) => {
                     if listing.apart { lines.push(String::new()); }
                     for part in if self.expanded || self.unfolded { &listing.full } else { &listing.short } {
-                        Text::new(part, 0, 0).render(width, lines);
+                        Text::new(&theme::resolve_colors(part), 0, 0).render(width, lines);
                         lines.push(String::new());
                     }
                     continue;
                 }
                 TranscriptEntry::ScopeNotice(text) => {
-                    Text::new(text, 1, 0).render(width, lines);
+                    Text::new(&theme::resolve_colors(text), 1, 0).render(width, lines);
                     lines.push(String::new());
                     continue;
                 }
                 TranscriptEntry::SessionInfo(text) => {
                     lines.push(String::new());
-                    Text::new(text, 1, 0).render(width, lines);
+                    Text::new(&theme::resolve_colors(text), 1, 0).render(width, lines);
+                    continue;
+                }
+                TranscriptEntry::News { notes, full, apart } => {
+                    if *apart { lines.push(String::new()); }
+                    let border = theme::border(width.max(1));
+                    lines.push(border.clone());
+                    if *full {
+                        Text::new(&theme::bold(&theme::accent("What's New")), 1, 0).render(width, lines);
+                        lines.push(String::new());
+                        Markdown::new(notes, 1, 0, self.markdown).render(width, lines);
+                        lines.push(String::new());
+                    } else {
+                        let newest = crate::changelog::newest(notes).unwrap_or_else(|| String::from(crate::cli::VERSION));
+                        Text::new(&format!("Updated to v{}. Use {} to view full changelog.", newest, theme::bold("/changelog")), 1, 0).render(width, lines);
+                    }
+                    lines.push(border);
                     continue;
                 }
                 TranscriptEntry::MarkdownPanel(title, text) => {
-                    let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(width.max(1)));
+                    let border = theme::border(width.max(1));
                     lines.extend([String::new(), border.clone()]);
-                    Text::new(&format!("\x1b[1m\x1b[35m{}\x1b[39m\x1b[22m", title), 1, 0).render(width, lines);
+                    Text::new(&theme::bold(&theme::accent(title)), 1, 0).render(width, lines);
                     lines.push(String::new());
                     Markdown::new(text, 1, 1, self.markdown).render(width, lines);
                     lines.push(border);
@@ -673,10 +720,10 @@ impl Component for Transcript<'_> {
                 }
                 TranscriptEntry::Custom { label, body, .. } => {
                     lines.push(String::new());
-                    let label = format!("\x1b[35m\x1b[1m[{}]\x1b[22m\x1b[39m", label);
+                    let label = message_label(label);
                     let label = Text::new(&label, 0, 0);
-                    let content = Markdown { style: TextStyle::Muted, ..Markdown::new(body, 0, 0, self.markdown) };
-                    Box::new(vec![&label, &Spacer::new(1), &content], self.pad, 1, None).render(width, lines);
+                    let content = Markdown { style: TextStyle::Colored(Token::CustomMessageText), ..Markdown::new(body, 0, 0, self.markdown) };
+                    Box::new(vec![&label, &Spacer::new(1), &content], self.pad, 1, Some(&message_panel)).render(width, lines);
                     continue;
                 }
                 TranscriptEntry::Skill { name, body } => {
@@ -684,13 +731,13 @@ impl Component for Transcript<'_> {
                         lines.push(String::new());
                     }
                     if self.expanded {
-                        let label = Text::new("\x1b[35m\x1b[1m[skill]\x1b[22m\x1b[39m", 0, 0);
+                        let label = message_label("skill");
+                        let label = Text::new(&label, 0, 0);
                         let source = format!("**{}**\n\n{}", name, body);
-                        let content = Markdown { style: TextStyle::Muted, ..Markdown::new(&source, 0, 0, self.markdown) };
-                        Box::new(vec![&label, &content], self.pad, 1, None).render(width, lines);
+                        let content = Markdown { style: TextStyle::Colored(Token::CustomMessageText), ..Markdown::new(&source, 0, 0, self.markdown) };
+                        Box::new(vec![&label, &content], self.pad, 1, Some(&message_panel)).render(width, lines);
                     } else {
-                        let row = format!("\x1b[35m\x1b[1m[skill]\x1b[22m \x1b[39m\x1b[2m{}\x1b[22m\x1b[2m (ctrl+o to expand)\x1b[22m", name);
-                        Box::new(vec![&Text::new(&row, 0, 0)], self.pad, 1, None).render(width, lines);
+                        Box::new(vec![&Text::new(&skill_row(name, ""), 0, 0)], self.pad, 1, Some(&message_panel)).render(width, lines);
                     }
                     continue;
                 }
@@ -700,9 +747,7 @@ impl Component for Transcript<'_> {
                 }
                 TranscriptEntry::ReadTool { args, result, .. } => {
                     lines.push(String::new());
-                    let path = tool_path(tool_path_argument(args, "path"), self.hyperlinks);
-                    let range = read_range(args);
-                    let title = format!("\x1b[1mread\x1b[22m {}\x1b[33m{}\x1b[39m", path, range);
+                    let title = read_tool_call(args, self.expanded, self.hyperlinks);
                     let title = Text::new(&title, 0, 0);
                     let error = result.as_ref().is_some_and(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))));
                     let blocks = match result.as_ref().and_then(|value| json::get(value, "content")) {
@@ -729,15 +774,27 @@ impl Component for Transcript<'_> {
                     let language = if error { None } else { highlight::language_of(tool_path_argument(args, "path").unwrap_or("")) };
                     let output = tool_source(&output, language);
                     let shown = if self.expanded { output.len() } else { output.len().min(10) };
-                    let output = output[..shown].join("\n");
+                    let hidden = output.len() - shown;
+                    let mut output = output[..shown].join("\n");
+                    if self.expanded || error {
+                        if hidden > 0 { output.push_str(&tool_views::unfold(&format!("\n... ({} more lines,", hidden))); }
+                        if let Some(note) = result.as_ref().and_then(read_limit) { output.push_str(&format!("\n{}", theme::warning(&note))); }
+                    }
+                    let blind = result.as_ref().and_then(|result| json::get(result, "details")).and_then(|details| field(details, "imageUnsupportedByModel"));
+                    if let Some(model) = blind {
+                        let folded = !self.expanded && !error;
+                        output = format!("{}{}{}", if folded { "" } else { &output }, if folded { "" } else { "\n" },
+                            theme::warning(&format!("[{} does not support images; it saw a placeholder instead]", safe_text(model))));
+                    }
                     let gap = Spacer::new(1);
                     let body = Text::new(&output, 0, 0);
                     let mut children: Vec<&dyn Component> = vec![&title];
-                    if !output.is_empty() && (self.expanded || error) {
+                    if self.expanded || error || blind.is_some() {
                         children.push(&gap);
                         children.push(&body);
                     }
-                    Box::new(children, self.pad, 1, None).render(width, lines);
+                    let panel = tool_views::panel(result.as_ref());
+                    Box::new(children, self.pad, 1, Some(&panel)).render(width, lines);
                     if let Some(protocol) = self.images {
                         for (image_index, image) in images.enumerate() {
                             let (Some(data), Some(mime_type)) = (field(image, "data"), field(image, "mimeType")) else { continue; };
@@ -751,7 +808,7 @@ impl Component for Transcript<'_> {
                             terminal_image::Image { data, mime_type, dimensions: None, cell_dimensions: self.cell_dimensions,
                                 protocol: Some(protocol), max_width: self.image_width, max_height: None,
                                 filename: None, home: None, hyperlinks: false,
-                                fallback_style: Some(&|value| format!("\x1b[2m{}\x1b[22m", value)),
+                                fallback_style: Some(&|value| fg(Token::ToolOutput, value)),
                             }.render(width, lines);
                         }
                     }
@@ -759,7 +816,7 @@ impl Component for Transcript<'_> {
                 }
                 TranscriptEntry::WriteTool { args, result, .. } => {
                     let path = tool_path(tool_path_argument(args, "path"), self.hyperlinks);
-                    let mut call = format!("\x1b[1mwrite\x1b[22m {}", path);
+                    let mut call = format!("{} {}", tool_views::title("write"), path);
                     match json::get(args, "content") {
                         Some(Value::Text(content)) if !content.is_empty() => {
                             let content = safe_text(content).replace('\r', "").replace('\t', "   ");
@@ -771,12 +828,11 @@ impl Component for Transcript<'_> {
                                 call.push_str(row);
                             }
                             if preview < rows.len() {
-                                call.push_str(&format!("\x1b[2m\n... ({} more lines, {} total,\x1b[22m \x1b[2mctrl+o to expand)\x1b[22m",
-                                    rows.len() - preview, rows.len()));
+                                call.push_str(&tool_views::unfold(&format!("\n... ({} more lines, {} total,", rows.len() - preview, rows.len())));
                             }
                         }
                         Some(Value::Text(_) | Value::Null) | None => (),
-                        _ => call.push_str("\n\n\x1b[31m[invalid content arg - expected string]\x1b[39m"),
+                        _ => call.push_str(&format!("\n\n{}", theme::error("[invalid content arg - expected string]"))),
                     }
                     let output = result.as_ref().filter(|value| matches!(json::get(value, "isError"), Some(Value::Bool(true))))
                         .and_then(|value| match json::get(value, "content") {
@@ -784,11 +840,11 @@ impl Component for Transcript<'_> {
                                 .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n")),
                             _ => None,
                         }).filter(|output| !output.is_empty())
-                        .map(|output| format!("\n\x1b[31m{}\x1b[39m", safe_text(&output)));
+                        .map(|output| format!("\n{}", theme::error(&safe_text(&output))));
                     let call = Text::new(&call, 0, 0);
                     let body = Text::new(output.as_deref().unwrap_or(""), 0, 0);
                     lines.push(String::new());
-                    Box::new(vec![&call, &body], self.pad, 1, None).render(width, lines);
+                    Box::new(vec![&call, &body], self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
                     continue;
                 }
                 TranscriptEntry::SearchTool { name, args, result, .. } => {
@@ -797,7 +853,7 @@ impl Component for Transcript<'_> {
                     let call = Text::new(&call, 0, 0);
                     let body = Text::new(&output, 0, 0);
                     lines.push(String::new());
-                    Box::new(vec![&call, &body], self.pad, 1, None).render(width, lines);
+                    Box::new(vec![&call, &body], self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
                     continue;
                 }
                 TranscriptEntry::ShellTool { args, result, .. } => {
@@ -815,11 +871,11 @@ impl Component for Transcript<'_> {
                         tool_views::render_mcp(&label, args, result.as_ref(), look, width, lines);
                         continue;
                     }
-                    let mut text = format!("\x1b[1m{}\x1b[22m\n\n{}", safe_text(name), json::stringify_pretty(args));
+                    let mut text = format!("{}\n\n{}", tool_views::title(&safe_text(name)), json::stringify_pretty(args));
                     let output = result.as_ref().map(|result| tool_text(result, 0, self.images.is_some())).unwrap_or_default();
                     if !output.is_empty() { text.push('\n'); text.push_str(&output); }
                     lines.push(String::new());
-                    Text::new(&text, self.pad, 1).render(width, lines);
+                    Box::new(vec![&Text::new(&text, 0, 0)], self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
                     continue;
                 }
                 TranscriptEntry::EditTool { args, result, .. } => {
@@ -831,7 +887,7 @@ impl Component for Transcript<'_> {
                         .filter(|result| matches!(json::get(result, "isError"), Some(Value::Bool(true))))
                         .and_then(|result| json::get(result, "content")) {
                         let error = blocks.iter().filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n");
-                        format!("\x1b[31m{}\x1b[39m", safe_text(&error))
+                        theme::error(&safe_text(&error))
                     } else { String::new() };
                     let call = Text::new(&call, 0, 0);
                     let has_body = !body.is_empty();
@@ -840,19 +896,21 @@ impl Component for Transcript<'_> {
                     let gap = Spacer::new(1);
                     if has_body { children.push(&gap); children.push(&body); }
                     lines.push(String::new());
-                    Box::new(children, self.pad, 1, None).render(width, lines);
+                    Box::new(children, self.pad, 1, Some(&tool_views::panel(result.as_ref()))).render(width, lines);
                     continue;
                 }
                 TranscriptEntry::Summary { .. } | TranscriptEntry::CompactedHistory(_) => {
                     lines.push(String::new());
+                    let folded = |text: &str| format!("{}{}{}", fg(Token::CustomMessageText, text), theme::dim("ctrl+o"), fg(Token::CustomMessageText, " to expand)"));
                     let (label, description) = match entry {
                         TranscriptEntry::Summary { tokens_before: Some(tokens), .. } =>
-                            ("compaction", format!("\x1b[2mCompacted from {} tokens (ctrl+o to expand)\x1b[22m", tokens)),
+                            ("compaction", folded(&format!("Compacted from {} tokens (", tokens))),
                         TranscriptEntry::CompactedHistory(tokens) => ("earlier messages compacted",
-                            format!("\x1b[2mMessages before this point ({} tokens) were compacted into the summary below. /tree shows the full history.\x1b[22m", tokens)),
-                        _ => ("branch", String::from("\x1b[2mBranch summary (ctrl+o to expand)\x1b[22m")),
+                            format!("{}{}", fg(Token::CustomMessageText, &format!("Messages before this point ({} tokens) were compacted into the summary below. ", tokens)),
+                                theme::dim("/tree shows the full history."))),
+                        _ => ("branch", folded("Branch summary (")),
                     };
-                    let label = format!("\x1b[35m\x1b[1m[{}]\x1b[22;39m", label);
+                    let label = message_label(label);
                     let label = Text::new(&label, 0, 0);
                     let markdown_source;
                     let markdown;
@@ -862,12 +920,12 @@ impl Component for Transcript<'_> {
                             let title = tokens_before.as_ref().map_or_else(|| String::from("Branch Summary"),
                                 |tokens| format!("Compacted from {} tokens", tokens));
                             markdown_source = format!("**{}**\n\n{}", title, body);
-                            markdown = Markdown { style: TextStyle::Muted, ..Markdown::new(&markdown_source, 0, 0, self.markdown) };
+                            markdown = Markdown { style: TextStyle::Colored(Token::CustomMessageText), ..Markdown::new(&markdown_source, 0, 0, self.markdown) };
                             &markdown
                         }
                         _ => &description_text,
                     };
-                    Box::new(vec![&label, &Spacer::new(1), content], self.pad, 1, None).render(width, lines);
+                    Box::new(vec![&label, &Spacer::new(1), content], self.pad, 1, Some(&message_panel)).render(width, lines);
                     continue;
                 }
                 TranscriptEntry::Assistant(message) => {
@@ -886,7 +944,8 @@ impl Component for Transcript<'_> {
                 lines.push(String::new());
             }
             let text = safe_text(text);
-            Markdown { as_written: true, ..Markdown::new(&text, self.pad, 1, self.markdown) }.render(width, lines);
+            Markdown { as_written: true, style: TextStyle::Colored(Token::UserMessageText), panel: Some(Token::UserMessageBg),
+                ..Markdown::new(&text, self.pad, 1, self.markdown) }.render(width, lines);
         }
     }
 }
@@ -918,7 +977,7 @@ impl Transcript<'_> {
             spaced = !thinking;
             if thinking && self.hide_thinking {
                 let label = self.view.thinking_label.as_deref().unwrap_or("Thinking...");
-                Text::new(&format!("\x1b[2;3m{}\x1b[22;23m", label), self.pad, 0).render(width, lines);
+                Text::new(&format!("\x1b[3m{}\x1b[23m", fg(Token::ThinkingText, label)), self.pad, 0).render(width, lines);
                 continue;
             }
             Markdown { style: if thinking { TextStyle::Thinking } else { TextStyle::Plain }, ..Markdown::new(&text, self.pad, 0, self.markdown) }
@@ -933,7 +992,7 @@ impl Transcript<'_> {
             _ => return,
         };
         lines.push(String::new());
-        Text::new(&format!("\x1b[31m{}\x1b[39m", ending), self.pad, 0).render(width, lines);
+        Text::new(&theme::error(&ending), self.pad, 0).render(width, lines);
     }
 }
 
@@ -945,11 +1004,11 @@ impl Question {
     fn below(&self, columns: usize) -> Vec<String> {
         let mut lines = Vec::new();
         if !self.problem.is_empty() {
-            Text::new(&format!("\x1b[33m{}\x1b[39m", safe_text(&self.problem)), 1, 0).render(columns, &mut lines);
+            Text::new(&theme::warning(&safe_text(&self.problem)), 1, 0).render(columns, &mut lines);
         }
         lines.push(String::new());
         Text::new(&self.hint, 1, 0).render(columns, &mut lines);
-        lines.extend([String::new(), format!("\x1b[34m{}\x1b[39m", "─".repeat(columns))]);
+        lines.extend([String::new(), theme::border(columns)]);
         lines
     }
 }
@@ -958,11 +1017,11 @@ struct QuestionRows<'a> { title: &'a str, about: &'a str, prompt: &'a EditorRows
 
 impl Component for QuestionRows<'_> {
     fn render(&self, columns: usize, lines: &mut Vec<String>) {
-        lines.extend([format!("\x1b[34m{}\x1b[39m", "─".repeat(columns)), String::new()]);
-        Text::new(&format!("\x1b[35m{}\x1b[39m", self.title), 1, 0).render(columns, lines);
+        lines.extend([theme::border(columns), String::new()]);
+        Text::new(&theme::accent(self.title), 1, 0).render(columns, lines);
         lines.push(String::new());
         if !self.about.is_empty() {
-            Text::new(self.about, 1, 0).render(columns, lines);
+            Text::new(&fg(Token::Text, self.about), 1, 0).render(columns, lines);
             lines.push(String::new());
         }
         self.prompt.render(columns, lines);
@@ -985,14 +1044,20 @@ impl Component for Document<'_> {
         if self.queued.is_empty() { return; }
         lines.push(String::new());
         for row in self.queued {
-            TruncatedText { text: &format!("\x1b[2m{}\x1b[22m", row), padding_x: 1, padding_y: 0 }.render(width, lines);
+            TruncatedText { text: &theme::dim(row), padding_x: 1, padding_y: 0 }.render(width, lines);
         }
     }
 }
 
-/// Text in a color or dim, given as the number of the style.
-fn paint(style: &str, text: &str) -> String {
-    format!("\x1b[{}m{}\x1b[{}m", style, text, if style == "2" { "22" } else { "39" })
+/// The panel of messages that are not the user's or the model's.
+fn message_panel(row: &str) -> String { theme::bg(Token::CustomMessageBg, row) }
+
+fn message_label(name: &str) -> String { fg(Token::CustomMessageLabel, &format!("\x1b[1m[{}]\x1b[22m", name)) }
+
+/// A skill that was read or called, on a single row.
+fn skill_row(name: &str, range: &str) -> String {
+    format!("{}{}{}{}", fg(Token::CustomMessageLabel, "\x1b[1m[skill]\x1b[22m "), fg(Token::CustomMessageText, name),
+        if range.is_empty() { String::new() } else { theme::warning(range) }, theme::dim(" (ctrl+o to expand)"))
 }
 
 impl Activity {
@@ -1010,17 +1075,17 @@ impl Activity {
     }
 
     /// The prompt's upper border with the spinner and the message in it.
-    fn border(&self, width: usize, hidden: usize, interrupt: &str, accent: &str, view: &View) -> String {
+    fn border(&self, width: usize, hidden: usize, interrupt: &str, accent: Token, view: &View) -> String {
         // An extension brings its spinner with colors of its own.
         let own = view.indicator.as_ref().filter(|_| matches!(self.kind, ActivityKind::Working))
             .map(|indicator| indicator.frames.get(self.frame).cloned().unwrap_or_default());
         let (spinner_style, message_style) = match self.kind {
-            ActivityKind::Retrying { .. } => ("33", "2"),
-            ActivityKind::Summarizing(_) => ("35", "2"),
+            ActivityKind::Retrying { .. } => (Token::Warning, Token::Muted),
+            ActivityKind::Summarizing(_) => (Token::Accent, Token::Muted),
             _ => (accent, accent),
         };
         let mut message = String::new();
-        let spinner = own.unwrap_or_else(|| paint(spinner_style, SPINNER[self.frame % SPINNER.len()]));
+        let spinner = own.unwrap_or_else(|| fg(spinner_style, SPINNER[self.frame % SPINNER.len()]));
         let spinner_size = width::visible(&spinner);
         let gap = usize::from(spinner_size > 0);
         message.push_str(&width::truncate(&self.message(interrupt, view), width.saturating_sub(5 + spinner_size + gap).max(1), "", false));
@@ -1034,15 +1099,15 @@ impl Activity {
             size = spinner_size;
         }
         let status = |rest: String| {
-            let message = if message.is_empty() { String::new() } else { format!("{}{}", " ".repeat(gap), paint(message_style, &message)) };
-            format!("{}{}{}", spinner, message, paint(accent, &rest))
+            let message = if message.is_empty() { String::new() } else { format!("{}{}", " ".repeat(gap), fg(message_style, &message)) };
+            format!("{}{}{}", spinner, message, fg(accent, &rest))
         };
         if fits(size) {
-            return paint(accent, "── ") + &status(format!(" {}{}{}", "─".repeat(start - size - 4), overflow, "─".repeat(width - start - overflow_size)));
+            return fg(accent, "── ") + &status(format!(" {}{}{}", "─".repeat(start - size - 4), overflow, "─".repeat(width - start - overflow_size)));
         }
-        if width >= size + 5 { return paint(accent, "── ") + &status(format!(" {}", "─".repeat(width - size - 4))); }
+        if width >= size + 5 { return fg(accent, "── ") + &status(format!(" {}", "─".repeat(width - size - 4))); }
         let prefix = width.saturating_sub(spinner_size).min(3);
-        paint(accent, &"─".repeat(prefix)) + &spinner + &paint(accent, &"─".repeat(width.saturating_sub(prefix + spinner_size)))
+        fg(accent, &"─".repeat(prefix)) + &spinner + &fg(accent, &"─".repeat(width.saturating_sub(prefix + spinner_size)))
     }
 }
 
@@ -1061,11 +1126,11 @@ pub fn short_path(path: &str, home: Option<&str>) -> String {
 }
 
 fn tool_path(path: Option<&str>, hyperlinks: bool) -> String {
-    let Some(path) = path else { return String::from("\x1b[31m[invalid arg]\x1b[39m"); };
-    if path.is_empty() { return String::from("\x1b[2m...\x1b[22m"); }
+    let Some(path) = path else { return theme::error("[invalid arg]"); };
+    if path.is_empty() { return fg(Token::ToolOutput, "..."); }
     let home = env::home_dir();
     let home = home.as_ref().and_then(|path| path.as_path().to_str());
-    let styled = format!("\x1b[35m{}\x1b[39m", short_path(path, home));
+    let styled = theme::accent(&short_path(path, home));
     if !hyperlinks || path.chars().any(char::is_control) { return styled; }
     let resolved = if path == "~" { home.map(String::from) }
         else if let Some(relative) = path.strip_prefix("~/") { home.map(|home| format!("{}/{}", home, relative)) }
@@ -1085,8 +1150,8 @@ fn search_tool_call(name: &str, args: &Value, hyperlinks: bool) -> String {
         None | Some(Value::Null) => Some(""),
         _ => None,
     };
-    let invalid = "\x1b[31m[invalid arg]\x1b[39m";
-    let mut call = format!("\x1b[1m{}\x1b[22m ", name);
+    let invalid = theme::error("[invalid arg]");
+    let mut call = format!("{} ", tool_views::title(name));
     let path = arg("path").map(|path| if path.is_empty() { "." } else { path });
     if name == "edit" {
         call.push_str(&tool_path(tool_path_argument(args, "path"), hyperlinks));
@@ -1098,21 +1163,20 @@ fn search_tool_call(name: &str, args: &Value, hyperlinks: bool) -> String {
         let home = home.as_ref().and_then(|path| path.as_path().to_str());
         let shown = path.map(|path| short_path(path, home));
         match arg("pattern") {
-            Some(pattern) if name == "grep" => call.push_str(&format!("\x1b[35m/{}/\x1b[39m", safe_text(pattern))),
-            Some(pattern) => call.push_str(&format!("\x1b[35m{}\x1b[39m", safe_text(pattern))),
-            None => call.push_str(invalid),
+            Some(pattern) if name == "grep" => call.push_str(&theme::accent(&format!("/{}/", safe_text(pattern)))),
+            Some(pattern) => call.push_str(&theme::accent(&safe_text(pattern))),
+            None => call.push_str(&invalid),
         }
-        call.push_str(&format!("\x1b[2m in {}\x1b[22m", shown.as_deref().unwrap_or(invalid)));
+        call.push_str(&fg(Token::ToolOutput, &format!(" in {}", shown.as_deref().unwrap_or(&invalid))));
         if name == "grep" {
             if let Some(glob) = arg("glob").filter(|value| !value.is_empty()) {
-                call.push_str(&format!("\x1b[2m ({})\x1b[22m", safe_text(glob)));
+                call.push_str(&fg(Token::ToolOutput, &format!(" ({})", safe_text(glob))));
             }
         }
     }
     if let Some(limit) = json::get(args, "limit") {
         let limit = safe_text(&json::stringify(limit));
-        if name == "grep" { call.push_str(&format!("\x1b[2m limit {}\x1b[22m", limit)); }
-        else { call.push_str(&format!("\x1b[2m (limit {})\x1b[22m", limit)); }
+        call.push_str(&fg(Token::ToolOutput, &if name == "grep" { format!(" limit {}", limit) } else { format!(" (limit {})", limit) }));
     }
     call
 }
@@ -1169,15 +1233,17 @@ fn render_edit_diff(diff: &str) -> String {
             if let (Some(old), Some(new)) = (columns(current), columns(&rows[row + 1])) {
                 let next = &rows[row + 1];
                 let (left, right) = accent_diff_pair(&current[old..], &next[new..]);
-                rendered.push(format!("\x1b[31m{}{}\x1b[39m", &current[..old], left));
-                rendered.push(format!("\x1b[32m{}{}\x1b[39m", &next[..new], right));
+                rendered.push(fg(Token::ToolDiffRemoved, &format!("{}{}", &current[..old], left)));
+                rendered.push(fg(Token::ToolDiffAdded, &format!("{}{}", &next[..new], right)));
                 row += 2;
                 continue;
             }
         }
-        rendered.push(if current.starts_with('-') { format!("\x1b[31m{}\x1b[39m", current) }
-            else if current.starts_with('+') { format!("\x1b[32m{}\x1b[39m", current) }
-            else { format!("\x1b[2m{}\x1b[22m", current) });
+        rendered.push(fg(match current.as_bytes().first() {
+            Some(b'-') => Token::ToolDiffRemoved,
+            Some(b'+') => Token::ToolDiffAdded,
+            _ => Token::ToolDiffContext,
+        }, current));
         row += 1;
     }
     rendered.join("\n")
@@ -1193,9 +1259,9 @@ fn search_tool_output(name: &str, result: &Value, expanded: bool) -> String {
         if !text.is_empty() {
             let rows: Vec<_> = text.split('\n').collect();
             let limit = if expanded { rows.len() } else { rows.len().min(if name == "grep" { 15 } else { 20 }) };
-            for row in &rows[..limit] { output.push_str(&format!("\n\x1b[2m{}\x1b[22m", row)); }
+            for row in &rows[..limit] { output.push_str(&format!("\n{}", fg(Token::ToolOutput, row))); }
             if limit < rows.len() {
-                output.push_str(&format!("\x1b[2m\n... ({} more lines,\x1b[22m \x1b[2mctrl+o to expand)\x1b[22m", rows.len() - limit));
+                output.push_str(&tool_views::unfold(&format!("\n... ({} more lines,", rows.len() - limit)));
             }
         }
     }
@@ -1220,7 +1286,7 @@ fn search_tool_output(name: &str, result: &Value, expanded: bool) -> String {
         if name == "grep" && matches!(json::get(details, "linesTruncated"), Some(Value::Bool(true))) {
             warnings.push(String::from("some lines truncated"));
         }
-        if !warnings.is_empty() { output.push_str(&format!("\n\x1b[33m[Truncated: {}]\x1b[39m", warnings.join(", "))); }
+        if !warnings.is_empty() { output.push_str(&format!("\n{}", theme::warning(&format!("[Truncated: {}]", warnings.join(", "))))); }
     }
     output
 }
@@ -1266,12 +1332,12 @@ fn render_shell_tool(args: &Value, result: Option<&Value>, expanded: bool, colum
     lines: &mut Vec<String>) {
     let command = match json::get(args, "command") {
         Some(Value::Text(command)) if !command.is_empty() => safe_text(command),
-        None | Some(Value::Null | Value::Text(_)) => String::from("\x1b[2m...\x1b[22m"),
-        _ => String::from("\x1b[31m[invalid arg]\x1b[39m"),
+        None | Some(Value::Null | Value::Text(_)) => fg(Token::ToolOutput, "..."),
+        _ => theme::error("[invalid arg]"),
     };
-    let mut header = format!("\x1b[1m$ {}\x1b[22m", command);
+    let mut header = tool_views::title(&format!("$ {}", command));
     if let Some(Value::Number(timeout)) = json::get(args, "timeout").filter(|v| !matches!(v, Value::Number(t) if t == "0")) {
-        header.push_str(&format!("\x1b[2m (timeout {}s)\x1b[22m", timeout));
+        header.push_str(&theme::muted(&format!(" (timeout {}s)", timeout)));
     }
     let header = Text::new(&header, 0, 0);
     let mut children: Vec<&dyn Component> = vec![&header];
@@ -1281,21 +1347,91 @@ fn render_shell_tool(args: &Value, result: Option<&Value>, expanded: bool, colum
         _ => String::new(),
     };
     let cleaned = cleaned_tool_text(&blocks);
-    let mut styled = cleaned.trim().split('\n')
-        .map(|row| format!("\x1b[2m{}\x1b[22m", row)).collect::<Vec<_>>().join("\n");
+    let (cleaned, warning) = shell_limit(cleaned.trim(), result);
+    let mut styled = cleaned.split('\n').map(|row| fg(Token::ToolOutput, row)).collect::<Vec<_>>().join("\n");
     if expanded { styled.insert(0, '\n'); }
     let body = Text::new(&styled, 0, 0);
     let preview = tool_views::Preview { text: &styled, rows: 5, from_end: true };
     let gap = Spacer::new(1);
-    if !cleaned.trim().is_empty() {
+    if !cleaned.is_empty() {
         if expanded { children.push(&body); }
         else { children.push(&gap); children.push(&preview); }
     }
-    let duration = result.and_then(tool_duration).map(|duration| format!("\n\x1b[2m{}\x1b[22m", duration)).unwrap_or_default();
+    let duration = result.and_then(tool_duration).map(|duration| format!("\n{}", theme::muted(&duration))).unwrap_or_default();
     let timer = Text::new(&duration, 0, 0);
-    children.push(&timer);
+    let warning = Text::new(&warning, 0, 0);
+    children.extend([&warning as &dyn Component, &timer]);
     lines.push(String::new());
-    Box::new(children, pad, 1, None).render(columns, lines);
+    Box::new(children, pad, 1, Some(&tool_views::panel(result))).render(columns, lines);
+}
+
+/// What a shell command printed without the note for the model that not all of it is there, and one for the user instead.
+fn shell_limit<'a>(output: &'a str, result: Option<&Value>) -> (&'a str, String) {
+    let details = result.and_then(|result| json::get(result, "details"));
+    let detail = |key: &str| details.and_then(|details| field(details, key));
+    let (path, problem) = (detail("fullOutputPath"), detail("fullOutputError"));
+    let truncation = details.and_then(|details| json::get(details, "truncation"))
+        .filter(|truncation| matches!(json::get(truncation, "truncated"), Some(Value::Bool(true))));
+    let mut output = output;
+    if let (Some(_), Some(marker), true, Some(at)) = (truncation, path.or(problem), output.ends_with(']'), output.rfind("\n\n[")) {
+        if tool_views::is_final(result) && output[at..].contains(marker) { output = output[..at].trim_end(); }
+    }
+    let mut warnings = Vec::new();
+    if let Some(path) = path { warnings.push(format!("Full output: {}", safe_text(path))); }
+    else if let Some(problem) = problem { warnings.push(format!("Could not save the full output: {}", safe_text(problem))); }
+    if let Some(truncation) = truncation {
+        let count = |key: &str| json::get(truncation, key).map(json::stringify).unwrap_or_default();
+        warnings.push(if field(truncation, "truncatedBy") == Some("lines") {
+            format!("Truncated: showing {} of {} lines", count("outputLines"), count("totalLines"))
+        } else { format!("Truncated: {} lines shown ({} limit)", count("outputLines"), byte_limit(truncation)) });
+    }
+    let warning = if warnings.is_empty() { String::new() } else { format!("\n{}", theme::warning(&format!("[{}]", warnings.join(". ")))) };
+    (output, warning)
+}
+
+fn byte_limit(truncation: &Value) -> String {
+    let limit = match json::get(truncation, "maxBytes") { Some(Value::Number(bytes)) => bytes.parse::<usize>().ok(), _ => None };
+    crate::tools::format_size(limit.unwrap_or(50 * 1024))
+}
+
+/// Why the read tool did not return the rest of a file.
+fn read_limit(result: &Value) -> Option<String> {
+    let truncation = json::get(json::get(result, "details")?, "truncation")?;
+    let is = |key: &str| matches!(json::get(truncation, key), Some(Value::Bool(true)));
+    if !is("truncated") { return None; }
+    if is("firstLineExceedsLimit") { return Some(format!("[First line exceeds {} limit]", byte_limit(truncation))); }
+    let count = |key: &str| json::get(truncation, key).map(json::stringify);
+    let shown = count("outputLines").unwrap_or_default();
+    Some(if field(truncation, "truncatedBy") == Some("lines") {
+        format!("[Truncated: showing {} of {} lines ({} line limit)]", shown, count("totalLines").unwrap_or_default(),
+            count("maxLines").unwrap_or_else(|| String::from("2000")))
+    } else { format!("[Truncated: {} lines shown ({} limit)]", shown, byte_limit(truncation)) })
+}
+
+/// A call of the read tool. Skills, Pi's own documentation and instruction files are named by what they are until the call is unfolded.
+fn read_tool_call(args: &Value, expanded: bool, hyperlinks: bool) -> String {
+    let given = tool_path_argument(args, "path");
+    let range = read_range(args);
+    if let Some((kind, name)) = given.filter(|path| !expanded && !path.is_empty()).and_then(known_file) {
+        if kind == "skill" { return skill_row(&safe_text(&name), &range); }
+        return format!("{} {}{}{}", tool_views::title(&format!("read {}", kind)), theme::accent(&safe_text(&name)), theme::warning(&range),
+            theme::dim(" (ctrl+o to expand)"));
+    }
+    format!("{} {}{}", tool_views::title("read"), tool_path(given, hyperlinks), if range.is_empty() { range } else { theme::warning(&range) })
+}
+
+/// The kind of a file that is known by its name or its place, and what it is called.
+fn known_file(path: &str) -> Option<(&'static str, String)> {
+    let path = crate::tool_paths::place(path).ok()?;
+    let (directory, name) = path.rsplit_once('/')?;
+    if name == "SKILL.md" {
+        let skill = directory.rsplit('/').next().unwrap_or("");
+        return Some(("skill", String::from(if skill.is_empty() { name } else { skill })));
+    }
+    if !matches!(name, "AGENTS.override.md" | "AGENTS.md" | "AGENTS.MD" | "CLAUDE.md" | "CLAUDE.MD") { return None; }
+    let cwd = env::current_dir().ok()?;
+    let inside = cwd.as_path().to_str().and_then(|cwd| path.strip_prefix(cwd)).and_then(|rest| rest.strip_prefix('/')).map(String::from);
+    Some(("resource", inside.unwrap_or(path)))
 }
 
 /// The lines that a call of the read tool asks for, as in `:3-7`.
@@ -1318,20 +1454,20 @@ pub fn read_range(args: &Value) -> String {
 
 fn render_bash(command: &str, excluded: bool, result: &Value, columns: usize,
     pad: usize, expanded: bool, lines: &mut Vec<String>) {
-    let (color, reset) = if excluded { ("\x1b[2m", "\x1b[22m") } else { ("\x1b[32m", "\x1b[39m") };
-    let border = format!("{}{}{}", color, "─".repeat(columns), reset);
+    let color = if excluded { Token::Dim } else { Token::BashMode };
+    let border = fg(color, &"─".repeat(columns));
     lines.push(String::new());
     lines.push(border.clone());
-    let header = format!("{}\x1b[1m$ {}\x1b[22m{}", color, safe_text(command), reset);
+    let header = fg(color, &theme::bold(&format!("$ {}", safe_text(command))));
     Text::new(&header, pad, 0).render(columns, lines);
     let output = safe_text(field(result, "output").unwrap_or("")).replace("\r\n", "\n").replace('\r', "\n");
     let mut logical: Vec<_> = if output.is_empty() { Vec::new() } else { output.split('\n').collect() };
-    let hidden = if expanded { 0 } else { logical.len().saturating_sub(20) };
-    if hidden > 0 { logical.drain(..hidden); }
+    let hidden = logical.len().saturating_sub(20);
+    if hidden > 0 && !expanded { logical.drain(..hidden); }
     if !logical.is_empty() {
         let mut styled = String::new();
         for line in logical {
-            styled.push_str(&format!("\n\x1b[2m{}\x1b[22m", line));
+            styled.push_str(&format!("\n{}", theme::muted(line)));
         }
         let mut preview = Vec::new();
         Text::new(&styled, pad, 0).render(columns, &mut preview);
@@ -1340,16 +1476,17 @@ fn render_bash(command: &str, excluded: bool, result: &Value, columns: usize,
     }
     let mut status = String::new();
     if hidden > 0 {
-        status.push_str(&format!("\n\x1b[2m... {} more lines (ctrl+o to expand)\x1b[22m", hidden));
+        let (start, action) = if expanded { (String::from("("), "to collapse") } else { (format!("... {} more lines (", hidden), "to expand") };
+        status.push_str(&format!("\n{}{}{}", theme::muted(&start), theme::hint("ctrl+o", action), theme::muted(")")));
     }
     if let Some(running) = field(result, "running") {
         let frame = match json::get(result, "frame") { Some(Value::Number(frame)) => frame.parse().unwrap_or(0), _ => 0 };
         lines.push(String::new());
-        status = format!("{}{}{} \x1b[2m{}\x1b[22m", color, SPINNER[frame], reset, running);
+        status = format!("{} {}", fg(color, SPINNER[frame]), theme::muted(running));
     } else if matches!(json::get(result, "cancelled"), Some(Value::Bool(true))) {
-        status.push_str("\n\x1b[33m(cancelled)\x1b[39m");
+        status.push_str(&format!("\n{}", theme::warning("(cancelled)")));
     } else if let Some(Value::Number(code)) = json::get(result, "exitCode") {
-        if code != "0" { status.push_str(&format!("\n\x1b[31m(exit {})\x1b[39m", code)); }
+        if code != "0" { status.push_str(&format!("\n{}", theme::error(&format!("(exit {})", code)))); }
     }
     if matches!(json::get(result, "truncated"), Some(Value::Bool(true))) {
         let note = if let Some(path) = field(result, "fullOutputPath") {
@@ -1357,7 +1494,7 @@ fn render_bash(command: &str, excluded: bool, result: &Value, columns: usize,
         } else if let Some(error) = field(result, "fullOutputError") {
             format!("Output truncated. Could not save the full output: {}", safe_text(error))
         } else { String::from("Output truncated") };
-        status.push_str(&format!("\n\x1b[33m{}\x1b[39m", note));
+        status.push_str(&format!("\n{}", theme::warning(&note)));
     }
     Text::new(&status, pad, 0).render(columns, lines);
     lines.push(border);
@@ -1400,7 +1537,9 @@ impl Terminal {
             code_indent: String::from(field(settings, "codeBlockIndent").unwrap_or("  ")), file_links: true }
     }
 
-    pub fn start(fullscreen: bool, output_pad: usize, settings: &Value, keybindings: &Keybindings) -> Result<Self, &'static str> {
+    /// Takes the terminal. `chosen` is the theme for this run if it isn't the one of the settings.
+    pub fn start(fullscreen: bool, output_pad: usize, settings: &Value, keybindings: &Keybindings, chosen: Option<&str>) -> Result<Self, &'static str> {
+        let themes = ThemeSync::new(chosen, json::get(settings, "theme").and_then(json::text));
         let autocomplete_max_visible = Self::autocomplete_max_visible(settings);
         let progress_enabled = ProgramStatus::progress_enabled(settings);
         let mut markdown = Self::markdown_options(settings, false);
@@ -1417,6 +1556,7 @@ impl Terminal {
         });
         if let Some(Value::Bool(enabled)) = hyperlinks { capabilities.hyperlinks = *enabled; }
         if let Some(Value::Bool(enabled)) = json::get(settings, "trueColor") { capabilities.true_color = *enabled; }
+        theme::set_true_color(capabilities.true_color);
         capabilities.images = match json::get(settings, "images") {
             Some(Value::Bool(false)) => None,
             Some(Value::Text(name)) if name == "kitty" => Some(ImageProtocol::Kitty { id: None }),
@@ -1445,7 +1585,8 @@ impl Terminal {
             autocomplete: Autocomplete::new(autocomplete_max_visible), editor_padding, inline: None,
             bindings: keybindings.clone(), printable_echo: crate::terminal_input::KittyPrintableEcho::default(), redraw_pending: false,
             cleared: None, escaped: None, hide_thinking, live: false, activity: None, queued: Vec::new(), streaming: None, retries: 0,
-            stale: false, drawn: Instant::now(), accent: "2", started: Instant::now(), settled: Settled::default(),
+            stale: false, drawn: Instant::now(), accent: Token::ThinkingOff, started: Instant::now(), settled: Settled::default(),
+            themes, theme_version: 0, theme_problem: None, held: VecDeque::new(),
             program_status: Rc::new(RefCell::new(ProgramStatus {
                 supported: status_override.as_deref() == Some("1"), pending: status_pending, latest: String::new(),
                 progress_enabled, progress: None,
@@ -1453,7 +1594,90 @@ impl Terminal {
         let status_query = if status_pending { program_status::QUERY } else { "" };
         terminal.write(&format!("\x1b[?u{}\x1b[c", status_query))?;
         if terminal.capabilities.images.is_some() { terminal.write("\x1b[16t")?; }
+        let step = terminal.themes.apply();
+        terminal.write(&step.write)?;
+        terminal.theme_problem = step.problem;
+        terminal.theme_version = theme::version();
         Ok(terminal)
+    }
+
+    /// Gives the terminal a moment to tell its colors, so that the first screen has them.
+    pub fn await_colors(&mut self) -> Result<(), &'static str> {
+        while self.themes.waits() && Self::signal() == 0 && !self.lost {
+            self.themes.tick();
+            if unsafe { pi_terminal_input_pending() } == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let mut byte = 0;
+            if unsafe { pi_terminal_read(&mut byte, 0) } != 1 { break; }
+            if self.escape.is_empty() && byte != 27 {
+                self.held.push_back(byte);
+            } else if self.push_escape(byte) {
+                if !self.receive_terminal_reply()? { self.held.extend(self.escape.iter().copied()); }
+                self.escape.clear();
+            }
+        }
+        // The start of a key that isn't complete.
+        if crate::terminal_colors::color_reply_body(&self.escape).is_none() { self.held.extend(std::mem::take(&mut self.escape)); }
+        self.notice_theme();
+        Ok(())
+    }
+
+    fn has_input(&self) -> bool { !self.held.is_empty() || unsafe { pi_terminal_input_pending() } != 0 }
+
+    /// What the settings menu shows as the chosen theme.
+    pub fn theme_selection(&self) -> String { self.themes.selection() }
+
+    /// Shows the theme of a setting from now on.
+    pub fn choose_theme(&mut self, setting: &str) -> Result<(), &'static str> {
+        let step = self.themes.choose(setting);
+        self.follow_theme(step)
+    }
+
+    /// Shows the theme that is set, after the settings or theme files changed.
+    pub fn renew_theme(&mut self, settings: &Value) -> Result<(), &'static str> {
+        self.themes.save(json::get(settings, "theme").and_then(json::text));
+        let step = self.themes.apply();
+        self.follow_theme(step)
+    }
+
+    fn follow_theme(&mut self, step: Step) -> Result<(), &'static str> {
+        self.write(&step.write)?;
+        self.notice_theme();
+        match step.problem { Some(problem) => self.status(problem, StatusKind::Error), None => Ok(()) }
+    }
+
+    /// Shows a theme while it is only looked at.
+    pub fn preview_theme(&mut self, setting: &str) {
+        self.themes.preview(setting);
+        self.notice_theme();
+    }
+
+    /// Shows the theme that an extension names.
+    pub fn name_theme(&mut self, name: &str) -> Result<(), String> {
+        let (write, shown) = self.themes.choose_name(name);
+        self.write(&write)?;
+        self.notice_theme();
+        shown
+    }
+
+    /// Shows a theme that an extension made.
+    pub fn show_theme(&mut self, made: theme::Theme) -> Result<(), &'static str> {
+        let write = self.themes.choose_made(made);
+        self.notice_theme();
+        self.write(&write)
+    }
+
+    /// Lets everything be drawn again when the theme is another one than on the screen.
+    fn notice_theme(&mut self) {
+        self.themes.tick();
+        if self.theme_version == theme::version() { return; }
+        self.theme_version = theme::version();
+        self.view.renew_all();
+        self.settled = Settled::default();
+        self.stale = true;
+        self.redraw_pending = true;
     }
 
     /// Limits session cleanup once the terminal is gone.
@@ -1463,10 +1687,11 @@ impl Terminal {
 
     pub fn signal() -> u8 { unsafe { pi_terminal_signal() as u8 } }
 
-    fn read_byte(&self, byte: &mut u8) -> i32 {
+    fn read_byte(&mut self, byte: &mut u8) -> i32 {
         let timeout = if self.escape.as_slice() == b"\x1b" { self.escape_timeout }
             else if self.view.due.is_some() { (self.view.wait(Duration::from_millis(100)).as_millis() as i32).max(1) }
             else { 0 };
+        if let Some(held) = (!self.held.is_empty()).then(|| self.held.pop_front()).flatten() { *byte = held; return 1; }
         unsafe { pi_terminal_read(byte, timeout) }
     }
 
@@ -1482,7 +1707,7 @@ impl Terminal {
     pub fn columns(&self) -> usize { terminal_dimensions(unsafe { pi_terminal_size() }).0 }
 
     /// What to press for an action, for the hints below a selector.
-    pub fn hint(&self, action: &str, text: &str) -> String { crate::picker::hint(&self.bindings.display(action), text) }
+    pub fn hint(&self, action: &str, text: &str) -> String { theme::hint(&self.bindings.display(action), text) }
 
     /// Whether the terminal shows all colors instead of 256.
     pub fn has_true_color(&self) -> bool { self.capabilities.true_color }
@@ -1521,7 +1746,15 @@ impl Terminal {
     }
 
     pub fn set_footer(&mut self, cwd: String, stats: String, provider: &str, model: String, thinking: &str) {
-        self.accent = match thinking { "minimal" | "low" => "34", "medium" => "36", "high" => "35", "xhigh" => "95", "max" => "31", _ => "2" };
+        self.accent = match thinking {
+            "minimal" => Token::ThinkingMinimal,
+            "low" => Token::ThinkingLow,
+            "medium" => Token::ThinkingMedium,
+            "high" => Token::ThinkingHigh,
+            "xhigh" => Token::ThinkingXhigh,
+            "max" => Token::ThinkingMax,
+            _ => Token::ThinkingOff,
+        };
         self.footer = Footer { cwd, stats, statuses: std::mem::take(&mut self.footer.statuses), provider: String::from(provider), show_provider: self.footer.show_provider, model,
             credits: self.footer.credits.take() };
     }
@@ -1588,13 +1821,13 @@ impl Terminal {
         let interrupt = self.bindings.display("app.interrupt");
         let activity = self.activity.as_ref().filter(|activity| !(self.view.working_hidden && matches!(activity.kind, ActivityKind::Working)));
         // Green for a command.
-        let accent = if self.question.is_some() { "2" }
-            else if editor.is_some_and(|(text, _)| text.trim_start().starts_with('!')) { "32" } else { self.accent };
-        let border = |hidden: usize| activity.map_or_else(|| paint(accent, &editor_border(columns, '↑', hidden)),
+        let accent = if self.question.is_some() { Token::BorderMuted }
+            else if editor.is_some_and(|(text, _)| text.trim_start().starts_with('!')) { Token::BashMode } else { self.accent };
+        let border = |direction: char, hidden: usize| activity.filter(|_| direction == '↑').map_or_else(|| fg(accent, &editor_border(columns, direction, hidden)),
             |activity| activity.border(columns, hidden, &interrupt, accent, &self.view));
         let padding = if self.question.is_some() { 0 } else { self.editor_padding }.min(columns.saturating_sub(1) / 2);
         let editor = editor.map(|(text, offset)| {
-            let (mut editor, (mut from_end, column)) = EditorRows::layout(text, offset, columns, padding, rows, &mut self.editor_viewport, accent, &border);
+            let (mut editor, (mut from_end, column)) = EditorRows::layout(text, offset, columns, padding, rows, &mut self.editor_viewport, &border);
             if let Some(menu) = self.autocomplete.list() {
                 let previous = editor.0.len();
                 menu.render(columns.saturating_sub(padding * 2).max(1), &mut editor.0);
@@ -1707,6 +1940,13 @@ impl Terminal {
         self.render(None)
     }
 
+    /// Shows what is new since the last start.
+    pub fn news(&mut self, notes: String, full: bool) -> Result<(), &'static str> {
+        let apart = self.transcript.iter().any(|entry| !matches!(entry, TranscriptEntry::Header(_) | TranscriptEntry::Resources(_) | TranscriptEntry::ScopeNotice(_)));
+        self.transcript.push(TranscriptEntry::News { notes, full, apart });
+        self.render(None)
+    }
+
     pub fn status(&mut self, text: String, kind: StatusKind) -> Result<(), &'static str> {
         self.push_status(text, kind);
         self.render(None)
@@ -1806,8 +2046,8 @@ impl Terminal {
     pub fn select_thinking(&mut self, levels: &[&'static str], current: &str, default: &str)
         -> Result<Option<(&'static str, bool)>, &'static str> {
         let paint = |style: Style, text: &str| match style {
-            Style::Selected => format!("\x1b[35m{}\x1b[39m", text),
-            _ => format!("\x1b[2m{}\x1b[22m", text),
+            Style::Selected => theme::accent(text),
+            _ => theme::muted(text),
         };
         let items = levels.iter().map(|&level| {
             let desc = match level {
@@ -2148,7 +2388,7 @@ impl Terminal {
 
     /// Reads what was typed since the last call without waiting, and keeps the screen moving.
     pub fn poll(&mut self) -> Result<Option<Action>, &'static str> {
-        while Self::signal() == 0 && !self.lost && (self.escape.as_slice() == b"\x1b" || unsafe { pi_terminal_input_pending() } != 0) {
+        while Self::signal() == 0 && !self.lost && (self.escape.as_slice() == b"\x1b" || self.has_input()) {
             let mut byte = 0;
             let count = self.read_byte(&mut byte);
             let ended = count == 0 && self.escape.as_slice() != b"\x1b";
@@ -2157,6 +2397,7 @@ impl Terminal {
             if let Some(action) = self.receive(count, byte)? { return Ok(Some(action)); }
             if ended { break; }
         }
+        self.notice_theme();
         let elapsed = self.drawn.elapsed().as_millis();
         if let Some(activity) = self.activity.as_mut() {
             let (count, interval) = self.view.indicator.as_ref().filter(|_| matches!(activity.kind, ActivityKind::Working))
@@ -2382,7 +2623,10 @@ impl Terminal {
         loop {
             if Self::signal() != 0 || self.lost { return Ok(None); }
             let waiting = !self.escape.is_empty() || !typed.is_empty() || self.paste.is_some();
-            if !waiting && unsafe { pi_terminal_input_pending() } == 0 {
+            if !waiting && !self.has_input() {
+                let version = self.theme_version;
+                self.notice_theme();
+                if self.theme_version != version { return Ok(Some(keys)); }
                 let left = until.saturating_duration_since(Instant::now());
                 if !keys.is_empty() || left.is_zero() || self.size != unsafe { pi_terminal_size() } { return Ok(Some(keys)); }
                 std::thread::sleep(left.min(Duration::from_millis(5)));
@@ -2406,7 +2650,10 @@ impl Terminal {
                 }
             } else if !self.escape.is_empty() || byte == 27 {
                 if self.push_escape(byte) {
-                    self.receive_terminal_reply()?;
+                    if self.receive_terminal_reply()? {
+                        self.escape.clear();
+                        continue;
+                    }
                     if self.escape.as_slice() == crate::terminal_input::PASTE_START {
                         self.paste = Some(crate::terminal_input::BracketedPaste::default());
                     } else { keys.push(String::from_utf8_lossy(&self.escape).into_owned()); }
@@ -2455,7 +2702,7 @@ impl Terminal {
     }
 
     pub fn reload_progress(&mut self, resources: &str) -> Result<(), &'static str> {
-        self.blocker = Some(format!("\x1b[2mReloading {}...\x1b[22m", resources));
+        self.blocker = Some(theme::muted(&format!("Reloading {}...", resources)));
         self.render(None)
     }
 
@@ -2469,7 +2716,8 @@ impl Terminal {
     /// Finds what the prompt should suggest, unless the next key is already there.
     fn suggest(&mut self) {
         if self.question.is_some() { return self.autocomplete.forget(); }
-        self.autocomplete.settle(&mut self.editor, &mut || unsafe { pi_terminal_input_pending() } != 0);
+        let held = !self.held.is_empty();
+        self.autocomplete.settle(&mut self.editor, &mut || held || unsafe { pi_terminal_input_pending() } != 0);
     }
 
     /// Puts what was typed into the prompt.
@@ -2506,6 +2754,7 @@ impl Terminal {
                 let escape = self.escape.as_slice() == b"\x1b";
                 if crate::terminal_colors::color_reply_body(&self.escape).is_none() { self.escape.clear(); }
                 if escape { return self.interrupt(); }
+                self.notice_theme();
                 if self.redraw_pending || self.size != unsafe { pi_terminal_size() } {
                     self.suggest();
                     self.draw_editor()?;
@@ -2537,16 +2786,18 @@ impl Terminal {
         }
         if !self.escape.is_empty() || byte == 27 {
             if self.push_escape(byte) {
-                self.receive_terminal_reply()?;
+                if self.receive_terminal_reply()? {
+                    self.escape.clear();
+                    self.notice_theme();
+                    if self.redraw_pending { self.draw_input_frame()?; }
+                    return Ok(None);
+                }
                 match self.escape.as_slice() {
                     crate::terminal_input::PASTE_START => {
                         self.paste = Some(crate::terminal_input::BracketedPaste::default());
                         self.autocomplete.cancel();
                     }
                     sequence => {
-                        if let Some(size) = terminal_image::cell_size_response(sequence) {
-                            self.cell_dimensions = size;
-                        }
                         let input = sequence.to_vec();
                         if let Some(action) = self.app_action(&input) {
                             self.escape.clear();
@@ -2667,7 +2918,7 @@ impl Terminal {
 
     fn draw_input_frame(&mut self) -> Result<(), &'static str> {
         let suggests = self.autocomplete.is_open() || self.autocomplete.is_pending();
-        if suggests && unsafe { pi_terminal_input_pending() } != 0 {
+        if suggests && self.has_input() {
             self.redraw_pending = true;
         } else {
             self.suggest();
@@ -2683,14 +2934,26 @@ impl Terminal {
         escape_complete(&self.escape, byte)
     }
 
-    fn receive_terminal_reply(&mut self) -> Result<(), &'static str> {
+    /// Takes what the terminal said about itself, and returns whether that is all that `escape` is.
+    fn receive_terminal_reply(&mut self) -> Result<bool, &'static str> {
         self.program_status.borrow_mut().receive(&self.escape)?;
+        // The first answer about the terminal's attributes is the one that the keyboard waits for.
+        let own = self.keyboard_protocol.awaits(&self.escape);
         if let Some(fallback) = self.keyboard_protocol.negotiate(&self.escape) {
             if unsafe { pi_terminal_modify_other_keys(fallback as i32) } != 0 {
                 return Err("Could not write to terminal");
             }
         }
-        Ok(())
+        if !own {
+            let write = self.themes.receive(&self.escape);
+            if !write.is_empty() { self.write(&write)?; }
+        }
+        if let Some(size) = terminal_image::cell_size_response(&self.escape) {
+            self.cell_dimensions = size;
+            self.redraw_pending = true;
+            return Ok(true);
+        }
+        Ok(self.escape.starts_with(b"\x1b]") || self.escape.starts_with(b"\x1b[?"))
     }
 
     fn external_editor(settings: &Value) -> String {
@@ -2702,6 +2965,7 @@ impl Terminal {
     /// Gives the terminal back as it was before the start.
     fn leave(&mut self, transcript: bool) {
         let _ = self.program_status.borrow_mut().set_progress(false);
+        let _ = self.write(self.themes.leave());
         let finish = if self.fullscreen { String::new() } else { self.tui.finish_inline() };
         unsafe { pi_terminal_stop(1, finish.as_bytes().as_ptr(), finish.len()); }
         if transcript && self.fullscreen {
@@ -2718,7 +2982,7 @@ impl Terminal {
     fn return_to(&mut self) -> Result<(), &'static str> {
         if unsafe { pi_terminal_start(self.fullscreen as i32) } != 0 { return Err("Could not initialize terminal"); }
         self.keyboard_protocol = crate::terminal_input::KeyboardProtocol::start();
-        self.write("\x1b[?u\x1b[c")?;
+        self.write(&format!("\x1b[?u\x1b[c{}", self.themes.return_to()))?;
         self.tui.redraw();
         self.draw_editor()
     }
@@ -2812,7 +3076,7 @@ impl Terminal {
 
     /// The same with a text that says more about the question.
     pub fn ask_about(&mut self, title: &str, about: &str, prefill: &str) -> Result<Option<String>, &'static str> {
-        let hint = |action: &str, text: &str| format!("\x1b[2m{} {}\x1b[22m", self.bindings.display(action), text);
+        let hint = |action: &str, text: &str| theme::hint(&self.bindings.display(action), text);
         let hint = [hint("tui.input.submit", "submit"), hint("tui.input.newLine", "newline"), hint("tui.select.cancel", "cancel"),
             hint("app.editor.external", "external editor")].join("  ");
         let mut editor = std::mem::replace(&mut self.editor, Editor::new());
@@ -2849,6 +3113,7 @@ impl Terminal {
 
     /// Waits for a key only shortly and gives `Press::None` if none came.
     pub fn press_soon(&mut self, selector: &dyn Component) -> Result<Press, &'static str> {
+        self.notice_theme();
         self.render_controls(None, Some(selector))?;
         if Self::signal() != 0 { return Ok(Press::Closed); }
         let mut byte = 0;
@@ -2866,6 +3131,10 @@ impl Terminal {
         }
         if !self.escape.is_empty() || byte == 27 {
             if !self.push_escape(byte) { return Ok(Press::None); }
+            if self.receive_terminal_reply()? {
+                self.escape.clear();
+                return Ok(Press::None);
+            }
             let input = self.escape.clone();
             self.name_key(&input);
             if self.escape.as_slice() == b"\x1b[Z" {
@@ -2910,12 +3179,11 @@ impl Terminal {
     }
 
     fn take_selector_sequence(&mut self) -> Result<Option<Sequence>, &'static str> {
-        self.receive_terminal_reply()?;
-        if let Some(size) = terminal_image::cell_size_response(&self.escape) {
-            self.cell_dimensions = size;
-        }
-        let action = kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit));
+        let action = if self.receive_terminal_reply()? { None } else {
+            kitty_key(&self.escape).or_else(|| escape_key(&self.escape).map(Sequence::Edit))
+        };
         self.escape.clear();
+        self.notice_theme();
         Ok(action)
     }
 
@@ -2961,6 +3229,7 @@ impl Drop for Terminal {
         if status.supported && !status.latest.is_empty() {
             let _ = self.write(&program_status::format_status("clear", "", "", ""));
         }
+        let _ = self.write(self.themes.leave());
         let finish = if self.fullscreen { String::new() } else { self.tui.finish_inline() };
         unsafe { pi_terminal_stop(1, finish.as_bytes().as_ptr(), finish.len()); }
         drop(status);
@@ -3052,8 +3321,8 @@ impl EditorPane {
         let padding = padding.min(width.saturating_sub(1) / 2);
         self.columns = width.saturating_sub(padding * 2).saturating_sub(usize::from(padding == 0)).max(1);
         let text = self.text();
-        EditorRows::layout(&text, self.editor.cursor, width, padding, (rows * 3 / 10).max(5), &mut self.viewport, "39",
-            &|hidden| editor_border(width, '↑', hidden)).0.0
+        EditorRows::layout(&text, self.editor.cursor, width, padding, (rows * 3 / 10).max(5), &mut self.viewport,
+            &|direction, hidden| editor_border(width, direction, hidden)).0.0
     }
 }
 

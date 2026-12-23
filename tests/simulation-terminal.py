@@ -110,7 +110,7 @@ def run(binary, spec):
             parts.append(plain(output[seen:]))
             entries = [json.loads(line) for path in sorted((agent / "sessions").rglob("*.jsonl")) for line in path.read_text().splitlines()]
             files = {str(path.relative_to(root)): path.read_text() for path in [*root.iterdir(), agent / "settings.json", agent / "auth.json"] if path.is_file()}
-            return {"raw": output.decode("utf-8", "replace"), "parts": parts, "entries": entries, "files": files, "root": directory}
+            return {"raw": output.decode("utf-8", "replace"), "parts": parts, "entries": entries, "files": files, "root": directory, "code": child.poll()}
         finally:
             child.kill()
             child.wait()

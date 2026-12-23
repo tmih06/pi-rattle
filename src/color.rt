@@ -5,7 +5,8 @@
 //! The OKHSL conversion follows Björn Ottosson's reference implementation
 //! (https://bottosson.github.io/posts/colorpicker/), Copyright (c) 2021 Björn Ottosson, MIT license.
 
-use std::string::String;
+use crate::json::{self, Value};
+use std::string::{String, ToString};
 use std::vec::Vec;
 
 pub type Rgb = (u8, u8, u8);
@@ -30,6 +31,16 @@ const SATURATION_FIT: [([f64; 2], [f64; 5]); 3] = [
 const BASIC: [Rgb; 16] = [
     (0, 0, 0), (128, 0, 0), (0, 128, 0), (128, 128, 0), (0, 0, 128), (128, 0, 128), (0, 128, 128), (192, 192, 192),
     (128, 128, 128), (255, 0, 0), (0, 255, 0), (255, 255, 0), (0, 0, 255), (255, 0, 255), (0, 255, 255), (255, 255, 255),
+];
+const LINEAR_SRGB_TO_LMS: [Vector; 3] = [
+    [0.4122214694707629, 0.5363325372617349, 0.0514459932675022],
+    [0.2119034958178251, 0.6806995506452344, 0.1073969535369405],
+    [0.0883024591900564, 0.2817188391361215, 0.6299787016738222],
+];
+const LMS_TO_LAB: [Vector; 3] = [
+    [0.210454268309314, 0.793617774702305, -0.0040720430116193],
+    [1.9779985324311684, -2.42859224204858, 0.450593709617411],
+    [0.0259040424655478, 0.7827717124575296, -0.8086757549230774],
 ];
 const PI: f64 = 3.141592653589793;
 
@@ -118,7 +129,7 @@ fn chroma_stops(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
 
 fn radians(degrees: f64) -> f64 { 2.0 * PI * (((degrees % 360.0) + 360.0) % 360.0) / 360.0 }
 
-fn okhsl(hue: f64, saturation: f64, lightness: f64) -> Rgb {
+pub fn okhsl(hue: f64, saturation: f64, lightness: f64) -> Rgb {
     let (k1, k2) = (0.206, 0.03);
     let l = (lightness * lightness + k1 * lightness) / ((1.0 + k1) / (1.0 + k2) * (lightness + k2));
     let mut lab = [l, 0.0, 0.0];
@@ -138,6 +149,134 @@ fn okhsl(hue: f64, saturation: f64, lightness: f64) -> Rgb {
         lab = [l, chroma * a, chroma * b];
     }
     linear_to_rgb(&oklab_to_linear(&lab))
+}
+
+/// The lightness of Oklab as that of OKHSL.
+pub fn even_lightness(x: f64) -> f64 {
+    let (k1, k2) = (0.206, 0.03);
+    let k3 = (1.0 + k1) / (1.0 + k2);
+    let y = k3 * x - k1;
+    0.5 * (y + (y * y + 4.0 * k2 * k3 * x).sqrt())
+}
+
+fn linear(channel: u8) -> f64 {
+    let value = f64::from(channel) / 255.0;
+    if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+}
+
+fn oklab(color: Rgb) -> Vector {
+    let lms = multiply(&LINEAR_SRGB_TO_LMS, &[linear(color.0), linear(color.1), linear(color.2)]);
+    multiply(&LMS_TO_LAB, &[lms[0].cbrt(), lms[1].cbrt(), lms[2].cbrt()])
+}
+
+fn degrees(a: f64, b: f64) -> f64 { (b.atan2(a) * 180.0 / PI + 360.0) % 360.0 }
+
+/// Hue, saturation and lightness in OKHSL.
+pub fn to_okhsl(color: Rgb) -> (f64, f64, f64) {
+    let [l, a, b] = oklab(color);
+    let chroma = a.hypot(b);
+    let lightness = even_lightness(l);
+    if chroma < 1e-9 || lightness <= 0.0 || lightness >= 1.0 { return (0.0, 0.0, lightness); }
+    let (low, mid, max) = chroma_stops(l, a / chroma, b / chroma);
+    let saturation = if chroma < mid {
+        let k = 0.8 * low;
+        0.8 * (chroma / (k + (1.0 - k / mid) * chroma))
+    } else {
+        let k = 0.2 * mid * mid * 1.25 * 1.25 / low;
+        let offset = chroma - mid;
+        0.8 + 0.2 * (offset / (k + (1.0 - k / (max - mid)) * offset))
+    };
+    (degrees(a, b), saturation.max(0.0).min(1.0), lightness)
+}
+
+/// The luminance of WCAG 2.
+fn luminance(color: Rgb) -> f64 { 0.2126 * linear(color.0) + 0.7152 * linear(color.1) + 0.0722 * linear(color.2) }
+
+/// The contrast of two colors by WCAG 2, from 1 to 21.
+pub fn contrast(first: Rgb, second: Rgb) -> f64 {
+    let (a, b) = (luminance(first), luminance(second));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// A color as it was given. One of the terminal's palette stays an index, and the terminal decides on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Color { Indexed(u8), Rgb(Rgb), Oklch(f64, f64, f64) }
+
+impl Color {
+    pub fn rgb(self) -> Rgb {
+        match self { Color::Indexed(index) => indexed(index), Color::Rgb(color) => color, Color::Oklch(l, c, h) => oklch(l, c, h) }
+    }
+
+    /// Lightness, chroma and hue in OKLCH.
+    pub fn oklch(self) -> (f64, f64, f64) {
+        if let Color::Oklch(l, c, h) = self { return (l, c, h); }
+        let [l, a, b] = oklab(self.rgb());
+        (l, a.hypot(b), degrees(a, b))
+    }
+
+    /// This color on the way to another, by the shorter way around the hues.
+    pub fn mixed(self, other: Color, amount: f64) -> Color {
+        let (first, second) = (self.oklch(), other.oklch());
+        let hue = if first.1 < 1e-7 { second.2 } else { first.2 };
+        let other_hue = if second.1 < 1e-7 { hue } else { second.2 };
+        let way = (other_hue - hue + 540.0) % 360.0 - 180.0;
+        let part = |a: f64, b: f64| a + (b - a) * amount;
+        Color::Oklch(part(first.0, second.0), part(first.1, second.1), ((hue + way * amount) % 360.0 + 360.0) % 360.0)
+    }
+
+    /// This color as extensions know it.
+    pub fn value(self) -> Value {
+        let number = |value: f64| Value::Number(value.to_string());
+        let made = |kind: &str, parts: Vec<(&str, f64)>| Value::Object([(String::from("kind"), Value::Text(String::from(kind)))].into_iter()
+            .chain(parts.into_iter().map(|(name, value)| (String::from(name), number(value)))).collect());
+        match self {
+            Color::Indexed(index) => made("indexed", vec![("index", index as f64)]),
+            Color::Rgb((r, g, b)) => made("rgb", vec![("r", r as f64), ("g", g as f64), ("b", b as f64)]),
+            Color::Oklch(l, c, h) => made("oklch", vec![("l", l), ("c", c), ("h", h)]),
+        }
+    }
+
+    pub fn from_value(value: &Value) -> Option<Color> {
+        let part = |name: &str| match json::get(value, name) { Some(Value::Number(number)) => number.parse::<f64>().ok(), _ => None };
+        let channel = |name: &str| part(name).map(|value| value.round() as u8);
+        match json::get(value, "kind").and_then(json::text)? {
+            "indexed" => Some(Color::Indexed(part("index")? as u8)),
+            "rgb" => Some(Color::Rgb((channel("r")?, channel("g")?, channel("b")?))),
+            "oklch" => Some(Color::Oklch(part("l")?, part("c")?, part("h")?)),
+            _ => None,
+        }
+    }
+
+    /// The sequence that starts this color, as the closest of the 256 where the terminal has no more.
+    pub fn ansi(self, background: bool, true_color: bool) -> String {
+        let slot = if background { 48 } else { 38 };
+        match self {
+            Color::Indexed(index) => format!("\x1b[{};5;{}m", slot, index),
+            _ if true_color => { let color = self.rgb(); format!("\x1b[{};2;{};{};{}m", slot, color.0, color.1, color.2) }
+            _ => format!("\x1b[{};5;{}m", slot, closest(self.rgb())),
+        }
+    }
+}
+
+fn closest(color: Rgb) -> u8 {
+    let nearest = |values: &[i32], wanted: i32| {
+        let mut best = 0;
+        for (index, value) in values.iter().enumerate() { if (wanted - value).abs() < (wanted - values[best]).abs() { best = index; } }
+        best
+    };
+    let (r, g, b) = (i32::from(color.0), i32::from(color.1), i32::from(color.2));
+    let distance = |other: (i32, i32, i32)| {
+        let square = |value: i32| f64::from(value * value);
+        square(r - other.0) * 0.299 + square(g - other.1) * 0.587 + square(b - other.2) * 0.114
+    };
+    let steps = [0, 95, 135, 175, 215, 255];
+    let (red, green, blue) = (nearest(&steps, r), nearest(&steps, g), nearest(&steps, b));
+    let gray = (0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b) + 0.5).floor() as i32;
+    let grays: Vec<i32> = (0..24).map(|index| 8 + index * 10).collect();
+    let near = nearest(&grays, gray);
+    let spread = r.max(g).max(b) - r.min(g).min(b);
+    if spread < 10 && distance((grays[near], grays[near], grays[near])) < distance((steps[red], steps[green], steps[blue])) { return 232 + near as u8; }
+    (16 + 36 * red + 6 * green + blue) as u8
 }
 
 fn oklch(lightness: f64, chroma: f64, hue: f64) -> Rgb {
@@ -183,24 +322,44 @@ fn arguments(value: &str, name: &str) -> Option<Vec<(f64, bool)>> {
 }
 
 /// A `#rgb`, `#rrggbb`, `okhsl()` or `oklch()` theme color.
-pub fn parse(value: &str) -> Option<Rgb> {
+/// Answers what an extension asks about colors.
+pub fn request(method: &str, args: &Value) -> Value {
+    let number = |name: &str| match json::get(args, name) { Some(Value::Number(number)) => number.parse::<f64>().unwrap_or(0.0), _ => 0.0 };
+    let color = |name: &str| json::get(args, name).and_then(Color::from_value).unwrap_or(Color::Indexed(0));
+    let three = |names: [&str; 3], values: (f64, f64, f64)| Value::Object(names.iter().zip([values.0, values.1, values.2])
+        .map(|(name, value)| (String::from(*name), Value::Number(value.to_string()))).collect());
+    match method {
+        "parse" => json::get(args, "value").and_then(json::text).and_then(read).map_or(Value::Null, Color::value),
+        "rgb" => Color::Rgb(color("color").rgb()).value(),
+        "oklch" => three(["l", "c", "h"], color("color").oklch()),
+        "okhsl" => three(["h", "s", "l"], to_okhsl(color("color").rgb())),
+        "of okhsl" => Color::Rgb(okhsl(number("h"), number("s"), number("l"))).value(),
+        "mixed" => color("first").mixed(color("second"), number("amount")).value(),
+        "ansi" => Value::Text(color("color").ansi(matches!(json::get(args, "background"), Some(Value::Bool(true))), json::get(args, "mode").and_then(json::text) == Some("truecolor"))),
+        _ => Value::Null,
+    }
+}
+
+pub fn parse(value: &str) -> Option<Rgb> { read(value).map(Color::rgb) }
+
+pub fn read(value: &str) -> Option<Color> {
     if let Some(digits) = value.strip_prefix('#') {
         if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
         let number = u32::from_str_radix(digits, 16).ok()?;
         return match digits.len() {
-            3 => Some(((number >> 8) as u8 * 17, (number >> 4 & 15) as u8 * 17, (number & 15) as u8 * 17)),
-            6 => Some(((number >> 16) as u8, (number >> 8 & 255) as u8, (number & 255) as u8)),
+            3 => Some(Color::Rgb(((number >> 8) as u8 * 17, (number >> 4 & 15) as u8 * 17, (number & 15) as u8 * 17))),
+            6 => Some(Color::Rgb(((number >> 16) as u8, (number >> 8 & 255) as u8, (number & 255) as u8))),
             _ => None,
         };
     }
     let ratio = |(number, percent): (f64, bool)| if percent { number / 100.0 } else { number };
     let unit = |number: f64| if (0.0..=1.0).contains(&number) { Some(number) } else { None };
     if let Some(parts) = arguments(value, "okhsl") {
-        return Some(okhsl(parts[0].0, unit(ratio(parts[1]))?, unit(ratio(parts[2]))?));
+        return Some(Color::Rgb(okhsl(parts[0].0, unit(ratio(parts[1]))?, unit(ratio(parts[2]))?)));
     }
     let parts = arguments(value, "oklch")?;
     if parts[1].0 < 0.0 { return None; }
-    Some(oklch(unit(ratio(parts[0]))?, parts[1].0, parts[2].0))
+    Some(Color::Oklch(unit(ratio(parts[0]))?, parts[1].0, ((parts[2].0 % 360.0) + 360.0) % 360.0))
 }
 
 pub fn hex(color: Rgb) -> String { format!("#{:02x}{:02x}{:02x}", color.0, color.1, color.2) }

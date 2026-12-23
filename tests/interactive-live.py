@@ -217,6 +217,31 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 """
 
 
+def unique_theme():
+    """A theme in which every token has a color of its own, so that a wrong token shows."""
+    schema = json.loads((pi_root / "packages/coding-agent/src/modes/interactive/theme/dark.json").read_text())
+    return {"name": "unique", "colors": {token: 20 + index for index, token in enumerate(schema["colors"])}}
+
+
+# What every scenario can be run with besides: another theme, or a terminal that tells its colors.
+VARIANTS = {
+    "dark": {"arguments": ["--use-theme", "dark"]},
+    "light": {"arguments": ["--use-theme", "light"]},
+    "unique": {"arguments": ["--use-theme", "unique"], "themes": [unique_theme()]},
+    "colors": {"colors": "dark"},
+    "light colors": {"colors": "light"},
+}
+
+
+def color_answer(ask, colors):
+    """What a terminal says about one of its colors."""
+    light = colors == "light"
+    if ask.startswith(b"4;"):
+        index = int(ask[2:])
+        return f"\x1b]4;{index};rgb:{(index * 37 + 60) % 256:02x}/{(index * 91 + 30) % 256:02x}/{(index * 53 + 90) % 256:02x}\x07".encode()
+    return b"\x1b]%s;%s\x07" % (ask, (b"rgb:1a1a/1c1c/2222" if (ask == b"10") == light else b"rgb:f0f0/eeee/e6e6"))
+
+
 class Screen:
     """A running program with a terminal around it."""
 
@@ -249,6 +274,11 @@ class Screen:
             for path, content in zip((agent, project / ".pi"), servers):
                 (path / "mcp.json").write_text(json.dumps({"mcpServers": content}).replace("PORT", str(self.server.server_port)).replace("$DIR", str(directory)))
         self.agent = agent
+        self.colors = scenario.get("colors")
+        self.asked = 0
+        for theme in scenario.get("themes", []):
+            (agent / "themes").mkdir(exist_ok=True)
+            (agent / "themes" / f"{theme['name']}.json").write_text(json.dumps(theme))
         self.signs_in = scenario.get("signs in", False)
         env = {key: value for key, value in os.environ.items() if not key.startswith("AWS_") and not key.endswith("_API_KEY")}
         env.update(scenario.get("environment", {}))
@@ -297,6 +327,16 @@ class Screen:
                 self.output.extend(os.read(self.master, 65536))
             except OSError:
                 return
+            self.tell_colors()
+
+    def tell_colors(self):
+        """Answers what the program asks about the terminal's colors, if the scenario's terminal does that."""
+        if not self.colors:
+            return
+        start = self.asked
+        for match in re.finditer(rb"\x1b\](1[01]|4;\d+);\?\x07|\x1b\[c", bytes(self.output[start:])):
+            os.write(self.master, color_answer(match[1], self.colors) if match[1] else b"\x1b[?62;22c")
+            self.asked = start + match.end()
 
     def wait(self, wanted, timeout=12):
         """Waits until the text is on the screen."""
@@ -386,12 +426,23 @@ class Screen:
             elif kind == "file":
                 kept = json.dumps(json.loads((self.agent / values[0]).read_text()), indent=2)
                 frames.append([re.sub(r"\d{13}", "TIME", re.sub(r"127\.0\.0\.1:\d+", "HOST", line)) + "\n" for line in kept.split("\n")])
+            elif kind == "colors of":
+                page = (self.agent.parent / "project" / values[0]).read_text()
+                frames.append([f"{line.strip()}\n" for line in sorted(re.findall(r"^\s*(--\w+: .*);$", page, re.M))])
             elif kind == "archive":
                 path, = (self.agent.parent / "project").glob("pi-bug-report-*.zip")
                 with zipfile.ZipFile(path) as archive:
                     assert archive.testzip() is None
                     frames.append([line + "\n" for line in report_lines({name: archive.read(name).decode() for name in archive.namelist()})])
                 path.unlink()
+            elif kind == "theme":
+                (self.agent / "themes").mkdir(exist_ok=True)
+                (self.agent / "themes" / f"{values[0]}.json").write_text(values[1] if isinstance(values[1], str) else json.dumps(values[1]))
+            elif kind == "appearance":
+                # The terminal turns light or dark, and tells it to a program that asked for that.
+                self.colors = values[0] and self.colors and values[0]
+                assert (b"\x1b[?2031h" in self.output) == values[1], (self.name, values)
+                os.write(self.master, b"\x1b[?997;%dn" % (2 if values[0] == "light" else 1))
             elif kind == "sleep":
                 self.pump(values[0])
             elif kind == "screen":
@@ -538,7 +589,49 @@ RESOURCES = {
     "../agent/skills/same/SKILL.md": skill("same"), "../agent/skills/own/SKILL.md": skill("own"), "../agent/skills/bare/SKILL.md": "---\nname: bare\n---\nNo description.\n",
     ".pi/prompts/review.md": "Review it.", "../agent/prompts/review.md": "Review it all.", "../agent/prompts/Fix.md": "Fix it.",
 }
+# An extension that changes the theme and draws with all that it knows about one.
+THEMER = """import { Theme } from "@earendil-works/pi-coding-agent";
+import { colorToHex, mixColors, parseColor, colorToOklch, colorToOkhsl, okhslColor, styleText } from "@earendil-works/pi-tui";
+export default function (pi) {
+    const facts = (theme) => [`${theme.name} ${theme.appearance} ${theme.getColorMode()}`, theme.style("styled", { fg: "accent", bg: "selectedBg", bold: true, underline: true }) + theme.style(" faint", { fg: "dim", italic: true }) + theme.style(" own", { fg: parseColor("#ff8800") }),
+        ["accent", "dim", "text", "toolErrorBg"].map((name) => colorToHex(theme.colors[name])).join(" "), theme.getThinkingBorderColor("high")("high") + theme.getBashModeBorderColor()(" bash")];
+    pi.registerCommand("theme", { description: "Changes the theme", handler: async (name, ctx) => {
+        if (name === "list") return ctx.ui.notify(ctx.ui.getAllThemes().map((theme) => theme.name).join(" "));
+        if (name === "own") {
+            const colors = Object.fromEntries(Object.keys(ctx.ui.theme.colors).sort().map((token, index) => [token, index + 40]));
+            const ground = Object.keys(colors).filter((token) => token.endsWith("Bg"));
+            const own = new Theme(Object.fromEntries(Object.entries(colors).filter(([token]) => !token.endsWith("Bg"))), Object.fromEntries(ground.map((token) => [token, colors[token]])), "256color", { name: "own", dim: ["muted"] });
+            ctx.ui.notify(`${JSON.stringify(ctx.ui.setTheme(own))} ${ctx.ui.theme.name}`);
+        } else ctx.ui.notify(`${JSON.stringify(ctx.ui.setTheme(name))} ${ctx.ui.theme.name}`);
+        ctx.ui.setWidget("facts", (tui, theme) => ({ render: () => facts(theme), invalidate() {} }));
+    } });
+    pi.registerCommand("facts", { description: "Shows a theme", handler: async (name, ctx) => { const theme = ctx.ui.getTheme(name); ctx.ui.setWidget("facts", theme ? facts(theme) : ["no such theme"]); } });
+    pi.registerCommand("colors", { description: "Calculates", handler: async (_, ctx) => {
+        const [first, second] = [parseColor("#336699"), parseColor("oklch(70% 0.15 40)")];
+        const near = (parts) => Object.values(parts).map((value) => value.toFixed(4)).join(" ");
+        ctx.ui.notify([colorToHex(mixColors(first, second, 0.3)), colorToHex(mixColors(first, second, 0.3, "srgb")), near(colorToOklch(first)), near(colorToOkhsl(second)), colorToHex(okhslColor(200, 0.5, 0.6)), styleText("text", { fg: first, bg: second, inverse: true }, "truecolor")].join(" | "));
+        for (const wrong of ["#12", "red", 256]) try { parseColor(wrong); } catch (error) { ctx.ui.notify(error.message, "warning"); }
+    } });
+}
+"""
+
+
 SCENARIOS = {
+    "what is new in an update": {"settings": {"lastChangelogVersion": "1.9.99"}, "steps": [("screen",), ("file", "settings.json")]},
+    "what is new in one line": {"settings": {"lastChangelogVersion": "v1.8.0-beta.1", "collapseChangelog": True}, "steps": [("screen",), *exchange("hello")]},
+    "choosing a theme": {"themes": [unique_theme()], "colors": "dark", "steps": [*TALK, *after_each(
+        "/settings\r", "theme", "\r", "\x1b[B", "\x1b[B", "\x1b[B", "\x1b", "\r", "\x1b[B\x1b[B", "\r", "\r", "\x1b[B", "\r", "\r", "\x1b[A", "\r", "\x1b[B", "\r", "\x1b", "\x1b"),
+        ("appearance", "light", True), ("sleep", 0.5), ("screen",), ("appearance", "dark", True), ("sleep", 0.5), ("screen",), ("file", "settings.json"), ("type", "/quit\r"), ("exit",)]},
+    "a theme for light and one for dark terminals": {"themes": [unique_theme()], "settings": {"theme": "light/unique"}, "saved": True, "steps": [
+        ("screen",), *TALK, ("appearance", "light", True), ("sleep", 0.4), ("screen",), ("type", "/export page.html\r"), ("wait", "exported"), ("screen",), ("colors of", "page.html"), ("type", "/reload\r"), ("wait", "Reloaded"), ("screen",)]},
+    "a theme that changes while it is shown": {"themes": [unique_theme()], "settings": {"theme": "unique", "quietStartup": False}, "steps": [
+        ("screen",), *TALK, ("theme", "unique", {**unique_theme(), "colors": {**unique_theme()["colors"], "text": 200, "accent": "#ff0000", "mdHeading": 33, "userMessageBg": 22}}), ("sleep", 1), ("screen",),
+        ("theme", "unique", "{ broken"), ("sleep", 1), ("screen",), ("type", "/reload\r"), ("wait", "Reloaded"), ("screen",), ("appearance", "light", False), ("sleep", 0.3), ("screen",)]},
+    "themes that do not work": {"themes": [{"name": "half", "colors": {"accent": "#12"}}, unique_theme()],
+        "settings": {"theme": "gone", "quietStartup": False}, "files": {"more/first.json": json.dumps(unique_theme()), "more/second.json": "[]", "more/third.json": json.dumps({"name": "a/b"})}, "arguments": ["--model", "fixture/demo", "--theme", "more", "--theme", "nothing.json", "--theme", "a.txt"],
+        "steps": [("screen",), ("type", "/settings\r"), ("screen",), ("type", "theme\r"), ("screen",)]},
+    "themes from extensions": {"themes": [unique_theme()], "extensions": [THEMER], "colors": "light", "steps": [
+        *TALK, *after_each("/facts dark\r", "/facts none\r", "/theme list\r", "/theme unique\r", "/theme none\r", "/theme system\r", "/theme own\r", "/theme light\r", "/theme system\r", "/colors\r"), ("file", "settings.json"), ("type", "/export page.html\r"), ("wait", "exported"), ("screen",), ("colors of", "page.html")], "saved": True},
     "reply as it arrives": {"steps": [
         ("type", "hello\r"), ("request", ["hello"]), ("wait", "Working"), ("screen",),
         ("feed", delta(role="assistant", reasoning_content="Let me **think**")), ("wait", "think"), ("screen",),
@@ -812,8 +905,11 @@ export default (pi) => {
 }
 
 
-def compare(name):
+def compare(name, variant=None):
     scenario = SCENARIOS[name]
+    if variant:
+        added = VARIANTS[variant]
+        scenario = {**scenario, **added, "arguments": [*scenario.get("arguments", ["--model", "fixture/demo"]), *added.get("arguments", [])]}
     results = []
     with tempfile.TemporaryDirectory(prefix="pi-live-") as directory:
         for index, command in enumerate((["node", str(pi_root / "packages/coding-agent/dist/cli.js")], [str(candidate)])):
@@ -830,7 +926,9 @@ def compare(name):
 
 
 def main():
-    names = sys.argv[1:] or list(SCENARIOS)
+    names = sys.argv[1:]
+    variant = names.pop(0)[2:] if names and names[0].startswith("--") else None
+    names = names or list(SCENARIOS)
     failed = False
     gate = threading.Semaphore(4)
     lines = {}
@@ -838,7 +936,7 @@ def main():
     def work(name):
         with gate:
             try:
-                difference = compare(name)
+                difference = compare(name, variant)
             except Exception as error:
                 difference = f"{type(error).__name__}: {error}\n"
             lines[name] = difference

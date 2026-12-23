@@ -377,25 +377,113 @@ function complete(model, context, { signal, onPayload, onResponse, ...options } 
 }
 const emptyUsage = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 
-/** The palette slot of each color of Pi's "system" theme; `D` is the terminal's own color and `F` its faint one. */
-const SLOTS = { accent: 5, border: 4, borderAccent: 5, borderMuted: "F", success: 2, error: 1, warning: 3, muted: "F", dim: "F", text: "D", thinkingText: "F",
-    userMessageText: "D", customMessageText: "F", customMessageLabel: 5, toolTitle: "D", toolOutput: "F", mdHeading: 3, mdLink: 4, mdLinkUrl: "F", mdCode: 5, mdCodeBlock: 2,
-    mdCodeBlockBorder: "F", mdQuote: "F", mdQuoteBorder: "F", mdHr: "F", mdListBullet: 5, toolDiffAdded: 2, toolDiffRemoved: 1, toolDiffContext: "F", syntaxComment: "F",
-    syntaxKeyword: 4, syntaxFunction: 3, syntaxVariable: 6, syntaxString: 2, syntaxNumber: 5, syntaxType: 5, syntaxOperator: "F", syntaxPunctuation: "F", thinkingOff: "F",
-    thinkingMinimal: 4, thinkingLow: 4, thinkingMedium: 6, thinkingHigh: 5, thinkingXhigh: 13, thinkingMax: 1, bashMode: 2, scrollbarTrack: "F", scrollbarThumb: "F", searchMatchText: "F" };
-const BACKGROUNDS = ["selectedBg", "userMessageBg", "customMessageBg", "toolPendingBg", "toolSuccessBg", "toolErrorBg", "searchMatchBg"];
-const slotOf = (name) => { if (!Object.hasOwn(SLOTS, name)) throw new Error(`Unknown theme color: ${name}`); return SLOTS[name]; };
-const foreground = (name) => { const slot = slotOf(name); return slot === "D" ? "\u001b[39m" : slot === "F" ? "\u001b[39m\u001b[2m" : `\u001b[38;5;${slot}m`; };
-const backgroundOf = (name) => { if (!BACKGROUNDS.includes(name)) throw new Error(`Unknown theme color: ${name}`); return "\u001b[49m"; };
-const style = (start, end) => (text) => `\u001b[${start}m${text}\u001b[${end}m`;
-const theme = {
-    fg: (name, text) => `${foreground(name)}${text}${slotOf(name) === "F" ? "\u001b[22;39m" : "\u001b[39m"}`, bg: (name, text) => `${backgroundOf(name)}${text}\u001b[49m`,
-    bold: style(1, 22), italic: style(3, 23), underline: style(4, 24), inverse: style(7, 27), strikethrough: style(9, 29),
-    getFgAnsi: foreground, getBgAnsi: backgroundOf, getColorMode: () => (/^(truecolor|24bit)$/.test(process.env.COLORTERM ?? "") ? "truecolor" : "256color"),
-    getThinkingBorderColor: (level) => (text) => theme.fg(`thinking${level[0].toUpperCase()}${level.slice(1)}`, text),
-    getBashModeBorderColor: () => (text) => theme.fg("bashMode", text),
-    name: "system",
+const checked = (value, name) => { if (!Number.isFinite(value)) throw new Error(`${name} must be finite`); return value; };
+const limited = (value, name, most) => { if (checked(value, name) < 0 || value > most) throw new Error(`${name} must be between 0 and ${most}: ${value}`); return value; };
+const indexedColor = (index) => {
+    if (!Number.isInteger(index) || index < 0 || index > 255) throw new Error(`ANSI color index must be an integer from 0 to 255: ${index}`);
+    return Object.freeze({ kind: "indexed", index });
 };
+const rgbColor = (r, g, b) => Object.freeze({ kind: "rgb", r: limited(r, "r", 255), g: limited(g, "g", 255), b: limited(b, "b", 255) });
+const oklchColor = (l, c, h) => {
+    checked(l, "l");
+    checked(c, "c");
+    checked(h, "h");
+    limited(l, "l", 1);
+    if (c < 0) throw new Error(`c must not be negative: ${c}`);
+    return Object.freeze({ kind: "oklch", l, c, h: ((h % 360) + 360) % 360 });
+};
+const okhslColor = (h, s, l) => {
+    checked(h, "h");
+    checked(s, "s");
+    checked(l, "l");
+    return Object.freeze(host("color.of okhsl", { h, s: limited(s, "s", 1), l: limited(l, "l", 1) }));
+};
+const parseColor = (value) => {
+    if (typeof value === "number") return indexedColor(value);
+    const color = host("color.parse", { value });
+    if (color == null) throw new Error(`Invalid color value: ${value}`);
+    return Object.freeze(color);
+};
+const colorToRgb = (color) => { const { r, g, b } = color.kind === "rgb" ? color : host("color.rgb", { color }); return { r, g, b }; };
+const colorToOklch = (color) => (color.kind === "oklch" ? { l: color.l, c: color.c, h: color.h } : host("color.oklch", { color }));
+const colorToOkhsl = (color) => host("color.okhsl", { color });
+const colorToHex = (color) => `#${Object.values(colorToRgb(color)).map((value) => Math.round(value).toString(16).padStart(2, "0")).join("")}`;
+const mixColors = (first, second, amount, space = "oklch") => {
+    limited(amount, "amount", 1);
+    if (space !== "srgb") return Object.freeze(host("color.mixed", { first, second, amount }));
+    const [from, to] = [colorToRgb(first), colorToRgb(second)];
+    return rgbColor(...["r", "g", "b"].map((channel) => from[channel] + (to[channel] - from[channel]) * amount));
+};
+const foregroundAnsi = (color, mode) => host("color.ansi", { color, mode });
+const backgroundAnsi = (color, mode) => host("color.ansi", { color, mode, background: true });
+const styleTextWithAnsi = (text, front, ground, options) => {
+    let [before, after] = ["", ""];
+    const add = (start, end) => { before += start; after = `\u001b[${end}m${after}`; };
+    if (front) add(front, 39);
+    if (ground) add(ground, 49);
+    if (options.bold || options.dim) add(`${options.bold ? "\u001b[1m" : ""}${options.dim ? "\u001b[2m" : ""}`, 22);
+    for (const [name, start, end] of [["italic", 3, 23], ["underline", 4, 24], ["inverse", 7, 27], ["strikethrough", 9, 29]]) if (options[name]) add(`\u001b[${start}m`, end);
+    return `${before}${text}${after}`;
+};
+const styleText = (text, options, mode) => styleTextWithAnsi(text, options.fg && foregroundAnsi(options.fg, mode), options.bg && backgroundAnsi(options.bg, mode), options);
+
+const FAINT = "\u001b[2m";
+const style = (start, end) => (text) => `\u001b[${start}m${text}\u001b[${end}m`;
+/** What the program knows about a theme, for `Theme` to start from. */
+class Told { constructor(facts) { this.facts = facts; } }
+class Theme {
+    #facts;
+    #given;
+    constructor(fgColors, bgColors, mode, { name, sourcePath, sourceInfo, appearance, dim } = {}) {
+        if (fgColors instanceof Told) this.#facts = fgColors.facts;
+        else {
+            this.#given = { colors: { ...fgColors, ...bgColors }, mode, name, appearance, dim };
+            this.#facts = { ...host("theme.made", this.#given), name, sourcePath };
+        }
+        this.name = this.#facts.name;
+        this.sourcePath = this.#facts.sourcePath;
+        this.sourceInfo = sourceInfo;
+    }
+    static given(theme) { return theme.#given ?? { colors: theme.colors, mode: theme.getColorMode(), name: theme.name, appearance: theme.appearance }; }
+    #start(part, color) {
+        if (!Object.hasOwn(this.#facts[part], color)) throw new Error(`Unknown theme color: ${color}`);
+        return this.#facts[part][color];
+    }
+    get appearance() { return this.#facts.appearance; }
+    get colors() { return this.#facts.colors; }
+    style(text, options) {
+        const { fg, bg } = options;
+        const faint = typeof fg === "string" && this.#facts.faint.includes(fg);
+        const front = typeof fg === "string" ? this.#start("fg", fg) : fg && foregroundAnsi(fg, this.#facts.mode);
+        return styleTextWithAnsi(text, faint ? front.slice(0, -FAINT.length) : front, typeof bg === "string" ? this.#start("bg", bg) : bg && backgroundAnsi(bg, this.#facts.mode), faint ? { ...options, dim: true } : options);
+    }
+    fg(color, text) { return `${this.#start("fg", color)}${text}\u001b[${this.#facts.faint.includes(color) ? "22;39" : "39"}m`; }
+    bg(color, text) { return `${this.#start("bg", color)}${text}\u001b[49m`; }
+    bold(text) { return style(1, 22)(text); }
+    italic(text) { return style(3, 23)(text); }
+    underline(text) { return style(4, 24)(text); }
+    inverse(text) { return style(7, 27)(text); }
+    strikethrough(text) { return style(9, 29)(text); }
+    getFgAnsi(color) { return this.#start("fg", color); }
+    getBgAnsi(color) { return this.#start("bg", color); }
+    getColorMode() { return this.#facts.mode; }
+    getThinkingBorderColor(level) { return (text) => this.fg(["minimal", "low", "medium", "high", "xhigh", "max"].includes(level) ? `thinking${level[0].toUpperCase()}${level.slice(1)}` : "thinkingOff", text); }
+    getBashModeBorderColor() { return (text) => this.fg("bashMode", text); }
+}
+const shown = { version: undefined, theme: undefined, asked: false };
+/** The theme of the program. It can only change while the program works, so it is asked for once after each time. */
+function currentTheme() {
+    if (shown.asked) return shown.theme;
+    shown.asked = true;
+    const version = host("theme.version");
+    if (version === shown.version) return shown.theme;
+    const first = shown.version === undefined;
+    Object.assign(shown, { version, theme: new Theme(new Told(host("theme.current"))) });
+    if (!first) for (const component of [...[...components.values()].map(({ component }) => component), ...screens]) component?.invalidate?.();
+    return shown.theme;
+}
+const screens = new Set();
+const theme = new Proxy({}, { get: (_, name) => { const value = currentTheme()[name]; return typeof value === "function" ? value.bind(shown.theme) : value; } });
 
 async function prompting(kind, title, ask) {
     if (promptDepth++ === 0) {
@@ -421,7 +509,9 @@ const withoutUI = {
 const dialogOptions = (options) => ({ timeout: options?.timeout });
 const dialog = (kind, title, args, options, missing) => prompting(kind, title, () => {
     if (options?.signal?.aborted) return missing;
-    return host(`ui.${kind}`, { title, ...args, ...dialogOptions(options) }) ?? missing;
+    const answer = host(`ui.${kind}`, { title, ...args, ...dialogOptions(options) }) ?? missing;
+    shown.asked = false;
+    return answer;
 });
 const ui = {
     ...withoutUI,
@@ -449,7 +539,13 @@ const ui = {
     setToolsExpanded: (expanded) => { host("ui.setExpanded", { expanded }); },
     custom: (factory, options) => (mode === "tui" ? prompting("custom", undefined, () => runCustom(factory, options)) : Promise.resolve(undefined)),
     getAllThemes: () => host("ui.themes") ?? [],
-    setTheme: () => ({ success: false, error: "Changing the theme is not supported by this build of pi" }),
+    getTheme: (name) => { if (mode !== "tui") return undefined; const facts = host("theme.named", { name }); return facts == null ? undefined : new Theme(new Told(facts)); },
+    setTheme: (theme) => {
+        if (mode !== "tui") return { success: false, error: "Theme switching not supported in RPC mode" };
+        const set = host("ui.theme", theme instanceof Theme ? { made: Theme.given(theme) } : { name: theme });
+        shown.asked = false;
+        return set;
+    },
     onTerminalInput: () => () => {},
 };
 
@@ -754,16 +850,18 @@ function setComponent(slot, factory, details) {
     if (factory) components.set(slot, { component: factory(tui, theme), ...details });
     host("ui.component", { slot, ...details, removed: !factory });
 }
-const draw = (component, width) => component.render(width).flatMap((line) => String(line).split("\n"));
+const draw = (component, width) => (currentTheme(), component).render(width).flatMap((line) => String(line).split("\n"));
 async function runCustom(factory) {
     let result;
     let done = false;
     const component = await factory(tui, theme, keybindings, (value) => { result = value; done = true; });
     if (component && "focused" in component) component.focused = true;
+    screens.add(component);
     try {
         while (!done) {
             await undefined;
             const next = host("ui.custom", { lines: draw(component, host("size").columns), wait: pi.due() });
+            shown.asked = false;
             if (next === undefined) return undefined;
             for (const data of next.input ?? []) {
                 if (done) break;
@@ -773,6 +871,7 @@ async function runCustom(factory) {
             for (let turn = 0; turn < 8; turn++) await undefined;
         }
     } finally {
+        screens.delete(component);
         component?.dispose?.();
         host("ui.custom", { closed: true });
     }
@@ -1369,7 +1468,7 @@ const Key = { escape: "escape", esc: "esc", enter: "enter", return: "return", ta
         ["superAlt", "super+alt"], ["ctrlShiftAlt", "ctrl+shift+alt"], ["ctrlShiftSuper", "ctrl+shift+super"]].map(([name, prefix]) => [name, (key) => `${prefix}+${key}`])) };
 
 const getMarkdownTheme = () => Object.fromEntries([["heading", "mdHeading"], ["link", "mdLink"], ["linkUrl", "mdLinkUrl"], ["code", "mdCode"], ["codeBlock", "mdCodeBlock"], ["codeBlockBorder", "mdCodeBlockBorder"], ["quote", "mdQuote"],
-    ["quoteBorder", "mdQuoteBorder"], ["hr", "mdHr"], ["listBullet", "mdListBullet"]].map(([name, color]) => [name, (text) => theme.fg(color, text)]).concat(["bold", "italic", "underline", "strikethrough"].map((name) => [name, theme[name]])));
+    ["quoteBorder", "mdQuoteBorder"], ["hr", "mdHr"], ["listBullet", "mdListBullet"]].map(([name, color]) => [name, (text) => theme.fg(color, text)]).concat(["bold", "italic", "underline", "strikethrough"].map((name) => [name, (text) => theme[name](text)]), [["highlightCode", (code, language) => host("text.highlight", { code, language })]]));
 const getSelectListTheme = () => ({ selectedPrefix: (text) => theme.fg("accent", text), selectedText: (text) => theme.fg("accent", text), description: (text) => theme.fg("muted", text),
     scrollInfo: (text) => theme.fg("muted", text), noMatch: (text) => theme.fg("muted", text) });
 const getSettingsListTheme = () => ({ label: (text, selected) => (selected ? theme.fg("accent", text) : text), value: (text, selected) => theme.fg(selected ? "accent" : "muted", text),
@@ -1478,7 +1577,7 @@ const agentModule = {
     truncateHead: (text, options) => host("text.head", { text, ...options }), truncateTail: (text, options) => host("text.tail", { text, ...options }).truncation,
     truncateLine: (line, limit = 500) => (line.length <= limit ? { text: line, wasTruncated: false } : { text: `${line.slice(0, limit)}... [truncated]`, wasTruncated: true }),
     formatSize: (bytes) => (bytes < 1024 ? `${bytes}B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)}KB` : `${(bytes / (1024 * 1024)).toFixed(1)}MB`),
-    getMarkdownTheme, getSelectListTheme, getSettingsListTheme, DynamicBorder, BorderedLoader, theme, initTheme() {},
+    getMarkdownTheme, getSelectListTheme, getSettingsListTheme, DynamicBorder, BorderedLoader, Theme, theme, initTheme() {},
     keyHint: RENDER_OPTIONS.keyHint, keyText: RENDER_OPTIONS.keyText, rawKeyHint: (key, description) => `${theme.fg("dim", key)}${theme.fg("muted", ` ${description}`)}`,
     highlightCode: (code, language) => host("text.highlight", { code, language }), getLanguageFromPath: (file) => host("text.language", { path: file }), copyToClipboard: async (text) => { host("clipboard", { text }); },
     createBashTool: builtinTool("bash"), createReadTool: builtinTool("read"), createEditTool: builtinTool("edit"), createWriteTool: builtinTool("write"), createGrepTool: builtinTool("grep"),
@@ -1500,11 +1599,12 @@ const modelsModule = { clampThinkingLevel: (model, level) => host("models.clamp"
 const tuiModule = { Text, Editor, renderFakeCursor, TruncatedText, Spacer, Container, Box, Markdown, SelectList, SettingsList, Input, Key, matchesKey, parseKey, isKeyRelease, isKeyRepeat: (data) => /^\u001b\[[\d;:]*:2[u~A-Z]$/.test(data), decodePrintableKey, decodeKittyPrintable: decodePrintableKey,
     visibleWidth: width, truncateToWidth, wrapTextWithAnsi, CURSOR_MARKER: "\u001b_pi:c\u0007", isFocusable: (component) => component !== null && "focused" in component,
     getKeybindings: () => keybindings, fuzzyMatch, hyperlink: (text, url) => `\u001b]8;;${url}\u001b\\${text}\u001b]8;;\u001b\\`,
-    fuzzyFilter };
+    fuzzyFilter, indexedColor, rgbColor, oklchColor, okhslColor, parseColor, colorToRgb, colorToOklch, colorToOkhsl, colorToHex, mixColors, foregroundAnsi, backgroundAnsi, styleText, styleTextWithAnsi,
+    getTerminalColorMode: () => theme.getColorMode() };
 // What Pi exports and this port does not have: importing it is fine, and using it says so.
 const absent = {
-    "pi-coding-agent": "AgentSession AgentSessionRuntime ArminComponent AssistantMessageComponent BashExecutionComponent BranchSummaryMessageComponent CURRENT_SESSION_VERSION CompactionSummaryMessageComponent CredentialSynchronizationError CustomEditor CustomMessageComponent DEFAULT_COMPACTION_SETTINGS DefaultPackageManager DefaultResourceLoader ExtensionEditorComponent ExtensionInputComponent ExtensionRunner ExtensionSelectorComponent FooterComponent InteractiveMode LoginDialogComponent ModelRegistry ModelRuntime ModelSelectorComponent OAuthSelectorComponent ProjectTrustStore RpcClient SHELL_COMMAND_ENV_VAR SessionManager SessionSelectorComponent SettingsManager SettingsSelectorComponent ShowImagesSelectorComponent SkillInvocationMessageComponent Theme ThemeSelectorComponent ThinkingSelectorComponent ToolExecutionComponent TreeSelectorComponent UserMessageComponent UserMessageSelectorComponent VIRTUAL_MODEL_STATE_ENTRY buildContextEntries buildSessionContext buildSessionProjection calculateContextTokens collectEntriesForBranchSummary compact convertToPng createAgentSession createAgentSessionFromServices createAgentSessionRuntime createAgentSessionServices createCodemodeExtension createCodingTools createEventBus createExtensionRuntime createLocalPowerShellOperations createMcpExtension createPowerShellTool createPowerShellToolDefinition createReadOnlyTools createSyntheticSourceInfo createToolSearchExtension detectSupportedImageMimeTypeFromFile discoverAndLoadExtensions estimateTokens findCutPoint findTurnStartIndex formatDimensionNote formatSkillsForPrompt generateBranchSummary generateDiffString generateSummary generateSummaryWithUsage generateUnifiedPatch getLastAssistantUsage getLatestCompactionEntry getPowerShellConfig getShellConfig hasTrustRequiringProjectResources loadProjectContextFiles loadSkills loadSkillsFromDir main migrateSessionEntries parseArgs parseSessionEntries parseSkillBlock prepareBranchEntries readStoredCredential renderDiff resizeImage resolveCliModel resolveModelScopeWithDiagnostics runPrintMode runRpcMode sessionEntryToContextMessages shouldCompact truncateToVisualLines wrapRegisteredTool wrapRegisteredTools",
-    "pi-tui": "CancellableLoader CombinedAutocompleteProvider HStack Image KeybindingsManager Loader Marked MouseRegion ProcessTerminal ScrollView StdinBuffer TUI_KEYBINDINGS TuiAltScreen TuiMainScreen VStack allocateImageId backgroundAnsi calculateImageRows colorToHex colorToOkhsl colorToOklch colorToRgb compositeTuiLine deleteAllKittyImages deleteKittyImage detectCapabilities encodeITerm2 encodeKitty foregroundAnsi formatProgramResume formatProgramResumeClear formatProgramStatus getCapabilities getCellDimensions getGifDimensions getImageDimensions getJpegDimensions getNativeClipboard getOsc8LinkAtColumn getPngDimensions getSelectPageIndex getTerminalColorMode getWebpDimensions imageFallback indexedColor isAppleTerminalSession isKittyProtocolActive isViewportTUI mixColors okhslColor oklabToOkhslLightness oklchColor parseColor parseTerminalColorSchemeReport renderImage renderLatex replaceControlCharacters resetCapabilitiesCache rgbColor setCapabilities setCapabilityOverrides setCellDimensions setImageTranscoder setKeybindings setKittyProtocolActive sliceByColumn stripTerminalSequences styleText styleTextWithAnsi takeProgramResumeToken",
+    "pi-coding-agent": "AgentSession AgentSessionRuntime ArminComponent AssistantMessageComponent BashExecutionComponent BranchSummaryMessageComponent CURRENT_SESSION_VERSION CompactionSummaryMessageComponent CredentialSynchronizationError CustomEditor CustomMessageComponent DEFAULT_COMPACTION_SETTINGS DefaultPackageManager DefaultResourceLoader ExtensionEditorComponent ExtensionInputComponent ExtensionRunner ExtensionSelectorComponent FooterComponent InteractiveMode LoginDialogComponent ModelRegistry ModelRuntime ModelSelectorComponent OAuthSelectorComponent ProjectTrustStore RpcClient SHELL_COMMAND_ENV_VAR SessionManager SessionSelectorComponent SettingsManager SettingsSelectorComponent ShowImagesSelectorComponent SkillInvocationMessageComponent ThemeSelectorComponent ThinkingSelectorComponent ToolExecutionComponent TreeSelectorComponent UserMessageComponent UserMessageSelectorComponent VIRTUAL_MODEL_STATE_ENTRY buildContextEntries buildSessionContext buildSessionProjection calculateContextTokens collectEntriesForBranchSummary compact convertToPng createAgentSession createAgentSessionFromServices createAgentSessionRuntime createAgentSessionServices createCodemodeExtension createCodingTools createEventBus createExtensionRuntime createLocalPowerShellOperations createMcpExtension createPowerShellTool createPowerShellToolDefinition createReadOnlyTools createSyntheticSourceInfo createToolSearchExtension detectSupportedImageMimeTypeFromFile discoverAndLoadExtensions estimateTokens findCutPoint findTurnStartIndex formatDimensionNote formatSkillsForPrompt generateBranchSummary generateDiffString generateSummary generateSummaryWithUsage generateUnifiedPatch getLastAssistantUsage getLatestCompactionEntry getPowerShellConfig getShellConfig hasTrustRequiringProjectResources loadProjectContextFiles loadSkills loadSkillsFromDir main migrateSessionEntries parseArgs parseSessionEntries parseSkillBlock prepareBranchEntries readStoredCredential renderDiff resizeImage resolveCliModel resolveModelScopeWithDiagnostics runPrintMode runRpcMode sessionEntryToContextMessages shouldCompact truncateToVisualLines wrapRegisteredTool wrapRegisteredTools",
+    "pi-tui": "CancellableLoader CombinedAutocompleteProvider HStack Image KeybindingsManager Loader Marked MouseRegion ProcessTerminal ScrollView StdinBuffer TUI_KEYBINDINGS TuiAltScreen TuiMainScreen VStack allocateImageId calculateImageRows compositeTuiLine deleteAllKittyImages deleteKittyImage detectCapabilities encodeITerm2 encodeKitty formatProgramResume formatProgramResumeClear formatProgramStatus getCapabilities getCellDimensions getGifDimensions getImageDimensions getJpegDimensions getNativeClipboard getOsc8LinkAtColumn getPngDimensions getSelectPageIndex getWebpDimensions imageFallback isAppleTerminalSession isKittyProtocolActive isViewportTUI oklabToOkhslLightness parseTerminalColorSchemeReport renderImage renderLatex replaceControlCharacters resetCapabilitiesCache setCapabilities setCapabilityOverrides setCellDimensions setImageTranscoder setKeybindings setKittyProtocolActive sliceByColumn stripTerminalSequences takeProgramResumeToken",
     "pi-ai": "AI_TELEMETRY_SCHEMA AssistantMessageEventStream CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY CACHE_WARMING_MAX_AGE_MS CACHE_WARMING_MAX_IDLE_AGE_MS CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS DEFAULT_MAX_AGENT_RETRY_DELAY_MS EventStream InMemoryCredentialStore InMemoryModelsStore ModelsError PI_AI_VERSION PI_ATTRIBUTION StreamingJsonParser ToolCallArgumentsStream appendAssistantMessageDiagnostic cleanupSessionResources createAssistantMessageDiagnostic createAssistantMessageEventStream createFauxCore createInitialSystemMessage createModels createProvider declarationsEqual defaultProviderAuthContext envApiKeyAuth evaluateCacheWarming extractDiagnosticError fauxAssistantMessage fauxProvider fauxText fauxThinking fauxToolCall formatThrownValue formatUserAgent getAttributionHeaders getCacheWarmingDelayMs getCacheWarmingRequestOptions getClientName getClientVersion getDeclaredTools getIdentityHeaders getInitialSystemMessage getModelType getOpenCodeSessionHeaders getOverflowPatterns getPromptCacheTtlMs getToolStateChanges hasApi hasNonAdditiveToolChanges hasToolRedefinitions isCacheWarmingReplayable isModelType isRecoverableLength isRetryableAssistantError lazyApi lazyOAuth lazyStream mergeClientIdentity mergeHeaders normalizeContext parseJsonWithRepair parseStreamingJson parseToolCallArguments registerSessionResourceCleanup renderSystemMessageUpdate repairJson resolveTranscript resolveTranscriptTools retryAssistantCall retryDelayMs toToolDeclaration validateToolArguments validateToolCall withClientIdentity withoutInitialSystemMessage",
     "pi-ai/compat": "ANTHROPIC_API_KEY_ENV ANTHROPIC_AUTH_TOKEN_ENV ANTHROPIC_FEDERATION_RULE_ID_ENV ANTHROPIC_IDENTITY_TOKEN_FILE_ENV ANTHROPIC_OAUTH_TOKEN_ENV ANTHROPIC_ORGANIZATION_ID_ENV ANTHROPIC_SERVICE_ACCOUNT_ID_ENV ANTHROPIC_WORKSPACE_ID_ENV anthropicMessagesApi azureOpenAIResponsesApi bedrockConverseStreamApi findEnvKeys generateChatImagesOpenRouter generateImages generateImagesOpenRouter getApiProvider getApiProviders getClassifierApiProvider getEnvApiKey getImageModel getImageModels getImageProviders getImagesApiProvider googleGenerativeAIApi googleInteractionsApi googleVertexApi mistralConversationsApi openAICodexResponsesApi openAICompletionsApi openAIResponsesApi piMessagesApi registerApiProvider registerBuiltInApiProviders registerBuiltInClassifierApiProviders registerBuiltInImagesApiProviders registerClassifierApiProvider registerFauxProvider registerImagesApiProvider resetApiProviders setBedrockProviderLoader setBedrockProviderModule stream streamAnthropic streamAzureOpenAIResponses streamGoogle streamGoogleVertex streamMistral streamOpenAICodexResponses streamOpenAICompletions streamOpenAIResponses streamSimple streamSimpleAnthropic streamSimpleAzureOpenAIResponses streamSimpleGoogle streamSimpleGoogleVertex streamSimpleMistral streamSimpleOpenAICodexResponses streamSimpleOpenAICompletions streamSimpleOpenAIResponses unregisterApiProviders",
     "pi-agent-core": "Agent DEFAULT_AGENT_IDENTITY agentLoop agentLoopContinue runAgentLoop runAgentLoopContinue runToolCall setDefaultStreamFn streamProxy",
@@ -1537,7 +1637,7 @@ return {
         return `const own = ${lookup};\nexport default own;\n${names.map((entry) => `const own_${entry} = own.${entry}; export { own_${entry} as ${entry} };`).join("\n")}`;
     },
     load,
-    call: async (method, args) => methods[method](args),
+    call: async (method, args) => { shown.asked = false; return methods[method](args); },
     /** Waits for the next timer, or for the user to end the run, and says whether there is something to wait for. */
     wait() {
         const ms = pi.due() ?? (run && !run.signal.aborted && host("listens") ? 1000 : undefined);

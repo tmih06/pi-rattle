@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use crate::theme::{self, bold, dim, muted};
 use crate::agent::{LiveTransport, Session};
 use crate::cli::Args;
 use crate::autocomplete::Argument;
@@ -50,7 +51,8 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value, trusted: bool,
         if !interactive { return Err("Session selection is not supported in this mode"); }
         let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
         let (directory, root, custom) = session_directories(args, agent_dir, &settings, &cwd)?;
-        let mut terminal = Terminal::start(false, 1, &settings, &read_keybindings(agent_dir))?;
+        find_themes(args, agent_dir, &cwd, trusted, None)?;
+        let mut terminal = Terminal::start(false, 1, &settings, &read_keybindings(agent_dir), args.value("--use-theme"))?;
         let path = crate::session_selector::select(&mut terminal, &crate::session_selector::Scope {
             directory: &directory, root: &root, cwd: cwd.to_str().ok_or("Invalid working directory")?, custom }, None);
         drop(terminal);
@@ -189,12 +191,14 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
     if interactive {
         let fullscreen = args.value("--tui-mode").or_else(|| field(&settings, "tuiMode")) != Some("regular");
         let output_pad = usize::from(!matches!(json::get(&settings, "outputPad"), Some(Value::Number(value)) if value == "0"));
+        find_themes(args, agent_dir, &env::current_dir().map_err(|_| "Could not read working directory")?, trusted, None)?;
+        start_theme(&settings, args.value("--use-theme"));
         if !fullscreen {
             if let Some(notice) = scope_notice(args, &settings, json::get(&params, "scopedModels"), &read_keybindings(agent_dir)) {
-                crate::write(1, format!("{}\n", notice).as_str());
+                crate::write(1, format!("{}\n", theme::resolve_colors(&notice)).as_str());
             }
         }
-        let terminal = Terminal::start(fullscreen, output_pad, &settings, &read_keybindings(agent_dir))?;
+        let terminal = Terminal::start(fullscreen, output_pad, &settings, &read_keybindings(agent_dir), args.value("--use-theme"))?;
         let resume = resume_token.zip(resume_cwd).map(|(token, cwd)| (crate::program_resume::Reporter::new(token), cwd));
         let result = run_agent(args, agent_dir, params, &settings, &prompts, images, false,
             saved.as_mut().map(|(_, journal)| journal), trusted, Some((terminal, rpc_model, resume)), opened, next, extensions);
@@ -302,13 +306,13 @@ fn choose_model(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal:
     Ok((params, model))
 }
 
-/// Says which models can be cycled through, if the start shows details.
 /// Notes the model and the thinking level that a new session starts with.
 fn record_start(journal: &mut Journal, params: &Value) -> Result<(), &'static str> {
     if let (Some(provider), Some(model)) = (field(params, "provider"), field(params, "model")) { journal.append_model(provider, model)?; }
     journal.append_thinking_level(field(params, "thinkingLevel").unwrap_or("off"))
 }
 
+/// Says which models can be cycled through, if the start shows details.
 fn scope_notice(args: &Args<'_>, settings: &Value, scoped: Option<&Value>, bindings: &crate::keybindings::Keybindings) -> Option<String> {
     let Some(Value::Array(scoped)) = scoped else { return None; };
     let quiet = !matches!(json::get(settings, "quietStartup"), None | Some(Value::Bool(false)));
@@ -319,7 +323,7 @@ fn scope_notice(args: &Args<'_>, settings: &Value, scoped: Option<&Value>, bindi
     }).collect();
     let keys = bindings.label("app.model.cycleForward");
     let hint = if keys.is_empty() { String::new() } else { format!(" ({} to cycle)", keys) };
-    Some(format!("\x1b[2mModel scope: {}{}\x1b[22m", names.join(", "), hint))
+    Some(theme::later(|| dim(&format!("Model scope: {}{}", names.join(", "), if hint.is_empty() { hint } else { muted(&hint) }))))
 }
 
 fn scope_entry(model: Value, thinking: Option<&str>) -> Value {
@@ -436,6 +440,21 @@ fn argument(value: &str, search: String, description: String) -> Argument {
 }
 
 /// Tells the terminal about the models and providers that can be chosen now.
+/// The notes on Pi's versions.
+fn changelog(cwd: &PathBuf) -> String {
+    env::var("PI_PACKAGE_DIR").ok().filter(|path| !path.is_empty()).and_then(|path| absolute_path(&path, cwd).ok())
+        .or_else(|| env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)))
+        .and_then(|dir| fs::read_to_string(dir.join("CHANGELOG.md")).ok()).unwrap_or_default()
+}
+
+/// The notes on what changed since the user last started a session, which this counts as seen.
+fn unseen_changes(agent_dir: &PathBuf, cwd: &PathBuf, settings: &Value) -> Option<String> {
+    let notes = field(settings, "lastChangelogVersion").filter(|seen| !seen.is_empty()).and_then(|seen| crate::changelog::news(&changelog(cwd), seen));
+    if notes.as_deref() == Some("") { return None; }
+    let _ = config::update(agent_dir, cwd, config::Scope::Global, vec![config::Update::Field(String::from("lastChangelogVersion"), text(crate::cli::VERSION))]);
+    notes
+}
+
 /// Offers the commands that can be typed.
 fn show_commands(terminal: &mut Terminal, transport: &PrintTransport<'_>, settings: &Value, cwd: &PathBuf) {
     let mut commands = transport.resources.as_ref().map_or(Vec::new(), |resources| resources.interactive_commands(settings));
@@ -476,10 +495,11 @@ fn show_resources(terminal: &mut Terminal, transport: &PrintTransport<'_>, setti
     }
     let home = env::home_dir().unwrap_or_default();
     let listing = crate::loaded_resources::Loaded { cwd: cwd.to_str().unwrap_or(""), home: home.to_str().unwrap_or(""), context: &context,
-        skills: &all(&resources.skills), prompts: &all(&resources.prompts), extensions: &transport.extensions.loaded,
+        skills: &all(&resources.skills), prompts: &all(&resources.prompts), themes: &resources.themes, extensions: &transport.extensions.loaded,
         skill_problems: &resources.skill_problems, prompt_problems: &resources.prompt_problems, extension_problems: &problems,
-    }.listing(args.has("--verbose") || !matches!(json::get(settings, "quietStartup"), Some(Value::Bool(true) | Value::Text(_))));
-    terminal.resources(listing)
+        theme_problems: &resources.theme_problems };
+    let wanted = args.has("--verbose") || !matches!(json::get(settings, "quietStartup"), Some(Value::Bool(true) | Value::Text(_)));
+    terminal.resources(theme::later(|| listing.listing(wanted)))
 }
 
 fn know_models(terminal: &mut Terminal, catalog: &Catalog, scoped: &[Value]) {
@@ -2118,6 +2138,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         let mut images = images;
         let mut initial = prompts.iter();
         if let Some(terminal) = terminal.as_mut() {
+            terminal.await_colors()?;
             interactive_title(terminal, journal, &cwd)?;
             show_commands(terminal, &transport, &current_settings, &cwd);
             let quiet = json::get(settings, "quietStartup");
@@ -2133,8 +2154,14 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             know_models(terminal, &current_catalog(args, agent_dir, &transport.params)?, &scoped);
             terminal.unfolded = args.has("--verbose");
             show_resources(terminal, &transport, &current_settings, &[])?;
+            if let Some(problem) = terminal.theme_problem.take() { terminal.status(problem, StatusKind::Error)?; }
             for message in shown_messages(journal) {
                 render_interactive_message(terminal, message, true)?;
+            }
+            if shown_messages(journal).is_empty() {
+                if let Some(notes) = unseen_changes(agent_dir, &cwd, settings) {
+                    terminal.news(notes, !matches!(json::get(settings, "collapseChangelog"), Some(Value::Bool(true))))?;
+                }
             }
             let count = journal.compaction_count();
             if count != 0 {
@@ -2362,6 +2389,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         terminal.clear_conversation();
                         for message in shown_messages(journal) { render_interactive_message(terminal, message, false)?; }
                         transport.tell_session(Some(terminal), journal, "session_start", "reload", None)?;
+                        terminal.renew_theme(&current_settings)?;
                         show_resources(terminal, &transport, &current_settings, &[])?;
                         sections = refresh_tools(&mut session, &mut transport)?;
                         for warning in loaded.warnings {
@@ -2502,7 +2530,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     let saved = reread();
                     let catalog = current_catalog(args, agent_dir, &transport.params)?;
                     let keybindings = read_keybindings(agent_dir);
-                    let themes = crate::export_html::theme_names(args, agent_dir, &cwd, &cwd, trusted);
+                    let themes: Vec<String> = theme::available().into_iter().map(|(name, _)| name).collect();
                     let context = crate::settings_selector::Context { settings: &saved, models: &catalog.available(), model: &model, themes: &themes,
                         keys: ["app.message.followUp", "app.thinking.cycle", "app.message.copy"].map(|action| keybindings.label(action)),
                         images: terminal.draws_images(), fullscreen: terminal.is_fullscreen() };
@@ -2518,6 +2546,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                                 terminal.set_commands(resources.interactive_commands(&current_settings), &cwd.to_string_lossy());
                             },
                             "http-idle-timeout" => terminal.status(format!("HTTP idle timeout: {}", change.value), StatusKind::Replace)?,
+                            "theme" => terminal.choose_theme(change.value)?,
                             "cache-warming-mode" => terminal.status(format!("Cache warming: {}", change.value), StatusKind::Replace)?,
                             "notices" | "show-link-urls" => {
                                 terminal.clear_conversation();
@@ -2624,8 +2653,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                             journal.export_jsonl(&PathBuf::from(path.as_str()))?;
                             return Ok(path);
                         }
-                        let exported = crate::export_html::write(journal, args, agent_dir, &cwd, &cwd, trusted, settings, path.as_deref())?;
-                        Ok(tools::normalize_absolute_find_root(cwd.join(exported).as_path().to_str().ok_or("Invalid export path")?))
+                        crate::export_html::write(journal, args, agent_dir, &cwd, &cwd, trusted, &with_theme(settings), output)
                     })();
                     match exported {
                         Ok(path) => terminal.status(format!("Session exported to: {}", path), StatusKind::Replace)?,
@@ -2722,16 +2750,11 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     continue;
                 }
                 if command == "/session" {
-                    terminal.session_info(interactive_session_info(journal, &model, settings))?;
+                    terminal.session_info(theme::later(|| interactive_session_info(journal, &model, settings)))?;
                     continue;
                 }
                 if command == "/changelog" {
-                    let package = env::var("PI_PACKAGE_DIR").ok().filter(|path| !path.is_empty())
-                        .and_then(|path| absolute_path(&path, &cwd).ok())
-                        .or_else(|| env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)));
-                    let source = package.and_then(|dir| fs::read_to_string(dir.join("CHANGELOG.md")).ok())
-                        .unwrap_or_default();
-                    terminal.markdown_panel("What's New", crate::changelog::markdown(&source))?;
+                    terminal.markdown_panel("What's New", crate::changelog::markdown(&changelog(&cwd)))?;
                     continue;
                 }
                 if command == "/hotkeys" {
@@ -3125,7 +3148,7 @@ fn share(terminal: &mut Terminal, transport: &PrintTransport<'_>, journal: &Jour
         if let Some(outcome) = outcome { return outcome.show(terminal); }
     }
     crate::session_share::gist(terminal, cwd, &mut |path| {
-        crate::export_html::write(journal, transport.args, transport.agent_dir, cwd, cwd, transport.trusted, settings, Some(path)).map(|_| ())
+        crate::export_html::write(journal, transport.args, transport.agent_dir, cwd, cwd, transport.trusted, &with_theme(settings), Some(path)).map(|_| ())
     }).show(terminal)
 }
 
@@ -3374,35 +3397,29 @@ fn interactive_session_info(journal: &Journal, model: &Value, settings: &Value) 
     let count = |key: &str| footer_number::<u64>(&stats, key).unwrap_or(0);
     let tokens = json::get(&stats, "tokens").unwrap_or(&Value::Null);
     let token = |key: &str| footer_number::<u64>(tokens, key).unwrap_or(0);
-    let mut info = String::from("\x1b[1mSession Info\x1b[22m\n\n");
-    if let Some(name) = journal.name() {
-        info.push_str(&format!("\x1b[2mName:\x1b[22m {}\n", safe_text(name)));
-    }
-    info.push_str(&format!("\x1b[2mFile:\x1b[22m {}\n\x1b[2mID:\x1b[22m {}\n\n",
-        safe_text(path.unwrap_or("In-memory")), safe_text(journal.id())));
-    info.push_str(&format!("\x1b[1mMessages\x1b[22m\n\x1b[2mTotal:\x1b[22m {}\n\x1b[2mUser:\x1b[22m {}\n\x1b[2mAssistant:\x1b[22m {}\n\x1b[2mTools:\x1b[22m {} calls, {} results\n\n",
-        count("totalMessages"), count("userMessages"), count("assistantMessages"), count("toolCalls"), count("toolResults")));
+    let mut info = format!("{}\n\n", bold("Session Info"));
+    if let Some(name) = journal.name() { info.push_str(&format!("{} {}\n", dim("Name:"), safe_text(name))); }
+    info.push_str(&format!("{} {}\n{} {}\n\n", dim("File:"), safe_text(path.unwrap_or("In-memory")), dim("ID:"), safe_text(journal.id())));
+    info.push_str(&format!("{}\n{} {}\n{} {}\n{} {}\n{} {} calls, {} results\n\n", bold("Messages"), dim("Total:"), count("totalMessages"),
+        dim("User:"), count("userMessages"), dim("Assistant:"), count("assistantMessages"), dim("Tools:"), count("toolCalls"), count("toolResults")));
     let read = token("cacheRead");
     let written = token("cacheWrite");
     let uncached = token("input").saturating_add(written);
     let input = uncached.saturating_add(read);
-    info.push_str(&format!("\x1b[1mTokens\x1b[22m\n\x1b[2mInput:\x1b[22m {}\n", group_tokens(input)));
+    info.push_str(&format!("{}\n{} {}\n", bold("Tokens"), dim("Input:"), group_tokens(input)));
     if input > 0 && (read > 0 || written > 0) {
-        info.push_str(&format!("  \x1b[2mCached:\x1b[22m {} \x1b[2m({:.1}%)\x1b[22m\n  \x1b[2mUncached:\x1b[22m {}",
-            group_tokens(read), read as f64 * 100.0 / input as f64, group_tokens(uncached)));
-        if written > 0 {
-            info.push_str(&format!(" \x1b[2m({} written to cache)\x1b[22m", group_tokens(written)));
-        }
+        info.push_str(&format!("  {} {} {}\n  {} {}", dim("Cached:"), group_tokens(read),
+            dim(&format!("({:.1}%)", read as f64 * 100.0 / input as f64)), dim("Uncached:"), group_tokens(uncached)));
+        if written > 0 { info.push_str(&format!(" {}", dim(&format!("({} written to cache)", group_tokens(written))))); }
         info.push('\n');
     }
-    info.push_str(&format!("\x1b[2mOutput:\x1b[22m {}\n\x1b[2mTotal:\x1b[22m {}\n\n",
-        group_tokens(token("output")), group_tokens(token("total"))));
+    info.push_str(&format!("{} {}\n{} {}\n\n", dim("Output:"), group_tokens(token("output")), dim("Total:"), group_tokens(token("total"))));
     let mode = field(settings, "cacheWarming").filter(|mode| matches!(*mode, "off" | "streaming" | "idle")).unwrap_or("idle");
     let reason = if mode == "off" { "cache warming disabled" }
         else if count("assistantMessages") == 0 { "waiting for first request" } else { "cache lifetime unavailable" };
-    info.push_str(&format!("\x1b[1mCache Warming\x1b[22m\n\x1b[2mMode:\x1b[22m {}\n\x1b[2mStatus:\x1b[22m Inactive ({})\n", mode, reason));
+    info.push_str(&format!("{}\n{} {}\n{} Inactive ({})\n", bold("Cache Warming"), dim("Mode:"), mode, dim("Status:"), reason));
     if let Some(cost) = footer_number::<f64>(&stats, "cost").filter(|cost| *cost > 0.0) {
-        info.push_str(&format!("\n\x1b[1mCost\x1b[22m\n\x1b[2mTotal:\x1b[22m ${:.3}", cost));
+        info.push_str(&format!("\n{}\n{} ${:.3}", bold("Cost"), dim("Total:"), cost));
     }
     info
 }
@@ -3435,12 +3452,12 @@ fn interactive_footer(terminal: &mut Terminal, cwd: &str, journal: &Journal, mod
     let auto = !matches!(json::get(settings, "compaction").and_then(|config| json::get(config, "enabled")), Some(Value::Bool(false)));
     let filled = format!("{}/{}{}", percent, footer_tokens(window), if auto { " (auto)" } else { "" });
     let filled = match footer_number::<f64>(context, "percent").unwrap_or(0.0) {
-        share if share > 90.0 => format!("\x1b[31m{}\x1b[39m", filled),
-        share if share > 70.0 => format!("\x1b[33m{}\x1b[39m", filled),
+        share if share > 90.0 => theme::later(|| theme::error(&filled)),
+        share if share > 70.0 => theme::later(|| theme::warning(&filled)),
         _ => filled,
     };
     parts.push(filled);
-    if env::var("PI_EXPERIMENTAL").is_ok_and(|value| value == "1") { parts.push(String::from("\x1b[2m•\x1b[22m \x1b[1m\x1b[33mxp\x1b[39m\x1b[22m\x1b[2m")); }
+    if env::var("PI_EXPERIMENTAL").is_ok_and(|value| value == "1") { parts.push(theme::later(|| format!("{} {}", dim("•"), bold(&theme::warning("xp"))))); }
     let mut name = String::from(id);
     if matches!(json::get(model, "reasoning"), Some(Value::Bool(true))) {
         name.push_str(if thinking == "off" { " • thinking off" } else { " • " });
@@ -3552,30 +3569,68 @@ pub fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Val
 pub struct PromptResources {
     prompts: Value,
     skills: Value,
+    themes: Vec<Value>,
     prompt_problems: Vec<Value>,
     skill_problems: Vec<Value>,
+    theme_problems: Vec<Value>,
+}
+
+/// Takes the theme of the settings before there is a terminal to ask for its colors.
+fn start_theme(settings: &Value, chosen: Option<&str>) {
+    if let Some(Value::Bool(enabled)) = json::get(settings, "terminal").and_then(|terminal| json::get(terminal, "trueColor")) { theme::set_true_color(*enabled); }
+    let name = chosen.or_else(|| field(settings, "theme")).filter(|name| !name.contains('/')).unwrap_or(theme::SYSTEM);
+    let _ = theme::switch(name);
+}
+
+/// The settings with the theme that is shown, for pages.
+fn with_theme(settings: &Value) -> Value {
+    let mut settings = settings.clone();
+    set_param(&mut settings, "theme", Value::Text(theme::name()));
+    settings
+}
+
+/// Finds the theme files and makes them known. `extended` are the paths that extensions added.
+fn find_themes(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, trusted: bool, extended: Option<&Value>) -> Result<(Vec<Value>, Vec<Value>), &'static str> {
+    let mut fields = resource_params(args, agent_dir, cwd)?;
+    fields.push((String::from("noThemes"), Value::Bool(args.has("--no-themes"))));
+    fields.push((String::from("themePaths"), flag_values(args, "--theme")));
+    fields.push((String::from("extensionThemePaths"), extended.and_then(|extended| json::get(extended, "themePaths")).cloned().unwrap_or(Value::Null)));
+    let (global, project) = config::resource_settings(agent_dir, cwd, trusted);
+    let found = skill_resources::discover_themes(&Value::Object(fields), trusted, &global, &project)?;
+    let themes = list(&found, "themes").to_vec();
+    theme::know(themes.iter().filter_map(|theme| Some((String::from(field(theme, "name")?), PathBuf::from(field(theme, "filePath")?)))).collect(),
+        agent_dir.join("themes"));
+    Ok((themes, list(&found, "diagnostics").to_vec()))
+}
+
+fn flag_values(args: &Args<'_>, name: &str) -> Value {
+    Value::Array(args.flags.iter().filter(|flag| flag.0 == name).filter_map(|flag| flag.1).map(text).collect())
+}
+
+/// What the search for every kind of resource starts from.
+fn resource_params(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf) -> Result<Vec<(String, Value)>, &'static str> {
+    let mut fields = vec![(String::from("agentDir"), text(agent_dir.as_path().to_str().ok_or("Invalid agent directory")?)),
+        (String::from("cwd"), text(cwd.as_path().to_str().ok_or("Invalid working directory")?))];
+    if let Ok(base) = std::env::current_dir() {
+        fields.push((String::from("temporaryPackages"), Value::Array(crate::extensions::named_packages(args, &base))));
+    }
+    Ok(fields)
 }
 
 impl PromptResources {
 fn discover(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, trusted: bool, extended: Option<&Value>) -> Result<Self, &'static str> {
     let found = |name: &str| extended.and_then(|extended| json::get(extended, name)).cloned().unwrap_or(Value::Null);
-    let paths = |name| Value::Array(args.flags.iter().filter(|flag| flag.0 == name)
-        .filter_map(|flag| flag.1).map(text).collect());
-    let params = object([("agentDir", text(agent_dir.as_path().to_str().ok_or("Invalid agent directory")?)),
-        ("cwd", text(cwd.as_path().to_str().ok_or("Invalid working directory")?)),
-        ("noPromptTemplates", Value::Bool(args.has("--no-prompt-templates"))),
-        ("noSkills", Value::Bool(args.has("--no-skills"))),
-        ("promptPaths", paths("--prompt-template")), ("skillPaths", paths("--skill")),
-        ("extensionPromptPaths", found("promptPaths")), ("extensionSkillPaths", found("skillPaths"))]);
-    let mut params = params;
-    if let (Value::Object(fields), Ok(base)) = (&mut params, std::env::current_dir()) {
-        fields.push((String::from("temporaryPackages"), Value::Array(crate::extensions::named_packages(args, &base))));
-    }
+    let mut params = resource_params(args, agent_dir, cwd)?;
+    params.extend([("noPromptTemplates", Value::Bool(args.has("--no-prompt-templates"))), ("noSkills", Value::Bool(args.has("--no-skills"))),
+        ("promptPaths", flag_values(args, "--prompt-template")), ("skillPaths", flag_values(args, "--skill")),
+        ("extensionPromptPaths", found("promptPaths")), ("extensionSkillPaths", found("skillPaths"))].map(|(name, value)| (String::from(name), value)));
+    let params = Value::Object(params);
     let (global, project) = config::resource_settings(agent_dir, cwd, trusted);
     let prompts = skill_resources::discover_prompts(&params, trusted, &global, &project)?;
     let skills = skill_resources::discover(&params, trusted, &global, &project)?;
     let part = |found: &Value, key: &str| json::get(found, key).cloned().unwrap_or(Value::Null);
-    Ok(Self { prompts: part(&prompts, "prompts"), skills: part(&skills, "skills"),
+    let (themes, theme_problems) = find_themes(args, agent_dir, cwd, trusted, extended)?;
+    Ok(Self { prompts: part(&prompts, "prompts"), skills: part(&skills, "skills"), themes, theme_problems,
         prompt_problems: list(&prompts, "diagnostics").to_vec(), skill_problems: list(&skills, "diagnostics").to_vec() })
 }
 
@@ -4339,7 +4394,7 @@ impl PrintTransport<'_> {
         let event = object([("type", text("resources_discover")), ("cwd", text(cwd.to_str().unwrap_or(""))),
             ("reason", text(if reason == "reload" { "reload" } else { "startup" }))]);
         let found = self.tell(terminal, journal, event)?;
-        if !["skillPaths", "promptPaths"].iter().any(|key| matches!(json::get(&found, key), Some(Value::Array(paths)) if !paths.is_empty())) { return Ok(()); }
+        if !["skillPaths", "promptPaths", "themePaths"].iter().any(|key| matches!(json::get(&found, key), Some(Value::Array(paths)) if !paths.is_empty())) { return Ok(()); }
         let resources = PromptResources::discover(self.args, self.agent_dir, &cwd, self.trusted, Some(&found))?;
         match self.rpc.as_mut() {
             Some(rpc) => rpc.resources = resources,

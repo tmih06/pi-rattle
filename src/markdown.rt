@@ -1,10 +1,11 @@
 #![dialect(Rust)]
 
-// Markdown as terminal rows, after Pi's own component and in the colors of its system theme.
+// Markdown as terminal rows, after Pi's own component and in the colors of the theme.
 
-use crate::highlight::{self, decorate, paint, BLUE, BOLD, GREEN, ITALIC, MUTED, STRIKE, UNDERLINE, VIOLET, YELLOW};
+use crate::highlight::{self, decorate, Style};
 use crate::markdown_lexer::{self as lexer, Cell, Item, Kind, Token};
 use crate::terminal_image;
+use crate::theme::{bg, fg, start, Token as Color};
 use crate::tui::Component;
 use crate::{latex, tool_paths, width, wrap};
 use std::path::PathBuf;
@@ -15,7 +16,7 @@ use std::vec::Vec;
 #[derive(Clone, Copy)]
 pub enum TextStyle {
     Plain,
-    Muted,
+    Colored(Color),
     Thinking,
 }
 
@@ -41,6 +42,8 @@ pub struct Markdown<'a> {
     pub padding_x: usize,
     pub padding_y: usize,
     pub style: TextStyle,
+    /// The panel that it is drawn on.
+    pub panel: Option<Color>,
     /// Whether escapes and the marks of lists stay as they were written.
     pub as_written: bool,
     pub options: &'a Options,
@@ -57,24 +60,24 @@ impl Context {
     fn apply(self, text: &str) -> String {
         match self {
             Context::Base(TextStyle::Plain) | Context::Quote => String::from(text),
-            Context::Base(TextStyle::Muted) => paint(text, MUTED),
-            Context::Base(TextStyle::Thinking) => decorate(&paint(text, MUTED), ITALIC),
-            Context::Heading(1) => paint(&decorate(&decorate(text, UNDERLINE), BOLD), YELLOW),
-            Context::Heading(_) => paint(&decorate(text, BOLD), YELLOW),
+            Context::Base(TextStyle::Colored(token)) => fg(token, text),
+            Context::Base(TextStyle::Thinking) => decorate(&fg(Color::ThinkingText, text), Style::Italic),
+            Context::Heading(1) => fg(Color::MdHeading, &decorate(&decorate(text, Style::Underline), Style::Bold)),
+            Context::Heading(_) => fg(Color::MdHeading, &decorate(text, Style::Bold)),
         }
     }
 
     fn apply_lines(self, text: &str) -> String { text.split('\n').map(|line| self.apply(line)).collect::<Vec<_>>().join("\n") }
 
     /// What turns the style on again after another one ended.
-    fn prefix(self) -> &'static str {
+    fn prefix(self) -> String {
         match self {
-            Context::Base(TextStyle::Plain) => "",
-            Context::Base(TextStyle::Muted) => "\x1b[39m\x1b[2m",
-            Context::Base(TextStyle::Thinking) => "\x1b[3m\x1b[39m\x1b[2m",
-            Context::Heading(1) => "\x1b[33m\x1b[1m\x1b[4m",
-            Context::Heading(_) => "\x1b[33m\x1b[1m",
-            Context::Quote => "\x1b[39m\x1b[2m\x1b[3m",
+            Context::Base(TextStyle::Plain) => String::new(),
+            Context::Base(TextStyle::Colored(token)) => start(token),
+            Context::Base(TextStyle::Thinking) => format!("\x1b[3m{}", start(Color::ThinkingText)),
+            Context::Heading(1) => format!("{}\x1b[1m\x1b[4m", start(Color::MdHeading)),
+            Context::Heading(_) => format!("{}\x1b[1m", start(Color::MdHeading)),
+            Context::Quote => format!("{}\x1b[3m", start(Color::MdQuote)),
         }
     }
 }
@@ -135,7 +138,7 @@ fn remove_comments(tokens: &mut Vec<Token>) {
 
 impl<'a> Markdown<'a> {
     pub fn new(text: &'a str, padding_x: usize, padding_y: usize, options: &'a Options) -> Self {
-        Self { text, padding_x, padding_y, style: TextStyle::Plain, as_written: false, options }
+        Self { text, padding_x, padding_y, style: TextStyle::Plain, panel: None, as_written: false, options }
     }
 
     /// The address that a link opens, if there is one.
@@ -181,11 +184,11 @@ impl<'a> Markdown<'a> {
                 rows.extend(shown.as_ref().map_or(trim(&raw), |shown| shown.as_str()).split('\n').map(|row| context.apply(row)));
             }
             Kind::Code { language } => {
-                rows.push(paint(&format!("```{}", language), MUTED));
+                rows.push(fg(Color::MdCodeBlockBorder, &format!("```{}", language)));
                 for row in highlight::highlight(&lexer::narrow(&token.text), language) {
                     rows.push(format!("{}{}", self.options.code_indent, row));
                 }
-                rows.push(paint("```", MUTED));
+                rows.push(fg(Color::MdCodeBlockBorder, "```"));
             }
             Kind::List { start, loose, items } => {
                 self.list(*start, *loose, items, 0, columns, context, &mut rows);
@@ -201,11 +204,11 @@ impl<'a> Markdown<'a> {
                 self.blocks(&token.tokens, columns - 2, Context::Quote, &mut quoted);
                 while quoted.last().is_some_and(|row| row.is_empty()) { quoted.pop(); }
                 for row in quoted {
-                    let row = paint(&decorate(&row, ITALIC), MUTED);
-                    rows.extend(wrap::wrap(&row, columns - 2).into_iter().map(|row| format!("{}{}", paint("│ ", MUTED), row)));
+                    let row = fg(Color::MdQuote, &decorate(&row, Style::Italic));
+                    rows.extend(wrap::wrap(&row, columns - 2).into_iter().map(|row| format!("{}{}", fg(Color::MdQuoteBorder, "│ "), row)));
                 }
             }
-            Kind::Rule => rows.push(paint(&"─".repeat(columns.min(80)), MUTED)),
+            Kind::Rule => rows.push(fg(Color::MdHr, &"─".repeat(columns.min(80)))),
             Kind::Html => {
                 rows.push(context.apply(trim(&without_comments(&lexer::narrow(&token.raw)))));
                 gap = false;
@@ -246,13 +249,13 @@ impl<'a> Markdown<'a> {
                 Kind::Text if dropping => shown.push_str(&context.apply_lines(text.trim_start_matches([' ', '\t']))),
                 Kind::Paragraph => shown.push_str(&self.spans(&token.tokens, context)),
                 Kind::Strong | Kind::Emphasis | Kind::Strike => {
-                    let style = match token.kind { Kind::Strong => BOLD, Kind::Emphasis => ITALIC, _ => STRIKE };
+                    let style = match token.kind { Kind::Strong => Style::Bold, Kind::Emphasis => Style::Italic, _ => Style::Strike };
                     shown.push_str(&decorate(&self.spans(&token.tokens, context), style));
-                    shown.push_str(prefix);
+                    shown.push_str(&prefix);
                 }
                 Kind::CodeSpan => {
-                    shown.push_str(&paint(&text, VIOLET));
-                    shown.push_str(prefix);
+                    shown.push_str(&fg(Color::MdCode, &text));
+                    shown.push_str(&prefix);
                 }
                 Kind::Link(href) => {
                     let label = self.spans(&token.tokens, context);
@@ -260,15 +263,15 @@ impl<'a> Markdown<'a> {
                     let clickable = address.is_some() && self.options.hyperlinks;
                     match address {
                         Some(address) => {
-                            let label = paint(&decorate(&label, UNDERLINE), BLUE);
+                            let label = fg(Color::MdLink, &decorate(&label, Style::Underline));
                             shown.push_str(&if clickable { terminal_image::hyperlink(&label, &address) } else { label });
                         }
                         None => shown.push_str(&label),
                     }
                     if (!clickable || self.options.show_link_urls) && text != *href && href.strip_prefix("mailto:") != Some(text.as_str()) {
-                        shown.push_str(&paint(&format!(" ({})", href), MUTED));
+                        shown.push_str(&fg(Color::MdLinkUrl, &format!(" ({})", href)));
                     }
-                    shown.push_str(prefix);
+                    shown.push_str(&prefix);
                 }
                 Kind::Break => shown.push('\n'),
                 Kind::Html => {
@@ -280,7 +283,7 @@ impl<'a> Markdown<'a> {
                 _ => shown.push_str(&context.apply_lines(&text)),
             }
         }
-        while !prefix.is_empty() && shown.ends_with(prefix) { shown.truncate(shown.len() - prefix.len()); }
+        while !prefix.is_empty() && shown.ends_with(&prefix) { shown.truncate(shown.len() - prefix.len()); }
         shown
     }
 
@@ -297,7 +300,7 @@ impl<'a> Markdown<'a> {
             }
             if item.task { marker.push_str(if item.checked { "[x] " } else { "[ ] " }); }
             let taken = indent.len() + width::visible(&marker);
-            let first = format!("{}{}{}", indent, paint(&marker, VIOLET), if let Context::Quote = context { context.prefix() } else { "" });
+            let first = format!("{}{}{}", indent, fg(Color::MdListBullet, &marker), if let Context::Quote = context { context.prefix() } else { String::new() });
             let item_columns = columns.saturating_sub(taken).max(1);
             let mut started = false;
             for token in &item.tokens {
@@ -342,7 +345,7 @@ impl<'a> Markdown<'a> {
             let cells: Vec<_> = widths.iter().map(|width| "─".repeat(*width)).collect();
             format!("{}{}{}", start, cells.join(middle), end)
         };
-        let prefix = if let Context::Quote = context { context.prefix() } else { "" };
+        let prefix = if let Context::Quote = context { context.prefix() } else { String::new() };
         let push_row = |cells: &[String], bold: bool, rows: &mut Vec<String>| {
             let cells: Vec<Vec<String>> = cells.iter().zip(&widths).map(|(cell, width)| wrap::wrap(cell, (*width).max(1))).collect();
             for line in 0..cells.iter().map(|cell| cell.len()).max().unwrap_or(0) {
@@ -352,10 +355,10 @@ impl<'a> Markdown<'a> {
                         part.push_str(text);
                         // Every style ends here, or the borders would have it too.
                         if line + 1 < cell.len() { part.push_str("\x1b[22;23;24;25;27;28;29;39m"); }
-                        part.push_str(prefix);
+                        part.push_str(&prefix);
                     }
                     part.push_str(&" ".repeat(width.saturating_sub(width::visible(&part))));
-                    if bold { decorate(&part, BOLD) } else { part }
+                    if bold { decorate(&part, Style::Bold) } else { part }
                 }).collect();
                 rows.push(format!("│ {} │", parts.join(" │ ")));
             }
@@ -422,12 +425,13 @@ impl Component for Markdown<'_> {
         let mut rows = Vec::new();
         self.blocks(&tokens, columns, Context::Base(self.style), &mut rows);
         let margin = " ".repeat(self.padding_x);
-        let blank = " ".repeat(width);
+        let on_panel = |row: String| self.panel.map_or_else(|| row.clone(), |panel| bg(panel, &row));
+        let blank = on_panel(" ".repeat(width));
         output.resize(output.len() + self.padding_y, blank.clone());
         for row in rows.iter().flat_map(|row| wrap::wrap(row, columns)) {
             let row = format!("{}{}{}", margin, row, margin);
             let padding = " ".repeat(width.saturating_sub(width::visible(&row)));
-            output.push(row + &padding);
+            output.push(on_panel(row + &padding));
         }
         output.resize(output.len() + self.padding_y, blank);
     }

@@ -4,7 +4,8 @@
 
 use crate::editor::{Editor, Key};
 use crate::json::{self, Value};
-use crate::picker::{accent, hint, input_row, muted, text};
+use crate::picker::{input_row, text};
+use crate::theme::{self, accent, bold, dim, fg, hint, muted, Token};
 use crate::session_file::{self, Journal, TreeEntry};
 use crate::terminal::{read_range, safe_text, short_path, Press, StatusKind, Terminal};
 use crate::tui::{Component, Text};
@@ -91,10 +92,6 @@ struct Tree {
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> { json::get(value, key).and_then(json::text) }
 
-fn yellow(text: &str) -> String { format!("\x1b[33m{}\x1b[39m", text) }
-
-fn green(text: &str) -> String { format!("\x1b[32m{}\x1b[39m", text) }
-
 /// The first `count` UTF-16 units.
 fn first_units(text: &str, count: usize) -> &str {
     let mut left = count;
@@ -162,10 +159,10 @@ fn message_row(message: &Value, calls: &HashMap<&str, (&str, &Value)>) -> String
         "assistant" => {
             let reply = one_line(&content(json::get(message, "content")));
             let error = field(message, "errorMessage").filter(|error| !error.is_empty());
-            green("assistant: ") + &match error {
+            theme::success("assistant: ") + &match error {
                 _ if !reply.is_empty() => reply,
                 _ if field(message, "stopReason") == Some("aborted") => muted("(aborted)"),
-                Some(error) => format!("\x1b[31m{}\x1b[39m", first_units(&one_line(error), 80)),
+                Some(error) => theme::error(first_units(&one_line(error), 80)),
                 None => muted("(no content)"),
             }
         }
@@ -173,8 +170,8 @@ fn message_row(message: &Value, calls: &HashMap<&str, (&str, &Value)>) -> String
             Some((name, args)) => safe_text(&tool_call(name, args)),
             None => format!("[{}]", safe_text(field(message, "toolName").unwrap_or("tool"))),
         }),
-        "bashExecution" => muted(&format!("[bash]: {}", one_line(field(message, "command").unwrap_or("")))),
-        role => muted(&format!("[{}]", safe_text(role))),
+        "bashExecution" => dim(&format!("[bash]: {}", one_line(field(message, "command").unwrap_or("")))),
+        role => dim(&format!("[{}]", safe_text(role))),
     }
 }
 
@@ -190,32 +187,32 @@ fn describe(entry: &Value, calls: &HashMap<&str, (&str, &Value)>) -> (String, St
         }
         "custom_message" => {
             let body = full_content(json::get(entry, "content"));
-            (accent(&format!("[{}]: ", value("customType"))) + &one_line(&body),
+            (fg(Token::CustomMessageLabel, &format!("[{}]: ", value("customType"))) + &one_line(&body),
                 format!("{} {}", value("customType"), content(json::get(entry, "content"))))
         }
         "compaction" => {
             let tokens = json::get(entry, "tokensBefore").map(json::stringify).and_then(|count| count.parse::<f64>().ok()).unwrap_or(0.0);
-            (accent(&format!("[compaction: {}k tokens]", (tokens / 1000.0 + 0.5).floor())), String::from("compaction"))
+            (fg(Token::BorderAccent, &format!("[compaction: {}k tokens]", (tokens / 1000.0 + 0.5).floor())), String::from("compaction"))
         }
         "branch_summary" => {
             let summary = field(entry, "summary").unwrap_or("");
-            (yellow("[branch summary]: ") + &one_line(summary), format!("branch summary {}", summary))
+            (theme::warning("[branch summary]: ") + &one_line(summary), format!("branch summary {}", summary))
         }
-        "model_change" => (muted(&format!("[model: {}]", value("modelId"))), format!("model {}", value("modelId"))),
+        "model_change" => (dim(&format!("[model: {}]", value("modelId"))), format!("model {}", value("modelId"))),
         "thinking_level_change" =>
-            (muted(&format!("[thinking: {}]", value("thinkingLevel"))), format!("thinking {}", value("thinkingLevel"))),
-        "custom" => (muted(&format!("[custom: {}]", value("customType"))), format!("custom {}", value("customType"))),
+            (dim(&format!("[thinking: {}]", value("thinkingLevel"))), format!("thinking {}", value("thinkingLevel"))),
+        "custom" => (dim(&format!("[custom: {}]", value("customType"))), format!("custom {}", value("customType"))),
         "context_edit" => {
             let omitted = matches!(json::get(entry, "replacement"), Some(Value::Null));
             let verb = if omitted { "omit" } else { "replace" };
-            (muted(&format!("[context {}: {}]", verb, value("targetId"))), format!("context edit {} {}", verb, value("targetId")))
+            (dim(&format!("[context {}: {}]", verb, value("targetId"))), format!("context edit {} {}", verb, value("targetId")))
         }
-        "label" => (muted(&format!("[label: {}]", field(entry, "label").map_or_else(|| String::from("(cleared)"), safe_text))),
+        "label" => (dim(&format!("[label: {}]", field(entry, "label").map_or_else(|| String::from("(cleared)"), safe_text))),
             format!("label {}", value("label"))),
         "session_info" => {
             let name = value("name");
             let shown = if name.is_empty() { String::from("\x1b[3mempty\x1b[23m") } else { name.clone() };
-            (muted(&format!("[title: {}]", shown)), format!("title {}", name))
+            (dim(&format!("[title: {}]", shown)), format!("title {}", name))
         }
         _ => (String::new(), String::new()),
     }
@@ -428,16 +425,17 @@ impl Tree {
                 prefix.push(' ');
             } else { prefix.push_str("   "); }
         }
-        let mut body = if prefix.is_empty() { String::new() } else { muted(&prefix) };
+        let mut body = if prefix.is_empty() { String::new() } else { dim(&prefix) };
         if self.folded[index] && !connector { body.push_str(&accent("⊞ ")); }
         if self.active[index] { body.push_str(&accent("• ")); }
         let anchor = width::visible(&body);
         if let Some(label) = node.label.as_ref() {
-            body.push_str(&yellow(&format!("[{}] ", safe_text(label))));
+            body.push_str(&theme::warning(&format!("[{}] ", safe_text(label))));
             if self.times { body.push_str(&muted(&format!("{} ", label_time(session_file::local_time(node.labeled), now)))); }
         }
-        if row == self.selected { body.push_str(&format!("\x1b[1m{}\x1b[22m", node.shown)); } else { body.push_str(&node.shown); }
-        (body, anchor)
+        if row != self.selected { return (body + &node.shown, anchor); }
+        body.push_str(&bold(&node.shown));
+        (theme::bg(Token::SelectedBg, &body), anchor)
     }
 
     fn render(&self, columns: usize, lines: &mut Vec<String>) {
@@ -463,7 +461,7 @@ impl Tree {
             widest.saturating_sub(room).min(anchor.saturating_sub((room / 4).clamp(2, 12)))
         } else { 0 };
         for (row, (body, _)) in rows.into_iter().enumerate() {
-            let mut line = if start + row == self.selected { accent("› ") } else { String::from("  ") };
+            let mut line = if start + row == self.selected { theme::bg(Token::SelectedBg, &accent("› ")) } else { String::from("  ") };
             if scroll > 0 {
                 line.push_str(&width::slice_cells(&body, scroll, room, true).0);
                 line.push_str("\x1b[0m");
@@ -561,9 +559,9 @@ struct Rows<'a> {
 
 impl Component for Rows<'_> {
     fn render(&self, columns: usize, lines: &mut Vec<String>) {
-        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        let border = theme::border(columns);
         lines.extend([String::new(), border.clone()]);
-        Text::new("\x1b[1m  Session Tree\x1b[22m", 1, 0).render(columns, lines);
+        Text::new(&bold("  Session Tree"), 1, 0).render(columns, lines);
         let mut line = String::new();
         let mut help = |line: &str| lines.extend(wrap::wrap(line.trim_end(), columns).iter().map(|line| muted(line)));
         for item in self.help {

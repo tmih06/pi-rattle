@@ -1,0 +1,569 @@
+#![dialect(Rust)]
+
+//! The theme that the interface is drawn with: Pi's `system`, `dark` and `light` themes and those of theme files.
+
+use crate::{color, json, system_theme};
+use crate::color::{Color, Rgb};
+use crate::json::Value;
+use crate::system_theme::TOKENS;
+use crate::terminal_colors::Colors;
+use crate::wire::{field, object, text};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::string::String;
+use std::thread_local;
+use std::time::SystemTime;
+use std::{env, fs};
+use std::vec::Vec;
+
+pub use crate::system_theme::Token;
+
+/// The theme that follows the terminal's own colors.
+pub const SYSTEM: &str = "system";
+
+#[derive(Clone)]
+pub struct Theme {
+    pub name: String,
+    /// By token, `None` for the terminal's own color.
+    colors: Vec<Option<Color>>,
+    faint: Vec<Token>,
+    light: Option<bool>,
+    /// The sequences that start each color.
+    starts: Vec<String>,
+    /// The file it is from.
+    pub path: Option<PathBuf>,
+}
+
+struct State {
+    theme: Rc<Theme>,
+    /// Changes with the theme, for those who keep what they have drawn.
+    version: u64,
+    terminal: Colors,
+    /// Whether the terminal was asked for its colors and did not answer yet. The system theme is gray until then.
+    pending: bool,
+    /// What the terminal said about being light, for one that does not tell its background.
+    scheme: Option<bool>,
+    /// The themes that were found, by name.
+    known: Vec<(String, PathBuf)>,
+    /// The directory of the user's themes.
+    own: Option<PathBuf>,
+    true_color: bool,
+}
+
+impl State {
+    fn new() -> Self {
+        let mut state = State { theme: Rc::new(Theme { name: String::new(), colors: Vec::new(), faint: Vec::new(), light: None, starts: Vec::new(), path: None }),
+            version: 0, terminal: Colors::default(), pending: false, scheme: None, known: Vec::new(), own: None,
+            true_color: crate::terminal_image::detect_capabilities(|name| env::var(name).ok(), || false).true_color };
+        state.theme = Rc::new(state.system());
+        state
+    }
+
+    fn is_light(&self) -> bool {
+        match self.terminal.background {
+            Some(background) => system_theme::is_light(background, self.terminal.foreground),
+            None => self.scheme.or_else(|| light_by_variable(env::var("COLORFGBG").ok().as_deref())).unwrap_or(false),
+        }
+    }
+
+    fn system(&self) -> Theme {
+        let made = system_theme::generate(&self.terminal, self.pending, Some(self.is_light()));
+        Theme::new(SYSTEM, made.colors, made.faint, made.light, self.true_color)
+    }
+
+    fn load(&self, name: &str) -> Result<Theme, String> {
+        let known = self.known.iter().find(|(known, _)| known == name).map(|(_, path)| path.clone());
+        let (label, path) = match (name, known) {
+            (SYSTEM, _) => return Ok(self.system()),
+            (_, Some(path)) => (String::from(path.as_path().to_str().unwrap_or(name)), path),
+            ("dark", None) => return read(name, include_str!("theme_dark.json"), self.true_color),
+            ("light", None) => return read(name, include_str!("theme_light.json"), self.true_color),
+            (_, None) => {
+                let path = self.own.as_ref().map(|own| own.join(format!("{}.json", name))).filter(|path| path.exists());
+                (String::from(name), path.ok_or_else(|| format!("Theme not found: {}", name))?)
+            }
+        };
+        let content = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        let mut theme = read(&label, &content, self.true_color)?;
+        theme.path = Some(path);
+        Ok(theme)
+    }
+
+    fn put(&mut self, theme: Theme) {
+        self.theme = Rc::new(theme);
+        self.version += 1;
+    }
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::new());
+    static LATER: Cell<bool> = Cell::new(false);
+}
+
+/// Whether a terminal is light by `COLORFGBG`, which some set to the numbers of their colors.
+fn light_by_variable(value: Option<&str>) -> Option<bool> {
+    let ground = value?.split(';').last()?.trim();
+    if ground.is_empty() || ground.len() > 2 || !ground.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+    match ground.parse::<u8>().ok()? { 0..=6 | 8 => Some(false), 7 | 9..=15 => Some(true), _ => None }
+}
+
+/// Whether the colors of a theme are for a light terminal.
+fn light_by_colors(colors: &[Option<Color>]) -> Option<bool> {
+    let average = |panels: bool| {
+        let own: Vec<f64> = colors.iter().zip(&TOKENS).filter(|(_, token)| token.2 == panels).filter_map(|(color, _)| *color)
+            .filter(|color| !matches!(color, Color::Indexed(index) if *index < 16)).map(|color| color.oklch().0).collect();
+        if own.is_empty() { None } else { Some(own.iter().sum::<f64>() / own.len() as f64) }
+    };
+    match (average(false), average(true)) {
+        (Some(text), Some(ground)) => Some(ground >= text),
+        (None, Some(ground)) => Some(ground >= 0.5),
+        (Some(text), None) => Some(text <= 0.5),
+        (None, None) => None,
+    }
+}
+
+impl Theme {
+    fn new(name: &str, colors: Vec<Option<Color>>, faint: Vec<Token>, light: Option<bool>, true_color: bool) -> Self {
+        let starts = colors.iter().zip(&TOKENS).map(|(color, (token, _, panel, _, _))| {
+            let mut start = match color {
+                Some(color) => color.ansi(*panel, true_color),
+                None => String::from(if *panel { "\x1b[49m" } else { "\x1b[39m" }),
+            };
+            if faint.contains(token) { start.push_str("\x1b[2m"); }
+            start
+        }).collect();
+        let light = light.or_else(|| light_by_colors(&colors));
+        Theme { name: String::from(name), colors, faint, light, starts, path: None }
+    }
+
+    /// What an extension gets to know about this theme.
+    fn told(&self, terminal: &Colors, light: bool, true_color: bool) -> Value {
+        let part = |panel: bool, value: &dyn Fn(Token) -> Value| Value::Object(TOKENS.iter().filter(|token| token.2 == panel)
+            .map(|(token, name, _, _, _)| (String::from(*name), value(*token))).collect());
+        let start = |token: Token| Value::Text(self.starts[token as usize].clone());
+        let exact = |token: Token| self.exact(token, terminal, light).value();
+        let mut colors = Vec::new();
+        for panel in [false, true] { if let Value::Object(own) = part(panel, &exact) { colors.extend(own); } }
+        let mut fields = vec![(String::from("name"), text(&self.name)), (String::from("appearance"), text(if self.light.unwrap_or(light) { "light" } else { "dark" })),
+            (String::from("mode"), text(if true_color { "truecolor" } else { "256color" })), (String::from("fg"), part(false, &start)), (String::from("bg"), part(true, &start)),
+            (String::from("faint"), Value::Array(self.faint.iter().map(|token| text(TOKENS[*token as usize].1)).collect())), (String::from("colors"), Value::Object(colors))];
+        if let Some(path) = self.path.as_ref().and_then(|path| path.to_str()) { fields.push((String::from("sourcePath"), text(path))); }
+        Value::Object(fields)
+    }
+
+    /// A color to calculate with. The terminal's own are guessed where it did not tell them.
+    fn color(&self, token: Token, terminal: &Colors, light: bool) -> Rgb { self.exact(token, terminal, light).rgb() }
+
+    fn exact(&self, token: Token, terminal: &Colors, light: bool) -> Color {
+        let light = self.light.unwrap_or(light);
+        let ground = terminal.background.unwrap_or(if light { (255, 255, 255) } else { (0, 0, 0) });
+        let front = terminal.foreground.unwrap_or(if light { (0, 0, 0) } else { (229, 229, 231) });
+        let own = self.colors[token as usize].unwrap_or(Color::Rgb(if TOKENS[token as usize].2 { ground } else { front }));
+        if self.faint.contains(&token) { own.mixed(Color::Rgb(ground), 0.4) } else { own }
+    }
+}
+
+// Theme files
+
+/// How many problems Pi names at most.
+const NAMED: usize = 8;
+
+/// What is wrong with a theme file, by place, in the words and the order of Pi's schema check.
+#[derive(Default)]
+struct Problems { found: Vec<(String, String)>, missing: Vec<&'static str> }
+
+impl Problems {
+    fn add(&mut self, path: &str, message: &str) { self.found.push((String::from(path), String::from(message))); }
+
+    /// Checks for an object that has some fields and no others than `known`.
+    fn fields(&mut self, path: &str, value: &Value, required: &[&'static str], known: &[&str]) -> bool {
+        let Value::Object(fields) = value else { self.add(path, "must be object"); return false; };
+        let missing: Vec<&'static str> = required.iter().copied().filter(|name| json::get(value, name).is_none()).collect();
+        if !missing.is_empty() {
+            self.add(path, &format!("must have required properties {}", missing.join(", ")));
+            if path == "/colors" { self.missing = missing; }
+        }
+        let others: Vec<&String> = fields.iter().map(|(name, _)| name).filter(|name| !known.contains(&name.as_str())).collect();
+        for name in &others { self.add(&format!("{}/{}", path, name), "schema is false"); }
+        if !others.is_empty() { self.add(path, "must not have additional properties"); }
+        true
+    }
+
+    fn color(&mut self, path: &str, value: &Value) {
+        let wrong = match value {
+            Value::Text(_) => return,
+            Value::Number(number) => match number.parse::<f64>() {
+                Ok(index) if index.fract() != 0.0 => "must be integer",
+                Ok(index) if index < 0.0 => "must be >= 0",
+                Ok(index) if index > 255.0 => "must be <= 255",
+                Ok(_) => return,
+                Err(_) => "must be integer",
+            },
+            _ => "must be integer",
+        };
+        for message in ["must be string", wrong, "must match a schema in anyOf"] { self.add(path, message); }
+    }
+
+    fn all(&mut self, theme: &Value) {
+        let known = ["$schema", "name", "appearance", "vars", "colors", "export"];
+        if !self.fields("", theme, &["name", "colors"], &known) { return; }
+        let text = |value: Option<&Value>| value.is_none_or(|value| matches!(value, Value::Text(_)));
+        if !text(json::get(theme, "$schema")) { self.add("/$schema", "must be string"); }
+        match json::get(theme, "name") {
+            Some(Value::Text(name)) if name.is_empty() => self.add("/name", "must match pattern \"^[^/]+$\""),
+            Some(Value::Text(_)) | None => (),
+            Some(_) => self.add("/name", "must be string"),
+        }
+        let appearance = json::get(theme, "appearance");
+        if appearance.is_some() && !matches!(field(theme, "appearance"), Some("dark" | "light")) {
+            for _ in 0..2 {
+                if !text(appearance) { self.add("/appearance", "must be string"); }
+                self.add("/appearance", "must be equal to constant");
+            }
+            self.add("/appearance", "must match a schema in anyOf");
+        }
+        match json::get(theme, "vars") {
+            Some(Value::Object(variables)) => for (name, value) in variables { self.color(&format!("/vars/{}", name), value); }
+            Some(_) => self.add("/vars", "must be object"),
+            None => (),
+        }
+        let tokens: Vec<&'static str> = TOKENS.iter().map(|token| token.1).collect();
+        let required: Vec<&'static str> = TOKENS.iter().filter(|token| token.3.is_none()).map(|token| token.1).collect();
+        for (section, required, known) in [("colors", required, tokens), ("export", Vec::new(), vec!["pageBg", "cardBg", "infoBg"])] {
+            let Some(value) = json::get(theme, section) else { continue; };
+            let path = format!("/{}", section);
+            if !self.fields(&path, value, &required, &known) { continue; }
+            for name in known { if let Some(value) = json::get(value, name) { self.color(&format!("{}/{}", path, name), value); } }
+        }
+    }
+}
+
+/// Says what is wrong with a theme file.
+fn check(label: &str, theme: &Value) -> Result<(), String> {
+    if let Some(name) = field(theme, "name").filter(|name| name.contains('/')) {
+        return Err(format!("Invalid theme name \"{}\": theme names cannot contain \"/\" because it is reserved for automatic light/dark theme settings.", name));
+    }
+    let mut problems = Problems::default();
+    problems.all(theme);
+    if problems.found.is_empty() { return Ok(()); }
+    problems.found.truncate(NAMED);
+    let is_missing = |(path, message): &(String, String)| path == "/colors" && message.starts_with("must have required");
+    let mut message = format!("Invalid theme \"{}\":\n", label);
+    if problems.found.iter().any(is_missing) {
+        problems.missing.sort();
+        message.push_str("\nMissing required color tokens:\n");
+        message.push_str(&problems.missing.iter().map(|name| format!("  - {}", name)).collect::<Vec<_>>().join("\n"));
+        message.push_str("\n\nPlease add these colors to your theme's \"colors\" object.\nSee the built-in themes (dark.json, light.json) for reference values.");
+    }
+    let others: Vec<String> = problems.found.iter().filter(|problem| !is_missing(problem))
+        .map(|(path, message)| format!("  - {}: {}", if path.is_empty() { "/" } else { path }, message)).collect();
+    if !others.is_empty() { message.push_str(&format!("\n\nOther errors:\n{}", others.join("\n"))); }
+    Err(message)
+}
+
+/// A value of a theme with its variables followed.
+fn resolve(theme: &Value, value: &Value) -> Result<Option<Color>, String> {
+    let mut value = value;
+    let mut visited: Vec<&str> = Vec::new();
+    loop {
+        let name = match value {
+            Value::Number(number) => return number.parse::<f64>().ok().map(|index| Some(Color::Indexed(index as u8))).ok_or_else(|| format!("Invalid color value: {}", number)),
+            Value::Text(name) => name.as_str(),
+            _ => return Err(String::from("Invalid color value")),
+        };
+        if name.is_empty() { return Ok(None); }
+        let lower = name.to_ascii_lowercase();
+        if name.starts_with('#') || lower.starts_with("oklch(") || lower.starts_with("okhsl(") {
+            return color::read(name).map(Some).ok_or_else(|| format!("Invalid color value: {}", name));
+        }
+        if visited.contains(&name) { return Err(format!("Circular variable reference detected: {}", name)); }
+        value = json::get(theme, "vars").and_then(|vars| json::get(vars, name)).ok_or_else(|| format!("Variable reference not found: {}", name))?;
+        visited.push(name);
+    }
+}
+
+/// Reads a theme file. `label` names it in errors.
+pub fn read(label: &str, content: &str, true_color: bool) -> Result<Theme, String> {
+    let content = content.trim_start_matches('\u{feff}');
+    let theme = json::parse(content).map_err(|_| format!("Failed to parse theme {}: SyntaxError: {}", label,
+        crate::json_errors::describe(content).unwrap_or_else(|| String::from("Unexpected token"))))?;
+    check(label, &theme)?;
+    let own = json::get(&theme, "colors").unwrap_or(&Value::Null);
+    // In the order of the file, so that the first color that does not work is named.
+    if let Value::Object(own) = own { for (_, value) in own { variables(&theme, value)?; } }
+    let colors = given_colors(&theme, own)?;
+    let light = match field(&theme, "appearance") { Some("light") => Some(true), Some("dark") => Some(false), _ => None };
+    Ok(Theme::new(field(&theme, "name").unwrap_or(""), colors, Vec::new(), light, true_color))
+}
+
+/// The color of every token. A token without one has that of another.
+fn given_colors(theme: &Value, own: &Value) -> Result<Vec<Option<Color>>, String> {
+    let mut colors: Vec<Option<Color>> = Vec::new();
+    for (_, name, _, fallback, _) in &TOKENS {
+        let mut value = json::get(own, name);
+        let mut next = *fallback;
+        while let (None, Some(token)) = (value, next) {
+            value = json::get(own, TOKENS[token as usize].1);
+            next = TOKENS[token as usize].3;
+        }
+        colors.push(resolve(theme, value.unwrap_or(&Value::Null))?);
+    }
+    Ok(colors)
+}
+
+/// Pi follows all variables before it reads a color.
+fn variables(theme: &Value, value: &Value) -> Result<(), String> {
+    match resolve(theme, value) { Err(error) if !error.starts_with("Invalid color value") => Err(error), _ => Ok(()) }
+}
+
+// The current theme
+
+/// Text in a color of the theme.
+pub fn fg(token: Token, text: &str) -> String {
+    if LATER.with(|later| later.get()) { return format!("{}{}m{}{}{}m", OPEN, token as usize, text, CLOSE, token as usize); }
+    format!("{}{}{}", start(token), text, end(token))
+}
+
+/// How colors are noted in text that outlives the theme it was made with. No terminal knows these.
+const OPEN: &str = "\x1b[38;9;";
+const CLOSE: &str = "\x1b[39;9;";
+
+/// Makes text that is kept, with its colors to be looked up by `resolve` whenever it is drawn.
+pub fn later<T>(make: impl FnOnce() -> T) -> T {
+    let before = LATER.with(|later| later.replace(true));
+    let made = make();
+    LATER.with(|later| later.set(before));
+    made
+}
+
+/// Puts the colors of the current theme into text that `later` made.
+pub fn resolve_colors(text: &str) -> String {
+    let mut resolved = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("\x1b[3") {
+        let (before, after) = rest.split_at(at);
+        resolved.push_str(before);
+        let opens = after.starts_with(OPEN);
+        let token = if opens || after.starts_with(CLOSE) { after[OPEN.len()..].split_once('m') } else { None };
+        match token.and_then(|(index, rest)| Some((TOKENS.get(index.parse::<usize>().ok()?)?.0, rest))) {
+            Some((token, after)) => {
+                resolved.push_str(&if opens { start(token) } else { String::from(end(token)) });
+                rest = after;
+            }
+            None => {
+                resolved.push_str("\x1b[3");
+                rest = &after[3..];
+            }
+        }
+    }
+    resolved.push_str(rest);
+    resolved
+}
+
+/// Text on a panel of the theme.
+pub fn bg(token: Token, text: &str) -> String { format!("{}{}\x1b[49m", start(token), text) }
+
+/// What starts a color.
+pub fn start(token: Token) -> String { STATE.with(|state| state.borrow().theme.starts[token as usize].clone()) }
+
+/// What ends a color.
+pub fn end(token: Token) -> &'static str {
+    if TOKENS[token as usize].2 { "\x1b[49m" } else if STATE.with(|state| state.borrow().theme.faint.contains(&token)) { "\x1b[22;39m" } else { "\x1b[39m" }
+}
+
+/// Text in the colors that most of the interface has.
+pub fn accent(text: &str) -> String { fg(Token::Accent, text) }
+
+pub fn muted(text: &str) -> String { fg(Token::Muted, text) }
+
+pub fn dim(text: &str) -> String { fg(Token::Dim, text) }
+
+pub fn success(text: &str) -> String { fg(Token::Success, text) }
+
+pub fn warning(text: &str) -> String { fg(Token::Warning, text) }
+
+pub fn error(text: &str) -> String { fg(Token::Error, text) }
+
+/// The line above and below what takes the place of the prompt.
+pub fn border(columns: usize) -> String { fg(Token::Border, &"─".repeat(columns)) }
+
+/// A heading in the accent color.
+pub fn title(text: &str) -> String { accent(&bold(text)) }
+
+/// What a key does.
+pub fn hint(key: &str, action: &str) -> String { format!("{}{}", dim(key), muted(&format!(" {}", action))) }
+
+pub fn bold(text: &str) -> String { format!("\x1b[1m{}\x1b[22m", text) }
+
+/// A number that changes with the theme.
+pub fn version() -> u64 { STATE.with(|state| state.borrow().version) }
+
+pub fn name() -> String { STATE.with(|state| state.borrow().theme.name.clone()) }
+
+/// The name of a token in theme files.
+pub fn token(name: &str) -> Option<Token> { TOKENS.iter().find(|token| token.1 == name).map(|token| token.0) }
+
+/// A color of the theme to calculate with.
+pub fn color(token: Token) -> Rgb {
+    STATE.with(|state| { let state = state.borrow(); state.theme.color(token, &state.terminal, state.is_light()) })
+}
+
+/// Whether the theme is for a light terminal.
+pub fn is_light() -> bool { STATE.with(|state| { let state = state.borrow(); state.theme.light.unwrap_or_else(|| state.is_light()) }) }
+
+/// Whether the terminal is light.
+pub fn terminal_is_light() -> bool { STATE.with(|state| state.borrow().is_light()) }
+
+/// The theme that a setting means now. One with a `/` has a theme for light and one for dark terminals.
+pub fn chosen(setting: Option<&str>) -> String {
+    let Some(setting) = setting else { return String::from(SYSTEM); };
+    match pair(setting) {
+        Some((light, dark)) => String::from(if terminal_is_light() { light } else { dark }),
+        None if setting.contains('/') => String::from(SYSTEM),
+        None => String::from(setting),
+    }
+}
+
+/// The light and the dark theme of a setting that follows the terminal.
+pub fn pair(setting: &str) -> Option<(&str, &str)> {
+    let (light, dark) = setting.split_once('/')?;
+    let (light, dark) = (light.trim(), dark.trim());
+    if dark.contains('/') || light.is_empty() || dark.is_empty() { None } else { Some((light, dark)) }
+}
+
+/// The themes to choose from and their files, Pi's default first.
+pub fn available() -> Vec<(String, Option<PathBuf>)> {
+    STATE.with(|state| {
+        let state = state.borrow();
+        let mut themes = vec![(String::from("dark"), None), (String::from("light"), None)];
+        let mut add = |name: String, path: PathBuf| if name != SYSTEM && !themes.iter().any(|(known, _)| *known == name) { themes.push((name, Some(path))); };
+        for file in state.own.as_ref().and_then(|own| fs::read_dir(own).ok()).into_iter().flatten().flatten() {
+            let path = file.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") { continue; }
+            let Ok(content) = fs::read_to_string(&path) else { continue; };
+            if let Ok(theme) = read("", &content, true) { add(theme.name, path); }
+        }
+        for (name, path) in &state.known { add(name.clone(), path.clone()); }
+        themes.sort_by(|left, right| crate::unicode::compare(&left.0, &right.0));
+        themes.insert(0, (String::from(SYSTEM), None));
+        themes
+    })
+}
+
+/// The colors of the theme with this name as pages write them, by the names of the tokens.
+pub fn page_colors(name: &str) -> Option<Vec<(&'static str, String)>> {
+    STATE.with(|state| {
+        let state = state.borrow();
+        let theme = state.load(name).ok()?;
+        Some(TOKENS.iter().map(|(token, name, _, _, _)| (*name, color::hex(theme.color(*token, &state.terminal, state.is_light())))).collect())
+    })
+}
+
+/// What an extension gets to know about the current theme, or about the one with this name.
+pub fn tell(name: Option<&str>) -> Value {
+    STATE.with(|state| {
+        let state = state.borrow();
+        let theme = match name { Some(name) => match state.load(name) { Ok(theme) => Rc::new(theme), Err(_) => return Value::Null }, None => state.theme.clone() };
+        theme.told(&state.terminal, state.is_light(), state.true_color)
+    })
+}
+
+/// Makes a theme from the colors that an extension has for it.
+pub fn made(given: &Value) -> Result<Theme, String> {
+    let own = json::get(given, "colors").unwrap_or(&Value::Null);
+    let faint = match json::get(given, "dim") {
+        Some(Value::Array(names)) => names.iter().filter_map(json::text).filter_map(token).collect(),
+        _ => Vec::new(),
+    };
+    let light = match field(given, "appearance") { Some("light") => Some(true), Some("dark") => Some(false), _ => None };
+    Ok(Theme::new(field(given, "name").unwrap_or(""), given_colors(&Value::Null, own)?, faint, light, field(given, "mode") == Some("truecolor")))
+}
+
+/// What an extension gets to know about a theme that it made.
+pub fn tell_made(given: &Value) -> Result<Value, String> {
+    let theme = made(given)?;
+    Ok(STATE.with(|state| { let state = state.borrow(); theme.told(&state.terminal, state.is_light(), field(given, "mode") == Some("truecolor")) }))
+}
+
+/// Draws with a theme that an extension made.
+pub fn put(theme: Theme) { STATE.with(|state| state.borrow_mut().put(theme)); }
+
+/// Whether the terminal shows any color, not only the 256 that all know.
+pub fn set_true_color(true_color: bool) { STATE.with(|state| state.borrow_mut().true_color = true_color); }
+
+/// Notes the themes that were found and where the user's own are.
+pub fn know(known: Vec<(String, PathBuf)>, own: PathBuf) {
+    STATE.with(|state| { let mut state = state.borrow_mut(); state.known = known; state.own = Some(own); });
+}
+
+/// Draws with the theme of this name from now on. Without it, that is the system theme, and the error says why.
+pub fn switch(name: &str) -> Result<(), String> {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let (theme, result) = match state.load(name) { Ok(theme) => (theme, Ok(())), Err(error) => (state.system(), Err(error)) };
+        state.put(theme);
+        result
+    })
+}
+
+/// Makes the system theme gray until the terminal has told its colors.
+pub fn await_colors() { STATE.with(|state| state.borrow_mut().pending = true); }
+
+pub fn awaits_colors() -> bool { STATE.with(|state| state.borrow().pending) }
+
+/// Notes the colors that the terminal told. Those that it left out stay as they were. Says whether something changed.
+pub fn learn(told: &Colors) -> bool {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let next = Colors { foreground: told.foreground.or(state.terminal.foreground), background: told.background.or(state.terminal.background),
+            palette: told.palette.or(state.terminal.palette) };
+        let changed = state.pending || next != state.terminal;
+        state.terminal = next;
+        state.pending = false;
+        if changed { state.version += 1; }
+        changed
+    })
+}
+
+/// Notes that the terminal said to be light or dark.
+pub fn learn_scheme(light: bool) { STATE.with(|state| state.borrow_mut().scheme = Some(light)); }
+
+/// When the file of the theme changed last, for one of the user's own.
+pub fn changed_at() -> Option<SystemTime> {
+    STATE.with(|state| {
+        let state = state.borrow();
+        let path = state.own.as_ref()?.join(format!("{}.json", state.theme.name));
+        if matches!(state.theme.name.as_str(), SYSTEM | "dark" | "light") { return None; }
+        fs::metadata(&path).and_then(|stat| stat.modified()).ok()
+    })
+}
+
+/// Reads the file of the user's own theme again. A file that cannot be read now changes nothing.
+pub fn reload() -> bool {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(path) = state.own.as_ref().map(|own| own.join(format!("{}.json", state.theme.name))) else { return false; };
+        let Ok(content) = fs::read_to_string(&path) else { return false; };
+        let Ok(mut theme) = read(path.as_path().to_str().unwrap_or(""), &content, state.true_color) else { return false; };
+        theme.path = Some(path);
+        state.put(theme);
+        true
+    })
+}
+
+// For comparisons with Pi
+
+/// What a theme comes down to: its sequences, its colors, and what it is for.
+pub fn describe(content: Option<&str>, terminal: &Colors, gray: bool, scheme: Option<bool>, true_color: bool) -> Result<Value, String> {
+    let mut state = State::new();
+    state.true_color = true_color;
+    state.terminal = *terminal;
+    state.pending = gray;
+    state.scheme = scheme;
+    let theme = match content { Some(content) => read("tested", content, true_color)?, None => state.system() };
+    let named = |value: &dyn Fn(usize) -> String| Value::Object(TOKENS.iter().map(|(token, name, _, _, _)| (String::from(*name), Value::Text(value(*token as usize)))).collect());
+    Ok(object([("starts", named(&|index| theme.starts[index].clone())),
+        ("colors", named(&|index| color::hex(theme.color(TOKENS[index].0, terminal, state.is_light())))),
+        ("appearance", text(if theme.light.unwrap_or_else(|| state.is_light()) { "light" } else { "dark" }))]))
+}

@@ -84,7 +84,7 @@ async function terminal(spec: { bare?: boolean; files?: Record<string, string>; 
     const fixture = fileURLToPath(new URL("simulation-terminal.py", import.meta.url));
     const { stdout } = await run("python3", [fixture, binary, JSON.stringify(spec)], { timeout: 25000 });
     state.sessions.push({ operations: 1, replies: new Set(["interactive.run"]) });
-    return JSON.parse(stdout) as { raw: string; parts: string[]; entries: Entry[]; files: Record<string, string>; root: string };
+    return JSON.parse(stdout) as { raw: string; parts: string[]; entries: Entry[]; files: Record<string, string>; root: string; code: number | null };
 }
 
 /** A server of model lists in place of pi.dev. `answer` hears of each request, by its number. */
@@ -184,7 +184,7 @@ async function delegated(trust: string) {
 const noParameters = `parameters: { type: "object", properties: {} }`;
 
 /** An MCP server with one tool, which notes each start. */
-const docsServer = `import { appendFileSync } from "node:fs";
+const docsServer = `import { appendFileSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 appendFileSync("starts", "docs ");
 createInterface({ input: process.stdin }).on("line", async (line) => {
@@ -651,6 +651,19 @@ export const native = {
         expect(asked).toBe(0);
         expect(result).not.toContain("Canceled:");
         expect(result).not.toBe("");
+    },
+    // Pi's case makes Node's watcher report an error. Here the files that are watched go away, which no read of them survives.
+    "process should survive an error event on the theme FSWatcher": async () => {
+        const dark = JSON.parse(await readFile(new URL("../../src/modes/interactive/theme/dark.json", import.meta.url), "utf8"));
+        const theme = { ...dark, name: "custom-test", colors: { ...dark.colors, dim: "#0a141e" } };
+        const said = "\u001b[38;2;10;20;30m";
+        const { raw, parts, code } = await terminal({ env: { COLORTERM: "truecolor" }, files: { "agent/themes/custom-test.json": JSON.stringify(theme), "agent/settings.json": JSON.stringify({ theme: "custom-test" }) },
+            steps: [{ wait: "demo" }, { idle: 0.5 }, { remove: "agent/themes/custom-test.json" }, { idle: 1.2 }, { directory: ["agent/themes", false] }, { idle: 1.2 }, { write: ["agent/themes", ""] }, { idle: 1.2 },
+                { running: true }, { send: "hello\r" }, { wait: "fixture reply" }, { idle: 0.5 }, { send: "/quit\r" }, { exit: true }] });
+        expect(code).toBe(0);
+        expect(parts[0]).not.toContain("Error:");
+        // The footer after the answer still has the color that was read last.
+        expect(raw).toContain(`${said}1.0%/128k`);
     },
     "keeps confirmation for untrusted interactive projects": async () => {
         const { asked, result } = await delegated("--no-approve");

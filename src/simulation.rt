@@ -55,6 +55,8 @@ mod sse;
 mod storage;
 mod summaries;
 mod system_prompt;
+mod system_theme;
+mod terminal_colors;
 mod terminal_image;
 mod tui;
 mod tool_arguments;
@@ -67,6 +69,7 @@ mod schema_formats;
 mod schema_references;
 mod search;
 mod text_diff;
+mod theme;
 mod tool_output;
 mod tool_paths;
 mod truncation;
@@ -767,6 +770,27 @@ fn main() -> u8 {
                 Some(Value::Object(tool))
             }).ok_or(("PARAMS", "expected built-in tool name")),
             "json.describe" => Ok(json::text(&params).and_then(json_errors::describe).map_or(Value::Null, Value::Text)),
+            // What a theme file, or the system theme for a terminal, comes down to, for comparisons with Pi.
+            "theme.describe" => {
+                let rgb = |value: &Value| match value {
+                    Value::Array(parts) if parts.len() == 3 => {
+                        let part = |index: usize| wire::number(parts.get(index)).unwrap_or(0.0) as u8;
+                        Some((part(0), part(1), part(2)))
+                    }
+                    _ => None,
+                };
+                let mut colors = terminal_colors::Colors { foreground: json::get(&params, "foreground").and_then(rgb), background: json::get(&params, "background").and_then(rgb), palette: None };
+                if let Some(Value::Array(palette)) = json::get(&params, "palette") {
+                    let mut known = [(0u8, 0u8, 0u8); 16];
+                    for (index, color) in palette.iter().take(16).enumerate() { known[index] = rgb(color).unwrap_or((0, 0, 0)); }
+                    colors.palette = Some(known);
+                }
+                let scheme = crate::models::field(&params, "scheme").map(|scheme| scheme == "light");
+                Ok(match theme::describe(crate::models::field(&params, "content"), &colors, is_true(&params, "gray"), scheme, is_true(&params, "trueColor")) {
+                    Ok(theme) => theme,
+                    Err(message) => wire::object([("error", Value::Text(message))]),
+                })
+            }
             // Prepares an image for a model, for comparisons with Pi's own way.
             "image.prepare" => {
                 let limits = image::limits(is_true(&params, "resize"), Some(&params));
@@ -934,7 +958,7 @@ fn render_markdown(params: &Value) -> Value {
     let options = markdown::Options { hyperlinks: is_true(params, "hyperlinks"), show_link_urls: is_true(params, "showLinkUrls"),
         ..markdown::Options::default() };
     let style = match field(params, "style") {
-        Some("muted") => markdown::TextStyle::Muted,
+        Some("muted") => markdown::TextStyle::Colored(theme::Token::ThinkingText),
         Some("thinking") => markdown::TextStyle::Thinking,
         _ => markdown::TextStyle::Plain,
     };

@@ -44,6 +44,7 @@ export const nativeCases = new Map([
     ["regressions/8409-aborted-tool-auth-setup.test.ts", ["ends the turn as aborted when auth setup sees an already-aborted signal"]],
     ["regressions/9221-reload-during-tool.test.ts", ["still reloads and replaces the runner when idle"]],
     ["regressions/9068-user-bash-fail-closed.test.ts", ["fails closed for %s when a handler returns an empty result"]],
+    ["regressions/2791-fswatch-error-crash.test.ts", ["process should survive an error event on the theme FSWatcher"]],
     ["regressions/7829-invalid-settings-warning.test.ts", ["renders startup diagnostics inside the transcript"]],
     ["regressions/5943-session-start-notify.test.ts", ["renders loaded resources before restored messages without stale entries",
         "subscribes before replacement session_start handlers send user messages", "refreshes hideThinkingBlock before rebuilding chat during reload",
@@ -67,7 +68,7 @@ export const nativeCases = new Map([
 ]);
 for (const [path, titles] of nativeCases) {
     const file = path.split("/").at(-1);
-    const terminal = /^(9068|7829|5943|6949|7153|7027|7301|7443|10285|11692|startup-session-rebind)/.test(file);
+    const terminal = /^(2791|9068|7829|5943|6949|7153|7027|7301|7443|10285|11692|startup-session-rebind)/.test(file);
     cover(file, terminal ? "interactive.run" : "rpc.get_state", titles.flatMap((title) => title.includes("$selected") ? ["selects 'deepseek-v4.1-flash' from the refreshed catalog [ 'fast', 'deepseek-v4.1-flash' ]",
         "selects 'fast' from the refreshed catalog [ 'fast', 'powerful' ]"] : title.includes("%s") ? (terminal ? ["!pwd", "!!pwd"] : title.startsWith("prefers") ? ["my-docs", "my_docs"] : ["drops", "keeps"]).map((input) => title.replace("%s", input)) : [title]));
 }

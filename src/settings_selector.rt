@@ -7,7 +7,8 @@ use crate::fuzzy::FuzzyQuery;
 use crate::json::{self, Value};
 use crate::model_resolver;
 use crate::models::{self, field};
-use crate::picker::{accent, input_row, muted, text};
+use crate::picker::{input_row, text};
+use crate::theme::{self, accent, dim, muted};
 use crate::select_list::{self, SelectList};
 use crate::settings::Update;
 use crate::settings_list::{Event, Item, SettingsList, Style};
@@ -60,20 +61,21 @@ struct Framed<'a> { inner: &'a dyn Component }
 
 impl Component for Framed<'_> {
     fn render(&self, columns: usize, lines: &mut Vec<String>) {
-        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        let border = theme::border(columns);
         lines.push(border.clone());
         self.inner.render(columns, lines);
         lines.push(border);
     }
 }
 
-fn title(text: &str) -> String { format!("\x1b[1m\x1b[35m{}\x1b[39m\x1b[22m", text) }
+fn title(text: &str) -> String { theme::bold(&accent(text)) }
 
 fn style(style: Style, text: &str) -> String {
     match style {
         Style::Label(false) => String::from(text),
         Style::Label(true) | Style::Value(true) => accent(text),
-        _ => muted(text),
+        Style::Value(false) => muted(text),
+        _ => dim(text),
     }
 }
 
@@ -117,8 +119,10 @@ fn sequence(press: Press) -> String {
 struct Submenu<'a> {
     /// Whether the heading of the automatic theme's menu stays above.
     automatic: bool,
-    title: &'a str,
-    description: &'a str,
+    /// The heading and the hint, in the colors from before the choices changed them.
+    title: String,
+    description: String,
+    hint: String,
     query: Option<Editor>,
     list: SelectList<'a>,
 }
@@ -126,9 +130,9 @@ struct Submenu<'a> {
 impl Component for Submenu<'_> {
     fn render(&self, columns: usize, lines: &mut Vec<String>) {
         if self.automatic { automatic_heading(columns, lines); }
-        Text::new(&title(self.title), 0, 0).render(columns, lines);
+        Text::new(&self.title, 0, 0).render(columns, lines);
         lines.push(String::new());
-        Text::new(&muted(self.description), 0, 0).render(columns, lines);
+        Text::new(&self.description, 0, 0).render(columns, lines);
         if let Some(query) = &self.query {
             lines.push(String::new());
             input_row(query, columns, lines);
@@ -136,9 +140,7 @@ impl Component for Submenu<'_> {
         lines.push(String::new());
         self.list.render(columns, lines);
         lines.push(String::new());
-        let hint = if self.query.is_some() { "  Type to filter · enter to select · escape/ctrl+c to go back" }
-            else { "  enter to select · escape/ctrl+c to go back" };
-        Text::new(&muted(hint), 0, 0).render(columns, lines);
+        Text::new(&self.hint, 0, 0).render(columns, lines);
     }
 }
 
@@ -158,18 +160,22 @@ fn build_list<'a>(choices: &[Choice], shown: &[usize], bounds: (usize, usize)) -
 }
 
 /// Asks for one of `choices`, or returns None to go back.
-fn pick(terminal: &mut Terminal, name: &str, description: &str, choices: &[Choice], current: &str, search: bool)
-    -> Result<Option<String>, &'static str> {
+fn pick(terminal: &mut Terminal, name: &str, description: &str, choices: &[Choice], current: &str, search: bool,
+        seen: &mut dyn FnMut(&mut Terminal, &str)) -> Result<Option<String>, &'static str> {
     let bounds = if search { (12, 46) } else { (12, 32) };
     let all: Vec<usize> = (0..choices.len()).collect();
-    let mut menu = Submenu { automatic: matches!(name, "Light Theme" | "Dark Theme"), title: name, description, query: search.then(Editor::new), list: build_list(choices, &all, bounds) };
+    let mut menu = Submenu { automatic: matches!(name, "Light Theme" | "Dark Theme"), title: title(name), description: muted(description),
+        hint: dim(if search { "  Type to filter · enter to select · escape/ctrl+c to go back" } else { "  enter to select · escape/ctrl+c to go back" }), query: search.then(Editor::new), list: build_list(choices, &all, bounds) };
     if let Some(index) = choices.iter().position(|choice| choice.value == current) { menu.list.select(index); }
     loop {
         let press = terminal.press(&Framed { inner: &menu })?;
         match press {
             Press::Cancel | Press::Closed => return Ok(None),
             Press::Submit => if let Some(item) = menu.list.selected() { return Ok(Some(item.value.clone())); },
-            Press::Up | Press::Down | Press::Page(_) => { menu.list.navigate(&sequence(press)); }
+            Press::Up | Press::Down | Press::Page(_) => {
+                menu.list.navigate(&sequence(press));
+                if let Some(item) = menu.list.selected() { seen(terminal, &item.value); }
+            }
             press => if let Some(query) = menu.query.as_mut() {
                 let before = text(query);
                 press.edit(query);
@@ -188,7 +194,7 @@ fn pick(terminal: &mut Terminal, name: &str, description: &str, choices: &[Choic
 fn settings_list<'a>(items: Vec<Item<'a>>, search: bool) -> SettingsList<'a> {
     let visible = if search { 10 } else { items.len().min(10) };
     let mut list = SettingsList::new(items, visible, search);
-    list.cursor = "\x1b[35m→ \x1b[39m";
+    list.cursor = accent("→ ");
     list.paint = Some(&style);
     list
 }
@@ -240,12 +246,12 @@ fn model_levels(terminal: &mut Terminal, context: &Context<'_>, levels: &mut Vec
     loop {
         let override_of = |reference: &str| levels.iter().find(|(name, _)| name == reference).map(|(_, level)| level.clone());
         let mut choices: Vec<Choice> = models.iter().map(|(reference, model)| choice(reference,
-            format!("{} \x1b[39m{}", field(model, "id").unwrap_or(""), muted(&format!("[{}]", field(model, "provider").unwrap_or("")))),
+            format!("{} {}", field(model, "id").unwrap_or(""), muted(&format!("[{}]", field(model, "provider").unwrap_or("")))),
             &override_of(reference).unwrap_or_default())).collect();
         if choices.is_empty() {
             choices.push(choice("__none__", String::from("No models available"), "Log in to a provider or configure an API key first"));
         }
-        let Some(reference) = pick(terminal, "Per-Model Thinking Level", "Step 1/2 · Select a model to configure", &choices, preselected, true)?
+        let Some(reference) = pick(terminal, "Per-Model Thinking Level", "Step 1/2 · Select a model to configure", &choices, preselected, true, &mut |_, _| ())?
             else { return Ok(()); };
         let model = models.iter().find(|(name, _)| *name == reference).map(|(_, model)| *model);
         let active = override_of(&reference);
@@ -263,7 +269,7 @@ fn model_levels(terminal: &mut Terminal, context: &Context<'_>, levels: &mut Vec
         let name = model.map_or_else(|| reference.clone(),
             |model| format!("{} [{}]", field(model, "id").unwrap_or(""), field(model, "provider").unwrap_or("")));
         let picked = pick(terminal, &format!("Thinking Level for {}", name), "Step 2/2 · Select default thinking level for this model",
-            &choices, active.as_deref().unwrap_or(""), false)?;
+            &choices, active.as_deref().unwrap_or(""), false, &mut |_, _| ())?;
         let Some(level) = picked else { if Terminal::signal() != 0 { return Ok(()); } continue; };
         let group = String::from("modelThinkingLevels");
         levels.retain(|(name, _)| *name != reference);
@@ -278,13 +284,6 @@ fn model_levels(terminal: &mut Terminal, context: &Context<'_>, levels: &mut Vec
 
 fn overrides(levels: &[(String, String)]) -> String {
     if levels.is_empty() { String::from("none") } else { format!("{} configured", levels.len()) }
-}
-
-/// The light and the dark theme of a setting that follows the terminal.
-fn automatic_themes(setting: &str) -> Option<(String, String)> {
-    let (light, dark) = setting.split_once('/')?;
-    let (light, dark) = (light.trim(), dark.trim());
-    (!dark.contains('/') && !light.is_empty() && !dark.is_empty()).then(|| (String::from(light), String::from(dark)))
 }
 
 fn theme_choices(themes: &[String], current: &str) -> Vec<Choice> {
@@ -311,18 +310,26 @@ impl Component for AutomaticTheme<'_, '_> {
 }
 
 fn theme(terminal: &mut Terminal, setting: &str, themes: &[String]) -> Result<Option<String>, &'static str> {
-    let preferred = |name: &str| if themes.iter().any(|theme| theme == name) { String::from(name) } else { String::from("system") };
-    let pair = automatic_themes(setting);
-    let mut automatic = pair.is_some();
-    let mut single = preferred(pair.as_ref().map_or(setting, |(_, dark)| dark));
-    let (mut light, mut dark) = pair.unwrap_or_else(|| (single.clone(), single.clone()));
+    let named = |name: &str| if themes.iter().any(|theme| theme == name) { String::from(name) } else { String::from("system") };
+    let mut automatic = false;
+    let (mut light, mut dark) = match theme::pair(setting) {
+        Some((light, dark)) => { automatic = true; (String::from(light), String::from(dark)) }
+        None => (named(setting), named(setting)),
+    };
+    let mut single = named(if theme::terminal_is_light() { &light } else { &dark });
+    let cancelled = |terminal: &mut Terminal| { terminal.preview_theme(setting); Ok(None) };
     loop {
         if !automatic {
             let mut choices = theme_choices(themes, &single);
             choices.insert(1, choice(AUTOMATIC, String::from("  automatic"), "Use separate themes for light and dark terminal appearance"));
-            match pick(terminal, "Theme", "Select a theme, or choose automatic to follow terminal appearance.", &choices, &single, false)? {
-                Some(name) if name == AUTOMATIC => automatic = true,
-                picked => return Ok(picked),
+            match pick(terminal, "Theme", "Select a theme, or choose automatic to follow terminal appearance.", &choices, &single, false,
+                &mut |terminal, name| terminal.preview_theme(&if name == AUTOMATIC { format!("{}/{}", light, dark) } else { String::from(name) }))? {
+                Some(name) if name == AUTOMATIC => {
+                    automatic = true;
+                    terminal.preview_theme(&format!("{}/{}", light, dark));
+                }
+                Some(name) => return Ok(Some(name)),
+                None => return cancelled(terminal),
             }
         }
         let item = |id: &'static str, label: &'static str, description: &'static str, value: &str, values: &'static [&'static str]|
@@ -336,18 +343,23 @@ fn theme(terminal: &mut Terminal, setting: &str, themes: &[String]) -> Result<Op
         while automatic {
             let press = terminal.press(&Framed { inner: &AutomaticTheme { list: &list } })?;
             match list.input(&sequence(press)) {
-                Event::Cancel => return Ok(None),
+                Event::Cancel => return cancelled(terminal),
                 Event::Open(id) => {
                     let (target, title, description) = if id == "light-theme" {
                         (&mut light, "Light Theme", "Select the theme to use for light terminal appearance")
                     } else { (&mut dark, "Dark Theme", "Select the theme to use for dark terminal appearance") };
-                    if let Some(name) = pick(terminal, title, description, &theme_choices(themes, target), target, false)? {
+                    if let Some(name) = pick(terminal, title, description, &theme_choices(themes, target), target, false, &mut |terminal, name| terminal.preview_theme(name))? {
                         list.update_value(id, &name);
                         *target = name;
                     }
+                    terminal.preview_theme(&format!("{}/{}", light, dark));
                 }
                 Event::Change("apply", _) => return Ok(Some(format!("{}/{}", light, dark))),
-                Event::Change(..) => { automatic = false; single = dark.clone(); }
+                Event::Change(..) => {
+                    automatic = false;
+                    single = String::from(if theme::terminal_is_light() { &light } else { &dark });
+                    terminal.preview_theme(&single);
+                }
                 Event::None => (),
             }
         }
@@ -512,7 +524,7 @@ pub fn select(terminal: &mut Terminal, context: &Context<'_>, changed: Changed<'
     rows.add("fullscreen-copy-on-select", "Fullscreen copy on select", &copy, shown("fullscreen-copy-on-select", "true"), BOOLEAN);
     rows.add("fullscreen-wheel-scroll-lines", "Fullscreen wheel scrolling",
         "Lines per mouse-wheel event in fullscreen mode; 'auto' speeds up fast wheel spins where the terminal does not", wheel.clone(), &wheels);
-    let mut setting = shown("theme", "system");
+    let mut setting = terminal.theme_selection();
     rows.add("theme", "Theme", "Color theme for the interface", setting.clone(), &[]);
 
     let mut list = settings_list(rows.0, true);

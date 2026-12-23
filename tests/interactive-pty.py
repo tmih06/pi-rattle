@@ -523,6 +523,11 @@ def verify_terminal_progress(directory, env, upstream):
             settings.write_bytes(original)
 
 
+def without_styles(screen):
+    """The output without colors and weights. The reset at the end of each line stays."""
+    return re.sub(rb"\x1b\[[1-9][0-9;]*m", b"", screen)
+
+
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 try:
@@ -536,7 +541,7 @@ try:
             "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "api": "openai-completions",
             "apiKey": "fixture-key", "models": [{"id": "demo"}],
         }}}))
-        screen = run([str(candidate)], directory, env, "regular")
+        screen = without_styles(run([str(candidate)], directory, env, "regular"))
         assert Provider.prompts == ["hello", "two\nlines"], Provider.prompts
         for line in [b" hello", b" two", b" lines", b" fixture reply"]:
             assert line.ljust(100) + b"\x1b[0m" in screen, screen
@@ -549,6 +554,7 @@ try:
         print("Native interactive PTY: edited and pasted prompts reached the mock provider; raw mode restored on EOF key and SIGTERM")
         screen, = run([str(candidate)], directory, {**env, "COLUMNS": "123", "LINES": "4"},
                       "regular", script=[(b"dimension fixture\r", b"fixture reply")], rows=0, columns=0)
+        screen = without_styles(screen)
         assert b" dimension fixture".ljust(123) + b"\x1b[0m" in screen, screen
         assert b"/128k (auto)" not in screen, screen
         print("Native terminal dimensions: COLUMNS and LINES used when the PTY reports zero")

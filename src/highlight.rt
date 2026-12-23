@@ -1,7 +1,8 @@
 #![dialect(Rust)]
 
-// Source code in the colors of Pi's system theme, by highlight.js.
+// Source code in the colors of the theme, by highlight.js.
 
+use crate::theme::{self, Token};
 use std::string::String;
 use std::thread_local;
 use std::cell::RefCell;
@@ -17,7 +18,7 @@ unsafe extern "C" {
 }
 
 /// Code that was shown lately, because every redraw asks for it again.
-struct Shown { language: String, code: String, rows: Vec<String> }
+struct Shown { theme: u64, language: String, code: String, rows: Vec<String> }
 
 const KEPT: usize = 64;
 
@@ -25,59 +26,74 @@ thread_local! {
     static SHOWN: RefCell<Vec<Shown>> = RefCell::new(Vec::new());
 }
 
-pub const PLAIN: (&str, &str) = ("\x1b[39m", "\x1b[39m");
-pub const MUTED: (&str, &str) = ("\x1b[39m\x1b[2m", "\x1b[22;39m");
-pub const BOLD: (&str, &str) = ("\x1b[1m", "\x1b[22m");
-pub const ITALIC: (&str, &str) = ("\x1b[3m", "\x1b[23m");
-pub const UNDERLINE: (&str, &str) = ("\x1b[4m", "\x1b[24m");
-pub const STRIKE: (&str, &str) = ("\x1b[9m", "\x1b[29m");
-const RED: (&str, &str) = ("\x1b[31m", "\x1b[39m");
-pub const GREEN: (&str, &str) = ("\x1b[32m", "\x1b[39m");
-pub const YELLOW: (&str, &str) = ("\x1b[33m", "\x1b[39m");
-pub const BLUE: (&str, &str) = ("\x1b[34m", "\x1b[39m");
-pub const VIOLET: (&str, &str) = ("\x1b[35m", "\x1b[39m");
-const CYAN: (&str, &str) = ("\x1b[36m", "\x1b[39m");
+/// A color of the theme or a decoration.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Style { Bold, Italic, Underline, Strike, Colored(Token) }
 
-/// Text in a color or a decoration.
-pub fn paint(text: &str, style: (&str, &str)) -> String { format!("{}{}{}", style.0, text, style.1) }
+impl Style {
+    pub fn start(self) -> String {
+        match self {
+            Style::Bold => String::from("\x1b[1m"),
+            Style::Italic => String::from("\x1b[3m"),
+            Style::Underline => String::from("\x1b[4m"),
+            Style::Strike => String::from("\x1b[9m"),
+            Style::Colored(token) => theme::start(token),
+        }
+    }
 
-/// Text with a decoration that goes on after the same one ends inside it, and that stops at the end of each line.
-pub fn decorate(text: &str, style: (&str, &str)) -> String {
-    if text.is_empty() { return String::new(); }
-    let text = text.replace(style.1, &format!("{}{}", style.1, style.0)).replace('\n', &format!("{}\n{}", style.1, style.0));
-    paint(&text, style)
+    fn end(self) -> &'static str {
+        match self {
+            Style::Bold => "\x1b[22m",
+            Style::Italic => "\x1b[23m",
+            Style::Underline => "\x1b[24m",
+            Style::Strike => "\x1b[29m",
+            Style::Colored(token) => theme::end(token),
+        }
+    }
 }
 
-fn style(scope: &str) -> Option<(&'static str, &'static str)> {
-    Some(match scope {
-        "keyword" | "name" => BLUE,
-        "built_in" | "class" | "type" | "literal" | "number" => VIOLET,
-        "regexp" | "string" | "addition" => GREEN,
-        "subst" => PLAIN,
-        "comment" | "doctag" | "meta" | "tag" | "operator" | "punctuation" => MUTED,
-        "function" | "title" => YELLOW,
-        "attr" | "variable" | "params" => CYAN,
-        "emphasis" => ITALIC,
-        "strong" => BOLD,
-        "link" => UNDERLINE,
-        "deletion" => RED,
+/// Text with a decoration that goes on after the same one ends inside it, and that stops at the end of each line.
+pub fn decorate(text: &str, style: Style) -> String {
+    if text.is_empty() { return String::new(); }
+    let (start, end) = (style.start(), style.end());
+    format!("{}{}{}", start, text.replace(end, &format!("{}{}", end, start)).replace('\n', &format!("{}\n{}", end, start)), end)
+}
+
+fn style(scope: &str) -> Option<Style> {
+    Some(Style::Colored(match scope {
+        "keyword" | "name" => Token::SyntaxKeyword,
+        "built_in" | "class" | "type" => Token::SyntaxType,
+        "literal" | "number" => Token::SyntaxNumber,
+        "regexp" | "string" => Token::SyntaxString,
+        "subst" => Token::Text,
+        "comment" | "doctag" => Token::SyntaxComment,
+        "meta" => Token::Muted,
+        "function" | "title" => Token::SyntaxFunction,
+        "tag" | "punctuation" => Token::SyntaxPunctuation,
+        "attr" | "variable" | "params" => Token::SyntaxVariable,
+        "operator" => Token::SyntaxOperator,
+        "addition" => Token::ToolDiffAdded,
+        "deletion" => Token::ToolDiffRemoved,
+        "emphasis" => return Some(Style::Italic),
+        "strong" => return Some(Style::Bold),
+        "link" => return Some(Style::Underline),
         _ => return None,
-    })
+    }))
 }
 
 /// The style of a class such as `hljs-selector-tag`, which can be that of its first word.
-fn class_style(tag: &str) -> Option<(&'static str, &'static str)> {
+fn class_style(tag: &str) -> Option<Style> {
     let classes = tag.split_once("class=\"")?.1.split('"').next()?;
     let scope = classes.split_ascii_whitespace().find_map(|class| class.strip_prefix("hljs-"))?;
     style(scope).or_else(|| style(scope.split_once('.')?.0)).or_else(|| style(scope.split_once('-')?.0))
 }
 
-fn flush(text: &mut String, styles: &[Option<(&'static str, &'static str)>], rows: &mut Vec<String>) {
-    let style = styles.iter().rev().flatten().next().copied().unwrap_or(PLAIN);
+fn flush(text: &mut String, styles: &[Option<Style>], rows: &mut Vec<String>) {
+    let style = styles.iter().rev().flatten().next().copied().unwrap_or(Style::Colored(Token::Text));
     for (index, line) in text.split('\n').enumerate() {
         if index > 0 { rows.push(String::new()); }
         if line.is_empty() { continue; }
-        let line = if matches!(style, BOLD | ITALIC | UNDERLINE) { decorate(line, style) } else { paint(line, style) };
+        let line = match style { Style::Colored(token) => theme::fg(token, line), _ => decorate(line, style) };
         rows.last_mut().unwrap().push_str(&line);
     }
     text.clear();
@@ -113,13 +129,13 @@ fn render(html: &str) -> Vec<String> {
     rows
 }
 
-/// The lines of the code with their colors. Code in an unknown language is green.
+/// The lines of the code with their colors. Code in an unknown language has a single one.
 pub fn highlight(code: &str, language: &str) -> Vec<String> {
-    let plain = || code.split('\n').map(|line| paint(line, GREEN)).collect();
+    let plain = || code.split('\n').map(|line| theme::fg(Token::MdCodeBlock, line)).collect();
     if language.is_empty() { return plain(); }
     let known = SHOWN.with(|shown| {
         let mut shown = shown.borrow_mut();
-        let index = shown.iter().position(|shown| shown.language == language && shown.code == code)?;
+        let index = shown.iter().position(|shown| shown.theme == theme::version() && shown.language == language && shown.code == code)?;
         let entry = shown.remove(index);
         let rows = entry.rows.clone();
         shown.push(entry);
@@ -138,7 +154,7 @@ pub fn highlight(code: &str, language: &str) -> Vec<String> {
     SHOWN.with(|shown| {
         let mut shown = shown.borrow_mut();
         if shown.len() == KEPT { shown.remove(0); }
-        shown.push(Shown { language: String::from(language), code: String::from(code), rows: rows.clone() });
+        shown.push(Shown { theme: theme::version(), language: String::from(language), code: String::from(code), rows: rows.clone() });
     });
     rows
 }
