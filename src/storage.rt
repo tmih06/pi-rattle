@@ -11,6 +11,12 @@ use std::thread;
 use std::time::Duration;
 use std::vec::Vec;
 
+/// A lock that is older belongs to nobody.
+const ABANDONED: Duration = Duration::from_secs(30);
+
+/// How often to try for a lock that another program may hold during a request.
+pub const PATIENT: u32 = 1500;
+
 pub type Object = Vec<(String, Value)>;
 
 pub fn read(path: &PathBuf, allow_empty: bool) -> Result<Object, &'static str> {
@@ -39,6 +45,13 @@ pub fn locked<T, F: FnOnce(&PathBuf) -> Result<T, &'static str> + Drop>(
 pub fn locked_with_attempts<T, F: FnOnce(&PathBuf) -> Result<T, &'static str> + Drop>(
     dir: &PathBuf, name: &str, write: bool, attempts: u32, action: F,
 ) -> Result<T, &'static str> {
+    locked_while(dir, name, write, attempts, &mut || true, action)
+}
+
+/// The same, but stops waiting for the lock once `going` says so.
+pub fn locked_while<T, F: FnOnce(&PathBuf) -> Result<T, &'static str> + Drop>(
+    dir: &PathBuf, name: &str, write: bool, attempts: u32, going: &mut dyn FnMut() -> bool, action: F,
+) -> Result<T, &'static str> {
     let path = dir.join(name);
     if !write && !fs::exists(&path).unwrap_or(true) {
         return action(&path);
@@ -60,7 +73,10 @@ pub fn locked_with_attempts<T, F: FnOnce(&PathBuf) -> Result<T, &'static str> + 
                     result
                 };
             }
-            Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) && attempt + 1 < attempts => {
+            Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists) && attempt + 1 < attempts && going() => {
+                // A program that crashed left it behind.
+                let age = fs::metadata(&lock).ok().and_then(|lock| lock.modified().ok()).and_then(|made| made.elapsed().ok());
+                if age.is_some_and(|age| age > ABANDONED) && fs::remove_dir(&lock).is_ok() { continue; }
                 thread::sleep(Duration::from_millis(20));
             }
             Err(_) => return Err("could not acquire config lock"),

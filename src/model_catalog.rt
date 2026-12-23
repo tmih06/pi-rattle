@@ -322,21 +322,27 @@ impl Catalog {
     }
 
     /// The key of a request to `provider`: `--api-key`, the stored one, the one in models.json, then the environment.
-    pub fn auth(&self, provider: &str) -> Result<Option<Auth>, String> { self.identity(provider, true) }
+    pub fn auth(&self, provider: &str) -> Result<Option<Auth>, String> { self.identity(provider, Some(&mut || true)) }
+
+    /// The same, but without a new token for an account once `going` returns false.
+    pub fn auth_while(&self, provider: &str, going: &mut dyn FnMut() -> bool) -> Result<Option<Auth>, String> { self.identity(provider, Some(going)) }
 
     /// The same without a request for a new token of an account. Whether it is one says `is_account`.
-    pub fn stored_auth(&self, provider: &str) -> Result<Option<Auth>, String> { self.identity(provider, false) }
+    pub fn stored_auth(&self, provider: &str) -> Result<Option<Auth>, String> { self.identity(provider, None) }
 
     /// Whether requests to a provider use an account, whose token has to be renewed from time to time.
     pub fn is_account(&self, provider: &str) -> bool { self.key_provider() != Some(provider) && self.account(provider).is_some() }
 
-    fn identity(&self, provider: &str, renews: bool) -> Result<Option<Auth>, String> {
+    fn identity(&self, provider: &str, renews: Option<&mut dyn FnMut() -> bool>) -> Result<Option<Auth>, String> {
         let Some(provider) = self.provider(provider) else { return Ok(None); };
         let inline = self.inline.as_ref().filter(|(id, _)| *id == provider.id);
         let credential = self.credential(&provider.id).filter(|_| inline.is_none());
         let auth = if let Some((_, key)) = inline { self.auth_with(provider, key, None) }
             else if let (Some((account, gateway)), Some(agent_dir)) = (self.account(&provider.id), &self.agent_dir) {
-                let access = if renews { radius::access(agent_dir, &provider.id, &gateway, account)? } else { field(account, "access").map(String::from) };
+                let access = match renews {
+                    Some(going) => radius::access(agent_dir, &provider.id, &gateway, account, going)?,
+                    None => field(account, "access").map(String::from),
+                };
                 access.and_then(|key| self.auth_with(provider, &key, None))
             }
             else if let Some(credential) = credential {

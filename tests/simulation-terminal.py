@@ -89,6 +89,15 @@ def run(binary, spec):
                     until((root / value).exists, value)
                 elif action == "write":
                     (root / value[0]).write_text(value[1])
+                elif action == "exit":
+                    until(lambda: child.poll() is not None, "exit")
+                elif action == "running":
+                    assert child.poll() is None, "the program ended"
+                elif action == "directory":
+                    # As a lock that another program holds, or with false gives back.
+                    (root / value[0]).mkdir() if value[1] else (root / value[0]).rmdir()
+                elif action == "remove":
+                    (root / value).unlink()
                 elif action == "idle":
                     end = time.monotonic() + value
                     while time.monotonic() < end:

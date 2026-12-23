@@ -3,7 +3,7 @@
 // place of the bodies of the cases with the same names.
 import { execFile } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -67,12 +67,12 @@ async function terminal(spec: { bare?: boolean; files?: Record<string, string>; 
 }
 
 /** A server of model lists in place of pi.dev. `answer` hears of each request, by its number. */
-async function modelLists<T>(answer: (response: ServerResponse, count: number) => void, use: (env: Record<string, string | null>, seen: { requests: number; abortedAt: number }) => Promise<T>) {
+async function modelLists<T>(answer: (response: ServerResponse, count: number, request: IncomingMessage) => void, use: (env: Record<string, string | null>, seen: { requests: number; abortedAt: number }) => Promise<T>) {
     const seen = { requests: 0, abortedAt: 0 };
     const server = createServer((request, response) => {
         seen.requests++;
         response.on("close", () => { if (!response.writableFinished) seen.abortedAt = Date.now(); });
-        answer(response, seen.requests);
+        answer(response, seen.requests, request);
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     try {
@@ -105,6 +105,35 @@ const onlyOther = { "agent/models-store.json": JSON.stringify({ radius: { checke
 /** Signs in without a model, and lets the gateway answer with these a moment later. */
 const firstSignIn = (ids: string[], steps: Array<Record<string, unknown>>) => modelLists((response) => { setTimeout(() => offered(response, ids), 1000); }, (env) =>
     terminal({ bare: true, env: { ...env, OPENAI_API_KEY: null }, files: onlyOther, steps: [{ wait: "No models available" }, { idle: 1 }, ...signIn, { wait: "Refreshing model catalog…" }, ...steps] }));
+
+/** An account at Radius with a token that has to be renewed, and the server that does it once `release` is called. */
+async function rotating(use: (login: { env: Record<string, string | null>; file: string; release: () => void; renewals: () => number; requests: string[] }) => Promise<void>, config?: (response: ServerResponse) => void) {
+    let release = () => {};
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let renewals = 0;
+    const requests: string[] = [];
+    await modelLists((response, _count, request) => {
+        requests.push(`${request.url} ${request.headers.authorization ?? ""}`.trim());
+        if (request.url === "/radius/v1/oauth/token") {
+            renewals++;
+            void released.then(() => {
+                response.writeHead(200, { "content-type": "application/json" });
+                response.end(JSON.stringify({ access_token: "new-access", refresh_token: "new-refresh", expires_in: 3600 }));
+            });
+        } else if (request.url === "/v1/messages") {
+            response.writeHead(200, { "content-type": "text/event-stream" });
+            const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+            response.end([{ type: "start" }, { type: "text_start", contentIndex: 0 }, { type: "text_end", contentIndex: 0, content: "from radius" }, { type: "done", reason: "stop", usage }]
+                .map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+        } else if (config) config(response);
+        else offered(response, ["first"]);
+    }, (env) => use({ env: { ...env, OPENAI_API_KEY: null }, file: JSON.stringify({ radius: { type: "oauth", access: "old-access", refresh: "old-refresh", expires: 1 } }), release, renewals: () => renewals, requests }));
+}
+const renewed = (files: Record<string, string>) => expect(JSON.parse(files["agent/auth.json"]!).radius).toMatchObject({ access: "new-access", refresh: "new-refresh" });
+const untouched = (files: Record<string, string>) => expect(JSON.parse(files["agent/auth.json"]!).radius).toMatchObject({ refresh: "old-refresh" });
+const quit = { send: "/quit\r" };
+const anew = [{ send: "/new\r" }, { wait: "New session started" }, { idle: 0.3 }];
+const lock = (held: boolean) => ({ directory: ["agent/auth.json.lock", held] });
 
 /** The text of a session file with one reply. */
 const savedSession = (content: unknown[]) => [
@@ -939,6 +968,111 @@ export const native = {
             const { parts } = await terminal({ bare: true, env: { ...env, OPENAI_API_KEY: null }, files: onlyOther, steps: [{ wait: "No models available" }, { idle: 1 }, ...signIn, { wait: "Refreshing model catalog…" }, { idle: 15.5 }] });
             expect(parts.at(-1)).toContain("timed out");
         });
+    },
+    async "dispose waits until the rotated token from a background catalog refresh is saved"() {
+        await rotating(async ({ env, file, release, renewals }) => {
+            setTimeout(release, 5000);
+            const { files } = await terminal({ env, files: { "agent/auth.json": file }, steps: [{ wait: "demo" }, { idle: 1 }, quit, { idle: 1 }, { running: true }, { exit: true }] });
+            renewed(files);
+            expect(renewals()).toBe(1);
+        });
+    },
+    async "dispose waits for a refresh started on a model runtime that session replacements retired"() {
+        await rotating(async ({ env, file, release, renewals }) => {
+            setTimeout(release, 6000);
+            const { files } = await terminal({ env, files: { "agent/auth.json": file }, steps: [{ wait: "demo" }, { idle: 1 }, ...anew, ...anew, quit, { idle: 1 }, { running: true }, { exit: true }] });
+            renewed(files);
+            expect(renewals()).toBe(1);
+        });
+    },
+    async "a retired model runtime starts no new OAuth refresh"() {
+        await rotating(async ({ env, file, release, renewals }) => {
+            release();
+            // The refresh of the model selector begins before the replacement, and gets to the account only after it.
+            const { files } = await terminal({ env, files: { "agent/auth.json": JSON.stringify({}) }, steps: [{ wait: "demo" }, { idle: 1 }, { write: ["agent/auth.json", file] }, lock(true), { send: "/model\r" },
+                { wait: "Model Name" }, { idle: 0.3 }, { send: "\u001b" }, { idle: 0.3 }, ...anew, lock(false), { idle: 1 }, quit, { exit: true }] });
+            untouched(files);
+            expect(renewals()).toBe(0);
+        });
+    },
+    async "a refresh waiting for the auth.json lock when its model runtime retires sends no token request"() {
+        await rotating(async ({ env, file, release, renewals }) => {
+            release();
+            const { files } = await terminal({ env, files: { "agent/auth.json": file, "agent/auth.json.lock/held": "" }, steps: [{ wait: "demo" }, { idle: 1 }, ...anew, { remove: "agent/auth.json.lock/held" }, lock(false), { idle: 1 }, quit, { exit: true }] });
+            untouched(files);
+            expect(renewals()).toBe(0);
+        });
+    },
+    async "a model runtime shared by every session stays usable after a replacement"() {
+        await rotating(async ({ env, file, release, requests }) => {
+            release();
+            const url = `${env.PI_RATTLE_CATALOG_URL}/v1`;
+            const model = { id: "first", name: "First", api: "pi-messages", provider: "radius", baseUrl: url, reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100 };
+            const { files } = await terminal({ bare: true, args: ["--model", "radius/first"], env, files: { "agent/auth.json": JSON.stringify({ radius: { type: "oauth", access: "access", refresh: "refresh", expires: 1e14 } }),
+                "agent/models-store.json": JSON.stringify({ radius: { checkedAt: 1, source: "https://radius.pi.dev", models: [model] } }) },
+                steps: [{ wait: "first" }, { idle: 1 }, ...anew, { write: ["agent/auth.json", file] }, { send: "hello\r" }, { wait: "from radius" }, { idle: 0.3 }] });
+            renewed(files);
+            expect(requests).toContain("/v1/messages Bearer new-access");
+        });
+    },
+    async "a login's catalog refresh cut off by a session replacement reports no timeout"() {
+        await rotating(async ({ env }) => {
+            const { raw, parts } = await terminal({ env, steps: [{ wait: "demo" }, { idle: 1 }, ...signIn, { wait: "Saved API key for Radius" }, { idle: 0.5 }, ...anew, { idle: 15 }, { send: "x" }] });
+            expect(parts.at(-2)).toContain("New session started");
+            expect(raw).not.toContain("timed out");
+            expect(raw).not.toContain("could not be refreshed");
+        }, () => {});
+    },
+    async "recovers without letting the stalled refresh overwrite the newer snapshot"() {
+        const mine = { providers: { mine: { baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "$NEW_KEY", models: [{ id: "own" }] } } };
+        await modelLists((response, count) => { setTimeout(() => offered(response, ["stale"]), count === 1 ? 5000 : 0); }, async (env) => {
+            const { parts } = await terminal({ bare: true, env: { ...env, OPENAI_API_KEY: null }, files: { ...onlyOther, "agent/models.json": JSON.stringify(mine), "agent/auth.json": JSON.stringify({ radius: { type: "api_key", key: "old" } }) },
+                // The refresh of the start works for the account that is signed out before the answer comes.
+                steps: [{ idle: 1.5 }, { send: "/logout\r" }, { wait: "Radius" }, { idle: 0.2 }, { send: "\r" }, { wait: "Removed stored API key" }, { send: "/login mine\r" }, { wait: "Enter" }, { idle: 0.2 }, { send: "own-key\r" }, { wait: "Saved API key" }, { idle: 5 },
+                    { send: "/login\r" }, { wait: "Sign in with an API key" }, { idle: 0.2 }, { send: "\u001b[B\r" }, { wait: "Radius" }, { idle: 0.2 }, { send: "mine" }, { idle: 0.3 }, { send: "\u001b" }] });
+            expect(parts.at(-4)).toMatch(/Radius\b(?!.*✓)/);
+            expect(parts.at(-2)).toMatch(/mine.*✓/);
+        });
+    },
+    async "does not let a stale failure overwrite newer availability error state"() {
+        await modelLists((response, count) => {
+            // The refresh of the start fails after that of the sign-in is through.
+            if (count === 1) setTimeout(() => response.writeHead(500).end(), 5000);
+            else offered(response, ["fast"]);
+        }, async (env) => {
+            const { raw, parts } = await terminal({ env: { ...env, OPENAI_API_KEY: null, RADIUS_API_KEY: "ambient" }, steps: [{ wait: "demo" }, { idle: 0.5 }, ...signIn, { wait: "Saved API key for Radius" }, { idle: 6 },
+                { send: "/model fast\r" }, { wait: "Model: fast" }, { send: "x" }] });
+            expect(raw).not.toContain("ould not");
+            expect(parts.at(-2)).toContain("Model: fast");
+        });
+    },
+    async "does not let a stale provider-scoped failure overwrite a newer availability pass"() {
+        await modelLists((response, count) => {
+            if (count === 1) setTimeout(() => response.writeHead(500).end(), 4000);
+            else offered(response, ["fast"]);
+        }, async (env) => {
+            const { parts } = await terminal({ env: { ...env, OPENAI_API_KEY: null }, steps: [{ wait: "demo" }, { idle: 0.5 }, ...signIn, { wait: "Saved API key for Radius" }, { idle: 0.3 },
+                { send: "/model\r" }, { wait: "fast" }, { idle: 0.3 }, { send: "\u001b" }, { idle: 4.5 }, { send: "/model fast\r" }, { wait: "Model: fast" }, { send: "/model\r" }, { wait: "fast" }, { idle: 0.5 }, { send: "\u001b" }] });
+            // The sign-in says that its own refresh failed, but the selector has no error to show.
+            expect(parts.at(-2)).toContain("fast");
+            expect(parts.at(-2)).not.toContain("ould not");
+        });
+    },
+    async "does not subscribe from the stale startup rebind"() {
+        // The first session is still starting when the user asks for another.
+        const slow = `export default (pi) => {
+            let starts = 0;
+            pi.on("session_start", async (event) => {
+                if (starts++ === 0) await new Promise((resolve) => setTimeout(resolve, 1500));
+                pi.setSessionName(event.reason);
+            });
+        };`;
+        const { raw, parts } = await terminal({ files: { "agent/extensions/slow.ts": slow }, steps: [{ idle: 0.7 }, { send: "/new\r" }, { wait: "New session started" }, { idle: 0.5 },
+            { send: "hello\r" }, { wait: "fixture reply" }, { idle: 0.5 }, { send: "x" }] });
+        expect(parts.at(-2)!.match(/fixture reply/g)).toHaveLength(1);
+        const titles = [...raw.matchAll(/\u001b\]0;([^\u0007\u001b]*)/g)].map((match) => match[1]!);
+        expect(titles.at(-1)).toContain("new");
+        expect(titles.slice(titles.findIndex((title) => title.includes("new"))).some((title) => title.includes("startup"))).toBe(false);
     },
     async "matches the availability snapshot without starting a catalog refresh"() {
         await modelLists(laterStalls, async (env, seen) => {

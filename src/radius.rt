@@ -8,11 +8,13 @@ use crate::json::{self, Value};
 use crate::oauth::{self, form_field};
 use crate::storage;
 use crate::wire::{entry, field, number, text};
+use std::cell::RefCell;
 use std::env;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::string::{String, ToString};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
@@ -135,16 +137,41 @@ fn foreign(credential: &Value, gateway: &str) -> String {
     format!("This Radius sign-in is from {}, not {}. Sign in to Radius again.", field(credential, "gateway").unwrap_or("another gateway"), origin(gateway))
 }
 
+static RENEWALS: AtomicU32 = AtomicU32::new(0);
+
+/// A renewal that may be going on. The server takes the old token only once, so the new one must be stored before the program ends.
+struct Renewal;
+
+impl Renewal {
+    fn begin() -> Self {
+        RENEWALS.fetch_add(1, Ordering::SeqCst);
+        Renewal
+    }
+}
+
+impl Drop for Renewal {
+    fn drop(&mut self) { RENEWALS.fetch_sub(1, Ordering::SeqCst); }
+}
+
+/// Waits until the renewals that are going on are stored. Call it before the program ends.
+pub fn settle() {
+    while RENEWALS.load(Ordering::SeqCst) != 0 { thread::sleep(Duration::from_millis(2)); }
+}
+
 /// The token of an account for requests. One that is about to expire is renewed first, by one program at a time.
-/// Without one, the user signed out meanwhile.
-pub fn access(agent_dir: &PathBuf, id: &str, gateway: &str, credential: &Value) -> Result<Option<String>, String> {
+/// Without one, the user signed out meanwhile. No renewal begins once `going` returns false, but one that began goes on.
+pub fn access(agent_dir: &PathBuf, id: &str, gateway: &str, credential: &Value, going: &mut dyn FnMut() -> bool) -> Result<Option<String>, String> {
     let derived = |credential: &Value| match field(credential, "access").filter(|_| is_own(credential, gateway)) {
         Some(access) => Ok(Some(String::from(access))),
         None => Err(format!("OAuth auth derivation failed for {}: {}", id, foreign(credential, gateway))),
     };
     if !expires_soon(credential) { return derived(credential); }
     let mut refused = None;
-    let renewed = storage::locked_with_attempts(agent_dir, "auth.json", true, 1000, |path| {
+    let _renewal = Renewal::begin();
+    if !going() { return Err(String::from("This operation was aborted")); }
+    let going = RefCell::new(going);
+    let renewed = storage::locked_while(agent_dir, "auth.json", true, storage::PATIENT, &mut || (*going.borrow_mut())(), |path| {
+        if !(*going.borrow_mut())() { return Err("This operation was aborted"); }
         let mut stored = storage::read(path, true)?;
         let Some(current) = stored.iter().find(|(name, _)| name == id).map(|(_, value)| value.clone())
             .filter(|current| field(current, "type") == Some("oauth")) else { return Ok(None); };

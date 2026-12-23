@@ -54,11 +54,18 @@ export const nativeCases = new Map([
     ["regressions/7443-model-command-cached-match.test.ts", ["matches the availability snapshot without starting a catalog refresh", "uses a caller-owned deadline only after a cache miss"]],
     ["regressions/7027-credential-refresh-hang.test.ts", ["does not hold login behind an older stalled network catalog refresh", "completes interactive login before its bounded background refresh",
         "selects $selected from the refreshed catalog $models", "reports an empty catalog only after refresh", "preserves a model selected during refresh", "bounds refresh to 15 seconds"]],
+    ["regressions/11692-dispose-waits-for-oauth-refresh.test.ts", ["dispose waits until the rotated token from a background catalog refresh is saved",
+        "dispose waits for a refresh started on a model runtime that session replacements retired", "a retired model runtime starts no new OAuth refresh",
+        "a refresh waiting for the auth.json lock when its model runtime retires sends no token request", "a model runtime shared by every session stays usable after a replacement",
+        "a login's catalog refresh cut off by a session replacement reports no timeout"]],
+    ["regressions/7301-stalled-availability-refresh.test.ts", ["recovers without letting the stalled refresh overwrite the newer snapshot", "does not let a stale failure overwrite newer availability error state",
+        "does not let a stale provider-scoped failure overwrite a newer availability pass"]],
+    ["regressions/startup-session-rebind-duplicate-subscription.test.ts", ["does not subscribe from the stale startup rebind"]],
     ["regressions/8261-subagent-project-trust.test.ts", ["skips per-call confirmation for trusted projects", "keeps confirmation for untrusted interactive projects"]],
 ]);
 for (const [path, titles] of nativeCases) {
     const file = path.split("/").at(-1);
-    const terminal = /^(9068|7829|5943|6949|7153|7027|7443|10285)/.test(file);
+    const terminal = /^(9068|7829|5943|6949|7153|7027|7301|7443|10285|11692|startup-session-rebind)/.test(file);
     cover(file, terminal ? "interactive.run" : "rpc.get_state", titles.flatMap((title) => title.includes("$selected") ? ["selects 'deepseek-v4.1-flash' from the refreshed catalog [ 'fast', 'deepseek-v4.1-flash' ]",
         "selects 'fast' from the refreshed catalog [ 'fast', 'powerful' ]"] : title.includes("%s") ? (terminal ? ["!pwd", "!!pwd"] : title.startsWith("prefers") ? ["my-docs", "my_docs"] : ["drops", "keeps"]).map((input) => title.replace("%s", input)) : [title]));
 }
