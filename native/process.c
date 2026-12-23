@@ -472,11 +472,17 @@ int32_t pi_hash(const char *algorithm, const uint8_t *data, size_t size, uint8_t
 size_t pi_uname(int32_t field, char *text, size_t capacity) {
     struct utsname names;
     if (uname(&names)) return 0;
-    const char *value = field ? names.nodename : names.release;
+    const char *value = field == 0 ? names.release : field == 1 ? names.nodename : names.version;
     size_t length = strlen(value);
     if (length > capacity) return 0;
     memcpy(text, value, length);
     return length;
+}
+
+// Tells the programs that this one starts who started them.
+void pi_name_agent(void) {
+    setenv("PI_CODING_AGENT", "true", 1);
+    setenv("AI_AGENT", "pi", 1);
 }
 
 int32_t pi_chmod(const char *path, int32_t mode) { return chmod(path, (mode_t)mode) ? errno : 0; }

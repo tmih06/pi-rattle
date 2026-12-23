@@ -1,6 +1,8 @@
 """Drives Pi and the port through runs that are watched while they happen, and compares their screens."""
 
+import copy
 import difflib
+import email
 import http.server
 import json
 import os
@@ -16,6 +18,10 @@ import tempfile
 import termios
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
 
 from pty_screen import rendered_screen
 
@@ -36,6 +42,9 @@ class Server(http.server.ThreadingHTTPServer):
         # Model lists by provider, as status and models. A list waits for its turn until the scenario releases it.
         self.catalogs = {}
         self.released = threading.Semaphore(0)
+        # What a gateway like Radius says: its models, and one answer after the other to requests for tokens.
+        self.gateway = {}
+        self.tokens = queue.Queue()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
 
@@ -58,6 +67,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 pass
             return
         origin = f"http://127.0.0.1:{self.server.server_port}"
+        if self.path.startswith("/radius/"):
+            if self.path == "/radius/v1/config":
+                self.server.released.acquire(timeout=30)
+                return self.answer(*self.server.gateway["config"])
+            return self.answer(200, {"authorizationEndpoint": f"{origin}/authorize?old=1"})
         known = self.path == "/.well-known/oauth-authorization-server"
         body = json.dumps({"issuer": origin, "authorization_endpoint": f"{origin}/authorize", "token_endpoint": f"{origin}/token",
                            "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"]}).encode() if known else b""
@@ -74,14 +88,45 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/v1/messages":
+            asked = json.loads(body)
+            self.server.requests.put([self.headers["Authorization"], *[message_text(message) for message in asked["context"]["messages"] if message["role"] == "user"]])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            # The credits of a plan last for one prompt.
+            first = len(asked["context"]["messages"]) < 4
+            self.send_header("x-radius-credit-pool", "plan" if first else "payg")
+            self.end_headers()
+            usage = {"input": 5, "output": 2, "cacheRead": 0 if first else 15, "cacheWrite": 0, "totalTokens": 7 if first else 22, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.5}}
+            for event in ({"type": "start"}, {"type": "text_start", "contentIndex": 0}, {"type": "text_delta", "contentIndex": 0, "delta": "Hi from Radius."},
+                          {"type": "text_end", "contentIndex": 0, "content": "Hi from Radius."}, {"type": "done", "reason": "stop", "usage": usage}):
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+            return
+        if self.path == "/radius/v1/bug-reports":
+            form = email.message_from_bytes(b"Content-Type: " + self.headers["Content-Type"].encode() + b"\r\n\r\n" + body)
+            files = {part.get_filename(): part.get_payload(decode=True).decode() for part in form.get_payload()}
+            kinds = {part.get_filename(): part.get_content_type() for part in form.get_payload()}
+            self.server.requests.put([str(self.headers["Authorization"]), str(kinds), *report_lines(files)])
+            return self.answer(*self.server.gateway["reports"].pop(0))
+        if self.path.startswith("/radius/v1/artifacts?"):
+            self.server.requests.put([self.path, self.headers["Authorization"], self.headers["Content-Type"], *report_lines({"session.jsonl": body.decode()})])
+            return self.answer(*self.server.gateway["artifact"])
+        if self.path == "/radius/v1/oauth/device":
+            return self.answer(200, {"device_code": "secret", "user_code": "ABCD-EFGH", "verification_uri": f"http://127.0.0.1:{self.server.server_port}/device",
+                                     "expires_in": 60, "interval": 1})
+        if self.path == "/radius/v1/oauth/token":
+            form = urllib.parse.parse_qs(body.decode())
+            self.server.requests.put(sorted(f"{name}={'...' if name in ('code_verifier', 'redirect_uri') else value[0]}" for name, value in form.items()))
+            return self.answer(*self.server.tokens.get(timeout=30))
+        request = json.loads(body)
         self.server.requests.put([message_text(message) for message in request["messages"] if message["role"] == "user"])
         try:
             chunk = self.server.chunks.get(timeout=30)
         except queue.Empty:  # The scenario ended while this request was open.
             return
         if isinstance(chunk, int):
-            body = json.dumps({"error": {"message": "overloaded"}}).encode()
+            body = json.dumps({"error": {"message": "unknown field" if chunk == 422 else "overloaded"}}).encode()
             self.send_response(chunk)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -99,8 +144,41 @@ class Provider(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, queue.Empty):
             pass
 
+    def answer(self, status, content):
+        body = json.dumps(content).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+
     def log_message(self, *_args):
         pass
+
+
+def report_lines(files):
+    """The files of a bug report or a shared session without what differs from run to run and between the two programs."""
+    lines = []
+    for name, content in files.items():
+        lines.append(f"--- {name}")
+        documents = [json.loads(line) for line in content.splitlines()] if name.endswith("jsonl") else [json.loads(content)] if name.endswith("json") else [content]
+        for document in documents:
+            if isinstance(document, dict) and "environment" in document:
+                # Pi names Node.js here, and lists its built-in extensions as hidden ones.
+                document["environment"].update(userAgent="...", runtime="...")
+                document["extensions"] = [extension for extension in document["extensions"] if not extension["hidden"]]
+                document["environment"]["piEnvironmentVariables"] = [name for name in document["environment"]["piEnvironmentVariables"] if name != "PI_SKIP_VERSION_CHECK"]
+                document["settings"]["global"].pop("lastChangelogVersion", None)
+            text = document if isinstance(document, str) else json.dumps(document, indent=1, ensure_ascii=False)
+            text = re.sub(r"[0-9a-f]{8}-[0-9a-f-]{27}", "UUID", text)
+            text = re.sub(r'("(?:id|parentId|entryId)": )"[0-9a-f]{8}"', r'\1"ID"', text)
+            text = re.sub(r'"durationMs": \d+', '"durationMs": 0', text)
+            text = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+Z", "TIME", re.sub(r"\b\d{13}\b", "TIME", text))
+            lines += re.sub(r"127\.0\.0\.1:\d+", "HOST", re.sub(r"(/pi-live-[^/]*/)[01]/", r"\1N/", text)).split("\n")
+    return lines
 
 
 def message_text(message):
@@ -159,6 +237,10 @@ class Screen:
             "baseUrl": f"http://127.0.0.1:{self.server.server_port}/v1", "api": "openai-completions", "apiKey": "key",
             "models": models}}}))
         (agent / "settings.json").write_text(json.dumps({"quietStartup": True, **scenario.get("settings", {})}))
+        if "accounts" in scenario:
+            (agent / "auth.json").write_text(json.dumps(scenario["accounts"]))
+            (agent / "models-store.json").write_text(json.dumps({"radius": {"checkedAt": 5, "source": "https://radius.pi.dev", "models": [
+                {**listed("first"), "api": "pi-messages", "provider": "radius", "baseUrl": f"http://127.0.0.1:{self.server.server_port}/v1"}]}}))
         # The servers of an mcp.json for the agent and one for the project. Without them there is no MCP support.
         servers = scenario.get("mcp")
         if servers:
@@ -172,12 +254,23 @@ class Screen:
         env.update(scenario.get("environment", {}))
         env.update(TERM="xterm-256color", NO_COLOR="1", PI_OFFLINE="1", PI_CODING_AGENT_DIR=str(agent), HOME=str(directory),
                    SHELL="/bin/bash", PI_PACKAGE_DIR=str(pi_root / "packages/coding-agent"))
+        if "gh" in scenario:
+            programs = directory / "programs"
+            programs.mkdir()
+            (programs / "gh").write_text("#!/bin/sh\n" + scenario["gh"])
+            (programs / "gh").chmod(0o755)
+            env["PATH"] = f"{programs}:{env['PATH']}"
+        if "crashes" in scenario:
+            (agent / "crashes.json").write_text(json.dumps(scenario["crashes"]))
         if "catalogs" in scenario:
             self.server.catalogs = scenario["catalogs"]
             del env["PI_OFFLINE"]
             env.update(PI_RATTLE_CATALOG_URL=f"http://127.0.0.1:{self.server.server_port}", PI_SKIP_VERSION_CHECK="1")
             if self.name == "Pi":
                 command = [command[0], "--import", str(root / "tests/catalog-preload.mjs"), *command[1:]]
+        self.server.gateway = copy.deepcopy(scenario.get("gateway", {}))
+        for answer in self.server.gateway.get("tokens", []):
+            self.server.tokens.put(answer)
         extensions = []
         for index, extension in enumerate(scenario.get("extensions", [])):
             path = pi_root / "packages/coding-agent/examples/extensions" / extension
@@ -188,7 +281,7 @@ class Screen:
         self.master, slave = pty.openpty()
         termios.tcsetwinsize(slave, (ROWS, 100))
         self.child = subprocess.Popen([*command, *scenario.get("arguments", ["--model", "fixture/demo"]), *([] if servers else ["--no-extensions"]), *extensions, *([] if servers else ["--no-mcp"]),
-                                       "--no-session", "--tui-mode", scenario.get("mode", "regular")], stdin=slave, stdout=slave, stderr=slave, cwd=project, env=env, process_group=0)
+                                       *([] if scenario.get("saved") else ["--no-session"]), "--tui-mode", scenario.get("mode", "regular")], stdin=slave, stdout=slave, stderr=slave, cwd=project, env=env, process_group=0)
         os.close(slave)
         self.output = bytearray()
         self.wait(scenario.get("ready", "demo"))
@@ -229,7 +322,12 @@ class Screen:
             row = re.sub(r'^("?)~/project', r"\1PROJECT", row)
             row = re.sub(r"127\.0\.0\.1:\d+", "HOST", row)
             # Each sign-in has its own address, which fills several rows.
-            row = re.sub(r"(\"| )[\w%&=.:/?+-]{40,}(?= *\")", r"\1ADDRESS", row) if self.signs_in else row
+            if self.signs_in:
+                row = re.sub(r"^\"> [\w%&=.:/?+-]{40,}.*", "ADDRESS", row)
+                row = re.sub(r"(\"| )[\w%&=.:/?+-]{40,}(?= *\")", r"\1ADDRESS", row)
+                row = re.sub(r"^\" [0-9a-f-]{1,40} +\".*", "ADDRESS", row)
+            # The names of Pi's partners change their colors while they are selected.
+            row = re.sub(r"^(\" → (?:Sign in with )?(?:Radius|OpenRouter).*\").*", r"\1", row)
             rows.append(re.sub(r"(/pi-live-[^/]*/)[01]/", r"\1N/", row))
         return rows
 
@@ -272,6 +370,28 @@ class Screen:
             elif kind == "release":
                 for _ in range(values[0]):
                     self.server.released.release()
+            elif kind == "browser":
+                # The user allows the sign-in, and the browser goes back to the program, or the user copies where it was sent.
+                address = re.findall(rb"\x1b\]8;[^;]*;(http://[^\x1b\x07]*/authorize[^\x1b\x07]*)", self.output)[-1].decode()
+                asked = {name: value[0] for name, value in urllib.parse.parse_qs(urllib.parse.urlsplit(address).query).items()}
+                target = asked["redirect_uri"] + "?" + urllib.parse.urlencode({"state": asked["state"], **values[0]})
+                if len(values) > 1:
+                    os.write(self.master, f"\x1b[200~{target}\x1b[201~".encode())
+                else:
+                    try:
+                        status = urllib.request.urlopen(target, timeout=10).status
+                    except urllib.error.HTTPError as error:
+                        status = error.code
+                    frames.append([f"{status} {sorted(set(asked) - {'state'})}\n"])
+            elif kind == "file":
+                kept = json.dumps(json.loads((self.agent / values[0]).read_text()), indent=2)
+                frames.append([re.sub(r"\d{13}", "TIME", re.sub(r"127\.0\.0\.1:\d+", "HOST", line)) + "\n" for line in kept.split("\n")])
+            elif kind == "archive":
+                path, = (self.agent.parent / "project").glob("pi-bug-report-*.zip")
+                with zipfile.ZipFile(path) as archive:
+                    assert archive.testzip() is None
+                    frames.append([line + "\n" for line in report_lines({name: archive.read(name).decode() for name in archive.namelist()})])
+                path.unlink()
             elif kind == "sleep":
                 self.pump(values[0])
             elif kind == "screen":
@@ -312,6 +432,15 @@ def listed(id, **changes):
     """A model as pi.dev lists it."""
     return {"id": id, "name": f"Name of {id}", "api": "openai-completions", "baseUrl": "http://127.0.0.1:9/v1", "reasoning": False, "input": ["text"],
             "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0}, "contextWindow": 1000, "maxTokens": 100, **changes}
+
+
+# Two that the program told of before, one that is new, and one that is no record.
+CRASHES = [{"timestamp": "2100-01-01T10:20:30.000Z", "version": "1.0.0", "kind": kind, "message": message, "stack": None, "sessionFile": None, "cwd": "/", **more}
+           for kind, message, more in (("fatal_error", "first", {"notified": True}), ("terminal_lost", "gone", {}), ("fatal_error", "last", {"notified": True}))] + [{}]
+# A gateway like Radius, and the account that a sign-in gives.
+GATEWAY = {"catalogs": {}, "signs in": True}
+OFFERED = {"baseUrl": "http://127.0.0.1:9/v1", "models": [{key: value for key, value in listed(id).items() if key not in ("api", "baseUrl")} for id in ("first", "second")]}
+TOKENS = {"access_token": "access", "refresh_token": "refresh", "expires_in": 3600, "scope": "gateway offline_access"}
 
 
 def after_each(*keys):
@@ -490,6 +619,57 @@ SCENARIOS = {
     "signing in while the lists are down": {"catalogs": {"openai": (500, []), "groq": (404, [])}, "steps": [
         ("type", "/login openai\r"), ("sleep", 0.3), ("type", "\x1b[B\r"), ("sleep", 0.3), ("type", "secret\r"), ("wait", "using cached"), ("screen",),
         ("type", "/login groq\r"), ("sleep", 0.3), ("type", "\r"), ("sleep", 0.3), *after_each("secret\r")]},
+    "signing in to Radius with the browser": {**GATEWAY, "gateway": {"config": (200, OFFERED), "tokens": [(200, TOKENS)]}, "steps": [
+        ("type", "/login radius\r"), ("sleep", 0.3), ("screen",), ("type", "\r"), ("sleep", 0.3), ("screen",), ("type", "\r"), ("wait", "to cancel"), ("screen",),
+        ("browser", {"code": "one"}), ("wait", "Configure"), ("prompts",), ("screen",), ("file", "auth.json"), ("type", "\r"), ("wait", "Reloaded"), ("screen",), ("file", "mcp.json"),
+        ("release", 9), ("sleep", 1), *after_each("/model second\r", "\x1b"), ("file", "models-store.json")]},
+    "signing in to Radius by hand": {**GATEWAY, "gateway": {"config": (500, {}), "tokens": [(200, TOKENS)]}, "steps": [
+        ("type", "/login\r"), ("sleep", 0.3), ("screen",), ("type", "\x1b[B\x1b[B\r"), ("sleep", 0.3), ("type", "\r"), ("wait", "to cancel"),
+        ("browser", {"code": "one"}, "by hand"), ("sleep", 0.3), ("screen",), ("type", "\r"), ("wait", "Configure"), ("prompts",), ("screen",), *after_each("\x1b"),
+        ("release", 9), ("sleep", 1), ("screen",), *after_each("/logout\r", "\r")]},
+    "signing in to Radius with a code": {**GATEWAY, "gateway": {"config": (200, OFFERED), "tokens": [(400, {"error": "authorization_pending"}), (200, TOKENS)]}, "steps": [
+        ("type", "/login radius\r"), ("sleep", 0.3), ("type", "\r"), ("sleep", 0.3), ("type", "\x1b[B\r"), ("wait", "ABCD"), ("screen",),
+        ("wait", "Configure"), ("prompts",), ("prompts",), ("screen",), ("type", "\x1b"), ("sleep", 0.3), ("screen",)]},
+    "sign-ins to Radius that fail": {**GATEWAY, "gateway": {"tokens": [(400, {"error": "invalid_grant", "error_description": "No"}), (500, "x"), (400, {"error": "access_denied"})]}, "steps": [
+        ("type", "/login radius\r"), ("sleep", 0.3), ("type", "\r"), ("sleep", 0.3), *after_each("\x1b"), ("type", "\r"), ("sleep", 0.3), ("type", "\r"), ("wait", "to cancel"),
+        ("browser", {"error": "denied", "error_description": "Not you"}), ("wait", "Failed to"), ("screen",),
+        ("type", "/login radius\r"), ("sleep", 0.3), ("type", "\r"), ("sleep", 0.3), ("type", "\r"), ("wait", "to cancel"), ("browser", {"code": "one"}), ("wait", "Failed to"), ("screen",),
+        ("type", "/login radius\r"), ("sleep", 0.3), ("type", "\r"), ("sleep", 0.3), ("type", "\r"), ("wait", "to cancel"), ("type", "nonsense\r"), ("wait", "Failed to"), ("screen",),
+        ("type", "/login radius\r"), ("sleep", 0.3), ("type", "\r"), ("sleep", 0.3), ("type", "\r"), ("wait", "to cancel"), *after_each("\x1b", "\x1b"),
+    ]},
+    "sharing with Radius": {"catalogs": {}, "gateway": {"config": (200, OFFERED), "artifact": (200, {"artifact": {"canonical_url": "https://radius.pi.dev/a/1"}})},
+        "accounts": {"radius": {"type": "api_key", "key": "secret"}}, "steps": [("release", 9), *exchange("hello"),
+        ("type", "/share\r"), ("prompts",), ("wait", "Share URL"), ("screen",)]},
+    "sharing that Radius refuses": {"catalogs": {}, "gateway": {"config": (200, OFFERED), "artifact": (413, {"error": "too large"})},
+        "accounts": {"radius": {"type": "api_key", "key": "secret"}}, "steps": [("release", 9), ("type", "/share\r"), ("prompts",), ("wait", "Failed"), ("screen",)]},
+    "sharing as a gist": {"saved": True, "gh": "case $1 in auth) ;; *) test -s \"$4\" && echo \"$1 $2 $3 ${4##*/}\" >&2; sleep 1; echo https://gist.github.com/someone/abc123;; esac\n", "steps": [
+        ("type", "/share\r"), ("wait", "Failed"), ("screen",), *exchange("hello"), ("type", "/share\r"), ("wait", "Creating gist"), ("screen",), ("wait", "Share URL"), ("screen",),
+        ("type", "/share\r"), ("wait", "Creating gist"), ("type", "\x1b"), ("sleep", 0.3), ("screen",)]},
+    "sharing as a gist that fails": {"saved": True, "gh": "case $1 in auth) ;; *) echo 'HTTP 422: no space' >&2; exit 1;; esac\n", "steps": [
+        *exchange("hello"), ("type", "/share\r"), ("wait", "Failed"), ("screen",)]},
+    "sharing without an account": {"gh": "exit 1\n", "steps": [*exchange("hello"), ("type", "/share\r"), ("wait", "logged in"), ("screen",)]},
+    "a bug report as a file": {"saved": True, "settings": {"apiToken": "secret", "deviceId": "secret", "npmCommand": ["https://me:secret@example.com/a?api_key=1&b=c d"]}, "crashes": CRASHES, "steps": [
+        ("screen",), *exchange("hello"), ("type", "again\r"), ("feed", 422), ("wait", "/bug"), ("screen",), ("type", "more\r"), ("feed", 422), ("sleep", 1), ("screen",),
+        ("type", "/bug it broke\r"), ("wait", "Report a bug"), ("screen",), ("type", " badly\r"), ("wait", "Include the"), ("screen",), ("type", "\r"), ("wait", "Upload Report"), ("screen",),
+        ("type", "\r"), ("sleep", 0.5), ("screen",), ("type", "/bug\r"), ("wait", "Report a bug"), ("type", "\r"), ("wait", "Include the"), ("type", "\r"), ("wait", "Upload Report"),
+        ("type", "\x1b[B\r"), ("wait", "Report ID"), ("screen",), ("archive",)]},
+    "a bug report that is given up": {"steps": [
+        ("type", "/bug\r"), ("wait", "Report a bug"), ("type", "\x1b"), ("sleep", 0.3), ("screen",), ("type", "/bug\r"), ("wait", "Report a bug"), ("type", "\r"), ("wait", "Include the"),
+        ("type", "\x1b[B\r"), ("wait", "Attach a summary"), ("screen",), ("type", "\x1b[B\r"), ("wait", "Upload Report"), ("screen",), ("type", "\x1b[B\x1b[B\r"), ("sleep", 0.3), ("screen",)]},
+    "a bug report with a summary": {"catalogs": {}, "gateway": {"config": (200, OFFERED), "reports": [(200, {"ok": True, "bug_report": {"id": "report-1"}})]}, "arguments": ["--model", "fixture/demo"],
+        "models": [{"id": "demo", "reasoning": True}], "accounts": {"radius": {"type": "api_key", "key": "secret"}}, "steps": [("release", 9), *exchange("hello"),
+        ("type", "/bug\r"), ("wait", "Report a bug"), ("type", "odd\r"), ("wait", "Include the"), ("type", "\x1b[B\r"), ("wait", "Attach a summary"), ("type", "\r"), ("wait", "Upload Report"), ("type", "\r"),
+        ("wait", "Writing summary"), ("prompts",), ("screen",), ("feed", delta(content="It broke."), delta("stop"), END), ("prompts",), ("wait", "report-1"), ("screen",)]},
+    "a bug report that is refused": {"catalogs": {}, "gateway": {"config": (200, OFFERED), "reports": [(429, {"ok": False, "description": "Too many reports"}), (502, {})]}, "steps": [("release", 9),
+        ("type", "/bug\r"), ("wait", "Report a bug"), ("type", "\r"), ("wait", "Include the"), ("type", "\r"), ("wait", "Upload Report"), ("type", "\r"), ("prompts",), ("wait", "Upload failed"), ("screen",), ("type", "\r"),
+        ("wait", "Report ID"), ("screen",), ("archive",), ("type", "/bug\r"), ("wait", "Report a bug"), ("type", "\r"), ("wait", "Include the"), ("type", "\r"), ("wait", "Upload Report"), ("type", "\r"),
+        ("wait", "Bad Gateway"), ("screen",), ("type", "\x1b"), ("sleep", 0.3), ("screen",)]},
+    "a Radius account whose token is over": {**GATEWAY, "accounts": {"radius": {"type": "oauth", "access": "old", "refresh": "spent", "expires": 5}},
+        "gateway": {"config": (500, {}), "tokens": [(200, TOKENS)]}, "arguments": ["--model", "radius/first", "--offline"], "ready": "first", "steps": [
+        *after_each("hello\r"), ("prompts",), ("prompts",), ("type", "more\r"), ("prompts",), ("sleep", 0.5), ("screen",), ("file", "auth.json")]},
+    "a Radius account that cannot be renewed": {**GATEWAY, "accounts": {"radius": {"type": "oauth", "access": "old", "refresh": "spent", "expires": 5}},
+        "gateway": {"config": (500, {}), "tokens": [(400, {"error": "invalid_grant"})] * 9}, "arguments": ["--model", "radius/first", "--offline"], "ready": "first", "steps": [
+        *after_each("hello\r"), ("sleep", 1), ("screen",)]},
     "saved models that are gone": {"settings": {"enabledModels": ["fixture/demo", "fixture/gone:high", "fixture/oth*"]}, "steps": [
         ("screen",), ("type", "/scoped-models\r"), ("wait", "catalogs refreshed"), ("screen",), ("type", "\x1b[A"), ("sleep", 0.3), ("screen",),
         ("type", "\r"), ("sleep", 0.3), ("screen",), ("type", "\x1b"), ("sleep", 0.3), ("type", "\x10"), ("sleep", 0.3), ("screen",),

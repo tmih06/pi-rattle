@@ -68,6 +68,7 @@ pub struct Terminal {
     pressed: Option<String>,
     /// What the prompt asks for instead of a message, with the hint below it.
     question: Option<Question>,
+    suggested_report: bool,
     /// The command that edits the prompt elsewhere.
     external_editor: String,
     escape_timeout: i32,
@@ -217,6 +218,7 @@ enum TranscriptEntry {
     Status(String, StatusKind),
     NewSession,
     SessionInfo(String),
+    BugHint,
     /// Part of the header, so the space comes after it.
     ScopeNotice(String),
     MarkdownPanel(&'static str, String),
@@ -273,7 +275,11 @@ impl TranscriptEntry {
 }
 
 #[derive(Clone, Copy)]
-pub enum StatusKind { Replace, Info, Warning, Error }
+pub enum StatusKind {
+    Replace, Info, Warning, Error,
+    /// Like `Replace`, for a text that has links and is safe to write.
+    Links,
+}
 
 struct Transcript<'a> {
     view: &'a View,
@@ -329,6 +335,8 @@ struct Footer {
     provider: String,
     show_provider: bool,
     model: String,
+    /// The provider and model of the last answer that said which credits it used, and which those were.
+    credits: Option<(String, String, bool)>,
 }
 
 fn pad_row(row: &mut String, width: usize) {
@@ -502,6 +510,14 @@ impl Component for TrustRows<'_> {
     }
 }
 
+/// Makes a directory for temporary files that only the user can read.
+pub fn private_directory(prefix: &str) -> Option<PathBuf> {
+    let mut directory = format!("{}\0", env::temp_dir().join(format!("{}XXXXXX", prefix)).to_str()?).into_bytes();
+    if unsafe { pi_terminal_private_directory(directory.as_mut_ptr()) } != 0 { return None; }
+    directory.pop();
+    Some(PathBuf::from(String::from_utf8_lossy(&directory).as_ref()))
+}
+
 pub fn trust_label(trusted: bool) -> &'static str {
     if trusted { "trusted" } else { "untrusted" }
 }
@@ -615,8 +631,12 @@ impl Component for Transcript<'_> {
                         StatusKind::Error => ("\x1b[31m", "Error: ", self.pad),
                         _ => ("\x1b[2m", "", 1),
                     };
-                    let styled = format!("{}{}{}\x1b[0m", style, prefix, safe_text(text));
+                    let styled = format!("{}{}{}\x1b[0m", style, prefix, if matches!(kind, StatusKind::Links) { text.clone() } else { safe_text(text) });
                     Text::new(&styled, padding, 0).render(width, lines);
+                    continue;
+                }
+                TranscriptEntry::BugHint => {
+                    Text::new("\x1b[2mIf this looks like a pi bug, use /bug to send a report to the developers.\x1b[22m", self.pad, 0).render(width, lines);
                     continue;
                 }
                 TranscriptEntry::NewSession => {
@@ -862,7 +882,7 @@ impl Component for Transcript<'_> {
                 TranscriptEntry::NewSession | TranscriptEntry::Bash { .. } | TranscriptEntry::Summary { .. } | TranscriptEntry::WriteTool { .. } |
                 TranscriptEntry::CompactedHistory(_) | TranscriptEntry::Custom { .. } | TranscriptEntry::Skill { .. } |
                 TranscriptEntry::SearchTool { .. } | TranscriptEntry::ShellTool { .. } | TranscriptEntry::EditTool { .. } |
-                TranscriptEntry::GenericTool { .. }) {
+                TranscriptEntry::GenericTool { .. } | TranscriptEntry::BugHint) {
                 lines.push(String::new());
             }
             let text = safe_text(text);
@@ -918,7 +938,7 @@ impl Transcript<'_> {
 }
 
 /// A prompt that asks for something else than a message.
-struct Question { title: String, hint: String, problem: String }
+struct Question { title: String, about: String, hint: String, problem: String }
 
 impl Question {
     /// What comes after the prompt.
@@ -934,13 +954,17 @@ impl Question {
     }
 }
 
-struct QuestionRows<'a> { title: &'a str, prompt: &'a EditorRows, below: &'a [String] }
+struct QuestionRows<'a> { title: &'a str, about: &'a str, prompt: &'a EditorRows, below: &'a [String] }
 
 impl Component for QuestionRows<'_> {
     fn render(&self, columns: usize, lines: &mut Vec<String>) {
         lines.extend([format!("\x1b[34m{}\x1b[39m", "─".repeat(columns)), String::new()]);
         Text::new(&format!("\x1b[35m{}\x1b[39m", self.title), 1, 0).render(columns, lines);
         lines.push(String::new());
+        if !self.about.is_empty() {
+            Text::new(self.about, 1, 0).render(columns, lines);
+            lines.push(String::new());
+        }
         self.prompt.render(columns, lines);
         lines.extend_from_slice(self.below);
     }
@@ -1410,7 +1434,7 @@ impl Terminal {
         let tui = Tui::new(fullscreen).preserve_inline_height(env::var("TERMUX_VERSION").is_ok_and(|value| !value.is_empty()));
         markdown.hyperlinks = capabilities.hyperlinks;
         let mut terminal = Self { fullscreen, print_transcript_on_exit: false, tui, transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
-            editor: Editor::new(), editor_viewport: EditorViewport::default(), view: View::default(), mcp_labels: Vec::new(), keyed: 0, pressed: None, question: None, external_editor,
+            editor: Editor::new(), editor_viewport: EditorViewport::default(), view: View::default(), mcp_labels: Vec::new(), keyed: 0, pressed: None, question: None, suggested_report: false, external_editor,
             history_keys: Self::history_bindings(keybindings),
             escape: Vec::new(), escape_timeout: crate::terminal_input::escape_timeout(
                 env::var("PI_TUI_ESC_TIMEOUT").ok().as_deref(),
@@ -1460,6 +1484,9 @@ impl Terminal {
     /// What to press for an action, for the hints below a selector.
     pub fn hint(&self, action: &str, text: &str) -> String { crate::picker::hint(&self.bindings.display(action), text) }
 
+    /// Whether the terminal shows all colors instead of 256.
+    pub fn has_true_color(&self) -> bool { self.capabilities.true_color }
+
     /// Whether a key that `custom` returned is bound to the action.
     pub fn is_key(&self, action: &str, input: &str) -> bool {
         crate::keys::parse(input.as_bytes(), self.keyboard_protocol.kitty()).is_some_and(|key| self.bindings.matches(action, &key))
@@ -1495,7 +1522,19 @@ impl Terminal {
 
     pub fn set_footer(&mut self, cwd: String, stats: String, provider: &str, model: String, thinking: &str) {
         self.accent = match thinking { "minimal" | "low" => "34", "medium" => "36", "high" => "35", "xhigh" => "95", "max" => "31", _ => "2" };
-        self.footer = Footer { cwd, stats, statuses: std::mem::take(&mut self.footer.statuses), provider: String::from(provider), show_provider: self.footer.show_provider, model };
+        self.footer = Footer { cwd, stats, statuses: std::mem::take(&mut self.footer.statuses), provider: String::from(provider), show_provider: self.footer.show_provider, model,
+            credits: self.footer.credits.take() };
+    }
+
+    /// Notes whether an answer was paid from a plan, or that it did not say. Returns whether the plan was used up with it.
+    pub fn set_credits(&mut self, provider: &str, model: &str, plan: Option<bool>) -> bool {
+        let used_up = plan == Some(false) && self.uses_plan(provider, model) == Some(true);
+        self.footer.credits = plan.map(|plan| (String::from(provider), String::from(model), plan));
+        used_up
+    }
+
+    pub fn uses_plan(&self, provider: &str, model: &str) -> Option<bool> {
+        self.footer.credits.as_ref().filter(|(known, id, _)| known == provider && id == model).map(|(_, _, plan)| *plan)
     }
 
     /// Whether the footer says which provider the model belongs to.
@@ -1570,7 +1609,7 @@ impl Terminal {
         });
         let below = self.question.as_ref().map(|question| question.below(columns)).unwrap_or_default();
         let question = self.question.as_ref().zip(editor.as_ref())
-            .map(|(question, (prompt, _))| QuestionRows { title: &question.title, prompt, below: &below });
+            .map(|(question, (prompt, _))| QuestionRows { title: &question.title, about: &question.about, prompt, below: &below });
         let blocker = self.blocker.as_ref().filter(|_| selector.is_none() && question.is_none()).map(|message| Text::new(message, 1, 1));
         let selector = selector.or_else(|| blocker.as_ref().map(|text| text as &dyn Component));
         let mut controls = Container::new(Vec::new());
@@ -1651,6 +1690,13 @@ impl Terminal {
         self.render(None)
     }
 
+    /// Says once how to report an error.
+    pub fn suggest_report(&mut self) -> Result<(), &'static str> {
+        if std::mem::replace(&mut self.suggested_report, true) { return Ok(()); }
+        self.transcript.push(TranscriptEntry::BugHint);
+        self.render(None)
+    }
+
     pub fn session_info(&mut self, text: String) -> Result<(), &'static str> {
         self.transcript.push(TranscriptEntry::SessionInfo(text));
         self.render(None)
@@ -1668,7 +1714,7 @@ impl Terminal {
 
     fn push_status(&mut self, text: String, kind: StatusKind) {
         self.settled.entries = self.settled.entries.min(self.transcript.len());
-        if matches!(kind, StatusKind::Replace) && matches!(self.transcript.last(), Some(TranscriptEntry::Status(_, StatusKind::Replace))) {
+        if matches!(kind, StatusKind::Replace | StatusKind::Links) && matches!(self.transcript.last(), Some(TranscriptEntry::Status(_, StatusKind::Replace | StatusKind::Links))) {
             self.transcript.pop();
         }
         self.transcript.push(TranscriptEntry::Status(text, kind));
@@ -2706,12 +2752,7 @@ impl Terminal {
 
     fn run_editor(command: &str, text: &[u8]) -> Result<String, String> {
         let failed = |error: &str| format!("External editor failed: {}; prompt unchanged", error);
-        let mut directory = format!("{}\0", env::temp_dir().join("pi-editor-XXXXXX").to_str().unwrap_or("")).into_bytes();
-        if unsafe { pi_terminal_private_directory(directory.as_mut_ptr()) } != 0 {
-            return Err(failed("could not create a temporary directory"));
-        }
-        directory.pop();
-        let directory = PathBuf::from(String::from_utf8_lossy(&directory).as_ref());
+        let Some(directory) = private_directory("pi-editor-") else { return Err(failed("could not create a temporary directory")); };
         let file = directory.join("prompt.md");
         let edited = if fs::write(&file, text).is_err() { Err(failed("could not write the prompt")) } else {
             let mut packed = String::new();
@@ -2767,7 +2808,10 @@ impl Terminal {
     }
 
     /// Asks for a text of several lines in a prompt of its own.
-    pub fn ask(&mut self, title: &str, prefill: &str) -> Result<Option<String>, &'static str> {
+    pub fn ask(&mut self, title: &str, prefill: &str) -> Result<Option<String>, &'static str> { self.ask_about(title, "", prefill) }
+
+    /// The same with a text that says more about the question.
+    pub fn ask_about(&mut self, title: &str, about: &str, prefill: &str) -> Result<Option<String>, &'static str> {
         let hint = |action: &str, text: &str| format!("\x1b[2m{} {}\x1b[22m", self.bindings.display(action), text);
         let hint = [hint("tui.input.submit", "submit"), hint("tui.input.newLine", "newline"), hint("tui.select.cancel", "cancel"),
             hint("app.editor.external", "external editor")].join("  ");
@@ -2775,7 +2819,7 @@ impl Terminal {
         let mut autocomplete = std::mem::take(&mut self.autocomplete);
         let mut viewport = std::mem::take(&mut self.editor_viewport);
         if !prefill.is_empty() { self.set_draft(String::from(prefill)); }
-        self.question = Some(Question { title: String::from(title), hint, problem: String::new() });
+        self.question = Some(Question { title: String::from(title), about: String::from(about), hint, problem: String::new() });
         let answer = loop {
             match self.input() {
                 Ok(Some(Action::Line(line))) => break Ok(Some(line)),

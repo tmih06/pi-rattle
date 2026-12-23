@@ -41,6 +41,7 @@ for (const provider of providers) {
 	lines.push(JSON.stringify({
 		id: provider.id,
 		name: provider.name,
+		baseUrl: provider.baseUrl,
 		keyName: provider.auth.apiKey?.name,
 		env: await keyVariables(provider),
 		oauth: provider.auth.oauth && {

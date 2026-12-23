@@ -11,7 +11,7 @@ import { failures, replies } from "./provider-replies.mjs";
 const root = resolve(process.env.PI_ROOT ?? "../pi", "packages/ai");
 const { streamSimple } = await import(pathToFileURL(join(root, "dist/compat.js")));
 const { getClientIdentity } = await import(pathToFileURL(join(root, "../coding-agent/dist/core/client-identity.js")));
-const APIS = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
+const APIS = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai", "pi-messages"];
 const only = process.argv[2];
 
 const received = [];
@@ -59,7 +59,7 @@ const answer = (model, content, stopReason = "toolUse", fields = {}) => ({ role:
 const other = { api: "openai-responses", provider: "other", id: "foreign" };
 const reasoningItem = JSON.stringify({ type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "hm" }], encrypted_content: "abc" });
 const signature = { "openai-completions": "reasoning_content", "openai-responses": reasoningItem,
-    "anthropic-messages": "c2ln", "google-generative-ai": "c2ln" };
+    "anthropic-messages": "c2ln", "google-generative-ai": "c2ln", "pi-messages": "c2ln" };
 
 const transcripts = {
     plain: () => [user("hello")],
@@ -88,9 +88,9 @@ const variants = [
 
 // The JSON parsers word a syntax error differently.
 const clean = (message) => JSON.parse(JSON.stringify(message, (key, value) =>
-    key === "timestamp" || key === "durationMs" || key === "stack" ? undefined
+    key === "timestamp" || key === "timestampMs" || key === "durationMs" || key === "stack" ? undefined
         : key === "argumentsError" ? value.replace(/^.*\n/, "")
-        : key === "errorMessage" ? value.replace(/(SSE event \S+: ).*(; data=)/, "$1$2") : value));
+        : key === "errorMessage" ? value?.replace(/(SSE event \S+: ).*(; data=)/, "$1$2") : value));
 async function upstream(model, messages, options) {
     const stream = streamSimple(model, { messages }, { ...options, identity: getClientIdentity() });
     for await (const event of stream) void event;
@@ -149,6 +149,8 @@ try {
             }
         }
     }
+    // A gateway can end its address with a slash, and be another one than Radius.
+    models.push({ ...models.find((model) => model.api === "pi-messages"), id: "mine", provider: "own", baseUrl: `${origin}/v1/` });
     const seen = new Set();
     for (const model of models) {
         for (const [index, variant] of variants.entries()) {

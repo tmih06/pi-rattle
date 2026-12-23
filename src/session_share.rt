@@ -1,0 +1,92 @@
+#![dialect(Rust)]
+
+//! `/share`: puts the session where others can look at it, with an account at Radius or else as a secret gist.
+
+use crate::json::{self, Value};
+use crate::picker::Waiting;
+use crate::process::{capture, Capture, Captured};
+use crate::radius;
+use crate::terminal::{safe_text, StatusKind, Terminal};
+use crate::terminal_image::hyperlink;
+use crate::wire::{field, text};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+const VIEWER: &str = "https://pi.dev/session/";
+
+/// What came of it.
+pub enum Outcome { Shared(String), Cancelled, Failed(String) }
+
+impl Outcome {
+    pub fn show(self, terminal: &mut Terminal) -> Result<(), &'static str> {
+        match self {
+            Self::Shared(message) => terminal.status(message, StatusKind::Links),
+            Self::Cancelled => terminal.status(String::from("Share cancelled"), StatusKind::Replace),
+            Self::Failed(error) => terminal.status(error, StatusKind::Error),
+        }
+    }
+}
+
+fn link(url: &str) -> String { hyperlink(&safe_text(url), &safe_text(url)) }
+
+/// Uploads the records of a session for the organization of the account with `key`.
+pub fn upload(terminal: &mut Terminal, key: &str, records: &str) -> Outcome {
+    let waiting = Waiting::new(terminal, "Uploading to Radius...");
+    let answer = radius::send(None, "/v1/artifacts?visibility=organization&title=Pi+session", Some(key), "application/x-ndjson", records, &mut || waiting.goes_on());
+    if waiting.stopped() { return Outcome::Cancelled; }
+    let failed = |error: &str| Outcome::Failed(format!("Failed to upload Radius artifact: {}", error));
+    let response = match answer { Ok(response) => response, Err(error) => return failed(&error) };
+    let content = std::str::from_utf8(&response.body).ok().and_then(|body| json::parse(body).ok()).unwrap_or(Value::Null);
+    let artifact = json::get(&content, "artifact").filter(|_| (200..300).contains(&response.status));
+    match artifact.and_then(|artifact| field(artifact, "canonical_url")) {
+        Some(url) => Outcome::Shared(format!("Share URL: {}", link(url))),
+        None => failed(&field(&content, "error").filter(|error| !error.is_empty()).map(String::from).unwrap_or_else(|| response.problem())),
+    }
+}
+
+/// Makes a gist of the page that `export` writes to the path that it is given.
+pub fn gist(terminal: &mut Terminal, cwd: &PathBuf, export: &mut dyn FnMut(&str) -> Result<(), &'static str>) -> Outcome {
+    let cwd = cwd.to_str().unwrap_or("/");
+    let gh = |args: &[&str], going: &mut dyn FnMut() -> bool| capture(args, Capture { cwd, ..Default::default() }, &mut || !going());
+    if !gh(&["gh", "auth", "status"], &mut || true).is_ok_and(|answer| answer.code == Some(0)) {
+        return Outcome::Failed(String::from("GitHub CLI is not logged in. Run 'gh auth login' first."));
+    }
+    let Some(directory) = crate::terminal::private_directory("pi-share-") else {
+        return Outcome::Failed(String::from("Failed to export session: could not create a temporary directory"));
+    };
+    let page = directory.join("session.html");
+    let page = page.to_str().unwrap_or("");
+    let outcome = if let Err(error) = export(page) { Outcome::Failed(format!("Failed to export session: {}", error)) } else {
+        let waiting = Waiting::new(terminal, "Creating gist...");
+        let answer = gh(&["gh", "gist", "create", "--public=false", page], &mut || waiting.goes_on());
+        if waiting.stopped() { Outcome::Cancelled } else { gist_outcome(answer) }
+    };
+    let _ = fs::remove_dir_all(&directory);
+    outcome
+}
+
+fn gist_outcome(answer: Result<Captured, i32>) -> Outcome {
+    let Ok(answer) = answer else { return Outcome::Failed(String::from("Failed to create gist: spawn gh ENOENT")); };
+    let said = |bytes: &Vec<u8>| String::from(String::from_utf8_lossy(bytes).trim());
+    if answer.code != Some(0) {
+        let error = said(&answer.errors);
+        return Outcome::Failed(format!("Failed to create gist: {}", if error.is_empty() { "Unknown error" } else { &error }));
+    }
+    let url = said(&answer.output);
+    let id = url.rsplit('/').next().unwrap_or("");
+    if id.is_empty() { return Outcome::Failed(String::from("Failed to parse gist ID from gh output")); }
+    let viewer = env::var("PI_SHARE_VIEWER_URL").ok().filter(|url| !url.is_empty()).unwrap_or_else(|| String::from(VIEWER));
+    Outcome::Shared(format!("Share URL: {}\nGist: {}", link(&format!("{}#{}", viewer, id)), link(&url)))
+}
+
+/// What the viewer of a session shows besides the conversation: the system prompt and the tools.
+pub fn presentation(prompt: &str, tools: &[Value]) -> Value {
+    let tools = tools.iter().map(|tool| {
+        let part = |name: &str| (String::from(name), json::get(tool, name).cloned().unwrap_or(Value::Null));
+        Value::Object(vec![part("name"), part("description"), part("parameters")])
+    }).collect();
+    Value::Object(vec![(String::from("systemPrompt"), text(prompt)), (String::from("tools"), Value::Array(tools))])
+}

@@ -2,10 +2,13 @@
 
 // Selectors that need no more than a title and a list of options, and what the larger ones share.
 
+use crate::brand::shine;
 use crate::editor::Editor;
 use crate::terminal::{safe_text, Press, Terminal};
-use crate::tui::{Component, Input, Text};
+use crate::tui::{Component, Input, Loader, Text};
+use std::cell::{Cell, RefCell};
 use std::string::String;
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 pub fn muted(text: &str) -> String { format!("\x1b[2m{}\x1b[22m", text) }
@@ -24,10 +27,14 @@ pub fn input_row(editor: &Editor, columns: usize, lines: &mut Vec<String>) {
 
 struct Options<'a> {
     title: &'a str,
+    about: &'a str,
     options: &'a [String],
     selected: usize,
     /// Whether the options have colors of their own.
     styled: bool,
+    shining: &'a str,
+    started: Instant,
+    direct: bool,
 }
 
 impl Component for Options<'_> {
@@ -37,12 +44,18 @@ impl Component for Options<'_> {
         for line in self.title.split('\n') {
             Text::new(&format!("\x1b[35m\x1b[1m{}\x1b[22m\x1b[39m", safe_text(line)), 1, 0).render(columns, lines);
         }
+        if !self.about.is_empty() {
+            lines.push(String::new());
+            Text::new(&safe_text(self.about), 1, 0).render(columns, lines);
+        }
         lines.push(String::new());
         let start = self.selected.saturating_sub(5).min(self.options.len().saturating_sub(10));
         let end = (start + 10).min(self.options.len());
         for index in start..end {
             let option = if self.styled { self.options[index].clone() } else { safe_text(&self.options[index]) };
-            let row = if index == self.selected { accent(&format!("→ {}", option)) } else { format!("  {}", option) };
+            let shining = self.options[index].strip_prefix(self.shining).filter(|_| index == self.selected && !self.shining.is_empty())
+                .and_then(|rest| Some(format!("{}{}{}", accent("→ "), shine("radius", self.shining, self.started.elapsed().as_secs_f64(), self.direct)?, rest)));
+            let row = if let Some(row) = shining { row } else if index == self.selected { accent(&format!("→ {}", option)) } else { format!("  {}", option) };
             Text::new(&row, 1, 0).render(columns, lines);
         }
         if start > 0 || end < self.options.len() {
@@ -57,23 +70,72 @@ impl Component for Options<'_> {
 
 /// Asks the user to pick one of a few options, or none.
 pub fn choose(terminal: &mut Terminal, title: &str, options: &[String]) -> Result<Option<usize>, &'static str> {
-    pick(terminal, title, options, false)
+    pick(terminal, title, "", options, false, "")
 }
 
-/// The same for options that have colors of their own.
-pub fn choose_styled(terminal: &mut Terminal, title: &str, options: &[String]) -> Result<Option<usize>, &'static str> {
-    pick(terminal, title, options, true)
+/// The same with a line that says what the choice is about.
+pub fn choose_described(terminal: &mut Terminal, title: &str, about: &str, options: &[String]) -> Result<Option<usize>, &'static str> {
+    pick(terminal, title, about, options, false, "")
 }
 
-fn pick(terminal: &mut Terminal, title: &str, options: &[String], styled: bool) -> Result<Option<usize>, &'static str> {
+/// The same for options that have colors of their own. The one that starts with `shining` shines like Radius.
+pub fn choose_styled(terminal: &mut Terminal, title: &str, options: &[String], shining: &str) -> Result<Option<usize>, &'static str> {
+    pick(terminal, title, "", options, true, shining)
+}
+
+fn pick(terminal: &mut Terminal, title: &str, about: &str, options: &[String], styled: bool, shining: &str) -> Result<Option<usize>, &'static str> {
     let mut selected = 0usize;
+    let (started, direct) = (Instant::now(), terminal.has_true_color());
     loop {
-        match terminal.press(&Options { title, options, selected, styled })? {
+        match terminal.press(&Options { title, about, options, selected, styled, shining, started, direct })? {
             Press::Up | Press::Byte(b'k') => selected = selected.saturating_sub(1),
             Press::Down | Press::Byte(b'j') => selected = (selected + 1).min(options.len().saturating_sub(1)),
             Press::Submit if !options.is_empty() => return Ok(Some(selected)),
             Press::Cancel | Press::Closed => return Ok(None),
             _ => (),
         }
+    }
+}
+
+/// Shows that something is going on until it is done or the user stops it.
+pub struct Waiting<'t> {
+    terminal: RefCell<&'t mut Terminal>,
+    message: String,
+    started: Instant,
+    drawn: Cell<Option<Instant>>,
+    stopped: Cell<bool>,
+}
+
+impl<'t> Waiting<'t> {
+    pub fn new(terminal: &'t mut Terminal, message: &str) -> Self {
+        Self { terminal: RefCell::new(terminal), message: String::from(message), started: Instant::now(), drawn: Cell::new(None), stopped: Cell::new(false) }
+    }
+
+    /// Whether the user stopped it.
+    pub fn stopped(&self) -> bool { self.stopped.get() }
+
+    /// Draws it anew and takes the keys that were pressed. Returns false once the user stopped it.
+    pub fn goes_on(&self) -> bool {
+        if self.stopped.get() { return false; }
+        if self.drawn.get().is_some_and(|drawn| drawn.elapsed() < Duration::from_millis(30)) { return true; }
+        self.drawn.set(Some(Instant::now()));
+        let mut terminal = self.terminal.borrow_mut();
+        let columns = terminal.columns();
+        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        let mut rows = vec![border.clone()];
+        let mut loader = Loader::new(&accent, &muted);
+        loader.message = &self.message;
+        loader.start(0);
+        loader.tick(self.started.elapsed().as_millis() as u64);
+        loader.render(columns, &mut rows);
+        rows.push(String::new());
+        Text::new(&terminal.hint("tui.select.cancel", "cancel"), 1, 0).render(columns, &mut rows);
+        rows.extend([String::new(), border]);
+        let stopped = match terminal.custom(rows, Duration::ZERO) {
+            Ok(Some(keys)) => keys.iter().any(|key| terminal.is_key("tui.select.cancel", key)),
+            _ => true,
+        };
+        self.stopped.set(stopped);
+        !stopped
     }
 }

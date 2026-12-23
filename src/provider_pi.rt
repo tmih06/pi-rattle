@@ -1,0 +1,260 @@
+#![dialect(Rust)]
+
+// Pi's own message protocol, which the Radius gateway speaks, as in Pi's packages/ai/src/api/pi-messages.ts.
+
+use crate::http;
+use crate::json::{self, Value};
+use crate::provider::{Options, Request};
+use crate::reply::{Block, Kind, Reply};
+use crate::sse::Event;
+use crate::wire::{self, entry, field, list, object, text};
+use std::env;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+pub struct Reader { provider: String, ended: bool }
+
+pub fn request(model: &Value, messages: &[Value], options: &Options<'_>) -> Result<(Request, Reader), String> {
+    let provider = field(model, "provider").unwrap_or("");
+    if options.key().is_empty() { return Err(format!("No API key provided for provider \"{}\"", provider)); }
+    let mut request = Request::new(model, "/messages");
+    request.header("Authorization", &format!("Bearer {}", options.key()));
+    request.header("Accept", "text/event-stream");
+    let mut asked = Vec::new();
+    for name in ["temperature", "maxTokens", "reasoning"] {
+        if let Some(value) = options.get(name) { asked.push(entry(name, value.clone())); }
+    }
+    // The gateway has a default of its own.
+    let cache = options.text("cacheRetention").or_else(|| env::var("PI_CACHE_RETENTION").is_ok_and(|value| value == "long").then_some("long"));
+    if let Some(cache) = cache { asked.push(entry("cacheRetention", text(cache))); }
+    for name in ["sessionId", "toolChoice"] {
+        if let Some(value) = options.get(name) { asked.push(entry(name, value.clone())); }
+    }
+    request.set("model", text(field(model, "id").unwrap_or("")));
+    request.set("context", object([("messages", Value::Array(messages.to_vec()))]));
+    request.set("options", Value::Object(asked));
+    Ok((request, Reader { provider: String::from(provider), ended: false }))
+}
+
+impl Reader {
+    pub fn event(&mut self, event: &Event, reply: &mut Reply) -> Result<bool, String> {
+        let data = event.data.trim();
+        if data.is_empty() || data == "[DONE]" { return Ok(true); }
+        let event = json::parse(data).map_err(|_| crate::json_errors::describe(data).unwrap_or_else(|| String::from("Unexpected end of JSON input")))?;
+        let kind = field(&event, "type").unwrap_or("");
+        let index = match json::get(&event, "contentIndex") {
+            None => 0,
+            Some(given) => {
+                let next = reply.blocks.len() + usize::from(kind.ends_with("_start"));
+                wire::count(Some(given)).map(|index| index as usize).filter(|index| *index < next)
+                    .ok_or_else(|| format!("Invalid contentIndex {} in pi-messages {} event", json::stringify(given), kind))?
+            }
+        };
+        let given = |name: &str| field(&event, name).unwrap_or("");
+        match kind {
+            "text_start" => { reply.begin(Block::new(Kind::Text)); }
+            "thinking_start" => { reply.begin(Block::new(Kind::Thinking)); }
+            "toolcall_start" => { reply.begin(Block::call(given("id"), given("toolName"))); }
+            "text_delta" | "thinking_delta" | "toolcall_delta" => reply.append(index, given("delta")),
+            "text_end" | "thinking_end" => {
+                let block = &mut reply.blocks[index];
+                block.text = String::from(given("content"));
+                block.signature = field(&event, "contentSignature").map(String::from);
+                block.redacted = matches!(json::get(&event, "redacted"), Some(Value::Bool(true)));
+                reply.end(index);
+            }
+            "toolcall_end" => {
+                let block = &mut reply.blocks[index];
+                if let Some(call) = json::get(&event, "toolCall") {
+                    if let Some(id) = field(call, "id") { block.id = String::from(id); }
+                    if let Some(name) = field(call, "name") { block.name = String::from(name); }
+                    if let Some(arguments) = json::get(call, "arguments") {
+                        block.arguments = Some(arguments.clone());
+                        block.text.clear();
+                    }
+                    if let Some(signature) = field(call, "thoughtSignature") { block.signature = Some(String::from(signature)); }
+                    if let Some(namespace) = json::get(call, "namespace") { block.namespace = Some(namespace.clone()); }
+                }
+                reply.end(index);
+            }
+            "done" | "error" => {
+                self.ended = true;
+                // The gateway can leave out the end of a call, which then has what arrived of it.
+                for block in reply.blocks.iter_mut().filter(|block| block.kind == Kind::Tool && block.arguments.is_none()) {
+                    block.arguments = Some(crate::tool_arguments::partial(&block.text));
+                    block.text.clear();
+                }
+                reply.stop = Some(match given("reason") { "length" => "length", "toolUse" => "toolUse", "aborted" => "aborted", "error" => "error", _ => "stop" });
+                reply.reported_usage = json::get(&event, "usage").cloned();
+                let named = |name: &str| field(&event, name).map(String::from);
+                (reply.id, reply.answered_by, reply.effort) = (named("responseId"), named("responseModel"), named("providerThinkingLevel"));
+                // Without words of the gateway, the message has none either.
+                if kind == "error" { reply.error = Some(named("errorMessage").unwrap_or_default()); }
+                if let Some(rewrite) = json::get(&event, "rewrite") { reply.note("pi_messages_rewrite", None, rewrite.clone()); }
+                return Ok(false);
+            }
+            _ => (),
+        }
+        Ok(true)
+    }
+
+    pub fn end(self) -> Result<(), String> {
+        if self.ended { Ok(()) } else { Err(format!("{} stream ended without a terminal event", self.provider)) }
+    }
+}
+
+/// An HTTP error, which the message also keeps in full.
+pub fn status_error(model: &Value, response: &http::Response, reply: &mut Reply) -> String {
+    let body = String::from_utf8_lossy(&response.body).to_string();
+    let error = json::parse(&body).ok().and_then(|parsed| json::get(&parsed, "error").filter(|error| matches!(error, Value::Object(_))).cloned());
+    let part = |name: &str| error.as_ref().and_then(|error| field(error, name));
+    let code = part("code");
+    let message = format!("{} {}: {}{}", response.status, response.reason, part("message").unwrap_or(&body),
+        code.map_or_else(String::new, |code| format!(" ({})", code)));
+    let mut details = vec![entry("version", Value::Number(String::from("1"))), entry("provider", text(field(model, "provider").unwrap_or(""))),
+        entry("model", text(field(model, "id").unwrap_or(""))), entry("url", Value::Text(format!("{}/messages", crate::provider::base_url(model)))),
+        entry("status", Value::Number(response.status.to_string())), entry("statusText", text(&response.reason))];
+    details.push(match &error {
+        Some(error) => entry("error", error.clone()),
+        None if wire::units(&body) > 8192 => entry("body", Value::Text(format!("{}…", wire::clip(&body, 8192)))),
+        None => entry("body", Value::Text(body.clone())),
+    });
+    details.push(entry("timestampMs", Value::Number(crate::reply::now().to_string())));
+    let mut thrown = vec![entry("name", text("PiMessagesResponseError")), entry("message", text(&message))];
+    if let Some(code) = code { thrown.push(entry("code", text(code))); }
+    reply.diagnostics.push(Value::Object(vec![entry("type", text("pi_messages_response_failure")),
+        entry("timestamp", Value::Number(crate::reply::now().to_string())), entry("error", Value::Object(thrown)), entry("details", Value::Object(details))]));
+    message
+}
+
+const DECISION: &str = "Pi Decision";
+const IMAGE: &str = "Pi Image";
+
+fn is_record(value: Option<&Value>) -> bool { matches!(value, Some(Value::Object(_))) }
+
+/// What `pi-decision` and `pi-image` requests carry besides the model and the options.
+pub fn media_body(model: &Value, context: &Value, options: &Value, session: &str, images: bool) -> Result<Vec<(String, Value)>, String> {
+    let label = if images { IMAGE } else { DECISION };
+    let given = |name: &str| entry(name, json::get(context, name).cloned().unwrap_or(Value::Null));
+    let shown = if images { list(context, "input").iter().any(|block| field(block, "type") == Some("image")) } else { !list(context, "images").is_empty() };
+    if shown && !wire::accepts_images(model) { return Err(format!("{} model {} does not support image input", label, field(model, "id").unwrap_or(""))); }
+    let mut asked = Vec::new();
+    if images {
+        for name in ["aspectRatio", "size"] { if let Some(value) = json::get(options, name) { asked.push(entry(name, value.clone())); } }
+    }
+    if !session.is_empty() { asked.push(entry("sessionId", text(session))); }
+    if images { if let Some(value) = json::get(options, "metadata") { asked.push(entry("metadata", value.clone())); } }
+    let content = if images { vec![given("input")] } else {
+        let mut content = vec![given("state")];
+        if shown { content.push(given("images")); }
+        content.push(given("questions"));
+        content
+    };
+    let mut body = vec![entry("model", text(field(model, "id").unwrap_or(""))), entry("context", Value::Object(content))];
+    if !asked.is_empty() { body.push(entry("options", Value::Object(asked))); }
+    Ok(body)
+}
+
+/// The usage that a gateway reports in Pi's own form.
+pub fn usage(reported: Option<&Value>, model: &Value) -> Option<Value> {
+    let reported = reported.filter(|usage| matches!(usage, Value::Object(_)))?;
+    let known = |source: &Value, name: &str| match json::get(source, name) {
+        Some(value @ Value::Number(_)) => wire::number(Some(value)).filter(|count| *count >= 0.0),
+        _ => None,
+    };
+    let is_number = |name: &str| matches!(json::get(reported, name), Some(Value::Number(_)));
+    let cost = json::get(reported, "cost").filter(|cost| matches!(json::get(cost, "total"), Some(Value::Number(_))));
+    if !is_number("input") && !is_number("output") && cost.is_none() { return None; }
+    let count = |name: &str| known(reported, name).unwrap_or(0.0) as u64;
+    let mut usage = crate::reply::Usage { input: count("input"), output: count("output"), cache_read: count("cacheRead"), cache_write: count("cacheWrite"),
+        reasoning: known(reported, "reasoning").map(|count| count as u64), image_output: known(reported, "imageOutput").map(|count| count as u64),
+        ..Default::default() };
+    usage.sum();
+    if let Some(total) = known(reported, "totalTokens") { usage.total = total as u64; }
+    if let Some(cost) = cost {
+        usage.cost = ["input", "output", "cacheRead", "cacheWrite", "total"].map(|name| known(cost, name).unwrap_or(0.0));
+        usage.from_provider = match json::get(cost, "totalFromProvider") { Some(Value::Bool(given)) => Some(*given), _ => None };
+    } else { usage.price(model); }
+    let Value::Object(mut fields) = usage.value() else { return None; };
+    fields.sort_by_key(|(name, _)| matches!(name.as_str(), "totalTokens" | "cost"));
+    Some(Value::Object(fields))
+}
+
+fn required(value: Option<&Value>, what: &str) -> Result<f64, String> {
+    match value {
+        Some(value @ Value::Number(_)) => wire::number(Some(value)).ok_or_else(|| format!("{} returned an invalid {}", DECISION, what)),
+        _ => Err(format!("{} returned an invalid {}", DECISION, what)),
+    }
+}
+
+fn share(value: Option<&Value>, what: &str) -> Result<Value, String> {
+    let share = required(value, what)?;
+    if !(0.0..=1.0).contains(&share) { return Err(format!("{} returned out-of-range {}: {}", DECISION, what, share)); }
+    Ok(value.cloned().unwrap_or(Value::Null))
+}
+
+fn answer(id: &str, question: &Value, answer: &Value) -> Result<Value, String> {
+    let given = field(answer, "type");
+    let missing = |kind: &str| format!("{} did not return a {} answer for {}", DECISION, kind, id);
+    let confidence = || share(json::get(answer, "confidence"), &format!("confidence for {}", id));
+    let criteria = json::get(question, "criteria").unwrap_or(&Value::Null);
+    match field(question, "type") {
+        Some("choice") => {
+            let choice = field(answer, "choice").filter(|_| given == Some("choice")).ok_or_else(|| missing("choice"))?;
+            if json::get(criteria, choice).is_none() { return Err(format!("{} returned unknown choice \"{}\" for {}", DECISION, choice, id)); }
+            let Some(Value::Object(labels)) = json::get(answer, "probabilities") else { return Err(format!("{} returned invalid probabilities for {}", DECISION, id)); };
+            let mut read = Vec::new();
+            for (label, value) in labels {
+                if json::get(criteria, label).is_none() {
+                    return Err(format!("{} returned unknown choice \"{}\" in probabilities for {}", DECISION, label, id));
+                }
+                read.push((label.clone(), share(Some(value), &format!("probability for {}.{}", id, label))?));
+            }
+            Ok(object([("type", text("choice")), ("choice", text(choice)), ("probabilities", Value::Object(read)), ("confidence", confidence()?)]))
+        }
+        Some("score") => {
+            if given != Some("score") { return Err(missing("score")); }
+            let score = required(json::get(answer, "score"), &format!("score for {}", id))?;
+            let most = match criteria { Value::Array(levels) => levels.len().saturating_sub(1), _ => 0 };
+            if score < 0.0 || score > most as f64 { return Err(format!("{} returned out-of-range score for {}: {}", DECISION, id, score)); }
+            Ok(object([("type", text("score")), ("score", json::get(answer, "score").cloned().unwrap_or(Value::Null)), ("confidence", confidence()?)]))
+        }
+        _ => {
+            if given != Some("bool") { return Err(missing("bool")); }
+            Ok(object([("type", text("bool")), ("probability", share(json::get(answer, "probability"), &format!("probability for {}", id))?)]))
+        }
+    }
+}
+
+/// The answers of a decision to the questions of its context.
+pub fn answers(body: &Value, context: &Value) -> Result<Value, String> {
+    let given = json::get(body, "answers").filter(|answers| is_record(Some(answers))).ok_or_else(|| format!("{} returned an unexpected response", DECISION))?;
+    let Some(Value::Object(questions)) = json::get(context, "questions") else { return Ok(object([])); };
+    let mut read = Vec::new();
+    for (id, question) in questions {
+        let given = json::get(given, id).ok_or_else(|| format!("{} did not return an answer for {}", DECISION, id))?;
+        if !is_record(Some(given)) { return Err(format!("{} returned an invalid answer for {}", DECISION, id)); }
+        read.push((id.clone(), answer(id, question, given)?));
+    }
+    Ok(Value::Object(read))
+}
+
+/// The texts and images of an image reply.
+pub fn output(body: &Value) -> Result<Value, String> {
+    let Some(Value::Array(blocks)) = json::get(body, "output") else { return Err(format!("{} returned an unexpected response", IMAGE)); };
+    let mut read = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let invalid = |what: &str| format!("{} returned an {} at index {}", IMAGE, what, index);
+        if !is_record(Some(block)) { return Err(invalid("invalid output block")); }
+        let filled = |name: &str| field(block, name).filter(|value| !value.is_empty());
+        read.push(match field(block, "type") {
+            Some("text") => object([("type", text("text")), ("text", text(field(block, "text").ok_or_else(|| invalid("invalid text block"))?))]),
+            Some("image") => {
+                let (Some(data), Some(kind)) = (filled("data"), filled("mimeType")) else { return Err(invalid("invalid image block")); };
+                object([("type", text("image")), ("data", text(data)), ("mimeType", text(kind))])
+            }
+            _ => return Err(invalid("unknown output block type")),
+        });
+    }
+    Ok(Value::Array(read))
+}

@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+
+//! What the sign-ins of OAuth have in common: random values, the proof of who asked, and how forms are written and read.
+
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+unsafe extern "C" {
+    fn SHA256(bytes: *const u8, len: usize, digest: *mut u8) -> *mut u8;
+    fn RAND_bytes(bytes: *mut u8, len: i32) -> i32;
+}
+
+/// What the server gets of `verifier` before the verifier itself.
+pub fn challenge(verifier: &str) -> String {
+    let mut digest = [0u8; 32];
+    unsafe { SHA256(verifier.as_bytes().as_ptr(), verifier.len(), digest.as_mut_ptr()); }
+    base64url(&digest)
+}
+
+pub fn base64url(bytes: &[u8]) -> String {
+    base64(bytes).trim_end_matches('=').replace('+', "-").replace('/', "_")
+}
+
+fn bytes() -> Result<[u8; 32], &'static str> {
+    let mut bytes = [0u8; 32];
+    if unsafe { RAND_bytes(bytes.as_mut_ptr(), 32) } != 1 { return Err("Could not generate random bytes"); }
+    Ok(bytes)
+}
+
+pub fn random() -> Result<String, &'static str> { bytes().map(|bytes| base64url(&bytes)) }
+
+pub fn state() -> Result<String, &'static str> {
+    Ok(bytes()?.iter().map(|byte| format!("{:02x}", byte)).collect())
+}
+
+/// A random value in the form of a UUID.
+pub fn uuid() -> Result<String, &'static str> {
+    let state = state()?;
+    Ok(format!("{}-{}-4{}-a{}-{}", &state[..8], &state[8..12], &state[12..15], &state[15..18], &state[18..30]))
+}
+
+pub fn base64(bytes: &[u8]) -> String {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::new();
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        output.push(alphabet[(a >> 2) as usize] as char);
+        output.push(alphabet[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+        output.push(if chunk.len() > 1 { alphabet[(((b & 15) << 2) | (c >> 6)) as usize] as char } else { '=' });
+        output.push(if chunk.len() > 2 { alphabet[(c & 63) as usize] as char } else { '=' });
+    }
+    output
+}
+
+pub fn param(query: &str, name: &str) -> Option<String> {
+    let data = query.split('&').filter_map(|pair| pair.split_once('=')).find(|(key, _)| *key == name)?.1;
+    let mut bytes = Vec::new();
+    let mut source = data.bytes();
+    while let Some(byte) = source.next() {
+        bytes.push(match byte {
+            b'+' => b' ',
+            b'%' => {
+                let high = (source.next()? as char).to_digit(16)?;
+                let low = (source.next()? as char).to_digit(16)?;
+                (high * 16 + low) as u8
+            }
+            byte => byte,
+        });
+    }
+    String::from_utf8(bytes).ok()
+}
+
+pub fn form_field(form: &mut String, name: &str, value: &str) {
+    form.push('&');
+    form.push_str(name);
+    form.push('=');
+    for byte in value.bytes() {
+        match byte {
+            b' ' => form.push('+'),
+            byte if byte.is_ascii_alphanumeric() || b"*-._".contains(&byte) => form.push(byte as char),
+            _ => form.push_str(format!("%{:02X}", byte).as_str()),
+        }
+    }
+}

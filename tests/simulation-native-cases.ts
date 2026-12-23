@@ -56,7 +56,7 @@ const blocking = `export default (pi) => pi.registerTool({ name: "block", label:
 const run = promisify(execFile);
 
 /** The release in a terminal, which types what the steps say. */
-async function terminal(spec: { files?: Record<string, string>; args?: string[]; env?: Record<string, string | null>; steps: Array<Record<string, unknown>> }) {
+async function terminal(spec: { bare?: boolean; files?: Record<string, string>; args?: string[]; env?: Record<string, string | null>; steps: Array<Record<string, unknown>> }) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     const binary = process.env.PI_RATTLE_RELEASE;
     if (!state || !binary) throw new Error("Native interactive fixture unavailable");
@@ -92,6 +92,19 @@ const refreshedList = (response: ServerResponse) => {
 const laterStalls = (response: ServerResponse, count: number) => {
     if (count === 1) response.writeHead(400).end();
 };
+
+/** What a gateway like Radius says that it offers. */
+const offered = (response: ServerResponse, ids: string[]) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ baseUrl: "http://127.0.0.1:9/v1", models: ids.map((id) => ({ id, name: id, reasoning: false, input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100 })) }));
+};
+/** Stores a key for Radius. The default model of its first list is one that the gateway does not offer. */
+const signIn = [{ send: "/login radius\r" }, { wait: "Sign in with an API key" }, { idle: 0.2 }, { send: "\u001b[B\r" }, { wait: "Enter Radius API key" }, { idle: 0.2 }, { send: "secret\r" }];
+const onlyOther = { "agent/models-store.json": JSON.stringify({ radius: { checkedAt: 1, source: "https://radius.pi.dev", models: [] } }) };
+/** Signs in without a model, and lets the gateway answer with these a moment later. */
+const firstSignIn = (ids: string[], steps: Array<Record<string, unknown>>) => modelLists((response) => { setTimeout(() => offered(response, ids), 1000); }, (env) =>
+    terminal({ bare: true, env: { ...env, OPENAI_API_KEY: null }, files: onlyOther, steps: [{ wait: "No models available" }, { idle: 1 }, ...signIn, { wait: "Refreshing model catalog…" }, ...steps] }));
 
 /** The text of a session file with one reply. */
 const savedSession = (content: unknown[]) => [
@@ -879,6 +892,52 @@ export const native = {
             expect(seen.requests).toBe(2);
             // Long before the program ended.
             expect(Date.now() - seen.abortedAt).toBeGreaterThan(1000);
+        });
+    },
+    async "does not hold login behind an older stalled network catalog refresh"() {
+        await modelLists(() => {}, async (env, seen) => {
+            const { parts, files } = await terminal({ env: { ...env, RADIUS_API_KEY: "ambient" }, steps: [{ wait: "demo" }, { idle: 1 }, ...signIn, { wait: "Saved API key for Radius" }, { send: "/model claude-fable-5\r" }, { idle: 0.5 }] });
+            // The refresh of the start was never answered.
+            expect(seen.requests).toBeGreaterThanOrEqual(1);
+            expect(parts.at(-1)).toContain("claude-fable-5");
+            expect(JSON.parse(files["agent/auth.json"]!)).toEqual({ radius: { type: "api_key", key: "secret" } });
+        });
+    },
+    async "completes interactive login before its bounded background refresh"() {
+        await modelLists(() => {}, async (env, seen) => {
+            const { parts } = await terminal({ env: { ...env, OPENAI_API_KEY: null }, steps: [{ wait: "demo" }, { idle: 1 }, ...signIn, { wait: "Saved API key for Radius" }, { idle: 1 }, { send: "x" }, { idle: 15 }] });
+            expect(seen.requests).toBe(1);
+            expect(parts.at(-2)).not.toContain("timed out");
+            expect(parts.at(-1)).toContain("Saved API key for Radius, but its model catalog refresh timed out; using cached models.");
+        });
+    },
+    async "selects $selected from the refreshed catalog $models"({ models, selected }: { models: string[]; selected: string }) {
+        const { parts, files } = await firstSignIn(models, [{ send: "x" }, { wait: `Selected ${selected}.` }, { idle: 0.3 }]);
+        expect(parts.at(-2)).toContain("Credentials saved");
+        expect(parts.at(-2)).not.toContain("Error");
+        expect(parts.at(-1)).not.toContain("Error");
+        expect(JSON.parse(files["agent/settings.json"]!)).toMatchObject({ defaultProvider: "radius", defaultModel: selected });
+    },
+    async "reports an empty catalog only after refresh"() {
+        const { parts, files } = await firstSignIn([], [{ send: "x" }, { wait: "no models are available" }]);
+        expect(parts.at(-2)).not.toContain("no models are available");
+        expect(files["agent/settings.json"] ?? "").not.toContain("defaultModel");
+    },
+    async "preserves a model selected during refresh"() {
+        const models = { providers: { mine: { baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "$NEW_KEY", models: [{ id: "own" }] } } };
+        await modelLists((response) => { setTimeout(() => offered(response, ["fast", "deepseek-v4.1-flash"]), 3000); }, async (env) => {
+            // Another provider gets its key first, but no default model.
+            const { parts } = await terminal({ bare: true, env: { ...env, OPENAI_API_KEY: null }, files: { ...onlyOther, "agent/models.json": JSON.stringify(models) }, steps: [{ wait: "No models available" }, { idle: 1 },
+                { send: "/login mine\r" }, { wait: "Enter" }, { idle: 0.2 }, { send: "own-key\r" }, { wait: "no default model" }, { idle: 0.3 }, ...signIn, { wait: "Refreshing model catalog…" }, { idle: 0.3 },
+                { send: "/model mine/own\r" }, { wait: "Model: own" }, { idle: 4 }] });
+            expect(parts.at(-1)).not.toContain("Selected");
+            expect(parts.at(-1)).not.toContain("Error");
+        });
+    },
+    async "bounds refresh to 15 seconds"() {
+        await modelLists(() => {}, async (env) => {
+            const { parts } = await terminal({ bare: true, env: { ...env, OPENAI_API_KEY: null }, files: onlyOther, steps: [{ wait: "No models available" }, { idle: 1 }, ...signIn, { wait: "Refreshing model catalog…" }, { idle: 15.5 }] });
+            expect(parts.at(-1)).toContain("timed out");
         });
     },
     async "matches the availability snapshot without starting a catalog refresh"() {

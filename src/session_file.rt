@@ -559,11 +559,10 @@ impl Journal {
         if kind == "compaction" && !fields.iter().any(|(key, _)| key.as_str() == "firstKeptEntryId") {
             fields.push((String::from("firstKeptEntryId"), text(id.as_str())));
         }
-        fields.push((String::from("type"), text(kind)));
-        fields.push((String::from("id"), Value::Text(id)));
-        fields.push((String::from("parentId"), self.leaf_id()));
-        fields.push((String::from("timestamp"), timestamp(millis)?));
-        let entry = Value::Object(fields);
+        let mut entry = vec![(String::from("type"), text(kind)), (String::from("id"), Value::Text(id)), (String::from("parentId"), self.leaf_id()),
+            (String::from("timestamp"), timestamp(millis)?)];
+        entry.extend(fields);
+        let entry = Value::Object(entry);
         if self.by_id.contains_key(field(&entry, "id").unwrap_or("")) { return Err("duplicate session entry ID"); }
         if self.persistent && self.file.is_none() && kind == "message" &&
             matches!(json::get(&entry, "message").and_then(|message| field(message, "role")), Some("user" | "assistant")) {
@@ -947,6 +946,15 @@ impl Journal {
         messages
     }
 
+    /// How much of the last request the provider had cached, in percent.
+    pub fn cache_hits(&self) -> Option<f64> {
+        let usage = self.entries.iter().rev().filter(|entry| field(entry, "type") == Some("message")).filter_map(|entry| json::get(entry, "message"))
+            .find(|message| field(message, "role") == Some("assistant")).and_then(|message| json::get(message, "usage"))?;
+        let [input, read, written] = ["input", "cacheRead", "cacheWrite"].map(|key| numeric_field(usage, key));
+        let total = input + read + written;
+        (total > 0).then(|| read as f64 / total as f64 * 100.0)
+    }
+
     pub fn stats(&self, session_id: &str, path: Option<&str>, model: &Value) -> Value {
         let mut counts = [0u64; 5];
         let mut tokens = [0u64; 4];
@@ -1153,8 +1161,18 @@ impl Journal {
     }
 
     pub fn export_jsonl(&self, path: &PathBuf) -> Result<(), &'static str> {
+        let data = self.branch_records(None)?;
+        if let Some(directory) = path.as_path().parent() {
+            fs::create_dir_all(directory).map_err(|_| "Could not create session export directory")?;
+        }
+        fs::write(path, data.as_bytes()).map_err(|_| "Could not write session export")
+    }
+
+    /// The current branch as a session file of its own. `shared` is what someone who looks at a shared session needs besides.
+    pub fn branch_records(&self, shared: Option<Value>) -> Result<String, &'static str> {
+        let time = timestamp(now())?;
         let header = object([("type", text("session")), ("version", number(3)), ("id", text(self.id())),
-            ("timestamp", timestamp(now())?), ("cwd", text(field(&self.header, "cwd").unwrap_or("")))]);
+            ("timestamp", time.clone()), ("cwd", text(field(&self.header, "cwd").unwrap_or("")))]);
         let mut data = json::stringify(&header);
         data.push('\n');
         let mut parent = Value::Null;
@@ -1165,10 +1183,13 @@ impl Journal {
             data.push_str(&json::stringify(&Value::Object(fields)));
             data.push('\n');
         }
-        if let Some(directory) = path.as_path().parent() {
-            fs::create_dir_all(directory).map_err(|_| "Could not create session export directory")?;
+        if let Some(shared) = shared {
+            let id = crate::oauth::uuid()?;
+            data.push_str(&json::stringify(&object([("type", text("custom")), ("customType", text("pi.share")), ("id", text(&id[..8])),
+                ("parentId", parent), ("timestamp", time), ("data", shared)])));
+            data.push('\n');
         }
-        fs::write(path, data.as_bytes()).map_err(|_| "Could not write session export")
+        Ok(data)
     }
 
     pub fn virtual_model_state(&self, provider: &str, model: &str) -> Option<Value> {

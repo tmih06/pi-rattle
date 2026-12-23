@@ -6,6 +6,7 @@ use crate::http;
 use crate::json::{self, Value};
 use crate::model_catalog::Catalog;
 use crate::models::field;
+use crate::radius;
 use crate::storage;
 use std::env;
 use std::path::PathBuf;
@@ -65,6 +66,9 @@ struct Task {
     stored: Option<Value>,
     /// For OpenRouter, whose list depends on the key: the key, the API's address, and the built-in models.
     personal: Option<(String, String, Vec<Value>)>,
+    /// For Radius and gateways like it: the gateway, and the catalog and agent directory that know the account.
+    gateway: Option<String>,
+    agent_dir: PathBuf,
 }
 
 /// What a request says about a list: what to keep for it, and what went wrong.
@@ -76,14 +80,15 @@ impl Refresh {
         let mut store = storage::read(&agent_dir.join(STORE), true).unwrap_or_default();
         let mut tasks = Vec::new();
         for id in catalog.builtin_providers() {
-            if id == "radius" || only.is_some_and(|only| only != id) || !catalog.has_key(id) { continue; }
+            if only.is_some_and(|only| only != id) || !catalog.has_key(id) { continue; }
             let stored = store.iter().position(|(name, _)| name == id).map(|index| store.remove(index).1);
             let personal = if id == "openrouter" {
                 let Ok(Some(auth)) = catalog.auth(id) else { continue; };
                 Some((auth.key, catalog.base_url(id).unwrap_or_else(|| String::from("https://openrouter.ai/api/v1")), Catalog::builtin_models(id)))
             } else { None };
-            if personal.is_none() && !force && stored.as_ref().is_some_and(is_fresh) { continue; }
-            tasks.push(Task { id: String::from(id), stored, personal });
+            let gateway = catalog.gateway(id);
+            if personal.is_none() && gateway.is_none() && !force && stored.as_ref().is_some_and(is_fresh) { continue; }
+            tasks.push(Task { id: String::from(id), stored, personal, gateway, agent_dir: agent_dir.clone() });
         }
         let state = Arc::new(AtomicU32::new(RUNNING));
         let (agent, shared) = (agent_dir.clone(), state.clone());
@@ -162,6 +167,9 @@ pub fn overlay(id: &str, store: &[(String, Value)], models: &mut Vec<Value>, med
     let Some((_, entry)) = store.iter().find(|(name, _)| name == id) else { return; };
     let Some(Value::Array(list)) = json::get(entry, "models") else { return; };
     let own = list.iter().filter(|model| field(model, "provider") == Some(id) && field(model, "id").is_some());
+    if id == "radius" {
+        return replace(id, "https://radius.pi.dev", store, models, media);
+    }
     if id == "openrouter" {
         let list = migrate_images(own.cloned().collect());
         if list.is_empty() { return; }
@@ -173,6 +181,13 @@ pub fn overlay(id: &str, store: &[(String, Value)], models: &mut Vec<Value>, med
         let list = if is_chat(model) { &mut *models } else { &mut *media };
         merge(list, model);
     }
+}
+
+/// Puts the list that a gateway gave in place of the models of a provider. What another gateway gave does not count.
+pub fn replace(id: &str, source: &str, store: &[(String, Value)], models: &mut Vec<Value>, media: &mut Vec<Value>) {
+    let Some((_, entry)) = store.iter().find(|(name, _)| name == id) else { return; };
+    let Some(Value::Array(list)) = json::get(entry, "models").filter(|_| field(entry, "source") == Some(source)) else { return; };
+    (*models, *media) = list.iter().filter(|model| field(model, "provider") == Some(id)).cloned().partition(is_chat);
 }
 
 pub fn read_store(agent_dir: &PathBuf) -> Vec<(String, Value)> { storage::read(&agent_dir.join(STORE), true).unwrap_or_default() }
@@ -244,6 +259,15 @@ fn read(id: &str, response: &http::Response) -> Result<(Vec<Value>, u64), String
 }
 
 fn load(task: &Task, going: &mut dyn FnMut(Instant) -> bool) -> Loaded {
+    if let Some(gateway) = &task.gateway {
+        // A token that has to be renewed takes its time here, not in front of the user.
+        let models = Catalog::load(&task.agent_dir, None).map_err(String::from).and_then(|catalog| catalog.auth(&task.id))
+            .and_then(|auth| radius::models(&task.id, gateway, &auth.map_or_else(String::new, |auth| auth.key), &mut || going(Instant::now() + TIMEOUT)));
+        return match models {
+            Ok(models) => (Some(entry(vec![("models", Value::Array(models)), ("checkedAt", number(now())), ("source", Value::Text(radius::origin(gateway)))])), None),
+            Err(error) => (None, Some(error)),
+        };
+    }
     if let Some((key, url, builtin)) = &task.personal {
         return match personal(&task.id, key, url, builtin, going) {
             Ok(models) => (Some(entry(vec![("models", Value::Array(models)), ("checkedAt", number(now()))])), None),

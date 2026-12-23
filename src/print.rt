@@ -17,7 +17,8 @@ use crate::provider::Listener;
 use crate::reply::{Kind, Reply, Step};
 use crate::session_file::{self, Journal, SessionMatch};
 use crate::terminal::{Action, group_tokens, safe_text, ProgramStatus, StatusKind, Terminal};
-use crate::{context_files, models, provider, settings as config, skill_resources, storage, system_prompt, tools};
+use crate::session_share::Outcome;
+use crate::{bug_report, context_files, models, provider, settings as config, skill_resources, storage, system_prompt, tools};
 use core::cell::RefCell;
 use std::{env, fs, io};
 use std::collections::VecDeque;
@@ -361,12 +362,13 @@ pub fn model_params(catalog: &Catalog, model: &Value, prompt: &str, session_id: 
     if !model_catalog::supported(model) {
         return Err(format!("The {} API of {}/{} is not supported", field(model, "api").unwrap_or("model"), provider, id));
     }
-    let auth = catalog.auth(provider)?.ok_or_else(|| format!("No API key found for {}.\n\n{}", provider, login_help()))?;
+    let auth = catalog.stored_auth(provider)?.ok_or_else(|| format!("No API key found for {}.\n\n{}", provider, login_help()))?;
     let mut params = object([
         ("api", text(field(model, "api").unwrap_or(""))), ("model", text(id)), ("prompt", text(prompt)), ("apiKey", text(&auth.key)),
         ("provider", text(provider)), ("sessionId", text(session_id)), ("modelName", text(field(model, "name").unwrap_or(id))),
         ("requested", catalog.requested(model, &auth)?), ("plain", model.clone()),
     ]);
+    if catalog.is_account(provider) { set_param(&mut params, "account", Value::Bool(true)); }
     if let Some(providers) = &catalog.added { set_param(&mut params, "providers", providers.clone()); }
     if let Some(provider) = catalog.key_provider() { set_param(&mut params, "keyProvider", text(provider)); }
     Ok(params)
@@ -402,9 +404,9 @@ fn first_model(terminal: &mut Terminal, catalog: &Catalog, provider: &str, done:
     let problem = match catalog.default_id(provider) {
         None => format!("no default model is configured for provider \"{}\"", provider),
         Some(_) if models.is_empty() => String::from("no models are available for that provider"),
-        Some(id) => match models.iter().find(|model| field(model, "id") == Some(id)) {
+        Some(id) => match models.iter().find(|model| field(model, "id") == Some(id)).or_else(|| models.first().filter(|_| provider == "radius")) {
             None => format!("its default model \"{}\" is not available", id),
-            Some(model) => return Ok(Some(((*model).clone(), format!("{}. Selected {}. Credentials saved to {}", done, id, file)))),
+            Some(model) => return Ok(Some(((*model).clone(), format!("{}. Selected {}. Credentials saved to {}", done, field(model, "id").unwrap_or(""), file)))),
         },
     };
     terminal.status(format!("{}. Credentials saved to {}", done, file), StatusKind::Replace)?;
@@ -728,6 +730,8 @@ pub struct PrintTransport<'b> {
     /// The refresh of all model lists in the background, and that of a provider that was just signed in to.
     catalogs: Option<Refresh>,
     signing_in: Option<Completion>,
+    /// The extensions that could not be loaded anew.
+    extension_problems: Vec<Value>,
 }
 
 /// A sign-in whose provider's model list is still loading.
@@ -1134,6 +1138,10 @@ impl LiveTransport for PrintTransport<'_> {
 
     fn complete(&mut self, messages: &[Value], steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>, summary: bool)
         -> Result<(Value, bool), &'static str> {
+        if let Err(error) = self.renew_account() {
+            let model = json::get(&self.params, "requested").cloned().unwrap_or(Value::Null);
+            return Ok((crate::reply::Reply::new().message(&model, Some(("error", error))), false));
+        }
         let model = json::get(&self.params, "requested").cloned().unwrap_or(Value::Null);
         let options = request_options(&self.params, &self.settings, summary);
         let mut follower = Follower { transport: self, model: &model, steer, follow_up, summary, started: false, failure: None };
@@ -1318,6 +1326,8 @@ impl PrintTransport<'_> {
                 let Some(message) = json::get(event, "message").filter(|message| matches!(field(message, "role"), Some("assistant" | "toolResult")))
                     else { return Ok(()); };
                 render_interactive_message(screen, message.clone(), false)?;
+                let error = field(message, "errorMessage").unwrap_or("");
+                if field(message, "stopReason") == Some("error") && !crate::provider_errors::transient(error) && !is_stop(error) { screen.suggest_report()?; }
             }
             Some("auto_retry_start") => screen.retrying(count("attempt"), count("maxAttempts"), count("delayMs")),
             Some("auto_retry_end") => {
@@ -1465,6 +1475,14 @@ impl Listener for Follower<'_, '_> {
     }
 
     fn answered(&mut self, status: i32, headers: &[(String, String)]) {
+        if let Some(screen) = self.transport.screen.as_mut().filter(|_| (200..300).contains(&status)) {
+            let credits = headers.iter().find(|(name, _)| name == "x-radius-credit-pool").map(|(_, value)| value.as_str())
+                .filter(|_| field(self.model, "api") == Some("pi-messages"));
+            let plan = match credits { Some("plan") => Some(true), Some("payg") => Some(false), _ => None };
+            if screen.set_credits(field(self.model, "provider").unwrap_or(""), field(self.model, "id").unwrap_or(""), plan) {
+                let _ = screen.status(String::from("Your Radius membership credits have been used up. This model is now using pay-as-you-go credits."), StatusKind::Warning);
+            }
+        }
         if !self.transport.extensions.handles("after_provider_response") { return; }
         let headers = headers.iter().map(|(name, value)| (name.clone(), text(value))).collect();
         let event = object([("type", text("after_provider_response")), ("status", Value::Number(status.to_string())), ("headers", Value::Object(headers))]);
@@ -1574,7 +1592,7 @@ fn open_agent<'b>(args: &'b Args<'b>, agent_dir: &'b PathBuf, params: Value, set
         extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false,
         screen: None, waiting: Default::default(), deferred: VecDeque::new(), resources: None, kept: Vec::new(), ledger: None,
         retrying: false, compacting: false, leaving: false, manual_compaction: false,
-        program_status: None, status_session_name: String::new(), status_error: None, status_running: false, catalogs: None, signing_in: None };
+        program_status: None, status_session_name: String::new(), status_error: None, status_running: false, catalogs: None, signing_in: None, extension_problems: Vec::new() };
     Ok((session, model, transport))
 }
 
@@ -1692,6 +1710,19 @@ fn request_options(params: &Value, settings: &Value, summary: bool) -> Value {
 const BUILTIN_TOOLS: [&str; 10] = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls", "codemode", "tool_search"];
 
 impl PrintTransport<'_> {
+    /// Gets a new token for the account of the model if the one it has is about to expire.
+    fn renew_account(&mut self) -> Result<(), String> {
+        if !matches!(json::get(&self.params, "account"), Some(Value::Bool(true))) { return Ok(()); }
+        let Some(model) = json::get(&self.params, "plain").cloned() else { return Ok(()); };
+        let provider = field(&model, "provider").unwrap_or("");
+        let catalog = current_catalog(self.args, self.agent_dir, &self.params)?;
+        let auth = catalog.auth(provider)?.ok_or_else(|| format!("No API key found for {}.\n\n{}", provider, login_help()))?;
+        let requested = catalog.requested(&model, &auth)?;
+        set_param(&mut self.params, "requested", requested);
+        set_param(&mut self.params, "apiKey", text(&auth.key));
+        Ok(())
+    }
+
     /// Finds out which tools there are, which of them the model may call, and what the system prompt says about them.
     pub fn select_tools(&mut self) -> Result<(), &'static str> {
         let args = self.args;
@@ -2114,12 +2145,17 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             transport.tell_session(Some(terminal), journal, "session_start", if opened.is_some() { "resume" } else { "startup" },
                 opened.as_ref().and_then(|switch| switch.previous.as_deref()))?;
             show_resources(terminal, &transport, &current_settings, &[])?;
+            if opened.is_none() {
+                if let Some(notice) = bug_report::crash_notice(agent_dir) { terminal.status(notice, StatusKind::Warning)?; }
+            }
             transport.catalogs = Some(refresh_catalogs(args, agent_dir, &current_catalog(args, agent_dir, &transport.params)?, None));
         }
         let mut job = opened.and_then(|switch| switch.job);
         let mut outcome = job.is_some().then(|| cancelled(false));
         // The model to use after signing in to the first provider, and what to say then.
         let mut signed_in: Option<(Value, String)> = None;
+        // The account whose use for the MCP server of Radius is still to be offered.
+        let mut offered: Option<(String, String)> = None;
         loop {
             if let Some(answer) = outcome.take() {
                 if let Some(waiting) = job.take() { job = waiting.answer(&mut transport, terminal.as_mut(), journal, answer)?; }
@@ -2203,7 +2239,12 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 let deferred = action.is_some();
                 let refreshing = (transport.catalogs.is_some() || transport.signing_in.is_some()).then(|| Instant::now() + Duration::from_millis(100));
                 terminal.view.due = transport.next_due().into_iter().chain(refreshing).min();
-                let action = if signed_in.is_some() { Some(Action::Command("/model")) } else {
+                let configured = match offered.take() {
+                    Some(offer) if signed_in.is_some() => { offered = Some(offer); false }
+                    Some((id, name)) => crate::login::offer_tools(terminal, agent_dir, &cwd, &id, &name)?,
+                    None => false,
+                };
+                let action = if configured { Some(Action::Command("/reload")) } else if signed_in.is_some() { Some(Action::Command("/model")) } else {
                     match action { Some(action) => Some(action), None => terminal.input()? }
                 };
                 let command = match action {
@@ -2663,6 +2704,14 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     }
                     continue;
                 }
+                if command == "/share" {
+                    share(terminal, &transport, journal, &cwd, settings)?;
+                    continue;
+                }
+                if command == "/bug" || command.starts_with("/bug ") {
+                    report_bug(terminal, &mut transport, &session, journal, command.strip_prefix("/bug").unwrap_or("").trim(), &cwd, &thinking)?;
+                    continue;
+                }
                 if command == "/copy" {
                     if let Some(reply) = last_assistant_reply(session.messages()) {
                         terminal.copy(reply.as_str(), "Copied last agent message to clipboard")?;
@@ -2725,7 +2774,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     let Some(provider) = crate::login::login(terminal, agent_dir, &catalog, reference)? else { continue; };
                     let catalog = current_catalog(args, agent_dir, &transport.params)?;
                     know_models(terminal, &catalog, &scoped);
-                    let done = format!("Saved API key for {}", provider.name);
+                    let done = if provider.oauth { format!("Logged in to {}", provider.name) } else { format!("Saved API key for {}", provider.name) };
                     let refresh = refresh_catalogs(args, agent_dir, &catalog, Some(&provider.id));
                     let first = matches!(model, Value::Null);
                     let deferred = first && catalog.default_id(&provider.id).is_some_and(|id|
@@ -2741,6 +2790,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         }
                         terminal.status(format!("{}. Credentials saved to {}", done, agent_dir.join("auth.json").to_string_lossy()), StatusKind::Replace)?;
                     }
+                    if provider.oauth && provider.id == "radius" { offered = Some((provider.id.clone(), provider.name.clone())); }
                     transport.signing_in = Some(Completion { refresh, provider: provider.id, done, deferred });
                     continue;
                 }
@@ -3016,7 +3066,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         Ok(state)
     })();
     let terminal_lost = terminal.as_ref().is_some_and(|terminal| terminal.lost());
-    if terminal_lost && Terminal::signal() == 0 { record_terminal_loss(agent_dir, journal, &cwd); }
+    if terminal_lost && Terminal::signal() == 0 { bug_report::record_terminal_loss(agent_dir, journal, cwd.to_str().unwrap_or("")); }
     let interactive_quit = terminal.is_some() && !terminal_lost && Terminal::signal() == 0 && state.is_ok() && next.is_none();
     if interactive_quit {
         if let Some(sequence) = resume.as_mut().and_then(|(resume, _)| resume.update(None)) {
@@ -3042,6 +3092,127 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         }
     }
     Ok(json::get(&state, "lastAssistantText").cloned().filter(|value| json::text(value).is_some()).unwrap_or_else(|| text("")))
+}
+
+/// Whether an error says that something was stopped on purpose.
+fn is_stop(error: &str) -> bool {
+    error.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').any(|word| {
+        ["abort", "aborted", "cancel", "canceled", "cancelled"].iter().any(|known| word.eq_ignore_ascii_case(known))
+    })
+}
+
+/// The system prompt and the tools that the model has now, for those who look at the session elsewhere.
+fn presentation(transport: &PrintTransport<'_>, journal: &Journal) -> Value {
+    let prompt = crate::agent::replay_system(&journal.messages()).map_or_else(String::new, |system| prompt_text(json::get(&system, "sections").unwrap_or(&Value::Null)));
+    crate::session_share::presentation(&prompt, &transport.tools)
+}
+
+/// Runs `/share`.
+fn share(terminal: &mut Terminal, transport: &PrintTransport<'_>, journal: &Journal, cwd: &PathBuf, settings: &Value) -> Result<(), &'static str> {
+    let destination = field(settings, "sessionShareDestination").unwrap_or("auto");
+    let failed = |error: &str| Outcome::Failed(format!("Failed to export session: {}", error));
+    if destination != "gist" {
+        let auth = current_catalog(transport.args, transport.agent_dir, &transport.params)?.auth("radius");
+        let outcome = match auth {
+            Err(error) => Some(Outcome::Failed(error)),
+            Ok(Some(auth)) => Some(match journal.branch_records(Some(presentation(transport, journal))) {
+                Ok(records) => crate::session_share::upload(terminal, &auth.key, &records),
+                Err(error) => failed(error),
+            }),
+            Ok(None) => (destination == "radius").then(|| Outcome::Failed(String::from("Radius authentication is not configured. Run '/login radius' first."))),
+        };
+        if let Some(outcome) = outcome { return outcome.show(terminal); }
+    }
+    crate::session_share::gist(terminal, cwd, &mut |path| {
+        crate::export_html::write(journal, transport.args, transport.agent_dir, cwd, cwd, transport.trusted, settings, Some(path)).map(|_| ())
+    }).show(terminal)
+}
+
+/// Follows a question to the model that is not part of the conversation.
+struct Aside<'a, 'b, 'w> { transport: &'a mut PrintTransport<'b>, waiting: &'a crate::picker::Waiting<'w>, queues: (VecDeque<Value>, VecDeque<Value>) }
+
+impl provider::Listener for Aside<'_, '_, '_> {
+    fn request(&mut self, request: &mut provider::Request) -> Result<(), String> { self.transport.change_request(request, (&mut self.queues.0, &mut self.queues.1)) }
+    fn answered(&mut self, _: i32, _: &[(String, String)]) {}
+    fn started(&mut self, _: &Reply) {}
+    fn step(&mut self, _: Step, _: &Reply) {}
+    fn keep_going(&mut self) -> bool { self.waiting.goes_on() }
+}
+
+/// Lets the model write what went wrong in the conversation. None if the user stopped it.
+fn write_summary(terminal: &mut Terminal, transport: &mut PrintTransport<'_>, messages: &[Value], hint: Option<&str>) -> Result<Option<String>, String> {
+    let model = json::get(&transport.params, "requested").cloned().filter(|model| !matches!(model, Value::Null)).ok_or("No model selected")?;
+    let waiting = crate::picker::Waiting::new(terminal, &format!("Writing summary with {}...", field(&model, "name").unwrap_or("the current model")));
+    waiting.goes_on();
+    transport.renew_account()?;
+    let model = json::get(&transport.params, "requested").cloned().unwrap_or(model);
+    let request = bug_report::summary_prompt(messages, hint, footer_number(&model, "contextWindow").unwrap_or(0));
+    let mut options = request_options(&transport.params, &transport.settings, true);
+    let most = footer_number::<u64>(&model, "maxTokens").filter(|most| *most > 0).unwrap_or(4096).min(4096);
+    set_param(&mut options, "maxTokens", Value::Number(most.to_string()));
+    set_param(&mut options, "sessionId", json::get(&transport.params, "sessionId").cloned().unwrap_or(Value::Null));
+    let retry = json::get(&transport.settings, "retry").cloned().unwrap_or(Value::Null);
+    let setting = |name: &str, usual: u64| footer_number::<u64>(&retry, name).unwrap_or(usual);
+    let attempts = if matches!(json::get(&retry, "enabled"), Some(Value::Bool(false))) { 0 } else { setting("maxRetries", 3) };
+    let mut delay = setting("baseDelayMs", 2000);
+    let mut attempt = 0;
+    loop {
+        let mut aside = Aside { transport: &mut *transport, waiting: &waiting, queues: Default::default() };
+        let response = provider::complete(&model, &request, &options, &mut aside);
+        if waiting.stopped() { return Ok(None); }
+        let failed = field(&response, "stopReason") == Some("error") && crate::provider_errors::transient(field(&response, "errorMessage").unwrap_or(""));
+        if !failed || attempt >= attempts { return bug_report::summary(&response).map(Some); }
+        attempt += 1;
+        let until = Instant::now() + Duration::from_millis(delay);
+        delay = delay.saturating_mul(2).min(setting("maxDelayMs", 60000));
+        while Instant::now() < until {
+            if !waiting.goes_on() { return Ok(None); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Runs `/bug`.
+fn report_bug(terminal: &mut Terminal, transport: &mut PrintTransport<'_>, session: &Session, journal: &mut Journal, hint: &str, cwd: &PathBuf, thinking: &str) -> Result<(), &'static str> {
+    let cancelled = |terminal: &mut Terminal| terminal.status(String::from("Bug report cancelled"), StatusKind::Replace);
+    let model = json::get(&transport.params, "plain").cloned().unwrap_or(Value::Null);
+    let Some(wishes) = bug_report::ask(terminal, hint, &model)? else { return cancelled(terminal); };
+    if wishes.upload && env::var("PI_OFFLINE").is_ok_and(|value| !value.is_empty()) {
+        return terminal.status(String::from("Uploading bug reports requires online mode. Use Export as Zip instead."), StatusKind::Error);
+    }
+    let mut summary = None;
+    if wishes.summary {
+        summary = match write_summary(terminal, transport, session.messages(), wishes.hint.as_deref()) {
+            Ok(None) => return cancelled(terminal),
+            Ok(summary) => summary,
+            Err(error) => return terminal.status(format!("Failed to write bug report summary: {}", error), StatusKind::Error),
+        };
+    }
+    let catalog = current_catalog(transport.args, transport.agent_dir, &transport.params)?;
+    let shared = if wishes.transcript { Some(journal.branch_records(Some(presentation(transport, journal)))?) } else { None };
+    let choices = bug_report::Choices { hint: wishes.hint, transcript: wishes.transcript, summary };
+    let report = bug_report::Report::new(choices, bug_report::Subject { journal: &*journal, messages: session.messages().len(), model: &model, catalog: &catalog,
+        thinking, extensions: &transport.extensions.loaded, problems: &transport.extension_problems,
+        settings: config::resource_settings(transport.agent_dir, cwd, transport.trusted), crashes: bug_report::crashes(transport.agent_dir), session: shared });
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => return terminal.status(format!("Failed to build bug report: {}", error), StatusKind::Error),
+    };
+    if wishes.upload {
+        match bug_report::upload(terminal, &report, &|| catalog.auth("radius").map(|auth| auth.map(|auth| auth.key))) {
+            bug_report::Upload::Done(id) => {
+                report.record(journal, transport.agent_dir, None)?;
+                return terminal.status(format!("Bug report uploaded. Report ID: {}", id), StatusKind::Replace);
+            }
+            bug_report::Upload::Cancelled => return cancelled(terminal),
+            bug_report::Upload::Failed(error) => if !bug_report::keeps(terminal, &error)? { return cancelled(terminal); },
+        }
+    }
+    let path = cwd.join(format!("pi-bug-report-{}.zip", report.id));
+    if let Err(error) = report.write_archive(&path) { return terminal.status(format!("Failed to write bug report: {}", error), StatusKind::Error); }
+    let path = path.to_str().unwrap_or("");
+    report.record(journal, transport.agent_dir, Some(path))?;
+    terminal.status(format!("Bug report exported to: {}\nReport ID: {}", path, report.id), StatusKind::Replace)
 }
 
 fn last_assistant_reply(messages: &[Value]) -> Option<String> {
@@ -3245,23 +3416,37 @@ fn interactive_footer(terminal: &mut Terminal, cwd: &str, journal: &Journal, mod
             }
         }
     }
-    if let Some(cost) = footer_number::<f64>(&stats, "cost").filter(|cost| *cost > 0.0) {
-        parts.push(format!("${:.3}", cost));
-    }
+    let used = |key: &str| json::get(&stats, "tokens").and_then(|tokens| footer_number::<u64>(tokens, key)).is_some_and(|count| count > 0);
+    if let Some(hits) = journal.cache_hits().filter(|_| used("cacheRead") || used("cacheWrite")) { parts.push(format!("CH{:.1}%", hits)); }
+    let (provider, id) = (field(model, "provider").unwrap_or(""), field(model, "id").unwrap_or("unknown"));
+    let billing = match terminal.uses_plan(provider, id) {
+        Some(plan) => Some(if plan { "(sub)" } else { "(payg)" }),
+        // Kimi Coding is a subscription, although it uses a key.
+        None => (provider == "kimi-coding").then_some("(sub)"),
+    };
+    if let Some(cost) = footer_number::<f64>(&stats, "cost").filter(|cost| *cost > 0.0 || billing.is_some()) { parts.push(format!("${:.3}", cost)); }
+    parts.extend(billing.map(String::from));
     let context = json::get(&stats, "contextUsage").unwrap_or(&Value::Null);
     let window = footer_number::<u64>(context, "contextWindow").unwrap_or(0);
     let percent = if let Some(percent) = footer_number::<f64>(context, "percent") {
         format!("{:.1}%", percent)
     } else if window > 0 { String::from("?") } else { String::from("0.0%") };
     let auto = !matches!(json::get(settings, "compaction").and_then(|config| json::get(config, "enabled")), Some(Value::Bool(false)));
-    parts.push(format!("{}/{}{}", percent, footer_tokens(window), if auto { " (auto)" } else { "" }));
-    let mut name = String::from(field(model, "id").unwrap_or("unknown"));
+    let filled = format!("{}/{}{}", percent, footer_tokens(window), if auto { " (auto)" } else { "" });
+    let filled = match footer_number::<f64>(context, "percent").unwrap_or(0.0) {
+        share if share > 90.0 => format!("\x1b[31m{}\x1b[39m", filled),
+        share if share > 70.0 => format!("\x1b[33m{}\x1b[39m", filled),
+        _ => filled,
+    };
+    parts.push(filled);
+    if env::var("PI_EXPERIMENTAL").is_ok_and(|value| value == "1") { parts.push(String::from("\x1b[2m•\x1b[22m \x1b[1m\x1b[33mxp\x1b[39m\x1b[22m\x1b[2m")); }
+    let mut name = String::from(id);
     if matches!(json::get(model, "reasoning"), Some(Value::Bool(true))) {
         name.push_str(if thinking == "off" { " • thinking off" } else { " • " });
         if thinking != "off" { name.push_str(thinking); }
     }
     let cwd = if let Some(name) = journal.name() { format!("{} • {}", cwd, name) } else { String::from(cwd) };
-    terminal.set_footer(cwd, parts.join(" "), field(model, "provider").unwrap_or(""), name, thinking);
+    terminal.set_footer(cwd, parts.join(" "), provider, name, thinking);
 }
 
 fn read_keybindings(agent_dir: &PathBuf) -> crate::keybindings::Keybindings {
@@ -3318,26 +3503,6 @@ fn session_id(args: &Args<'_>) -> Result<String, &'static str> {
         Some(id) => Ok(String::from(id)),
         None => crate::session_file::new_id(),
     }
-}
-
-fn record_terminal_loss(agent_dir: &PathBuf, journal: &Journal, cwd: &PathBuf) {
-    let Ok(timestamp) = session_file::current_timestamp() else { return; };
-    let path = agent_dir.join("crashes.json");
-    let mut records = match fs::read_to_string(&path).ok().and_then(|text| json::parse(&text).ok()) {
-        Some(Value::Array(mut records)) => {
-            records.retain(|record| field(record, "timestamp").is_some() && field(record, "message").is_some());
-            records
-        }
-        _ => Vec::new(),
-    };
-    records.push(object([("timestamp", timestamp), ("version", text("1.10.0")),
-        ("kind", text("terminal_lost")), ("message", text("Could not read from terminal")),
-        ("cwd", text(field(journal.header(), "cwd").or_else(|| cwd.to_str()).unwrap_or(""))),
-        ("stack", Value::Null), ("sessionFile", journal.path().to_str().filter(|path| !path.is_empty())
-            .map(text).unwrap_or(Value::Null))]));
-    if records.len() > 5 { records.drain(..records.len() - 5); }
-    let _ = fs::create_dir_all(agent_dir);
-    let _ = storage::replace(&path, &format!("{}\n", json::stringify(&Value::Array(records))));
 }
 
 fn interactive_resume_args(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal: &Journal, cwd: &PathBuf)
@@ -4135,6 +4300,7 @@ impl PrintTransport<'_> {
         self.mcp_tools = crate::mcp::DirectTools::default();
         self.mcp_tools = connect_mcp(self.args, self.agent_dir, &self.settings, self.trusted, &self.extensions)?;
         set_param(&mut self.params, "providers", providers);
+        self.extension_problems = problems.iter().map(|Problem { path, error }| object([("path", text(path)), ("error", text(error))])).collect();
         let problems: Vec<String> = problems.iter().map(|Problem { path, error }| format!("Failed to load extension \"{}\": {}", path, error)).collect();
         match terminal {
             Some(terminal) => for problem in problems { terminal.status(problem, StatusKind::Error)?; },

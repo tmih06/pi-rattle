@@ -5,6 +5,7 @@
 use crate::http;
 use crate::json::{self, Value};
 use crate::provider::{self, Request};
+use crate::provider_pi;
 use crate::reply::Usage;
 use crate::wire::{self, entry, field, list, number, object, text};
 use std::string::{String, ToString};
@@ -13,7 +14,7 @@ use std::time::Duration;
 use std::vec::Vec;
 
 /// The APIs of decision models and of image models.
-pub const APIS: [&str; 5] = ["typesafe-system-one", "cloudflare-workers-ai-system-one", "openai-decisions", "openrouter-images", "openrouter-chat-images"];
+pub const APIS: [&str; 7] = ["pi-decision", "pi-image", "typesafe-system-one", "cloudflare-workers-ai-system-one", "openai-decisions", "openrouter-images", "openrouter-chat-images"];
 
 const DECISIONS: &str = "OpenAI Decisions";
 const DECISION_IMAGES: usize = 128;
@@ -60,6 +61,8 @@ pub fn run(method: &str, model: &Value, key: &str, session: &str, context: &Valu
         "openrouter-chat-images" => chat_images_reply(&call, context, options, &mut result),
         "openai-decisions" => decisions(&call, context, &mut result),
         "typesafe-system-one" | "cloudflare-workers-ai-system-one" => system_one(&call, context, &mut result),
+        "pi-decision" => pi_reply(&call, "Pi Decision", "/decision", context, options, &mut result),
+        "pi-image" => pi_reply(&call, "Pi Image", "/image", context, options, &mut result),
         _ => Err(Failure::new(format!("No API provider registered for api: {}", api))),
     };
     if let Err(failure) = outcome {
@@ -67,6 +70,8 @@ pub fn run(method: &str, model: &Value, key: &str, session: &str, context: &Valu
             "typesafe-system-one" => Some("System One API error"),
             "cloudflare-workers-ai-system-one" => Some("Cloudflare Workers AI error"),
             "openai-decisions" => Some("OpenAI Decisions error"),
+            "pi-decision" => Some("Pi Decision error"),
+            "pi-image" => Some("Pi Image error"),
             _ => None,
         };
         let message = if api == "openai-decisions" && failure.answer.as_ref().is_some_and(|(status, _)| *status == 504) {
@@ -151,6 +156,19 @@ fn decision_usage(reported: Option<&Value>, model: &Value) -> Option<Usage> {
     usage.sum();
     usage.price(model);
     Some(usage)
+}
+
+/// Asks a gateway in Pi's own protocol.
+fn pi_reply(call: &Call<'_>, label: &str, path: &str, context: &Value, options: &Value, result: &mut Vec<(String, Value)>) -> Result<(), Failure> {
+    let images = path == "/image";
+    let body = provider_pi::media_body(call.model, context, options, call.session, images)?;
+    let answer = call.post(label, path, body, &[], 2, &[])?;
+    if !is_record(&answer) { return Err(Failure::new(unexpected(label))); }
+    if let Some(id) = field(&answer, "responseId").filter(|id| !id.is_empty()) { result.push(entry("responseId", text(id))); }
+    if let Some(usage) = provider_pi::usage(json::get(&answer, "usage"), call.model) { result.push(entry("usage", usage)); }
+    if images { json::set_entry(result, String::from("output"), provider_pi::output(&answer)?); }
+    else { json::set_entry(result, String::from("answers"), provider_pi::answers(&answer, context)?); }
+    Ok(())
 }
 
 fn questions(context: &Value) -> &[(String, Value)] {

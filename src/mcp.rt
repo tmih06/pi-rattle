@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-use crate::{http, json, mcp_config, process::Duplex, storage};
+use crate::{http, json, mcp_config, oauth, process::Duplex, storage};
+use crate::oauth::{base64, form_field};
 use crate::mcp_config::Entry;
 use crate::json::Value;
 use crate::models::field;
@@ -27,7 +28,6 @@ const RESOURCE_TOOLS: [(&str, &str); 3] = [
 
 unsafe extern "C" {
     fn SHA256(bytes: *const u8, len: usize, digest: *mut u8) -> *mut u8;
-    fn RAND_bytes(bytes: *mut u8, len: i32) -> i32;
 }
 
 struct Client {
@@ -322,22 +322,6 @@ fn oauth_discovery(url: &str, config: &Value, challenge: &str, sign_in: &SignIn<
         ("resourceMetadata", resource.unwrap_or(Value::Null))]))
 }
 
-fn base64url(bytes: &[u8]) -> String {
-    base64(bytes).trim_end_matches('=').replace('+', "-").replace('/', "_")
-}
-
-fn oauth_bytes() -> Result<[u8; 32], &'static str> {
-    let mut bytes = [0u8; 32];
-    if unsafe { RAND_bytes(bytes.as_mut_ptr(), 32) } != 1 { return Err("Could not generate MCP OAuth randomness"); }
-    Ok(bytes)
-}
-
-fn oauth_random() -> Result<String, &'static str> { oauth_bytes().map(|bytes| base64url(&bytes)) }
-
-fn oauth_state() -> Result<String, &'static str> {
-    Ok(oauth_bytes()?.iter().map(|byte| format!("{:02x}", byte)).collect())
-}
-
 fn oauth_listener(config: &Value) -> Result<(TcpListener, String, String), &'static str> {
     let url = field(config, "callbackUrl").unwrap_or("http://127.0.0.1/callback");
     let (base, path) = url_parts(url).ok_or("Invalid MCP OAuth callback URL")?;
@@ -356,34 +340,16 @@ fn oauth_listener(config: &Value) -> Result<(TcpListener, String, String), &'sta
     Ok((listener, format!("http://{}:{}{}", host, port, path), String::from(path)))
 }
 
-fn oauth_param(query: &str, name: &str) -> Option<String> {
-    let data = query.split('&').filter_map(|pair| pair.split_once('=')).find(|(key, _)| *key == name)?.1;
-    let mut bytes = Vec::new();
-    let mut source = data.bytes();
-    while let Some(byte) = source.next() {
-        bytes.push(match byte {
-            b'+' => b' ',
-            b'%' => {
-                let high = (source.next()? as char).to_digit(16)?;
-                let low = (source.next()? as char).to_digit(16)?;
-                (high * 16 + low) as u8
-            }
-            byte => byte,
-        });
-    }
-    String::from_utf8(bytes).ok()
-}
-
 fn oauth_callback(target: &str, path: &str, state: &str, metadata: &Value) -> Result<String, &'static str> {
     let (request_path, query) = target.split_once('?').ok_or("Missing MCP OAuth callback parameters")?;
-    if request_path != path || oauth_param(query, "state").as_deref() != Some(state) {
+    if request_path != path || oauth::param(query, "state").as_deref() != Some(state) {
         return Err("Invalid MCP OAuth callback state or path");
     }
-    let issuer = oauth_param(query, "iss");
+    let issuer = oauth::param(query, "iss");
     if (issuer.is_some() || matches!(json::get(metadata, "authorization_response_iss_parameter_supported"), Some(Value::Bool(true)))) &&
         issuer.as_deref() != field(metadata, "issuer") { return Err("MCP OAuth issuer mismatch"); }
-    if oauth_param(query, "error").is_some() { return Err("MCP OAuth authorization was rejected"); }
-    oauth_param(query, "code").filter(|code| !code.is_empty()).ok_or("Missing MCP OAuth authorization code")
+    if oauth::param(query, "error").is_some() { return Err("MCP OAuth authorization was rejected"); }
+    oauth::param(query, "code").filter(|code| !code.is_empty()).ok_or("Missing MCP OAuth authorization code")
 }
 
 fn oauth_wait(listener: &TcpListener, redirect: &str, path: &str, state: &str, metadata: &Value,
@@ -426,7 +392,7 @@ fn oauth_wait(listener: &TcpListener, redirect: &str, path: &str, state: &str, m
         let response = format!("HTTP/1.1 {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, message.len(), message);
         let _ = stream.write_all(response.as_bytes());
         if result.is_ok() || target.split_once('?').is_some_and(|(request_path, query)|
-            request_path == path && oauth_param(query, "state").as_deref() == Some(state)) {
+            request_path == path && oauth::param(query, "state").as_deref() == Some(state)) {
             return result;
         }
     }
@@ -498,13 +464,11 @@ fn oauth_browser_sign_in(oauth: &OAuth, config: &Value, challenge: &str, sign_in
     };
     let id = field(&client, "client_id").filter(|id| !id.is_empty()).ok_or("Missing MCP OAuth client ID")?;
     let resource = json::get(&discovery, "resourceMetadata").and_then(|resource| field(resource, "resource"));
-    let state = oauth_state()?;
-    let verifier = oauth_random()?;
-    let mut digest = [0u8; 32];
-    unsafe { SHA256(verifier.as_bytes().as_ptr(), verifier.len(), digest.as_mut_ptr()); }
+    let state = oauth::state()?;
+    let verifier = oauth::random()?;
     let mut query = String::from("response_type=code");
     form_field(&mut query, "client_id", id);
-    form_field(&mut query, "code_challenge", base64url(&digest).as_str());
+    form_field(&mut query, "code_challenge", oauth::challenge(&verifier).as_str());
     form_field(&mut query, "code_challenge_method", "S256");
     form_field(&mut query, "redirect_uri", redirect.as_str());
     form_field(&mut query, "state", state.as_str());
@@ -566,34 +530,6 @@ fn requested_scope(oauth: &OAuth, config: &Value, challenge: &str, discovery: &V
         }
     }
     Some(scopes.join(" ")).filter(|scopes| !scopes.is_empty())
-}
-
-fn form_field(form: &mut String, name: &str, value: &str) {
-    form.push('&');
-    form.push_str(name);
-    form.push('=');
-    for byte in value.bytes() {
-        match byte {
-            b' ' => form.push('+'),
-            byte if byte.is_ascii_alphanumeric() || b"*-._".contains(&byte) => form.push(byte as char),
-            _ => form.push_str(format!("%{:02X}", byte).as_str()),
-        }
-    }
-}
-
-fn base64(bytes: &[u8]) -> String {
-    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::new();
-    for chunk in bytes.chunks(3) {
-        let a = chunk[0];
-        let b = chunk.get(1).copied().unwrap_or(0);
-        let c = chunk.get(2).copied().unwrap_or(0);
-        output.push(alphabet[(a >> 2) as usize] as char);
-        output.push(alphabet[(((a & 3) << 4) | (b >> 4)) as usize] as char);
-        output.push(if chunk.len() > 1 { alphabet[(((b & 15) << 2) | (c >> 6)) as usize] as char } else { '=' });
-        output.push(if chunk.len() > 2 { alphabet[(c & 63) as usize] as char } else { '=' });
-    }
-    output
 }
 
 impl Client {

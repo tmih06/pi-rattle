@@ -16,7 +16,33 @@ const stop = (stop_reason, rest = {}) => [{ type: "message_delta", delta: { stop
 const candidate = (parts, rest = {}) => ({ responseId: "g-1", candidates: [{ content: { parts }, ...rest }] });
 const tokens = { usageMetadata: { promptTokenCount: 80, candidatesTokenCount: 10, thoughtsTokenCount: 5, cachedContentTokenCount: 20, totalTokenCount: 95 } };
 
+const piUsage = { input: 10, output: 5, cacheRead: 3, cacheWrite: 0, reasoning: 2, totalTokens: 18, cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0, total: 3.5 } };
+const finish = (rest = {}) => ({ type: "done", reason: "stop", usage: piUsage, responseId: "r-1", responseModel: "answering", ...rest });
+
 export const replies = {
+    "pi-messages": {
+        text: [{ type: "start" }, { type: "text_start", contentIndex: 0 }, { type: "text_delta", contentIndex: 0, delta: "hé" }, { type: "text_delta", contentIndex: 0, delta: "llo" },
+            { type: "text_end", contentIndex: 0, content: "héllo", contentSignature: "s" }, finish(), done],
+        thinking: [{ type: "start" }, { type: "thinking_start", contentIndex: 0 }, { type: "thinking_delta", contentIndex: 0, delta: "hm" },
+            { type: "thinking_end", contentIndex: 0, content: "hm!", contentSignature: "c2ln", redacted: true }, { type: "text_start", contentIndex: 1 },
+            { type: "text_delta", contentIndex: 1, delta: "x" }, { type: "text_end", contentIndex: 1, content: "x" }, finish({ providerThinkingLevel: "max" })],
+        calls: [{ type: "start" }, { type: "toolcall_start", contentIndex: 0, id: "c1", toolName: "read" }, { type: "toolcall_delta", contentIndex: 0, delta: '{"path":' },
+            { type: "toolcall_delta", contentIndex: 0, delta: '"a"}' }, { type: "toolcall_end", contentIndex: 0, toolCall: { type: "toolCall", id: "c1", name: "read", arguments: { path: "a" }, thoughtSignature: "t" } },
+            { type: "toolcall_start", contentIndex: 1, id: "c2", toolName: "bash" }, { type: "toolcall_end", contentIndex: 1, toolCall: { type: "toolCall", id: "c2", name: "bash", arguments: {} } }, finish({ reason: "toolUse" })],
+        callWithoutEnd: [{ type: "start" }, { type: "toolcall_start", contentIndex: 0, id: "c1", toolName: "read" }, { type: "toolcall_delta", contentIndex: 0, delta: '{"path":"a' }, finish({ reason: "length" })],
+        rewrite: [{ type: "start" }, finish({ rewrite: { from: "a", to: "b" } })],
+        error: [{ type: "start" }, { type: "text_start", contentIndex: 0 }, { type: "text_delta", contentIndex: 0, delta: "a" }, { type: "error", reason: "error", errorMessage: "Overloaded", usage: piUsage }],
+        errorWithoutWords: [{ type: "start" }, { type: "error", reason: "error", usage: piUsage }],
+        aborted: [{ type: "start" }, { type: "error", reason: "aborted", errorMessage: "gone", usage: piUsage }],
+        wrongIndex: [{ type: "start" }, { type: "text_start", contentIndex: 0 }, { type: "text_delta", contentIndex: 1, delta: "a" }],
+        negativeIndex: [{ type: "start" }, { type: "text_start", contentIndex: -1 }],
+        otherKind: [{ type: "start" }, { type: "novel" }, finish()],
+        truncated: [{ type: "start" }, { type: "text_start", contentIndex: 0 }, { type: "text_delta", contentIndex: 0, delta: "ha" }],
+        malformed: [{ type: "start" }, "data: {oops\n\n"],
+        empty: [],
+        longBody: { status: 500, body: "é".repeat(9000) },
+        coded: { status: 402, body: JSON.stringify({ error: { message: "Out of credit", code: "no_credit", extra: [1] } }) },
+    },
     "openai-completions": {
         text: [chunk({ role: "assistant" }), chunk({ content: "hé" }), chunk({ content: "llo" }), chunk({}, "stop"), { id: "chat-1", choices: [], usage: chatUsage }, done],
         reasoning: [chunk({ reasoning_content: "hmm " }), chunk({ reasoning_content: "yes" }), chunk({ content: "ok" }), chunk({}, "stop"), done],

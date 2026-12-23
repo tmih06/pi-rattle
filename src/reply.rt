@@ -173,6 +173,8 @@ impl Usage {
 pub struct Reply {
     pub blocks: Vec<Block>,
     pub usage: Usage,
+    /// The usage in Pi's own form, from an API that reports it so.
+    pub reported_usage: Option<Value>,
     pub stop: Option<&'static str>,
     pub error: Option<String>,
     pub raw_stop: Option<String>,
@@ -192,7 +194,7 @@ pub fn now() -> u128 {
 
 impl Reply {
     pub fn new() -> Self {
-        Self { blocks: Vec::new(), usage: Usage::default(), stop: None, error: None, raw_stop: None, id: None,
+        Self { blocks: Vec::new(), usage: Usage::default(), reported_usage: None, stop: None, error: None, raw_stop: None, id: None,
             answered_by: None, effort: None, diagnostics: Vec::new(), steps: Vec::new(), started: now() }
     }
 
@@ -220,14 +222,17 @@ impl Reply {
         self.diagnostics.push(Value::Object(fields));
     }
 
+    fn usage_value(&self) -> Value { self.reported_usage.clone().unwrap_or_else(|| self.usage.value()) }
+
     /// The message as far as it has arrived, without its content.
     pub fn head(&self, model: &Value) -> Value {
+        let usage = self.usage_value();
         let mut fields = vec![entry("role", text("assistant")), entry("content", Value::Array(Vec::new()))];
         for (key, source) in [("api", "api"), ("provider", "provider"), ("model", "id")] {
             fields.push(entry(key, text(wire::field(model, source).unwrap_or(""))));
         }
         if let Some(effort) = &self.effort { fields.push(entry("providerThinkingLevel", text(effort))); }
-        fields.push(entry("usage", self.usage.value()));
+        fields.push(entry("usage", usage));
         fields.push(entry("stopReason", text("pending")));
         fields.push(entry("timestamp", Value::Number(self.started.to_string())));
         for (key, value) in [("responseId", &self.id), ("responseModel", &self.answered_by)] {
@@ -238,7 +243,7 @@ impl Reply {
 
     /// The finished message. `failure` replaces whatever stop reason the model gave.
     pub fn message(self, model: &Value, failure: Option<(&'static str, String)>) -> Value {
-        let finished = failure.is_none();
+        let (finished, usage) = (failure.is_none(), self.usage_value());
         let (stop, error) = match failure {
             Some((stop, error)) => (stop, Some(error)),
             None => (self.stop.unwrap_or("stop"), self.error),
@@ -249,7 +254,7 @@ impl Reply {
             fields.push(entry(key, text(wire::field(model, source).unwrap_or(""))));
         }
         if let Some(effort) = &self.effort { fields.push(entry("providerThinkingLevel", text(effort))); }
-        fields.push(entry("usage", self.usage.value()));
+        fields.push(entry("usage", usage));
         fields.push(entry("stopReason", text(stop)));
         fields.push(entry("timestamp", Value::Number(self.started.to_string())));
         for (key, value) in [("responseId", self.id), ("responseModel", self.answered_by), ("rawStopReason", self.raw_stop),

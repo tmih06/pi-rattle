@@ -7,7 +7,7 @@ use crate::json::{self, Value};
 use crate::reply::{Reply, Step};
 use crate::sse::Event;
 use crate::wire::{self, count, field, text};
-use crate::{provider_anthropic as anthropic, provider_chat as chat, provider_google as google, provider_responses as responses};
+use crate::{provider_anthropic as anthropic, provider_chat as chat, provider_google as google, provider_pi as pi, provider_responses as responses};
 use std::cell::RefCell;
 use std::env;
 use std::string::String;
@@ -15,7 +15,7 @@ use std::string::ToString;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-pub const APIS: [&str; 4] = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
+pub const APIS: [&str; 5] = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai", "pi-messages"];
 
 /// How a request is made. The JSON object uses the names of Pi's SimpleStreamOptions.
 pub struct Options<'a>(pub &'a Value);
@@ -140,6 +140,7 @@ enum Reader {
     Responses(responses::Reader),
     Anthropic(anthropic::Reader),
     Google(google::Reader),
+    Pi(pi::Reader),
 }
 
 impl Reader {
@@ -150,6 +151,7 @@ impl Reader {
             Self::Responses(reader) => reader.event(event, model, reply),
             Self::Anthropic(reader) => reader.event(event, model, reply),
             Self::Google(reader) => reader.event(event, model, reply),
+            Self::Pi(reader) => reader.event(event, reply),
         }
     }
 
@@ -159,6 +161,7 @@ impl Reader {
             Self::Responses(reader) => reader.end(reply),
             Self::Anthropic(reader) => reader.end(reply),
             Self::Google(reader) => reader.end(reply),
+            Self::Pi(reader) => reader.end(),
         }
     }
 }
@@ -172,6 +175,7 @@ fn build(model: &Value, messages: &[Value], options: &Options<'_>, reply: &mut R
             .map(|(request, reader)| (request, Reader::Anthropic(reader)))?,
         "google-generative-ai" => google::request(model, messages, options)
             .map(|(request, reader)| (request, Reader::Google(reader)))?,
+        "pi-messages" => pi::request(model, messages, options).map(|(request, reader)| (request, Reader::Pi(reader)))?,
         api => return Err(format!("No API provider registered for api: {}", api)),
     };
     if let (true, Some(session)) = (is_opencode(model), options.text("sessionId")) { request.header("x-opencode-session", session); }
@@ -304,9 +308,15 @@ fn wait(duration: u64, listener: &mut dyn Listener) -> bool {
 pub fn complete(model: &Value, messages: &[Value], options: &Value, listener: &mut dyn Listener) -> Value {
     let options = Options(options);
     let mut reply = Reply::new();
-    let failed = |error: String| Some(("error", error));
-    let stopped = || Some(("aborted", String::from("Request was aborted")));
-    let retries = options.number("maxRetries").unwrap_or(0) as u32;
+    // Pi's own protocol gives a reply that was cut off no content, and its requests go out once.
+    let own = field(model, "api") == Some("pi-messages");
+    let broken = |mut reply: Reply, stop: &'static str, error: String| {
+        if own { reply.blocks.clear(); }
+        reply.message(model, Some((stop, error)))
+    };
+    let failed = |reply: Reply, error: String| broken(reply, "error", error);
+    let stopped = |reply: Reply| broken(reply, "aborted", String::from(if own { "This operation was aborted" } else { "Request was aborted" }));
+    let retries = if own { 0 } else { options.number("maxRetries").unwrap_or(0) as u32 };
     let limit = options.number("maxRetryDelayMs").unwrap_or(60000);
     let mut attempt = 0;
     let mut relaxed = Value::Null;
@@ -314,24 +324,22 @@ pub fn complete(model: &Value, messages: &[Value], options: &Value, listener: &m
         let current = if matches!(relaxed, Value::Null) { Options(options.0) } else { Options(&relaxed) };
         let (mut request, mut reader) = match build(model, messages, &current, &mut reply) {
             Ok(built) => built,
-            Err(error) => return reply.message(model, failed(error)),
+            Err(error) => return failed(reply, error),
         };
-        if let Err(error) = listener.request(&mut request) { return reply.message(model, failed(error)); }
+        if let Err(error) = listener.request(&mut request) { return failed(reply, error); }
         let response = match send(&request, &mut reader, model, &mut reply, options.number("timeoutMs").unwrap_or(300000), listener) {
             Ok(()) => {
                 let result = reader.end(&mut reply);
                 announce(&mut reply, listener);
-                let result = result.and_then(|()| match (reply.stop, reply.error.take()) {
-                    (Some("error"), error) => Err(error.unwrap_or_else(|| String::from("An unknown error occurred"))),
-                    _ => Ok(()),
-                });
-                return reply.message(model, result.err().and_then(failed));
+                if let Err(error) = result { return failed(reply, error); }
+                let error = (reply.stop == Some("error")).then(|| ("error", reply.error.take().unwrap_or_else(|| String::from("An unknown error occurred"))));
+                return reply.message(model, error);
             }
-            Err(Failure::Stopped) => return reply.message(model, stopped()),
-            Err(Failure::Message(error)) => return reply.message(model, failed(error)),
+            Err(Failure::Stopped) => return stopped(reply),
+            Err(Failure::Message(error)) => return failed(reply, error),
             Err(Failure::Status(response)) => response,
         };
-        let error = status_error(model, &response);
+        let error = if own { pi::status_error(model, &response, &mut reply) } else { status_error(model, &response) };
         if matches!(relaxed, Value::Null) && anthropic::rejects_strict_tools(model, &request, response.status, &error) {
             // Strict tools were only a preference, so the same request goes out again without them.
             relaxed = options.0.clone();
@@ -345,12 +353,12 @@ pub fn complete(model: &Value, messages: &[Value], options: &Value, listener: &m
         let delay = if attempt == retries { None } else {
             match retry_delay(&response, attempt, limit, &error) {
                 Ok(delay) => delay,
-                Err(error) => return reply.message(model, failed(error)),
+                Err(error) => return failed(reply, error),
             }
         };
-        let Some(delay) = delay else { return reply.message(model, failed(error)); };
+        let Some(delay) = delay else { return failed(reply, error); };
         attempt += 1;
-        if !wait(delay, listener) { return reply.message(model, stopped()); }
+        if !wait(delay, listener) { return stopped(reply); }
     }
 }
 

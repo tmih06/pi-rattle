@@ -2,16 +2,22 @@
 
 //! Signing in to providers: the selectors of `/login` and `/logout`, and the prompts for a key.
 
-use crate::editor::Editor;
+use crate::brand::shine;
+use crate::editor::{Editor, Key};
 use crate::fuzzy::FuzzyQuery;
 use crate::json::{self, Value};
 use crate::model_catalog::{Catalog, SignIn, Status};
-use crate::picker::{accent, choose, choose_styled, hint, input_row, muted, text};
+use crate::mcp_config;
+use crate::picker::{accent, choose, choose_described, choose_styled, hint, input_row, muted, text};
+use crate::radius;
 use crate::storage;
+use crate::terminal_image::hyperlink;
 use crate::terminal::{safe_text, Press, StatusKind, Terminal};
 use crate::tui::{Component, Text, TruncatedText};
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::string::String;
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 const VISIBLE: usize = 8;
@@ -92,6 +98,8 @@ struct Selector<'a> {
     found: Vec<usize>,
     selected: usize,
     query: Editor,
+    started: Instant,
+    true_color: bool,
 }
 
 impl Selector<'_> {
@@ -119,7 +127,9 @@ impl Component for Selector<'_> {
         for index in start..end {
             let choice = &self.choices[self.found[index]];
             let name = safe_text(&choice.name);
-            row(&format!("{}{}{}{}", if index == self.selected { accent(&format!("→ {}", name)) } else { format!("  {}", name) },
+            let shining = shine(&choice.id, &name, self.started.elapsed().as_secs_f64(), self.true_color).filter(|_| index == self.selected);
+            row(&format!("{}{}{}{}", if let Some(shining) = shining { format!("{}{}", accent("→ "), shining) }
+                else if index == self.selected { accent(&format!("→ {}", name)) } else { format!("  {}", name) },
                 if matches!(choice.id.as_str(), "radius" | "openrouter") { muted(" ✦") } else { String::new() },
                 if self.mixed { muted(&format!(" [{}]", choice.kind())) } else { String::new() }, choice.status), lines);
         }
@@ -131,7 +141,8 @@ impl Component for Selector<'_> {
 
 fn select(terminal: &mut Terminal, title: &str, choices: &[Choice], query: &str) -> Result<Option<usize>, &'static str> {
     let mixed = choices.iter().any(|choice| choice.oauth) && choices.iter().any(|choice| !choice.oauth);
-    let mut selector = Selector { title, choices, mixed, found: Vec::new(), selected: 0, query: Editor::new() };
+    let mut selector = Selector { title, choices, mixed, found: Vec::new(), selected: 0, query: Editor::new(),
+        started: Instant::now(), true_color: terminal.has_true_color() };
     selector.query.set_value(query);
     selector.search();
     loop {
@@ -214,18 +225,217 @@ fn enter_key(terminal: &mut Terminal, agent_dir: &PathBuf, choice: &Choice) -> R
         values.push((String::from(*name), Value::Text(value)));
     }
     if !values.is_empty() { credential.push((String::from("env"), Value::Object(values))); }
-    let saved = storage::locked(agent_dir, "auth.json", true, |path| {
+    match save(agent_dir, &choice.id, Value::Object(credential)) { Ok(()) => Ok(true), Err(error) => failed(terminal, error) }
+}
+
+/// What the keys of an input field do, in the order Pi looks for them.
+const EDITS: [(&str, Key); 15] = [
+    ("tui.editor.undo", Key::Undo), ("tui.editor.deleteCharBackward", Key::Backspace), ("tui.editor.deleteCharForward", Key::Delete),
+    ("tui.editor.deleteWordBackward", Key::KillWordLeft), ("tui.editor.deleteWordForward", Key::KillWordRight),
+    ("tui.editor.deleteToLineStart", Key::KillStart), ("tui.editor.deleteToLineEnd", Key::KillEnd),
+    ("tui.editor.yank", Key::Yank), ("tui.editor.yankPop", Key::YankPop),
+    ("tui.editor.cursorLeft", Key::Left), ("tui.editor.cursorRight", Key::Right),
+    ("tui.editor.cursorLineStart", Key::Home), ("tui.editor.cursorLineEnd", Key::End),
+    ("tui.editor.cursorWordLeft", Key::WordLeft), ("tui.editor.cursorWordRight", Key::WordRight),
+];
+
+/// Gives a key that `custom` returned to an input field.
+pub fn press_input(terminal: &Terminal, input: &mut Editor, key: &str) {
+    if let Some(pasted) = key.strip_prefix("\x1b[200~").and_then(|key| key.strip_suffix("\x1b[201~")) {
+        input.paste(pasted.replace(['\r', '\n'], "").as_bytes());
+    } else if let Some((_, edit)) = EDITS.iter().find(|(action, _)| terminal.is_key(action, key)) {
+        input.edit(*edit);
+    } else if !key.contains(|ch: char| ch.is_control()) {
+        for byte in key.as_bytes() { input.insert(*byte, false); }
+    }
+}
+
+/// What the dialog of an account asks the user to do.
+enum Task {
+    Nothing,
+    /// To open the address, and to paste the one that the browser was sent to if it runs elsewhere.
+    Browser(String),
+    /// To enter the code at the address.
+    Code { url: String, code: String },
+}
+
+/// The dialog of a sign-in with an account.
+struct AccountDialog<'t> {
+    terminal: RefCell<&'t mut Terminal>,
+    title: String,
+    task: RefCell<Task>,
+    /// What came of a key: the copied address, or the opened browser.
+    note: RefCell<String>,
+    input: RefCell<Editor>,
+    answer: RefCell<Option<String>>,
+    progress: RefCell<Vec<String>>,
+    cancelled: Cell<bool>,
+    drawn: Cell<Option<Instant>>,
+}
+
+fn warned(text: &str) -> String { format!("\x1b[33m{}\x1b[39m", text) }
+
+impl AccountDialog<'_> {
+    fn rows(&self, terminal: &Terminal) -> Vec<String> {
+        let columns = terminal.columns();
+        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        let mut rows = vec![border.clone()];
+        let add = |rows: &mut Vec<String>, line: &str| Text::new(line, 1, 0).render(columns, rows);
+        add(&mut rows, &format!("\x1b[35m\x1b[1m{}\x1b[22m\x1b[39m", safe_text(&self.title)));
+        let cancel = format!("({})", terminal.hint("tui.select.cancel", "to cancel"));
+        let note = self.note.borrow();
+        match &*self.task.borrow() {
+            Task::Nothing => (),
+            Task::Browser(url) => {
+                rows.push(String::new());
+                add(&mut rows, &accent(&hyperlink(url, url)));
+                let copy = if note.is_empty() { terminal.hint("app.message.copy", "to copy") } else { note.clone() };
+                add(&mut rows, &format!("{} {} {}", muted(&hyperlink("Ctrl+click to open", url)), muted("•"), copy));
+                rows.push(String::new());
+                add(&mut rows, &warned("Continue in your browser."));
+                rows.push(String::new());
+                add(&mut rows, &muted("Continue in your browser. If the browser is on another machine, paste the final address from its address bar here:"));
+                match &*self.answer.borrow() {
+                    Some(answer) => Text::new(&format!("> {}", safe_text(answer)), 0, 0).render(columns, &mut rows),
+                    None => input_row(&self.input.borrow(), columns, &mut rows),
+                }
+                add(&mut rows, &cancel);
+            }
+            Task::Code { url, code } => {
+                rows.push(String::new());
+                add(&mut rows, &accent(&hyperlink(&safe_text(url), url)));
+                add(&mut rows, &muted(&hyperlink("Ctrl+click to open", url)));
+                rows.push(String::new());
+                add(&mut rows, &warned(&format!("Enter code: {}", safe_text(code))));
+                let action = if note.is_empty() { format!("({})", terminal.hint("tui.select.confirm", "to open browser and copy code")) } else { muted(&note) };
+                TruncatedText { text: &action, padding_x: 1, padding_y: 0 }.render(columns, &mut rows);
+                rows.push(String::new());
+                add(&mut rows, &muted("Waiting for authentication..."));
+                add(&mut rows, &cancel);
+            }
+        }
+        for line in self.progress.borrow().iter() { add(&mut rows, &muted(line)); }
+        rows.push(border);
+        rows
+    }
+
+    /// Draws the dialog and takes the keys that were pressed.
+    fn step(&self) {
+        if self.drawn.get().is_some_and(|drawn| drawn.elapsed() < Duration::from_millis(30)) { return; }
+        self.drawn.set(Some(Instant::now()));
+        let mut terminal = self.terminal.borrow_mut();
+        let rows = self.rows(&terminal);
+        let Ok(Some(keys)) = terminal.custom(rows, Duration::ZERO) else { self.cancelled.set(true); return; };
+        for key in keys {
+            if terminal.is_key("tui.select.cancel", &key) { self.cancelled.set(true); return; }
+            match &*self.task.borrow() {
+                Task::Nothing => (),
+                Task::Browser(url) if terminal.is_key("app.message.copy", &key) => {
+                    *self.note.borrow_mut() = match terminal.copy(url, "Copied URL to clipboard") {
+                        Ok(()) => String::from("\x1b[32mCopied URL to clipboard\x1b[39m"),
+                        Err(error) => format!("\x1b[31m{}\x1b[39m", error),
+                    };
+                }
+                Task::Browser(_) if self.answer.borrow().is_some() => (),
+                Task::Browser(_) if terminal.is_key("tui.select.confirm", &key) => *self.answer.borrow_mut() = Some(text(&self.input.borrow())),
+                Task::Browser(_) => press_input(&terminal, &mut self.input.borrow_mut(), &key),
+                // Once only, so that a held key does not open many windows.
+                Task::Code { url, code } => if terminal.is_key("tui.select.confirm", &key) && self.note.borrow().is_empty() {
+                    let copied = terminal.copy(code, "Code copied to clipboard").is_ok();
+                    *self.note.borrow_mut() = String::from(if copied { "Code copied to clipboard" } else { "Copy code manually" });
+                    crate::mcp::open_browser(url);
+                },
+            }
+        }
+    }
+
+    fn show(&self, task: Task) {
+        *self.task.borrow_mut() = task;
+        self.progress.borrow_mut().clear();
+        self.drawn.set(None);
+    }
+}
+
+impl radius::Dialog for AccountDialog<'_> {
+    fn cancelled(&self) -> bool {
+        if !self.cancelled.get() { self.step(); }
+        self.cancelled.get()
+    }
+
+    fn open(&self, url: &str) {
+        self.show(Task::Browser(String::from(url)));
+        crate::mcp::open_browser(url);
+    }
+
+    fn pasted(&self) -> Option<String> { self.answer.borrow().clone() }
+
+    fn progress(&self, message: &str) {
+        self.progress.borrow_mut().push(String::from(message));
+        self.drawn.set(None);
+    }
+
+    fn device(&self, url: &str, code: &str) { self.show(Task::Code { url: String::from(url), code: String::from(code) }); }
+}
+
+/// Signs in to a gateway and stores the account. Returns whether it did, or nothing if the user went back.
+fn sign_in(terminal: &mut Terminal, agent_dir: &PathBuf, choice: &Choice, gateway: &str) -> Result<Option<bool>, &'static str> {
+    let about = if choice.id == "radius" { "Radius is a service crafted for Pi by the builders of Pi, Earendil Works" } else { "" };
+    let options = [String::from("Sign in with browser (recommended)"), String::from("Sign in with device code (when signing in from another device)")];
+    let Some(way) = choose_described(terminal, &format!("Sign in to {}:", choice.name), about, &options)? else { return Ok(None); };
+    let dialog = AccountDialog { terminal: RefCell::new(&mut *terminal), title: choice.label.clone().unwrap_or_else(|| format!("Login to {}", choice.name)),
+        task: RefCell::new(Task::Nothing), note: RefCell::new(String::new()), input: RefCell::new(Editor::new()), answer: RefCell::new(None),
+        progress: RefCell::new(Vec::new()), cancelled: Cell::new(false), drawn: Cell::new(None) };
+    let result = if way == 0 { radius::sign_in_with_browser(gateway, &dialog) } else { radius::sign_in_with_code(gateway, &dialog) };
+    let cancelled = dialog.cancelled.get();
+    drop(dialog);
+    let saved = result.and_then(|credential| save(agent_dir, &choice.id, credential).map_err(String::from));
+    match saved {
+        Ok(()) => Ok(Some(true)),
+        Err(error) => terminal.status(format!("Failed to login to {}: {}", choice.name, if cancelled { CANCELLED } else { &error }), StatusKind::Error).map(|()| Some(false)),
+    }
+}
+
+/// Offers to let the MCP server of Radius use the account `id`, unless one does. Returns whether mcp.json changed.
+pub fn offer_tools(terminal: &mut Terminal, agent_dir: &PathBuf, cwd: &PathBuf, id: &str, name: &str) -> Result<bool, &'static str> {
+    let field = |value: &Value, name: &str| json::get(value, name).and_then(json::text).map(String::from);
+    let servers = mcp_config::load(agent_dir, cwd, false).servers;
+    let existing = servers.iter().find(|server| field(&server.config, "url").is_some_and(|url| url.trim_end_matches('/') == radius::MCP_URL));
+    if existing.is_some_and(|server| server.provider() == Some(id)) { return Ok(false); }
+    let mut server = existing.map_or_else(|| String::from("radius"), |server| server.name.clone());
+    if existing.is_none() {
+        let mut suffix = 1;
+        while servers.iter().any(|known| mcp_config::namespace(&known.name) == mcp_config::namespace(&server)) {
+            server = if suffix == 1 { String::from("radius-mcp") } else { format!("radius-mcp-{}", suffix) };
+            suffix += 1;
+        }
+    }
+    let file = mcp_config::global_file(agent_dir);
+    let question = format!("Configure {} MCP in {}?", name, mcp_config::shown(&file));
+    if choose(terminal, &question, &[String::from("Yes"), String::from("No")])? != Some(0) { return Ok(false); }
+    let mut config = match existing.map(|server| &server.config) {
+        Some(Value::Object(fields)) => fields.clone(),
+        _ => vec![(String::from("url"), Value::Text(String::from(radius::MCP_URL)))],
+    };
+    json::set_entry(&mut config, String::from("auth"), Value::Object(vec![(String::from("provider"), Value::Text(String::from(id)))]));
+    config.retain(|(key, _)| key != "oauth");
+    match mcp_config::add(&file, &server, &Value::Object(config)) {
+        Ok(_) => Ok(true),
+        Err(error) => terminal.status(format!("Could not update {}: {}", mcp_config::shown(&file), error), StatusKind::Error).map(|()| false),
+    }
+}
+
+fn save(agent_dir: &PathBuf, id: &str, credential: Value) -> Result<(), &'static str> {
+    storage::locked(agent_dir, "auth.json", true, |path| {
         let mut stored = storage::read(path, true)?;
-        json::set_entry(&mut stored, choice.id.clone(), Value::Object(credential));
+        json::set_entry(&mut stored, String::from(id), credential);
         storage::replace_private(path, &Value::Object(stored))
-    });
-    match saved { Ok(()) => Ok(true), Err(error) => failed(terminal, error) }
+    })
 }
 
 /// Where the user is on the way to a key. Escape goes back one step, but ends the login once a key is asked for.
 enum Step { Method(Option<String>), Provider(Option<bool>, String) }
 
-/// Runs `/login`. Returns the provider whose key was stored.
+/// Runs `/login`. Returns the provider whose key or account was stored.
 pub fn login(terminal: &mut Terminal, agent_dir: &PathBuf, catalog: &Catalog, reference: &str) -> Result<Option<Choice>, &'static str> {
     let all = choices(catalog, None);
     let wanted = reference.trim().to_lowercase();
@@ -242,6 +452,12 @@ pub fn login(terminal: &mut Terminal, agent_dir: &PathBuf, catalog: &Catalog, re
     loop {
         if let Some((id, oauth)) = chosen.take() {
             let Some(choice) = choices(catalog, Some(oauth)).into_iter().find(|choice| choice.id == id) else { return Ok(None); };
+            if let Some(gateway) = catalog.gateway(&choice.id).filter(|_| oauth) {
+                match sign_in(terminal, agent_dir, &choice, &gateway)? {
+                    Some(saved) => return Ok(saved.then_some(choice)),
+                    None => continue,
+                }
+            }
             if oauth || matches!(choice.id.as_str(), "amazon-bedrock" | "google-vertex") {
                 let what = if oauth { "Signing in with an account" } else { "This provider" };
                 terminal.status(format!("{}: {} is not supported by this port of Pi yet.", choice.name, what), StatusKind::Error)?;
@@ -254,8 +470,9 @@ pub fn login(terminal: &mut Terminal, agent_dir: &PathBuf, catalog: &Catalog, re
             Some(Step::Method(None)) => {
                 let radius = all.iter().find(|choice| choice.id == "radius" && choice.oauth);
                 let mut options = vec![String::from("Sign in with an account"), String::from("Sign in with an API key")];
-                options.extend(radius.map(|radius| format!("Sign in with {}{}", safe_text(&radius.name), radius.status)));
-                match choose_styled(terminal, "Select authentication method:", &options)? {
+                let shining = radius.map_or_else(String::new, |radius| format!("Sign in with {}", safe_text(&radius.name)));
+                options.extend(radius.map(|radius| format!("{}{}", shining, radius.status)));
+                match choose_styled(terminal, "Select authentication method:", &options, &shining)? {
                     None => { steps.pop(); }
                     Some(2) => chosen = Some((String::from("radius"), true)),
                     Some(index) => steps.push(Step::Provider(Some(index == 0), String::new())),

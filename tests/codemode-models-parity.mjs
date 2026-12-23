@@ -72,6 +72,15 @@ add(classify("openai", "gpt-6-luna", image()), { body: { answers: [...decided, {
 for (const reply of [{ status: 504, text: "<html>" }, { status: 400, body: { error: {} } }, { body: { answers: decided.slice(1), usage } }, { body: { answers: [{ name: "kind", type: "refusal" }] } },
     { body: { answers: [{ ...decided[0], probabilities: [{}] }] } }, { body: { answers: "x" } }]) add(classify("openai", "gpt-6-luna"), reply);
 add(classify("mine", "judge", image()), good);
+const piUsage = { input: 10, output: 5, cacheRead: 3, cost: { input: 1, output: 2, total: 3 } };
+const certain = { ...answers, urgent: { type: "bool", probability: 0.25 } };
+add(classify("gate", "judge", image()), { body: { answers: certain, responseId: "r-1", usage: piUsage } });
+for (const body of [{ answers: certain, usage: { input: 1000000, reasoning: 3, totalTokens: 7 } }, { answers: certain, usage: { cost: { total: 2, totalFromProvider: true } } }, { answers: certain, usage: {} },
+    { answers: {} }, { answers: { ...certain, kind: 3 } }, { answers: { ...certain, kind: { ...certain.kind, choice: "none" } } }, { answers: { ...certain, kind: { ...certain.kind, probabilities: { odd: 1 } } } },
+    { answers: { ...certain, kind: { ...certain.kind, probabilities: { bug: 1.5 } } } }, { answers: { ...certain, kind: { ...certain.kind, probabilities: [] } } }, { answers: { ...certain, risk: { ...certain.risk, score: 3 } } },
+    { answers: { ...certain, risk: { type: "score", score: 1 } } }, { answers: { ...certain, urgent: answers.urgent } }, { answers: [] }, 7]) add(classify("gate", "judge"), { body });
+add(classify("gate", "judge"), { status: 402, body: { error: { message: "Out of credit", code: "no_credit" } } });
+add(classify("gate", "blind", image()));
 add(classify("mine", "blind", image()));
 
 const draw = (provider, id, input = '{ type: "text", text: " Draw " }, { type: "text", text: "a cat" }', options = "") => `const model = await models.getModelOfType("image", ${JSON.stringify(provider)}, ${JSON.stringify(id)});
@@ -87,6 +96,9 @@ for (const reply of [message({}, { finish_reason: "length", native_finish_reason
 add(draw("mine", "painter", `{ type: "text", text: "a" }, ${image()}`, '{ size: "1K" }'), { body: { data: [{ b64_json: "aGk=", media_type: "image/webp" }, {}, { b64_json: url }], usage: { ...drawn, cost: 0.5 } } });
 add(draw("mine", "painter", image()));
 for (const body of [{ data: [] }, { data: [{ b64_json: "aGk=" }] }, { data: [{}] }, { error: { code: "quota" }, data: [], usage: drawn }]) add(draw("mine", "painter"), { body });
+add(draw("gate", "painter", `{ type: "text", text: "a" }, ${image()}`, '{ size: "1K", aspectRatio: "1:1" }'), { body: { output: [{ type: "text", text: "Here" }, { type: "image", data: "aGk=", mimeType: "image/png", extra: 1 }], responseId: "r-2", usage: piUsage } });
+for (const body of [{ output: [] }, { output: [{ type: "image", data: "", mimeType: "image/png" }] }, { output: [{ type: "text" }] }, { output: [3] }, { output: [{ type: "sound" }] }, {}, "x"]) add(draw("gate", "painter"), { body });
+add(draw("gate", "painter"), { status: 500, body: {} }, { status: 500, body: {} }, { status: 500, body: {} });
 add(`const model = await models.getModelOfType("classifier", "mine", "gone"); const { errorMessage, stopReason } = await models.classify(model, { state: {}, questions: ${questions} }); return [stopReason, errorMessage.replace(/\\d+$/, "PORT")];`);
 
 async function run(command, prefix) {
@@ -112,6 +124,7 @@ async function run(command, prefix) {
             return;
         }
         const headers = Object.fromEntries(Object.entries(request.headers).filter(([name]) => !/^(host|connection|accept.*|content-length|sec-fetch-mode)$/.test(name)));
+        if (body.options?.sessionId) body.options.sessionId = "SESSION";
         requests.push({ scenario: current, url: request.url, headers, body });
         const reply = scenarios[current].replies[given++] ?? { status: 418, text: "unexpected request" };
         response.writeHead(reply.status ?? 200, { "content-type": "application/json", ...reply.headers });
@@ -124,6 +137,7 @@ async function run(command, prefix) {
         fixture: { ...at("/v1"), api: "openai-completions", models: [{ id: "m" }] },
         typesafe: { ...at("/typesafe/"), headers: { "x-own": "1" }, classifierModelOverrides: { "jev-latest": { cost: { input: 2, output: 3 }, headers: { "x-model": "2" } } } },
         openrouter: at("/openrouter"), openai: at("/openai"), "cloudflare-workers-ai": at("/cloudflare"),
+        gate: { oauth: "radius", baseUrl: `${origin}/v1` },
         mine: { ...at("/mine"), compat: { imageInput: "state-image-urls" }, models: [
             { id: "judge", type: "classifier", api: "typesafe-system-one", input: ["text", "image"], contextWindow: 1000, headers: { "x-judge": "yes" } },
             { id: "blind", type: "classifier", api: "typesafe-system-one", contextWindow: 1000 },
@@ -131,6 +145,12 @@ async function run(command, prefix) {
             { id: "painter", name: "Painter", type: "image", api: "openrouter-images", cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, imageOutput: 40 } },
         ] },
     } }));
+    const priced = { input: ["text", "image"], cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }, provider: "gate", baseUrl: `${origin}/gate/` };
+    await writeFile(join(agent, "auth.json"), JSON.stringify({ gate: { type: "api_key", key: "key" } }));
+    await writeFile(join(agent, "models-store.json"), JSON.stringify({ gate: { checkedAt: 5, source: origin, models: [
+        { ...priced, id: "judge", name: "Judge", type: "classifier", api: "pi-decision", contextWindow: 1000 },
+        { ...priced, id: "blind", name: "Blind", type: "classifier", api: "pi-decision", contextWindow: 1000, input: ["text"] },
+        { ...priced, id: "painter", name: "Painter", type: "image", api: "pi-image", output: ["image", "text"] }] } }));
     const child = spawn(command, [...prefix, "--model", "fixture/m", "--tools", "codemode", "--no-session", "-p", "go"], { cwd: root, stdio: ["ignore", "ignore", "pipe"],
         env: { PATH: process.env.PATH, HOME: root, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: agent, PI_PACKAGE_DIR: join(piRoot, "packages/coding-agent"), CLOUDFLARE_ACCOUNT_ID: "account" } });
     let errors = "";

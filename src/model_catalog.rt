@@ -5,6 +5,7 @@
 use crate::credentials::{resolve_key, resolve_key_with_env, resolve_stored_key, variable_names};
 use crate::json::{self, Value};
 use crate::models::field;
+use crate::radius;
 use crate::storage;
 use crate::unicode::compare;
 use std::cmp::Ordering;
@@ -26,6 +27,8 @@ pub struct Catalog {
     credentials: Value,
     /// The provider that `--api-key` belongs to, and the key.
     inline: Option<(String, String)>,
+    /// Where auth.json is, for the tokens of accounts that have to be renewed.
+    agent_dir: Option<PathBuf>,
     /// The providers of extensions, by name.
     pub added: Option<Value>,
     /// What is wrong with models.json, for each provider that could not be changed as it asks.
@@ -94,6 +97,7 @@ impl Catalog {
                 catalog
             }
         };
+        catalog.agent_dir = Some(agent_dir.clone());
         if let Some(Value::Object(providers)) = added {
             for (id, config) in providers { catalog.extend(id, config); }
             catalog.added = added.cloned();
@@ -146,28 +150,57 @@ impl Catalog {
         self.provider(provider).and_then(|provider| field(&provider.config, "baseUrl")).map(String::from)
     }
 
+    /// The address of a provider, unless each of its models has its own.
+    pub fn address(&self, provider: &str) -> Option<String> {
+        let provider = self.provider(provider)?;
+        field(&provider.config, "baseUrl").or_else(|| field(&provider.builtin, "baseUrl")).map(String::from)
+    }
+
     pub fn new(config: &Value, credentials: Value) -> Self { Self::with_store(config, credentials, &[]) }
 
     /// `store` has the newer lists of providers, by id.
     fn with_store(config: &Value, credentials: Value, store: &[(String, Value)]) -> Self {
         let configured = json::get(config, "providers");
-        let mut catalog = Self { providers: Vec::new(), models: Vec::new(), media: Vec::new(), credentials, inline: None, errors: Vec::new(), added: None };
+        let mut catalog = Self { providers: Vec::new(), models: Vec::new(), media: Vec::new(), credentials, inline: None, agent_dir: None, errors: Vec::new(), added: None };
         let mut lines = BUILTIN.lines().skip(1);
         while let (Some(provider), Some(models), Some(media)) = (lines.next(), lines.next(), lines.next()) {
             let builtin = json::parse(provider).unwrap_or(Value::Null);
             let [mut models, mut media] = [models, media].map(|models| match json::parse(models) { Ok(Value::Array(models)) => models, _ => Vec::new() });
             let id = String::from(field(&builtin, "id").unwrap_or(""));
-            crate::remote_catalog::overlay(&id, store, &mut models, &mut media);
             let config = configured.and_then(|providers| json::get(providers, &id)).cloned().unwrap_or(Value::Null);
+            if field(&config, "oauth") == Some("radius") && radius::gateway(&id, &config).is_some() {
+                catalog.add_gateway(&id, config, store);
+                continue;
+            }
+            crate::remote_catalog::overlay(&id, store, &mut models, &mut media);
             catalog.add(Provider { id, builtin, config }, models, media);
         }
         if let Some(Value::Object(providers)) = configured {
             for (id, config) in providers {
                 if catalog.provider(id).is_some() { continue; }
+                if radius::gateway(id, config).is_some() {
+                    catalog.add_gateway(id, config.clone(), store);
+                    continue;
+                }
                 catalog.add(Provider { id: id.clone(), builtin: Value::Null, config: config.clone() }, Vec::new(), Vec::new());
             }
         }
         catalog
+    }
+
+    /// Adds a gateway like Radius that models.json describes. All its models come from the gateway.
+    fn add_gateway(&mut self, id: &str, config: Value, store: &[(String, Value)]) {
+        let (mut models, mut media) = (Vec::new(), Vec::new());
+        if let Some(gateway) = radius::gateway(id, &config) { crate::remote_catalog::replace(id, &radius::origin(&gateway), store, &mut models, &mut media); }
+        let name = text(field(&config, "name").unwrap_or(id));
+        let builtin = Value::Object(vec![(String::from("id"), text(id)), (String::from("name"), name.clone()), (String::from("keyName"), text("Radius API key")),
+            (String::from("env"), Value::Array(vec![text("RADIUS_API_KEY")])), (String::from("oauth"), Value::Object(vec![(String::from("name"), name)]))]);
+        self.add(Provider { id: String::from(id), builtin, config }, models, media);
+    }
+
+    /// The gateway that a provider's models come from, if it is one like Radius.
+    pub fn gateway(&self, id: &str) -> Option<String> {
+        self.provider(id).filter(|provider| !matches!(provider.builtin, Value::Null)).and_then(|provider| radius::gateway(id, &provider.config))
     }
 
     fn add(&mut self, provider: Provider, models: Vec<Value>, media: Vec<Value>) {
@@ -267,6 +300,7 @@ impl Catalog {
     pub fn has_key(&self, provider: &str) -> bool {
         if self.inline.as_ref().is_some_and(|(id, _)| id == provider) { return true; }
         let Some(provider) = self.provider(provider) else { return false; };
+        if self.account(&provider.id).is_some() { return true; }
         if let Some(credential) = self.credential(&provider.id) {
             return field(credential, "key").is_some_and(|key| !key.is_empty()) && self.auth_with(provider, "key", Some(credential)).is_some();
         }
@@ -281,12 +315,30 @@ impl Catalog {
         json::get(&self.credentials, provider).filter(|credential| field(credential, "type") == Some("api_key"))
     }
 
+    /// The stored account of a provider that this program can use one for, and the gateway it belongs to.
+    fn account(&self, provider: &str) -> Option<(&Value, String)> {
+        let credential = json::get(&self.credentials, provider).filter(|credential| field(credential, "type") == Some("oauth"))?;
+        Some((credential, self.gateway(provider)?))
+    }
+
     /// The key of a request to `provider`: `--api-key`, the stored one, the one in models.json, then the environment.
-    pub fn auth(&self, provider: &str) -> Result<Option<Auth>, &'static str> {
+    pub fn auth(&self, provider: &str) -> Result<Option<Auth>, String> { self.identity(provider, true) }
+
+    /// The same without a request for a new token of an account. Whether it is one says `is_account`.
+    pub fn stored_auth(&self, provider: &str) -> Result<Option<Auth>, String> { self.identity(provider, false) }
+
+    /// Whether requests to a provider use an account, whose token has to be renewed from time to time.
+    pub fn is_account(&self, provider: &str) -> bool { self.key_provider() != Some(provider) && self.account(provider).is_some() }
+
+    fn identity(&self, provider: &str, renews: bool) -> Result<Option<Auth>, String> {
         let Some(provider) = self.provider(provider) else { return Ok(None); };
         let inline = self.inline.as_ref().filter(|(id, _)| *id == provider.id);
         let credential = self.credential(&provider.id).filter(|_| inline.is_none());
         let auth = if let Some((_, key)) = inline { self.auth_with(provider, key, None) }
+            else if let (Some((account, gateway)), Some(agent_dir)) = (self.account(&provider.id), &self.agent_dir) {
+                let access = if renews { radius::access(agent_dir, &provider.id, &gateway, account)? } else { field(account, "access").map(String::from) };
+                access.and_then(|key| self.auth_with(provider, &key, None))
+            }
             else if let Some(credential) = credential {
                 field(credential, "key").and_then(|key| resolve_stored_key(key, json::get(credential, "env")))
                     .and_then(|key| self.auth_with(provider, &key, Some(credential)))
@@ -296,7 +348,7 @@ impl Catalog {
         let Some(mut auth) = auth else { return Ok(None); };
         merge_headers(&mut auth.headers, json::get(&provider.config, "headers"), auth.env.as_ref())?;
         if matches!(json::get(&provider.config, "authHeader"), Some(Value::Bool(true))) {
-            if auth.key.is_empty() { return Err("authHeader requires a resolved API key"); }
+            if auth.key.is_empty() { return Err(String::from("authHeader requires a resolved API key")); }
             set_header(&mut auth.headers, "Authorization", text(&format!("Bearer {}", auth.key)));
         }
         Ok(Some(auth))
@@ -447,6 +499,9 @@ fn set(fields: &mut Fields, name: &str, value: Option<Value>) {
     if let Some(value) = value { json::set_entry(fields, String::from(name), value); }
 }
 
+/// Whether the address in models.json is that of a gateway, whose models have one of their own.
+fn is_gateway(config: &Value) -> bool { field(config, "oauth") == Some("radius") }
+
 /// The models of a provider as models.json changes them.
 fn compose(provider: &str, builtin: &[Value], config: &Value) -> Result<Vec<Value>, String> {
     let has = |name: &str| json::get(config, name).is_some();
@@ -460,7 +515,7 @@ fn compose(provider: &str, builtin: &[Value], config: &Value) -> Result<Vec<Valu
     let mut models: Vec<Value> = builtin.iter().map(|model| {
         let mut model = model.clone();
         if let Value::Object(fields) = &mut model {
-            set(fields, "baseUrl", json::get(config, "baseUrl").cloned());
+            if !is_gateway(config) { set(fields, "baseUrl", json::get(config, "baseUrl").cloned()); }
             let compat = merged(fields.iter().find(|(name, _)| name == "compat").map(|(_, value)| value), json::get(config, "compat"), &NESTED_COMPAT);
             set(fields, "compat", compat);
         }
@@ -498,7 +553,7 @@ fn compose_media(provider: &str, builtin: &[Value], config: &Value) -> Result<Ve
         let decides = field(&model, "type") == Some("classifier");
         let merged = merged(json::get(&model, "compat"), compat.as_ref().filter(|_| decides), &[]);
         if let Value::Object(fields) = &mut model {
-            set(fields, "baseUrl", json::get(config, "baseUrl").cloned());
+            if !is_gateway(config) { set(fields, "baseUrl", json::get(config, "baseUrl").cloned()); }
             set(fields, "compat", merged);
         }
         model

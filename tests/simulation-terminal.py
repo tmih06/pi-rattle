@@ -45,7 +45,7 @@ def run(binary, spec):
         root = pathlib.Path(directory)
         agent = root / "agent"
         agent.mkdir()
-        (agent / "models.json").write_text(json.dumps({"providers": {"fixture": {
+        (agent / "models.json").write_text(json.dumps({"providers": {} if spec.get("bare") else {"fixture": {
             "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "api": "openai-completions",
             "apiKey": "offline-test", "models": [{"id": "demo", "reasoning": True}, {"id": "other"}],
         }}}))
@@ -59,7 +59,7 @@ def run(binary, spec):
         # Null takes a variable away.
         env = {name: value for name, value in {**env, **spec.get("env", {})}.items() if value is not None}
         args = [arg.replace("$ROOT", directory) for arg in spec.get("args", [])]
-        child = subprocess.Popen([binary, "--model", "fixture/demo", "--tui-mode", "regular", *args],
+        child = subprocess.Popen([binary, *([] if spec.get("bare") else ["--model", "fixture/demo"]), "--tui-mode", "regular", *args],
                                  cwd=directory, env=env, stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         output = bytearray()
@@ -100,7 +100,7 @@ def run(binary, spec):
                     os.write(master, value.encode())
             parts.append(plain(output[seen:]))
             entries = [json.loads(line) for path in sorted((agent / "sessions").rglob("*.jsonl")) for line in path.read_text().splitlines()]
-            files = {str(path.relative_to(root)): path.read_text() for path in [*root.iterdir(), agent / "settings.json"] if path.is_file()}
+            files = {str(path.relative_to(root)): path.read_text() for path in [*root.iterdir(), agent / "settings.json", agent / "auth.json"] if path.is_file()}
             return {"raw": output.decode("utf-8", "replace"), "parts": parts, "entries": entries, "files": files, "root": directory}
         finally:
             child.kill()
