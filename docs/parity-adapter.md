@@ -9,7 +9,7 @@ wire operation each must exercise. The runner preserves the raw report and
 writes the full names of all uncredited green cases to
 `build/simulation-uncredited.json`. Lack of evidence is not an upstream skip.
 
-Some cases call Pi's TypeScript classes directly, so nothing of them can run natively as written. For 33 of them
+Some cases call Pi's TypeScript classes directly, so nothing of them can run natively as written. For 54 of them
 `tests/simulation-native-cases.ts` has bodies that check the same behavior in the native program, through extensions,
 RPC, or its terminal screen; `tests/simulation-native-cases.mjs` puts them in the disposable checkout. A few MCP OAuth,
 shutdown, and fork cases have replacements in `tests/simulation-*.ts` files of their own. These count as credited, but
@@ -69,7 +69,7 @@ The harness is not a drop-in shim for every test: some cases spy on methods, ins
 
 The runner redirects the imports of `createFindToolDefinition` in regressions 3302, 3303, and 12066 to `simulation-find.ts`. It preserves the original assertions and their filesystem fixtures, and requires a completed native `tool.run` for each passing case.
 
-Plain extension tools declared by test fixtures use the native loadout and tool dispatch. TypeScript supplies the tool declarations and executes the fixture callbacks; the native runner applies loadout changes before the next provider turn. This does not cover production extension loading, nested tool orchestration, or extension-registered MCP servers. Codemode scripts and their nested calls run natively.
+Plain extension tools declared by test fixtures use the native loadout and tool dispatch. TypeScript supplies the tool declarations and executes the fixture callbacks; the native runner applies loadout changes before the next provider turn. Nested tool orchestration and extension-registered MCP servers are checked through the release instead, with bodies in `simulation-native-cases.ts`. Codemode scripts and their nested calls run natively.
 
 The shutdown regressions 5080 and 5724 mock Node's streams, so the runner replaces their bodies. The replacements drive the release binary in a PTY through `simulation-interactive-shutdown.py`, which closes the terminal or makes single terminal calls fail (`simulation-lost-tty.c`), and assert the same outcomes: exit code, one cleanup, one crash record and the 5 second bound. The two cases about Node's uncaught exceptions and listener counts have no native counterpart and still fail.
 

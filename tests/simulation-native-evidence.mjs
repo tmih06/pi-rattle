@@ -26,6 +26,9 @@ export const nativeCases = new Map([
     ["agent-session-mcp.test.ts", ["declares tools tool_search loaded again on resume once their server connects",
         "%s restored tools when an extension sets the loadout before they register", "keeps restored tools when an extension deactivates only its own tool before they register",
         "keeps tools tool_search loaded after /reload when an extension deactivates only its own tool",
+        "connects servers registered while extensions load", "connects and disconnects servers registered during the session",
+        "prefers the mcp.json server over a registered %s", "rejects names another extension registered", "reports registered servers when no extension connects them",
+        "activates another extension's codemode tool when it reaches other tools", "does not activate another extension's tool named codemode",
         "does not activate restored tools that register after the next prompt starts", "declares tools tool_search loaded again after /reload"]],
     ["regressions/6949-unavailable-scoped-model.test.ts", ["shows and removes an enabled model without a catalog entry",
         "passes unmatched settings patterns to the selector with one combined resolution", "opens when only a session-scoped model is unavailable", "does not clear a partial scope when an enabled model is unavailable"]],
@@ -49,7 +52,7 @@ export const nativeCases = new Map([
 for (const [path, titles] of nativeCases) {
     const file = path.split("/").at(-1);
     const terminal = /^(9068|7829|5943|6949)/.test(file);
-    cover(file, terminal ? "interactive.run" : "rpc.get_state", titles.flatMap((title) => title.includes("%s") ? (terminal ? ["!pwd", "!!pwd"] : ["drops", "keeps"]).map((input) => title.replace("%s", input)) : [title]));
+    cover(file, terminal ? "interactive.run" : "rpc.get_state", titles.flatMap((title) => title.includes("%s") ? (terminal ? ["!pwd", "!!pwd"] : title.startsWith("prefers") ? ["my-docs", "my_docs"] : ["drops", "keeps"]).map((input) => title.replace("%s", input)) : [title]));
 }
 
 cover("agent-session-compaction.test.ts", "session.prompt", [
@@ -65,7 +68,9 @@ cover("agent-session-compaction.test.ts", ["session.prompt", "session.appendMess
 cover("agent-session-compaction-model-overrides.test.ts", "session.summarize", [
     "captures model identity before awaiting summarization auth",
 ]);
-cover("agent-session-boundaries.test.ts", "session.prompt", ["dispatches actionable turn_end for synthetic run failures"]);
+cover("request-size-overflow.test.ts", "session.prompt", ["github-copilot", "opencode-go"].map((provider) =>
+    `compacts an image-heavy history and retries after the real '${provider}' error`));
+cover("agent-session-boundaries.test.ts", "session.prompt", ["keeps a boundary replacement verbatim through threshold compaction","dispatches actionable turn_end for synthetic run failures"]);
 cover("agent-session-extension-usage.test.ts", ["session.prompt", "session.appendUsage", "session.getSessionStats"], [
     "counts extension usage of any kind in session stats and the per-model breakdown",
 ]);

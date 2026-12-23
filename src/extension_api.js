@@ -41,6 +41,9 @@ function createApi(extension) {
         assertActive(made);
     };
     const change = (apply) => { if (state === "loading") changes.push(apply); else apply(); };
+    // Extensions that load later see what this one registered.
+    const registrations = [];
+    const register = (apply) => { if (state === "loading") registrations.push(apply); else apply(); };
     const bound = (method) => (args) => {
         active();
         if (state === "loading") throw new Error("Extension runtime not initialized. Action methods cannot be called during extension loading.");
@@ -127,9 +130,23 @@ function createApi(extension) {
             change(() => host("provider.register", { name: provider, config }));
         },
         unregisterProvider(name) { active(); change(() => host("provider.unregister", { name })); },
-        registerMcpServer() { active(); throw new Error("MCP servers of extensions are not supported by this build of pi"); },
-        unregisterMcpServer() { active(); },
-        getMcpServers() { active(); return []; },
+        registerMcpServer(name, given) {
+            active();
+            const config = structuredClone(given);
+            const error = resolveExposures(config) ?? mcpServerError(name, config);
+            if (error) throw new Error(`Invalid MCP server registered by extension "${extension.path}": ${error}`);
+            const owner = mcpServers.get(name)?.extensionPath;
+            if (owner !== undefined && owner !== extension.path) throw new Error(`MCP server "${name}" is already registered by extension "${owner}"`);
+            const namespace = (server) => server.replaceAll("-", "_");
+            const clash = [...mcpServers.keys()].find((server) => server !== name && namespace(server) === namespace(name));
+            if (clash) throw new Error(`MCP server "${name}" conflicts with registered server "${clash}"`);
+            register(() => { mcpServers.set(name, { name, config, extensionPath: extension.path }); mcpServersChanged(); });
+        },
+        unregisterMcpServer(name) {
+            active();
+            register(() => { if (mcpServers.get(name)?.extensionPath === extension.path && mcpServers.delete(name)) mcpServersChanged(); });
+        },
+        getMcpServers() { active(); return structuredClone([...mcpServers.values()]); },
         registerVirtualModel() { active(); throw new Error("Virtual models of extensions are not supported by this build of pi"); },
         unregisterVirtualModel() { active(); },
         events: {
@@ -148,10 +165,110 @@ function createApi(extension) {
     const commit = () => {
         for (const [name, value] of pendingFlags) if (!flagValues.has(name)) flagValues.set(name, value);
         extension.bind = () => { for (const apply of changes.splice(0)) try { apply(); } catch (error) { report(extension.path, "register_provider", error); } };
+        for (const apply of registrations.splice(0)) apply();
         state = "active";
     };
     const discard = () => { state = "failed"; for (const unsubscribe of subscriptions) unsubscribe(); };
     return { api, commit, discard };
+}
+
+// ---- MCP servers that extensions register
+
+const mcpServers = new Map();
+let mcpBound = false;
+const mcpReported = new Set();
+function mcpServersChanged() {
+    if (!mcpBound) return;
+    const servers = structuredClone([...mcpServers.values()]);
+    host("mcp.servers", { servers });
+    void emit({ type: "mcp_servers_change", servers });
+    reportMcpServers();
+}
+/** Reports servers that nothing connects. */
+function reportMcpServers() {
+    if (!mcpServers.size || host("mcp.connects") || extensions.some(({ handlers }) => handlers.get("mcp_servers_change")?.length)) return;
+    for (const { name, extensionPath } of mcpServers.values()) {
+        if (mcpReported.has(name)) continue;
+        mcpReported.add(name);
+        report(extensionPath, "register_mcp_server", new Error(`MCP server "${name}" is registered, but no loaded extension connects MCP servers; another extension may have replaced the built-in MCP support`));
+    }
+}
+const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+const isStringRecord = (value) => isRecord(value) && Object.values(value).every((entry) => typeof entry === "string");
+/** Gives exposures their current names. */
+function resolveExposures(config) {
+    if (!isRecord(config)) return undefined;
+    const current = (value) => (value === "codemode-deferred" ? "codemode" : value);
+    if (config.exposure !== undefined) config.exposure = current(config.exposure);
+    if (isRecord(config.toolExposure)) for (const [tool, value] of Object.entries(config.toolExposure)) config.toolExposure[tool] = current(value);
+}
+function mcpServerError(name, config) {
+    if (!/^[A-Za-z0-9_-]+$/.test(name)) return `invalid server name "${name}" (use letters, digits, "_" and "-")`;
+    if (!isRecord(config)) return `server "${name}" must be an object`;
+    const error = mcpFieldsError(config);
+    if (error === "transport") return `server "${name}" needs either "command" (stdio) or "url" (streamable HTTP)`;
+    return error && `server "${name}": ${error}`;
+}
+const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
+const MCP_STATELESS = "2026-07-28";
+function parsedUrl(value) { try { return typeof value === "string" ? new URL(value) : undefined; } catch { return undefined; } }
+function mcpOAuthError(oauth) {
+    if (!isRecord(oauth)) return "oauth must be an object";
+    const { clientId, clientSecret, callbackPort: port, callbackUrl, scope, clientName, clientRegistration: registration, authServerMetadataUrl } = oauth;
+    if (clientId !== undefined && typeof clientId !== "string") return "oauth.clientId must be a string";
+    if (clientSecret !== undefined && typeof clientSecret !== "string") return "oauth.clientSecret must be a string";
+    if (port !== undefined && !(Number.isInteger(port) && port >= 1 && port <= 65535)) return "oauth.callbackPort must be a port number";
+    const callback = parsedUrl(callbackUrl);
+    if (callbackUrl !== undefined) {
+        if (!callback || callback.protocol !== "http:" || !LOOPBACK.includes(callback.hostname) || callback.search || callback.hash)
+            return "oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment";
+        if (callback.port && port !== undefined && Number(callback.port) !== port) return "oauth.callbackUrl and oauth.callbackPort name different ports";
+    }
+    if (scope !== undefined && typeof scope !== "string") return "oauth.scope must be a string";
+    if (clientName !== undefined && !(typeof clientName === "string" && clientName.trim())) return "oauth.clientName must be a non-empty string";
+    if (registration !== undefined && !["auto", "dcr"].includes(registration)) {
+        if (registration !== "cimd") return 'oauth.clientRegistration must be "auto", "dcr", or "cimd"';
+        if (clientId !== undefined || clientName !== undefined) return 'oauth.clientRegistration "cimd" cannot be combined with oauth.clientId or oauth.clientName';
+        if (callback && !(["localhost", "127.0.0.1"].includes(callback.hostname) && callback.pathname === "/callback"))
+            return 'oauth.clientRegistration "cimd" requires oauth.callbackUrl on localhost or 127.0.0.1 with path /callback';
+    }
+    if (authServerMetadataUrl !== undefined) {
+        const url = parsedUrl(authServerMetadataUrl);
+        if (!url || !(url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.includes(url.hostname))))
+            return "oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]";
+    }
+    return undefined;
+}
+function mcpFieldsError({ enabled, timeout, description, protocol, type, url, command, args, env, cwd: directory, headers, oauth, exposure, toolExposure, auth }) {
+    if (enabled !== undefined && typeof enabled !== "boolean") return "enabled must be a boolean";
+    if (protocol !== undefined && protocol !== "auto" && protocol !== MCP_STATELESS) return `protocol must be "auto" or "${MCP_STATELESS}"`;
+    if (description !== undefined && typeof description !== "string") return "description must be a string";
+    if (timeout !== undefined && !(typeof timeout === "number" && timeout > 0)) return "timeout must be a positive number of seconds";
+    if (type === "sse") return "legacy SSE transport is not supported; use the streamable HTTP URL";
+    const http = typeof url === "string" && (type === undefined || type === "http" || type === "streamable-http");
+    if (http) {
+        if (!/^https?:\/\/[^\s/?#]+/.test(url)) return "url must be an http or https URL";
+        if (headers !== undefined && !isStringRecord(headers)) return "headers must map names to strings";
+        const error = oauth === undefined ? undefined : mcpOAuthError(oauth);
+        if (error) return error;
+    } else if (typeof command === "string" && (type === undefined || type === "stdio")) {
+        if (args !== undefined && !(Array.isArray(args) && args.every((arg) => typeof arg === "string"))) return "args must be an array of strings";
+        if (env !== undefined && !isStringRecord(env)) return "env must map names to strings";
+        if (directory !== undefined && typeof directory !== "string") return "cwd must be a string";
+    } else return "transport";
+    const exposures = ["codemode", "deferred", "direct", "hidden"];
+    const listed = exposures.map((value) => `"${value}"`).join(", ");
+    if (exposure !== undefined && !exposures.includes(exposure)) return `exposure must be one of ${listed}`;
+    if (toolExposure !== undefined) {
+        if (!isRecord(toolExposure)) return "toolExposure must map tool names to exposures";
+        for (const [tool, value] of Object.entries(toolExposure)) if (!exposures.includes(value)) return `toolExposure "${tool}" must be one of ${listed}`;
+    }
+    if (http && auth !== undefined) {
+        if (!isRecord(auth) || typeof auth.provider !== "string" || !auth.provider) return "auth.provider must be a provider name";
+        const { protocol: scheme, hostname } = new URL(url);
+        if (scheme !== "https:" && !LOOPBACK.includes(hostname)) return "auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]";
+    }
+    return undefined;
 }
 
 /** The extensions that ran in this program. Another session of the same directory runs them again without loading them. */
@@ -604,6 +721,11 @@ const dispatchers = {
         });
         return handled ? { action: "handled" } : now.text !== text || now.images !== images ? { action: "transform", ...now } : { action: "continue" };
     },
+    async session_start(event) {
+        const result = await emit(event);
+        reportMcpServers();
+        return result;
+    },
     async resources_discover(event) {
         const context = createContext();
         const found = { skillPaths: [], promptPaths: [], themePaths: [] };
@@ -771,14 +893,15 @@ const methods = {
         ({ mode, hasUI } = settings);
         cwd = settings.cwd ?? cwd;
         for (const extension of extensions) extension.bind();
+        mcpBound = true;
     },
-    handles: () => [...new Set(extensions.flatMap(({ handlers }) => [...handlers].filter(([, list]) => list.length).map(([type]) => type)))],
+    handles: () => [...new Set((mcpServers.size ? ["session_start"] : []).concat(extensions.flatMap(({ handlers }) => [...handlers].filter(([, list]) => list.length).map(([type]) => type))))],
     event: (event) => (dispatchers[event.type] ?? emit)(event),
     run({ active }) {
         if (active) { const controller = new pi.AbortController(); run = { controller, signal: controller.signal }; } else run = undefined;
     },
     aborted() { run?.controller.abort(); },
-    tools: () => Object.fromEntries(extensions.toReversed().flatMap((extension) => [...extension.tools.values()].map((tool) => [tool.name, { ...tool, sourceInfo: undefined, adjusts: typeof tool.prepareLoadout === "function" || undefined, guides: typeof tool.directCallError === "function" || undefined }]))),
+    tools: () => Object.fromEntries(extensions.toReversed().flatMap((extension) => [...extension.tools.values()].map((tool) => [tool.name, { ...tool, sourceInfo: undefined, reaches: typeof tool.reachesTools === "function" || undefined, adjusts: typeof tool.prepareLoadout === "function" || undefined, guides: typeof tool.directCallError === "function" || undefined }]))),
     prepare({ name, args }) { const { tool } = findTool(name) ?? {}; return tool?.prepareArguments ? { args: tool.prepareArguments(args) } : undefined; },
     async tool({ name, id, args }) {
         const { tool } = findTool(name) ?? {};
@@ -929,7 +1052,8 @@ const methods = {
     tick: () => { pi.tick(); },
     invalidate() { generation++; for (const { component } of components.values()) component.dispose?.(); components.clear(); channels.clear(); },
     /** Makes room for the extensions of another session. */
-    renew() { extensions.length = 0; flagValues.clear(); pendingNamespaces.clear(); },
+    renew() { extensions.length = 0; flagValues.clear(); pendingNamespaces.clear(); mcpServers.clear(); mcpReported.clear(); mcpBound = false; },
+    mcpServers: () => [...mcpServers.values()],
     /** Where the user or the program found an extension: `source`, `scope` and `baseDir`. */
     origin({ path, entry, ...origin }) { origins.set(path, origin); named.set(entry, path); },
     async again(file) {

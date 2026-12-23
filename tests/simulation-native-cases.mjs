@@ -8,7 +8,7 @@ for (const [file, titles] of nativeCases) {
     const path = join(suite, file);
     const lines = readFileSync(path, "utf8").split("\n");
     for (const title of titles) {
-        const start = lines.findIndex((line) => line.includes(`(${JSON.stringify(title)}, `) && /\b(it|test)\(|^\s*\]\)\(/.test(line));
+        const start = lines.findIndex((line) => line.includes(`(${JSON.stringify(title)}, `) && /\b(it|test)(\.each\(.*\))?\(|^\s*\]\)\(/.test(line));
         const quoted = JSON.stringify(title);
         // A title on a line of its own has its body on the lines after it.
         const own = lines.findIndex((line) => line.trim() === `${quoted},`);

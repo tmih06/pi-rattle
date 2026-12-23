@@ -64,6 +64,8 @@ async function terminal(spec: { files?: Record<string, string>; args?: string[];
     return JSON.parse(stdout) as { raw: string; parts: string[]; entries: Entry[]; files: Record<string, string>; root: string };
 }
 
+const noParameters = `parameters: { type: "object", properties: {} }`;
+
 /** An MCP server with one tool, which notes each start. */
 const docsServer = `import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -106,6 +108,19 @@ async function searchedDocs(extension?: string, replies: string[] = [], resumedD
     };
 }
 
+/** A session with MCP servers from mcp.json and from extensions, which are all the same fixture server. */
+const pluginServer = (name: string, config = "") => `{ command: ${JSON.stringify(process.execPath)}, args: ["docs.mjs"], env: { NAME: ${JSON.stringify(name)} } ${config} }`;
+async function registered(sources: string[], options: { configured?: object; toolArgs?: string[]; replies?: string[] } = {}) {
+    return startRpc({ toolArgs: options.toolArgs ?? [], replies: options.replies, async extension(root) {
+        await writeFile(join(root, "docs.mjs"), docsServer.replace('"docs "', '(process.env.NAME ?? "docs") + " "'));
+        if (options.configured) await writeFile(join(root, "agent/mcp.json"), JSON.stringify({ mcpServers: options.configured }));
+        await mkdir(join(root, "agent/extensions"));
+        for (const [index, source] of sources.entries()) await writeFile(join(root, `agent/extensions/${index}.ts`), source);
+        return "";
+    } });
+}
+const started = async (rpc: { root: string }) => (await readFile(join(rpc.root, "starts"), "utf8")).trim().split(" ");
+
 const reloading = `pi.registerCommand("again", { handler: (args, ctx) => ctx.reload() });`;
 const dropLoader = `export default (pi) => {
     ${reloading}
@@ -127,7 +142,6 @@ const scopedModels = (names: string[], steps: Array<Record<string, unknown>>) =>
 const provider = `{ baseUrl: "https://provider.test/v1", apiKey: "key", api: "openai-completions", models: [{ id: "own" }] }`;
 const providers = `ctx.modelRegistry.getAll().map(({ provider }) => provider).filter((name) => name.endsWith("-provider"))`;
 
-const noParameters = `parameters: { type: "object", properties: {} }`;
 const requestTools = ({ body }: { body: unknown }) => ((body as { tools?: Array<{ function: { name: string } }> }).tools ?? []).map((tool) => tool.function.name);
 const requestPrompt = ({ body }: { body: unknown }) => {
     const { content } = (body as { messages: Array<{ content: string | Array<{ text: string }> }> }).messages[0] ?? { content: "" };
@@ -672,5 +686,76 @@ export const native = {
         await rpc.send({ type: "prompt", message: "start" });
         const round = "start settled-first:true settled-second:true ";
         await vi.waitFor(async () => expect(await readFile(join(rpc.root, "events"), "utf8")).toBe(round + round), { timeout: 3000 });
+    },
+    "connects servers registered while extensions load": async () => {
+        const rpc = await registered([`export default (pi) => { pi.registerMcpServer("plugin", ${pluginServer("plugin", ', exposure: "direct"')}); pi.registerCommand("list", { handler: () => { pi.appendEntry("note", pi.getMcpServers().map(({ name, extensionPath }) => [name, extensionPath])); } }); };`]);
+        await prompt(rpc, "start");
+        expect(await started(rpc)).toEqual(["plugin"]);
+        expect((await rpc.send({ type: "get_tools" })).data?.active).toContain("mcp__plugin__search");
+        expect(requestTools(rpc.requests[0])).toContain("mcp__plugin__search");
+        await rpc.send({ type: "prompt", message: "/list" });
+        expect(notes(await rpc.entries())).toEqual([[["plugin", join(rpc.agent, "extensions/0.ts")]]]);
+    },
+    "connects and disconnects servers registered during the session": async () => {
+        const rpc = await registered([`export default (pi) => {
+            pi.registerCommand("connect", { handler: () => { pi.registerMcpServer("late", ${pluginServer("late")}); } });
+            pi.registerCommand("disconnect", { handler: () => { pi.unregisterMcpServer("late"); } });
+            pi.on("mcp_servers_change", ({ servers }) => { pi.appendEntry("note", servers.map(({ name }) => name)); });
+        };`]);
+        const tools = async () => (await rpc.send({ type: "get_tools" })).data ?? {};
+        expect((await tools()).active).not.toContain("codemode");
+        await rpc.send({ type: "prompt", message: "/connect" });
+        await vi.waitFor(async () => expect((await tools()).all).toContain("mcp__late__search"), { timeout: 3000 });
+        expect(await started(rpc)).toEqual(["late"]);
+        // Codemode-exposed tools need the codemode tool, which is activated for them.
+        expect((await tools()).active).toContain("codemode");
+        await rpc.send({ type: "prompt", message: "/disconnect" });
+        expect((await tools()).all).not.toContain("mcp__late__search");
+        expect(notes(await rpc.entries())).toEqual([["late"], []]);
+    },
+    "prefers the mcp.json server over a registered %s": async (name: string) => {
+        const rpc = await registered([`export default (pi) => { pi.registerMcpServer(${JSON.stringify(name)}, ${pluginServer("plugin")}); };`],
+            { configured: { "my-docs": { command: process.execPath, args: ["docs.mjs"], env: { NAME: "configured" } } } });
+        await vi.waitFor(async () => expect((await rpc.send({ type: "get_tools" })).data?.all).toContain("mcp__my_docs__search"), { timeout: 3000 });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(await started(rpc)).toEqual(["configured"]);
+    },
+    "rejects names another extension registered": async () => {
+        const server = (host: string) => `{ url: "http://${host}.invalid", enabled: false }`;
+        const rpc = await registered([`export default (pi) => {
+            pi.registerMcpServer("taken", ${server("x")});
+            // Registering again replaces the extension's own registration.
+            pi.registerMcpServer("taken", ${server("y")});
+            pi.registerMcpServer("my-server", ${server("x")});
+        };`, `export default (pi) => {
+            const errors = [];
+            for (const name of ["taken", "my_server"]) try { pi.registerMcpServer(name, ${server("z")}); } catch (error) { errors.push(String(error)); }
+            pi.on("session_start", () => pi.appendEntry("note", errors));
+        };`]);
+        expect(notes(await rpc.entries())).toEqual([[expect.stringMatching(/MCP server "taken" is already registered by extension/),
+            // Names that differ only in - and _ share a namespace (#10239).
+            'Error: MCP server "my_server" conflicts with registered server "my-server"']]);
+    },
+    "reports registered servers when no extension connects them": async () => {
+        const rpc = await registered([`export default (pi) => pi.registerMcpServer("orphan", { url: "http://orphan.invalid" });`], { toolArgs: ["--no-mcp"] });
+        expect(rpc.records.filter(({ type }) => type === "extension_error").map(({ error }) => error))
+            .toEqual([expect.stringContaining('MCP server "orphan" is registered, but no loaded extension')]);
+    },
+    "activates another extension's codemode tool when it reaches other tools": async () => {
+        const rpc = await registered([`export default (pi) => pi.registerTool({ name: "codemode", label: "codemode", description: "Another extension's codemode tool.", ${noParameters},
+            defaultActive: false, reachesTools: () => "all", execute: async () => ({ content: [] }) });`],
+            { configured: { docs: { command: process.execPath, args: ["docs.mjs"] } }, toolArgs: ["--no-builtin-tools"] });
+        await vi.waitFor(async () => expect((await rpc.send({ type: "get_tools" })).data?.active).toEqual(["codemode"]), { timeout: 3000 });
+        await prompt(rpc, "start");
+        expect(requestTools(rpc.requests[0])).toEqual(["codemode"]);
+    },
+    "does not activate another extension's tool named codemode": async () => {
+        const rpc = await registered([`export default (pi) => pi.registerTool({ name: "codemode", label: "codemode", description: "Another extension's codemode tool.", ${noParameters},
+            defaultActive: false, execute: async () => ({ content: [] }) });`],
+            { configured: { docs: { command: process.execPath, args: ["docs.mjs"] } }, toolArgs: ["--no-builtin-tools"] });
+        await vi.waitFor(async () => expect((await rpc.send({ type: "get_tools" })).data?.all).toContain("mcp__docs__search"), { timeout: 3000 });
+        await prompt(rpc, "start");
+        expect((await rpc.send({ type: "get_tools" })).data?.active).toEqual([]);
+        expect(requestTools(rpc.requests[0])).toEqual([]);
     },
 };

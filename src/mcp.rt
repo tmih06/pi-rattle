@@ -870,6 +870,8 @@ pub struct DirectTools {
     /// The servers that could not be reached, with their configuration and the reason.
     failed: Vec<(String, Value, String)>,
     reported: bool,
+    /// The servers that extensions registered.
+    registered: Vec<(String, Value)>,
 }
 
 type Discovery = Result<(Client, Vec<Value>), String>;
@@ -1015,11 +1017,26 @@ fn declarable(value: &Value) -> bool {
     }
 }
 
-pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Option<&str>, excluded: &str) -> DirectTools {
-    let (servers, disable_auto_codemode) = configured_servers(agent, cwd, trusted);
+/// Connects the configured servers and those that extensions `registered`.
+pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Option<&str>, excluded: &str, registered: Vec<(String, Value)>) -> DirectTools {
+    let (mut servers, disable_auto_codemode) = configured_servers(agent, cwd, trusted);
+    let registered = not_configured(registered, &servers);
+    servers.extend(registered.iter().cloned());
     let mut tools = DirectTools::discover_servers(servers, cwd, Some(agent), allowed, excluded, true);
     tools.disable_auto_codemode = disable_auto_codemode;
+    tools.registered = registered;
     tools
+}
+
+/// Without the servers that the configuration has under a name with the same tools.
+fn not_configured(mut registered: Vec<(String, Value)>, servers: &[(String, Value)]) -> Vec<(String, Value)> {
+    registered.retain(|(name, _)| !servers.iter().any(|(server, _)| server.replace('-', "_") == name.replace('-', "_")));
+    registered
+}
+
+/// The servers that extensions registered and the configuration does not override.
+pub fn registered_servers(registered: Vec<(String, Value)>, agent: &PathBuf, cwd: &PathBuf, trusted: bool) -> Vec<(String, Value)> {
+    not_configured(registered, &configured_servers(agent, cwd, trusted).0)
 }
 
 fn configured_servers(agent: &PathBuf, cwd: &PathBuf, trusted: bool) -> (Vec<(String, Value)>, bool) {
@@ -1234,14 +1251,20 @@ impl DirectTools {
                           excluded: &str, background: bool) -> Self {
     let mut direct = Self { allowed: allowed.map(String::from), excluded: String::from(excluded),
         startup_wait_ms: background.then_some(10_000), ..Self::default() };
-    for (server, config) in servers {
+    for (server, config) in servers { direct.connect_server(server, config, cwd, agent, background); }
+    direct.update_resource_definitions();
+    direct
+  }
+
+  /// Connects a server, or begins to in the `background`.
+  fn connect_server(&mut self, server: String, config: Value, cwd: &PathBuf, agent: Option<&PathBuf>, background: bool) {
         if matches!(json::get(&config, "enabled"), Some(Value::Bool(false))) {
-            continue;
+            return;
         }
         let overrides = json::get(&config, "toolExposure");
         let default = field(&config, "exposure");
         if default == Some("hidden") && !matches!(overrides, Some(Value::Object(fields))
-            if fields.iter().any(|(_, value)| matches!(json::text(value), Some("direct" | "codemode" | "deferred")))) { continue; }
+            if fields.iter().any(|(_, value)| matches!(json::text(value), Some("direct" | "codemode" | "deferred")))) { return; }
         if background {
             let waits = default == Some("direct") ||
                 matches!(overrides, Some(Value::Object(fields)) if fields.iter().any(|(_, value)| json::text(value) == Some("direct")));
@@ -1265,9 +1288,9 @@ impl DirectTools {
                 let _ = signal.send(());
                 result
             });
-            direct.pending.push(PendingConnection { server, config, awaiting, direct: waits, codemode, deferred, ready,
+            self.pending.push(PendingConnection { server, config, awaiting, direct: waits, codemode, deferred, ready,
                 finished: false, cancellation, worker: Some(worker) });
-            continue;
+            return;
         }
         let awaiting = AwaitingOAuth::new(&server, &config, cwd, agent);
         let connection = (|| {
@@ -1275,10 +1298,41 @@ impl DirectTools {
             let definitions = list_tools(&mut client).map_err(String::from)?;
             Ok::<_, String>((client, definitions))
         })();
-        direct.settle_connection(server, config, awaiting, connection);
+        self.settle_connection(server, config, awaiting, connection);
+  }
+
+  /// Connects and disconnects servers until those that extensions registered are `registered`.
+  pub fn follow_registered(&mut self, registered: Vec<(String, Value)>, cwd: &PathBuf, agent: &PathBuf) {
+    let gone: Vec<String> = self.registered.iter().filter(|(name, config)| !registered.iter().any(|(key, now)|
+        key == name && json::stringify(now) == json::stringify(config))).map(|(name, _)| name.clone()).collect();
+    for name in &gone { self.disconnect_server(name); }
+    self.registered.retain(|(name, _)| !gone.contains(name));
+    let added: Vec<(String, Value)> = registered.into_iter().filter(|(name, _)| !self.registered.iter().any(|(key, _)| key == name)).collect();
+    for (name, config) in added {
+        self.registered.push((name.clone(), config.clone()));
+        self.connect_server(name, config, cwd, Some(agent), true);
     }
-    direct.update_resource_definitions();
-    direct
+    self.update_resource_definitions();
+  }
+
+  /// Forgets a server and its tools.
+  fn disconnect_server(&mut self, name: &str) {
+    self.pending.retain(|pending| pending.server != name);
+    self.awaiting_oauth.retain(|entry| entry.server != name);
+    self.failed.retain(|(server, _, _)| server != name);
+    let namespace = format!("mcp__{}", name.replace('-', "_"));
+    self.failed_namespaces.retain(|(server, _)| server != &namespace);
+    let warning = format!("{}: ", name);
+    self.schema_problems.retain(|problem| !problem.starts_with(warning.as_str()));
+    let Some(index) = self.namespaces.iter().position(|(server, _)| server == name) else { return; };
+    self.definitions.retain(|tool| tool.connection != Some(index));
+    self.resources.retain(|(_, connection)| *connection != index);
+    let connections = self.definitions.iter_mut().filter_map(|tool| tool.connection.as_mut())
+        .chain(self.resources.iter_mut().map(|(_, connection)| connection));
+    for connection in connections { if *connection > index { *connection -= 1; } }
+    self.namespaces.remove(index);
+    self.connections.remove(index);
+    self.connection_configs.remove(index);
   }
 
     fn settle_connection(&mut self, server: String, config: Value, awaiting: Option<AwaitingOAuth>, connection: Discovery) {
