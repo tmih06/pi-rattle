@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -101,10 +102,57 @@ int32_t pi_terminal_start(int32_t alternate) {
 
 int32_t pi_terminal_signal(void) { return interrupted; }
 
+static volatile sig_atomic_t output_failed;
+
+static int output_lost(void) {
+    if (output_failed) return 1;
+    struct pollfd output = { .fd = STDOUT_FILENO, .events = 0 };
+    return poll(&output, 1, 0) > 0 && (output.revents & (POLLERR | POLLHUP)) != 0;
+}
+
 int32_t pi_terminal_disconnected(void) {
     struct termios current;
-    return tcgetattr(STDIN_FILENO, &current) < 0 &&
-        (errno == EIO || errno == ENOTTY || errno == ENOTCONN);
+    return (tcgetattr(STDIN_FILENO, &current) < 0 &&
+        (errno == EIO || errno == ENOTTY || errno == ENOTCONN)) || output_lost();
+}
+
+int32_t pi_terminal_write(const char *text, size_t len) {
+    while (len > 0) {
+        ssize_t written = write(STDOUT_FILENO, text, len);
+        if (written < 0) {
+            struct pollfd output = { .fd = STDOUT_FILENO, .events = POLLOUT };
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN && poll(&output, 1, -1) >= 0) continue;
+            if (errno == EIO || errno == EPIPE) output_failed = 1;
+            return -1;
+        }
+        text += written;
+        len -= (size_t)written;
+    }
+    return 0;
+}
+
+static void lost_exit(int signal) {
+    (void)signal;
+    _exit(128 + SIGHUP);
+}
+
+/* Ends the process as a hangup unless session cleanup finishes first. */
+void pi_terminal_bound_exit(uint32_t seconds) {
+    signal(SIGALRM, lost_exit);
+    alarm(seconds);
+}
+
+static void *watch_cleanup(void *seconds) {
+    while (!pi_terminal_disconnected()) poll(NULL, 0, 50);
+    pi_terminal_bound_exit((uint32_t)(uintptr_t)seconds);
+    return NULL;
+}
+
+/* A signal's session cleanup may take its time, unless the terminal goes away meanwhile. */
+void pi_terminal_watch_cleanup(uint32_t seconds) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, watch_cleanup, (void *)(uintptr_t)seconds) == 0) pthread_detach(thread);
 }
 
 uint32_t pi_terminal_size(void) {
@@ -126,6 +174,7 @@ int32_t pi_terminal_read(uint8_t *byte, int32_t escape_timeout) {
         int ready = poll(&input, 1, escape_timeout);
         if (ready <= 0) return ready;
     }
+    if (output_lost()) return -2;
     ssize_t result = tcgetattr(STDIN_FILENO, &current);
     if (result == 0) result = read(STDIN_FILENO, byte, 1);
     if (result < 0 && (errno == EIO || errno == ENOTTY || errno == ENOTCONN)) return -2;

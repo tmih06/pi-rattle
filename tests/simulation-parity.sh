@@ -140,16 +140,25 @@ rpc_unknown="$suite/regressions/5868-rpc-unknown-command-id.test.ts"
 } >"$rpc_unknown.native"
 mv "$rpc_unknown.native" "$rpc_unknown"
 cp "$root/tests/simulation-print-extension.ts" "$suite"
-cp "$root/tests/"simulation-interactive-shutdown.{ts,py} "$suite"
+cp "$root/tests/"simulation-{interactive-shutdown.{ts,py},lost-tty.c} "$suite"
 shutdown="$suite/regressions/5080-signal-shutdown-extension-cleanup.test.ts"
 sed -i \
-    -e '1i import { interactiveShutdown, shutdownOrder } from "../simulation-interactive-shutdown.ts";' \
+    -e '1i import { interactiveShutdown, lostTerminalModes, shutdownOrder } from "../simulation-interactive-shutdown.ts";' \
     -e '/test("signal-triggered shutdown emits session_shutdown before terminal writes"/,/^\s\{1\}});/c\	test("signal-triggered shutdown emits session_shutdown before terminal writes", async () => {\n		expect(shutdownOrder(await interactiveShutdown("signal"))).toEqual(["dispose", "stop"]);\n	});' \
     -e '/test("interactive quit stops the TUI before emitting session_shutdown"/,/^\s\{1\}});/c\	test("interactive quit stops the TUI before emitting session_shutdown", async () => {\n		expect(shutdownOrder(await interactiveShutdown("quit"))).toEqual(["stop", "dispose"]);\n	});' \
     -e '/test("interactive quit prints a resume hint for persisted sessions"/,/^\s\{1\}});/c\	test("interactive quit prints a resume hint for persisted sessions", async () => {\n		const output = await interactiveShutdown("quit");\n		expect(shutdownOrder(output)).toEqual(["stop", "dispose"]);\n		expect(output).toMatch(/To resume this session:.*\\r?\\npi .* --session test-session\\r?\\n/);\n	});' \
     -e '/test("signal-triggered shutdown does not print a resume hint"/,/^\s\{1\}});/c\	test("signal-triggered shutdown does not print a resume hint", async () => {\n		expect(await interactiveShutdown("signal")).not.toContain("To resume this session:");\n	});' \
-    -e 's/async (_name, stream, message, code) => {/async (_name, stream, message, code) => {\n			if (_name === "stdin" \&\& message === "read EIO" \&\& code === "EIO") {\n				const { crashes, entries } = await interactiveShutdown("lost");\n				expect(crashes.map(({ kind }) => kind)).toEqual(["terminal_lost"]);\n				expect(entries.filter(({ customType }) => customType === "shutdown")).toHaveLength(1);\n				return;\n			}/' \
+    -e 's/async (_name, stream, message, code) => {/async (_name, _stream, message, _code) => {\n			const { code, crashes, entries } = await interactiveShutdown(lostTerminalModes[message]);\n			expect(code).toBe(129);\n			expect(crashes.map(({ kind }) => kind)).toEqual(["terminal_lost"]);\n			expect(entries.filter(({ customType }) => customType === "shutdown")).toHaveLength(1);\n			return;/' \
+    -e '/test("re-entrant shutdown is a no-op"/,/^\s\{1\}});/c\	test("re-entrant shutdown is a no-op", async () => {\n		const { code, seconds, entries } = await interactiveShutdown("twice");\n		expect(code).toBe(143);\n		expect(seconds).toBeGreaterThan(1.5);\n		expect(entries.filter(({ customType }) => customType === "shutdown")).toHaveLength(1);\n	});' \
+    -e '/test("repeated errors run session cleanup once"/,/^\s\{1\}});/c\	test("repeated errors run session cleanup once", async () => {\n		const { crashes, entries } = await interactiveShutdown("lost");\n		expect(crashes).toHaveLength(1);\n		expect(entries.filter(({ customType }) => customType === "shutdown")).toHaveLength(1);\n	});' \
+    -e '/test("hung session cleanup is cut off by the exit timeout"/,/^\s\{1\}});/c\	test("hung session cleanup is cut off by the exit timeout", async () => {\n		const { code, seconds } = await interactiveShutdown("hung");\n		expect(code).toBe(129);\n		expect(seconds).toBeGreaterThan(4.9);\n		expect(seconds).toBeLessThan(7);\n	}, 15000);' \
+    -e '/test("a running shutdown (SIGHUP) is not cut short, only bounded"/,/^\s\{1\}});/c\	test("a running shutdown (SIGHUP) is not cut short, only bounded", async () => {\n		const { code, seconds, crashes } = await interactiveShutdown("signal-lost");\n		expect(code).toBe(129);\n		expect(crashes).toEqual([]);\n		expect(seconds).toBeGreaterThan(4.9);\n		expect(seconds).toBeLessThan(7);\n	}, 15000);' \
+    -e '/test("other stdin errors still crash"/,/^\s\{1\}});/c\	test("other stdin errors still crash", async () => {\n		const { code, crashes } = await interactiveShutdown("read-other");\n		expect(code).toBe(1);\n		expect(crashes).toEqual([]);\n	});' \
     "$shutdown"
+sed -i \
+    -e '1i import { interactiveShutdown } from "../simulation-interactive-shutdown.ts";' \
+    -e '/test("keeps signal handlers registered while signal-triggered cleanup is pending"/,/^\s\{1\}});/c\	test("keeps signal handlers registered while signal-triggered cleanup is pending", async () => {\n		const { code, seconds, entries } = await interactiveShutdown("twice");\n		expect(code).toBe(143);\n		expect(seconds).toBeGreaterThan(1.5);\n		expect(entries.filter(({ customType }) => customType === "shutdown")).toHaveLength(1);\n	});' \
+    "$suite/regressions/5724-sigterm-signal-exit.test.ts"
 sed -i -e 's/options.onData(typeof chunk === "string" ? Buffer.from(chunk) : chunk);/await options.onData(typeof chunk === "string" ? Buffer.from(chunk) : chunk);/' \
     -e 's/harness.session.isBashRunning/await harness.session.isBashRunning/g' \
     -e 's/harness.session.abortBash();/await harness.session.abortBash();/g' \

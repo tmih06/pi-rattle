@@ -268,6 +268,8 @@ int pi_extension_event(Extension *ext, const char *payload, size_t len, receive_
     const char *kind = JS_ToCString(ctx, type);
     int cancellable = kind && (!strcmp(kind, "session_before_switch") || !strcmp(kind, "session_before_fork"));
     int bash = kind && !strcmp(kind, "user_bash");
+    /* Session cleanup is never cut short; a lost terminal bounds it (pi_terminal_bound_exit). */
+    if (kind && !strcmp(kind, "session_shutdown")) ext->deadline = UINT64_MAX;
     if (kind) JS_FreeCString(ctx, kind);
     JSValue args[] = { event, JS_NewObject(ctx) };
     ext->actions = JS_NewArray(ctx);

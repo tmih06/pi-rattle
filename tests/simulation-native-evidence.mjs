@@ -271,6 +271,22 @@ certify("lax-message-content.test.ts", "session.prompt", [
     "normalizes tool results from untyped tools that omit content",
     "normalizes null content in message_end extension replacements",
 ]);
+for (const [title, mode] of [
+    ["stdin read EIO records a lost terminal, runs session cleanup, then exits with 129", "lost"],
+    ["stdin setRawMode EIO records a lost terminal, runs session cleanup, then exits with 129", "tty-eio"],
+    ["stdin setRawMode ENOTTY records a lost terminal, runs session cleanup, then exits with 129", "tty-enotty"],
+    ["stdout write EIO records a lost terminal, runs session cleanup, then exits with 129", "lost-output"],
+    ["stdout write EPIPE records a lost terminal, runs session cleanup, then exits with 129", "write-epipe"],
+    ["re-entrant shutdown is a no-op", "twice"],
+    ["repeated errors run session cleanup once", "lost"],
+    ["hung session cleanup is cut off by the exit timeout", "hung"],
+    ["a running shutdown (SIGHUP) is not cut short, only bounded", "signal-lost"],
+    ["other stdin errors still crash", "read-other"],
+])
+    cover("5080-signal-shutdown-extension-cleanup.test.ts", `interactive.shutdown.${mode}`, [title]);
+cover("5724-sigterm-signal-exit.test.ts", "interactive.shutdown.twice", [
+    "keeps signal handlers registered while signal-triggered cleanup is pending",
+]);
 
 export function nativeEvidence(file, title) {
     if (file === "5080-signal-shutdown-extension-cleanup.test.ts") {
@@ -278,9 +294,6 @@ export function nativeEvidence(file, title) {
             title === "signal-triggered shutdown does not print a resume hint") return "interactive.shutdown.signal";
         if (title === "interactive quit stops the TUI before emitting session_shutdown" ||
             title === "interactive quit prints a resume hint for persisted sessions") return "interactive.shutdown.quit";
-        if (title.startsWith("stdin ") && title.endsWith("records a lost terminal, runs session cleanup, then exits with 129")) {
-            return "interactive.shutdown.lost";
-        }
     }
     if (file === "agent-session-compaction.test.ts" && title === compactionStatsTitle) {
         return ["session.summarize", "session.getSessionStats"];
