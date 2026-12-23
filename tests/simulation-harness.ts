@@ -1,5 +1,5 @@
 import { getPackageDir } from "../../src/config.ts";
-import { createAssistantMessageEventStream, getCurrentSystemMessage, validateToolArguments } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { runToolCall } from "@earendil-works/pi-agent-core";
 import type { AgentToolCall, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
@@ -596,7 +596,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
     function invokeTool(call: AgentToolCall, signal?: AbortSignal, onUpdate?: AgentToolUpdateCallback, validated = false) {
         const extension = extensionTools.get(call.name);
         if (extension) {
-            const prepared = !validated && extension.prepareArguments ? { ...call, arguments: extension.prepareArguments(call.arguments) } : call;
+            if (!validated && extension.prepareArguments) throw new Error("Unsupported native simulation: prepareArguments");
             const context = new Proxy({
                 cwd: tempDir, model, thinkingLevel, signal,
                 get hasUI() { return extensionBindings?.uiContext !== undefined; },
@@ -614,7 +614,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                     throw new Error(`Unsupported native simulation: extension tool context ${String(key)}`);
                 },
             }) as unknown as ExtensionToolContext;
-            return extension.execute(call.id, validated ? call.arguments : validateToolArguments(extension, prepared), signal, onUpdate, context);
+            return extension.execute(call.id, call.arguments, signal, onUpdate, context);
         }
         const tool = tools.get(call.name);
         if (!tool || (!validated && (options.excludedToolNames?.includes(call.name) ||
@@ -622,8 +622,8 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             (!bridgedTools && options.initialActiveToolNames && !options.initialActiveToolNames.includes(call.name))))) {
             throw new Error(`Tool ${call.name} not found`);
         }
-        const prepared = !validated && tool.prepareArguments ? { ...call, arguments: tool.prepareArguments(call.arguments) } : call;
-        return tool.execute(call.id, validated ? call.arguments : validateToolArguments(tool, prepared), signal, onUpdate);
+        if (!validated && tool.prepareArguments) throw new Error("Unsupported native simulation: prepareArguments");
+        return tool.execute(call.id, call.arguments, signal, onUpdate);
     }
     native.onTool = async (call: AgentToolCall, signal: AbortSignal, onUpdate: AgentToolUpdateCallback) => {
         try {

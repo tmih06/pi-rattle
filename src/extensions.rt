@@ -157,26 +157,35 @@ impl Extensions {
     }
 
     pub fn call_tool(&self, name: &str, id: &str, args: &Value) -> Result<Value, String> {
-        if name.as_bytes().contains(&0) || id.as_bytes().contains(&0) { return Err(String::from("Invalid tool call")); }
+        let result = self.run_tool(name, Some(id), args)?.ok_or_else(|| String::from("Extension tool not found"))?;
+        if !matches!(json::get(&result, "content"), Some(Value::Array(_))) {
+            return Err(String::from("Expected extension tool content"));
+        }
+        Ok(result)
+    }
+
+    /// The arguments after the tool's own `prepareArguments`, if it has one.
+    pub fn prepare_arguments(&self, name: &str, args: &Value) -> Result<Option<Value>, String> { self.run_tool(name, None, args) }
+
+    fn run_tool(&self, name: &str, id: Option<&str>, args: &Value) -> Result<Option<Value>, String> {
+        if name.as_bytes().contains(&0) || id.is_some_and(|id| id.as_bytes().contains(&0)) { return Err(String::from("Invalid tool call")); }
         let name = format!("{}\0", name);
-        let id = format!("{}\0", id);
+        let id = id.map(|id| format!("{}\0", id));
+        let id = id.as_ref().map_or(std::ptr::null(), |id| id.as_bytes().as_ptr());
         let mut encoded = json::stringify_record(args);
         let length = encoded.len();
         encoded.push('\0');
         for extension in self.0.iter().rev() {
             let mut output = Vec::new();
-            let status = unsafe { pi_extension_tool(extension.0, name.as_bytes().as_ptr(), id.as_bytes().as_ptr(),
+            let status = unsafe { pi_extension_tool(extension.0, name.as_bytes().as_ptr(), id,
                 encoded.as_bytes().as_ptr(), length, receive, &mut output) };
             if status == 1 { continue; }
-            if status != 0 { return Err(String::from("Extension tool execution failed")); }
-            let result = std::str::from_utf8(&output).map_err(|_| String::from("Invalid extension output"))?;
-            let result = json::parse_record(result).map_err(|_| String::from("Invalid extension JSON"))?;
-            if !matches!(json::get(&result, "content"), Some(Value::Array(_))) {
-                return Err(String::from("Expected extension tool content"));
-            }
-            return Ok(result);
+            if status < 0 { return Err(String::from("Extension tool execution failed")); }
+            let result = String::from_utf8(output).map_err(|_| String::from("Invalid extension output"))?;
+            if status == 2 { return Err(result); }
+            return json::parse_record(result.as_str()).map(Some).map_err(|_| String::from("Invalid extension JSON"));
         }
-        Err(String::from("Extension tool not found"))
+        Ok(None)
     }
 
     pub fn load(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, explicit_base: &PathBuf,

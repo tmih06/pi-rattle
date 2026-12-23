@@ -18,6 +18,7 @@ mod grapheme;
 mod grapheme_data;
 mod http;
 mod json;
+mod json_errors;
 mod login_dialog;
 mod mcp;
 mod model_selector;
@@ -40,6 +41,11 @@ mod storage;
 mod system_prompt;
 mod tool_arguments;
 mod edits;
+mod regex;
+mod schema;
+mod schema_coerce;
+mod schema_formats;
+mod schema_references;
 mod search;
 mod text_diff;
 mod tool_output;
@@ -740,6 +746,36 @@ fn main() -> u8 {
                 tool.insert(0, (String::from("name"), simulation_text(name)));
                 Some(Value::Object(tool))
             }).ok_or(("PARAMS", "expected built-in tool name")),
+            "json.describe" => Ok(json::text(&params).and_then(json_errors::describe).map_or(Value::Null, Value::Text)),
+            // Checks and conversions of packages/schema, for Pi's tests of it.
+            "schema.accepts" | "schema.problems" | "schema.coerce" | "schema.convert" => {
+                let none = Value::Null;
+                let options = json::get(&params, "options").unwrap_or(&none);
+                let set = |key: &str| matches!(json::get(options, key), Some(Value::Bool(true)));
+                let documents: Vec<(String, Value)> = json::get(options, "documents").map(schema::entries).unwrap_or_default().into_iter()
+                    .map(|(uri, node)| (String::from(uri), node.clone())).collect();
+                let options = schema::Options {
+                    draft7: set("draft7"),
+                    formats: set("formats"),
+                    reject_unresolved: set("rejectUnresolved"),
+                    documents: &documents,
+                };
+                let value = json::get(&params, "value").unwrap_or(&none);
+                match schema::Schema::new(json::get(&params, "schema").unwrap_or(&none), options) {
+                    Ok(schema) => Ok(match method {
+                        "schema.accepts" => Value::Bool(schema.accepts(value)),
+                        "schema.coerce" => schema_coerce::coerce(&schema, value),
+                        "schema.convert" => schema_coerce::convert(&schema, value),
+                        _ => Value::Array(schema.problems(value).iter().map(|problem| wire::object([
+                            ("path", wire::text(&problem.path)), ("keyword", wire::text(&problem.keyword)), ("message", wire::text(&problem.message)),
+                        ])).collect()),
+                    }),
+                    Err(error) => {
+                        tool_error = error;
+                        Err(("SCHEMA", tool_error.as_str()))
+                    }
+                }
+            }
             "tool.run" => {
                 let name = json::get(&params, "name").and_then(json::text).unwrap_or("");
                 let args = json::get(&params, "arguments").unwrap_or(&Value::Null);

@@ -57,6 +57,10 @@ pub fn update_prompt_preflights(count: &mut usize, entering: bool) {
 
 pub trait LiveTransport {
     fn execute_tool(&mut self, name: &str, id: &str, args: &Value) -> Option<Result<Value, String>>;
+    /// The JSON Schema that calls of a tool have to pass.
+    fn tool_parameters(&self, name: &str) -> Option<Value>;
+    /// The arguments after the tool's own preparation, if it has any.
+    fn prepare_arguments(&mut self, name: &str, args: &Value) -> Result<Option<Value>, String>;
     fn nested_tool_catalog(&self) -> Vec<Value>;
     fn nested_mcp_namespaces(&self) -> Vec<Value>;
     fn execute_nested_mcp(&mut self, name: &str, args: &Value) -> Option<Result<Value, String>>;
@@ -1792,7 +1796,17 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
         let builtin = if loadout.is_some() { matches!(tool.and_then(|tool| json::get(tool, "builtin")), Some(Value::Bool(true))) }
             else { native.iter().any(|tool| json::text(tool) == Some(name)) };
         let mut blocked = None;
-        if !control.aborted && (builtin || tool.is_some()) {
+        if !control.aborted && (builtin || tool.is_some() || loadout.is_none()) {
+            let checked = match value_field(block, "argumentsError") {
+                Some(problem) => Err(format!("Invalid arguments for tool \"{}\": {}", name, problem)),
+                None => control.tool_arguments(name, &args, builtin),
+            };
+            match checked {
+                Ok(checked) => args = checked,
+                Err(error) => blocked = Some(tool_error(error.as_str(), false)),
+            }
+        }
+        if blocked.is_none() && !control.aborted && (builtin || tool.is_some()) {
             if let Some(Value::Array(callbacks)) = loadout.as_ref().and_then(|value| json::get(value, "beforeTool")) {
               for callback in callbacks {
                 let event = object([("type", text("tool_call")), ("toolName", text(name)),
@@ -2065,7 +2079,10 @@ fn prepare_codemode_loadout(params: &mut Value) -> Vec<Value> {
 /// Runs a script's call of `name`, or starts it when the session answers later.
 fn call_nested_tool(name: &str, id: &str, args: &Value, native: &[Value], nested: &mut NestedCalls,
                     control: &mut Control<'_>) -> Result<Answer, String> {
-    let mut args = args.clone();
+    let registered = control.registry().and_then(|registry| registry.tool(name)).map(|tool|
+        matches!(json::get(tool, "builtin"), Some(Value::Bool(true))));
+    let builtin = registered.unwrap_or_else(|| native.iter().any(|item| json::text(item) == Some(name)));
+    let mut args = control.tool_arguments(name, args, builtin)?;
     if let Some(Value::Array(hooks)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "beforeTool")).cloned() {
         for hook in hooks {
             let event = object([("type", text("tool_call")), ("toolName", text(name)),
@@ -2084,9 +2101,6 @@ fn call_nested_tool(name: &str, id: &str, args: &Value, native: &[Value], nested
         .or_else(|| control.transport.as_mut().and_then(|transport| transport.execute_nested_mcp(name, &args))) {
         return result.map(Answer::Value);
     }
-    let registered = control.registry().and_then(|registry| registry.tool(name)).map(|tool|
-        matches!(json::get(tool, "builtin"), Some(Value::Bool(true))));
-    let builtin = registered.unwrap_or_else(|| native.iter().any(|item| json::text(item) == Some(name)));
     let fixture = registered == Some(false) || matches!(control.fixture_tools(), Some(Value::Array(tools))
         if tools.iter().any(|tool| value_field(tool, "name") == Some(name)));
     let result = if builtin {
@@ -2620,6 +2634,37 @@ impl<'a> Control<'a> {
  }
 
  fn registry(&self) -> Option<Registry<'_>> { self.tool_loadout.as_ref().and_then(Registry::new) }
+
+ /// A call's arguments as the tool takes them: prepared by it, converted to its schema and checked. The error is what
+ /// the model gets to read instead of a result.
+ fn tool_arguments(&mut self, name: &str, args: &Value, builtin: bool) -> Result<Value, String> {
+    if builtin {
+        let mut args = args.clone();
+        if name == "edit" { crate::edits::prepare(&mut args); }
+        return match tools::definition(name) {
+            Some((_, parameters)) => crate::schema_coerce::tool_arguments(name, &parameters, &args),
+            None => Ok(args),
+        };
+    }
+    let declared = self.tool_loadout.as_ref().and_then(|loadout| {
+        let registry = json::get(loadout, "registry").and_then(|registry| json::get(registry, "tools"));
+        [registry, json::get(loadout, "tools")].into_iter().flatten().find_map(|tools| match tools {
+            Value::Array(tools) => tools.iter().find(|tool| value_field(tool, "name") == Some(name)),
+            _ => None,
+        })
+    }).cloned();
+    let mut args = args.clone();
+    if let Some(prepared) = self.transport.as_mut().map(|transport| transport.prepare_arguments(name, &args)).transpose()?.flatten() {
+        args = prepared;
+    }
+    let parameters = declared.and_then(|tool| json::get(&tool, "parameters").cloned())
+        .or_else(|| self.transport.as_ref().and_then(|transport| transport.tool_parameters(name)))
+        .or_else(|| self.mcp_tools.as_ref().and_then(|tools| tools.parameters(name)));
+    match parameters {
+        Some(parameters @ (Value::Object(_) | Value::Bool(_))) => crate::schema_coerce::tool_arguments(name, &parameters, &args),
+        _ => Ok(args),
+    }
+ }
 
  fn fixture_tools(&self) -> Option<&Value> {
     if self.transport.is_some() { return None; }

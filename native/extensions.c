@@ -517,18 +517,38 @@ int pi_extension_tools(Extension *ext, receive_fn receive, void *output) {
     return receive_json(ext->ctx, ext->tools, receive, output);
 }
 
+/* Runs the tool `name`, or without an `id` only its prepareArguments. Returns 1 when there is none and 2 with the
+   message of an error that it throws. */
 int pi_extension_tool(Extension *ext, const char *name, const char *id, const char *payload,
                       size_t len, receive_fn receive, void *output) {
     JSContext *ctx = ext->ctx;
     ext->deadline = now_ms() + 1000;
     JSValue tool = JS_GetPropertyStr(ctx, ext->tools, name);
     if (JS_IsUndefined(tool)) return 1;
-    JSValue fn = JS_GetPropertyStr(ctx, tool, "execute");
-    JSValue args[] = { JS_NewString(ctx, id), JS_ParseJSON(ctx, payload, len, "<tool arguments>") };
-    JSValue result = JS_Call(ctx, fn, tool, 2, args);
-    JSPromiseStateEnum state = drain(ext, result);
+    JSValue fn = JS_GetPropertyStr(ctx, tool, id ? "execute" : "prepareArguments");
+    if (!JS_IsFunction(ctx, fn)) {
+        JS_FreeValue(ctx, fn);
+        JS_FreeValue(ctx, tool);
+        return 1;
+    }
+    JSValue args[] = { id ? JS_NewString(ctx, id) : JS_UNDEFINED, JS_ParseJSON(ctx, payload, len, "<tool arguments>") };
+    JSValue result = id ? JS_Call(ctx, fn, tool, 2, args) : JS_Call(ctx, fn, tool, 1, args + 1);
+    JSPromiseStateEnum state = id ? drain(ext, result) : JS_PROMISE_NOT_A_PROMISE;
     int status = -1;
-    if (state == JS_PROMISE_FULFILLED || state == JS_PROMISE_NOT_A_PROMISE) {
+    int threw = JS_IsException(result) || (state == JS_PROMISE_REJECTED && JS_PromiseState(ctx, result) == state);
+    if (threw) {
+        JSValue error = JS_IsException(result) ? JS_GetException(ctx) : JS_PromiseResult(ctx, result);
+        JSValue message = JS_IsError(error) ? JS_GetPropertyStr(ctx, error, "message") : JS_ToString(ctx, error);
+        size_t size;
+        const char *text = JS_ToCStringLen(ctx, &size, message);
+        if (text) {
+            receive(output, text, size);
+            JS_FreeCString(ctx, text);
+            status = 2;
+        }
+        JS_FreeValue(ctx, message);
+        JS_FreeValue(ctx, error);
+    } else if (state == JS_PROMISE_FULFILLED || state == JS_PROMISE_NOT_A_PROMISE) {
         JSValue value = state == JS_PROMISE_FULFILLED ? JS_PromiseResult(ctx, result) : JS_DupValue(ctx, result);
         status = receive_json(ctx, value, receive, output);
         JS_FreeValue(ctx, value);
@@ -1099,10 +1119,38 @@ static void *unicode_realloc(void *opaque, void *data, size_t size) {
     return NULL;
 }
 
-/* The canonical decomposition (NFD) of `text`, or its compatibility composition (NFKC), as code points that
+/* `text` in a normalization form (0 NFC, 1 NFD, 2 NFKC, 3 NFKD), as code points that
    pi_unicode_free releases. Returns how many there are, or -1. */
-int32_t pi_unicode_normalize(const uint32_t *text, int32_t length, int32_t compatible, uint32_t **normalized) {
-    return unicode_normalize(normalized, text, length, compatible ? UNICODE_NFKC : UNICODE_NFD, NULL, unicode_realloc);
+int32_t pi_unicode_normalize(const uint32_t *text, int32_t length, int32_t form, uint32_t **normalized) {
+    return unicode_normalize(normalized, text, length, (UnicodeNormalizationEnum)form, NULL, unicode_realloc);
 }
 
 void pi_unicode_free(uint32_t *text) { free(text); }
+
+/* Whether `text` matches the JavaScript regular expression `pattern`: 1, 0, or -1 when the pattern is invalid. Without
+   `flags` it is read as a JSON Schema pattern, with the `u` flag if that is possible. */
+int pi_regex_test(const char *pattern, size_t pattern_size, const char *flags, const char *text, size_t text_size) {
+    static JSContext *ctx;
+    static JSValue test;
+    if (!ctx) {
+        static const char source[] =
+            "(() => { const known = new Map(); return (pattern, flags, text) => {"
+            " const key = flags + '/' + pattern; let regex = known.get(key);"
+            " if (!regex) { if (flags) regex = new RegExp(pattern, flags);"
+            " else try { regex = new RegExp(pattern, 'u'); } catch { regex = new RegExp(pattern); }"
+            " known.set(key, regex); }"
+            " return regex.test(text); }; })()";
+        JSRuntime *runtime = JS_NewRuntime();
+        if (!runtime) return -1;
+        ctx = JS_NewContext(runtime);
+        if (!ctx) { JS_FreeRuntime(runtime); return -1; }
+        test = JS_Eval(ctx, source, sizeof(source) - 1, "regex", JS_EVAL_TYPE_GLOBAL);
+    }
+    JSValue args[] = {JS_NewStringLen(ctx, pattern, pattern_size), JS_NewString(ctx, flags), JS_NewStringLen(ctx, text, text_size)};
+    JSValue result = JS_Call(ctx, test, JS_UNDEFINED, 3, args);
+    int matches = JS_IsException(result) ? -1 : JS_ToBool(ctx, result);
+    if (matches < 0) JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, result);
+    for (size_t i = 0; i < 3; i++) JS_FreeValue(ctx, args[i]);
+    return matches;
+}

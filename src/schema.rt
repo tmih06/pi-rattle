@@ -1,0 +1,784 @@
+#![dialect(Rust)]
+
+// JSON Schema checks (drafts 2020-12 and 7) with the errors of Pi's packages/schema: checks.ts, compiler.ts,
+// annotations.ts and explain.ts. Conversion of loosely typed values is in schema_coerce.rt.
+
+use crate::json::{self, Value};
+use crate::regex;
+use crate::schema_formats;
+use crate::schema_references::{document_of, References};
+use crate::wire::{self, field};
+use std::string::String;
+use std::vec::Vec;
+
+/// How deep checks may nest. A schema that refers to itself without end accepts nothing, as it exhausts Pi's stack.
+const DEPTH: usize = 512;
+
+#[derive(Clone, Copy, Default)]
+pub struct Options<'a> {
+    pub draft7: bool,
+    /// Whether `format` is checked instead of being a remark.
+    pub formats: bool,
+    /// Other documents by URI.
+    pub documents: &'a [(String, Value)],
+    /// A `$ref` that names nothing rejects the values at its place instead of making the schema unusable.
+    pub reject_unresolved: bool,
+}
+
+pub struct Schema<'a> { pub root: &'a Value, pub options: Options<'a>, pub references: References<'a> }
+
+/// One failure: where the value fails, as a JSON Pointer, the keyword that rejects it and why.
+#[derive(Clone)]
+pub struct Problem { pub path: String, pub keyword: &'static str, pub message: String }
+
+/// The schema resources that a check has passed through, for `$dynamicRef`, and how deep it is.
+#[derive(Default)]
+pub struct Scope { resources: Vec<String>, depth: usize, endless: bool }
+
+/// What a schema evaluated, for `unevaluatedProperties` and `unevaluatedItems`.
+#[derive(Default)]
+struct Evaluated { properties: Vec<String>, all_properties: bool, items: usize, all_items: bool, indexes: Vec<usize> }
+
+impl Evaluated {
+    fn merge(&mut self, other: Evaluated) {
+        self.properties.extend(other.properties);
+        self.all_properties |= other.all_properties;
+        self.items = self.items.max(other.items);
+        self.all_items |= other.all_items;
+        self.indexes.extend(other.indexes);
+    }
+}
+
+// Values as JavaScript sees them.
+
+pub fn number(value: Option<&Value>) -> Option<f64> { wire::number(value) }
+
+fn whole(value: f64) -> bool { value.is_finite() && value.trunc() == value }
+
+pub fn has(value: &Value, key: &str) -> bool { json::get(value, key).is_some() }
+
+/// The object's entries in JavaScript's order: array indexes first.
+pub fn entries(value: &Value) -> Vec<(&str, &Value)> {
+    let Value::Object(fields) = value else { return Vec::new(); };
+    let index = |key: &str| key.parse::<u32>().ok().filter(|index| *index != u32::MAX && (key == "0" || !key.starts_with(['0', '+'])));
+    let mut entries: Vec<(&str, &Value)> = fields.iter().map(|(key, value)| (key.as_str(), value)).collect();
+    if entries.iter().any(|(key, _)| index(key).is_some()) {
+        entries.sort_by_key(|(key, _)| index(key).map_or(u64::MAX, u64::from));
+    }
+    entries
+}
+
+/// JSON equality, where the order of keys does not matter.
+pub fn same(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(left), Value::Bool(right)) => left == right,
+        (Value::Text(left), Value::Text(right)) => left == right,
+        (Value::Number(_), Value::Number(_)) => number(Some(left)) == number(Some(right)),
+        (Value::Array(left), Value::Array(right)) =>
+            left.len() == right.len() && left.iter().zip(right.iter()).all(|(left, right)| same(left, right)),
+        (Value::Object(left), Value::Object(_)) => match right {
+            Value::Object(fields) if fields.len() == left.len() =>
+                left.iter().all(|(key, value)| json::get(right, key).is_some_and(|other| same(value, other))),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn has_type(value: &Value, name: &str) -> bool {
+    match (value, name) {
+        (Value::Text(_), "string") | (Value::Bool(_), "boolean") | (Value::Null, "null") => true,
+        (Value::Array(_), "array") | (Value::Object(_), "object") => true,
+        (Value::Number(_), "number") => number(Some(value)).is_some_and(f64::is_finite),
+        (Value::Number(_), "integer") => number(Some(value)).is_some_and(whole),
+        _ => false,
+    }
+}
+
+/// The named types of a `type` keyword.
+pub fn types(kind: &Value) -> Vec<&str> {
+    match kind {
+        Value::Array(names) => names.iter().filter_map(json::text).collect(),
+        _ => json::text(kind).into_iter().collect(),
+    }
+}
+
+/// `value` with its numbers as JavaScript prints them.
+fn printed(value: &Value) -> Value {
+    match value {
+        Value::Number(_) => number(Some(value)).map_or(Value::Null, wire::decimal),
+        Value::Array(items) => Value::Array(items.iter().map(printed).collect()),
+        Value::Object(fields) => Value::Object(fields.iter().map(|(key, value)| (key.clone(), printed(value))).collect()),
+        other => other.clone(),
+    }
+}
+
+fn shown(value: &Value) -> String { json::stringify(&printed(value)) }
+
+/// The digits of a number without its zeros at the end, and the power of ten that they count.
+fn decimal(value: f64) -> (u128, i32) {
+    let text = format!("{}", value.abs());
+    let (whole, fraction) = text.split_once('.').unwrap_or((text.as_str(), ""));
+    let digits = format!("{}{}", whole, fraction);
+    let trimmed = digits.trim_end_matches('0');
+    (trimmed.parse().unwrap_or(0), digits.len() as i32 - trimmed.len() as i32 - fraction.len() as i32)
+}
+
+/// Whether `value` is a multiple of `divisor`, exactly for decimals: 0.0075 is one of 0.0001.
+fn is_multiple(value: f64, divisor: f64) -> bool {
+    let quotient = value / divisor;
+    if whole(quotient) { return true; }
+    if !quotient.is_finite() { return value % divisor == 0.0; }
+    let ((digits, power), (divisor, divisor_power)) = (decimal(value), decimal(divisor));
+    if digits == 0 { return true; }
+    if divisor == 0 { return false; }
+    if power >= divisor_power {
+        let mut rest = digits % divisor;
+        for _ in divisor_power..power { rest = rest * 10 % divisor; }
+        return rest == 0;
+    }
+    let mut divisor = divisor;
+    for _ in power..divisor_power {
+        if divisor > digits { return false; }
+        divisor *= 10;
+    }
+    digits % divisor == 0
+}
+
+pub fn list<'v>(node: &'v Value, key: &str) -> Option<&'v Vec<Value>> {
+    match json::get(node, key) { Some(Value::Array(items)) => Some(items), _ => None }
+}
+
+/// A keyword that holds an object, such as `properties`.
+pub fn map<'v>(node: &'v Value, key: &str) -> Option<&'v Value> {
+    json::get(node, key).filter(|value| matches!(value, Value::Object(_)))
+}
+
+/// The schemas of an array's first items and of the rest.
+fn item_schemas<'v>(node: &'v Value, draft7: bool) -> (&'v [Value], Option<&'v Value>) {
+    if let Some(items) = list(node, "items") { return (items, json::get(node, "additionalItems")); }
+    let first: &[Value] = match list(node, "prefixItems") { Some(items) if !draft7 => items, _ => &[] };
+    (first, json::get(node, "items"))
+}
+
+fn contains_bounds(node: &Value, draft7: bool) -> (f64, f64) {
+    if draft7 { return (1.0, f64::INFINITY); }
+    (number(json::get(node, "minContains")).unwrap_or(1.0), number(json::get(node, "maxContains")).unwrap_or(f64::INFINITY))
+}
+
+fn unique(items: &[Value]) -> bool {
+    items.iter().enumerate().all(|(index, item)| !items[..index].iter().any(|other| same(item, other)))
+}
+
+/// The properties that have to come with `key`, or the schema that has to match with it.
+fn dependencies(node: &Value, draft7: bool) -> Vec<(&str, &Value)> {
+    let mut all: Vec<(&str, &Value)> = Vec::new();
+    if let Some(required) = map(node, "dependentRequired").filter(|_| !draft7) {
+        all.extend(entries(required).into_iter().filter(|(_, names)| matches!(names, Value::Array(_))));
+    }
+    if let Some(more) = map(node, "dependencies") { all.extend(entries(more)); }
+    all
+}
+
+fn pointer(path: &str, key: &str) -> String { format!("{}/{}", path, key.replace('~', "~0").replace('/', "~1")) }
+
+impl<'a> Schema<'a> {
+    /// Reads `root`. Fails when it isn't a schema, or when a `$ref` or a pattern in it can't be used.
+    pub fn new(root: &'a Value, options: Options<'a>) -> Result<Self, String> {
+        let schema = Self { root, options, references: References::new(root, options.documents, options.draft7) };
+        schema.review(root, References::ROOT, &mut Vec::new())?;
+        Ok(schema)
+    }
+
+    /// Looks for what makes the schema unusable, following each `$ref` once.
+    fn review(&self, node: &'a Value, base: &str, seen: &mut Vec<&'a Value>) -> Result<(), String> {
+        if matches!(node, Value::Bool(_)) { return Ok(()); }
+        if !matches!(node, Value::Object(_)) { return Err(format!("A schema must be an object or a boolean, got {}", shown(node))); }
+        let base = self.references.base(node, base);
+        if let Some(reference) = field(node, "$ref").filter(|_| self.options.draft7) { return self.review_reference(reference, &base, seen); }
+        let pattern = |pattern: &str| if regex::is_valid(pattern) { Ok(()) } else { Err(format!("Invalid regular expression: /{}/", pattern)) };
+        if let Some(source) = field(node, "pattern") { pattern(source)?; }
+        for key in ["properties", "patternProperties"] {
+            for (name, node) in map(node, key).map(entries).unwrap_or_default() {
+                if key == "patternProperties" { pattern(name)?; }
+                self.review(node, &base, seen)?;
+            }
+        }
+        for key in ["additionalProperties", "propertyNames"] {
+            if let Some(node) = json::get(node, key) { self.review(node, &base, seen)?; }
+        }
+        if !self.options.draft7 {
+            for (_, node) in map(node, "dependentSchemas").map(entries).unwrap_or_default() { self.review(node, &base, seen)?; }
+        }
+        for (_, node) in map(node, "dependencies").map(entries).unwrap_or_default() {
+            if !matches!(node, Value::Array(_)) { self.review(node, &base, seen)?; }
+        }
+        let (first, rest) = item_schemas(node, self.options.draft7);
+        for node in first.iter().chain(rest).chain(json::get(node, "contains")) { self.review(node, &base, seen)?; }
+        for key in ["allOf", "anyOf", "oneOf"] {
+            for node in list(node, key).into_iter().flatten() { self.review(node, &base, seen)?; }
+        }
+        for key in ["not", "then", "else", "if"] {
+            if key != "not" && !(has(node, "if") && (has(node, "then") || has(node, "else"))) { continue; }
+            if let Some(node) = json::get(node, key) { self.review(node, &base, seen)?; }
+        }
+        if let Some(reference) = field(node, "$ref") { self.review_reference(reference, &base, seen)?; }
+        if self.options.draft7 { return Ok(()); }
+        if let Some(reference) = field(node, "$dynamicRef") { self.review_reference(reference, &base, seen)?; }
+        for key in ["unevaluatedProperties", "unevaluatedItems"] {
+            if let Some(node) = json::get(node, key) { self.review(node, &base, seen)?; }
+        }
+        Ok(())
+    }
+
+    fn review_reference(&self, reference: &str, base: &str, seen: &mut Vec<&'a Value>) -> Result<(), String> {
+        match self.references.find(reference, base) {
+            Ok((node, base)) => {
+                if seen.iter().any(|known| std::ptr::eq(*known, node)) { return Ok(()); }
+                seen.push(node);
+                self.review(node, &base, seen)
+            }
+            Err(_) if self.options.reject_unresolved => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn accepts(&self, value: &Value) -> bool { self.check(self.root, References::ROOT, value) }
+
+    /// Whether `value` passes the schema `node`, which lies in the document `base`.
+    pub fn check(&self, node: &'a Value, base: &str, value: &Value) -> bool {
+        let mut scope = Scope::default();
+        self.evaluate(node, base, value, None, &mut scope) && !scope.endless
+    }
+
+    fn evaluate(&self, node: &'a Value, base: &str, value: &Value, evaluated: Option<&mut Evaluated>, scope: &mut Scope) -> bool {
+        match node { Value::Bool(any) => return *any, Value::Object(_) => (), _ => return false }
+        if scope.depth == DEPTH { scope.endless = true; }
+        if scope.endless { return false; }
+        let base = self.references.base(node, base);
+        let is_resource = self.references.is_resource(node, &base);
+        if is_resource { scope.resources.push(base.clone()); }
+        scope.depth += 1;
+        let accepted = if !self.options.draft7 && (has(node, "unevaluatedProperties") || has(node, "unevaluatedItems")) {
+            // These see only what this schema evaluated, not what its neighbours did.
+            let mut own = Evaluated::default();
+            let accepted = self.keywords(node, &base, value, Some(&mut own), scope) && self.unevaluated(node, &base, value, &mut own, scope);
+            if let Some(evaluated) = evaluated.filter(|_| accepted) { evaluated.merge(own); }
+            accepted
+        } else {
+            self.keywords(node, &base, value, evaluated, scope)
+        };
+        scope.depth -= 1;
+        if is_resource { scope.resources.pop(); }
+        accepted
+    }
+
+    fn unevaluated(&self, node: &'a Value, base: &str, value: &Value, evaluated: &mut Evaluated, scope: &mut Scope) -> bool {
+        if let (Some(rest), Value::Object(fields)) = (json::get(node, "unevaluatedProperties"), value) {
+            if !evaluated.all_properties {
+                for (key, value) in fields {
+                    if !evaluated.properties.contains(key) && !self.evaluate(rest, base, value, None, scope) { return false; }
+                }
+                evaluated.all_properties = true;
+            }
+        }
+        if let (Some(rest), Value::Array(items)) = (json::get(node, "unevaluatedItems"), value) {
+            if !evaluated.all_items {
+                for (index, item) in items.iter().enumerate().skip(evaluated.items) {
+                    if !evaluated.indexes.contains(&index) && !self.evaluate(rest, base, item, None, scope) { return false; }
+                }
+                evaluated.all_items = true;
+            }
+        }
+        true
+    }
+
+    fn follow(&self, reference: &str, base: &str, value: &Value, evaluated: Option<&mut Evaluated>, scope: &mut Scope) -> bool {
+        let Ok((node, target)) = self.references.find(reference, base) else { return false; };
+        let enters = target != base;
+        if enters { scope.resources.push(target.clone()); }
+        let accepted = self.evaluate(node, &target, value, evaluated, scope);
+        if enters { scope.resources.pop(); }
+        accepted
+    }
+
+    fn follow_dynamic(&self, reference: &str, base: &str, value: &Value, evaluated: Option<&mut Evaluated>, scope: &mut Scope) -> bool {
+        let Ok((initial, _)) = self.references.find(reference, base) else { return false; };
+        let uri = self.references.absolute(reference, base);
+        let name = uri.get(document_of(&uri).len() + 1..).unwrap_or("");
+        if name.is_empty() || name.starts_with('/') || field(initial, "$dynamicAnchor") != Some(name) {
+            return self.follow(reference, base, value, evaluated, scope);
+        }
+        // The outermost resource that has the anchor decides.
+        let target = scope.resources.iter().find_map(|resource| self.references.dynamic(resource, name));
+        match target {
+            Some((node, base)) => self.evaluate(node, &base, value, evaluated, scope),
+            None => self.follow(reference, base, value, evaluated, scope),
+        }
+    }
+
+    fn keywords(&self, node: &'a Value, base: &str, value: &Value, mut evaluated: Option<&mut Evaluated>, scope: &mut Scope) -> bool {
+        let Value::Object(keywords) = node else { return false; };
+        let draft7 = self.options.draft7;
+        if let Some(reference) = field(node, "$ref").filter(|_| draft7) { return self.follow(reference, base, value, evaluated, scope); }
+        // Missing properties come first: they keep the nested branches of a recursive union from being tried.
+        if let (Some(names), Value::Object(_)) = (list(node, "required"), value) {
+            if !names.iter().filter_map(json::text).all(|name| has(value, name)) { return false; }
+        }
+        let as_number = number(Some(value));
+        let (mut object_done, mut array_done) = (false, false);
+        for (keyword, argument) in keywords {
+            let limit = number(Some(argument));
+            let accepted = match keyword.as_str() {
+                "type" => types(argument).iter().any(|name| has_type(value, name)),
+                "enum" => match argument { Value::Array(values) => values.iter().any(|allowed| same(allowed, value)), _ => true },
+                "const" => same(argument, value),
+                "minLength" | "maxLength" | "pattern" | "format" => match value {
+                    Value::Text(text) => self.accepts_text(keyword, argument, text),
+                    _ => true,
+                },
+                "minimum" => as_number.zip(limit).is_none_or(|(value, limit)| value >= limit),
+                "maximum" => as_number.zip(limit).is_none_or(|(value, limit)| value <= limit),
+                "exclusiveMinimum" => as_number.zip(limit).is_none_or(|(value, limit)| value > limit),
+                "exclusiveMaximum" => as_number.zip(limit).is_none_or(|(value, limit)| value < limit),
+                "multipleOf" => as_number.zip(limit).is_none_or(|(value, limit)| is_multiple(value, limit)),
+                "properties" | "patternProperties" | "additionalProperties" => match value {
+                    Value::Object(fields) if !object_done => {
+                        object_done = true;
+                        self.accepts_properties(node, base, fields, evaluated.as_deref_mut(), scope)
+                    }
+                    _ => true,
+                },
+                "propertyNames" => match value {
+                    Value::Object(fields) => fields.iter().all(|(key, _)| self.evaluate(argument, base, &wire::text(key), None, scope)),
+                    _ => true,
+                },
+                "minProperties" | "maxProperties" => match (value, limit) {
+                    (Value::Object(fields), Some(limit)) =>
+                        if keyword == "minProperties" { fields.len() as f64 >= limit } else { fields.len() as f64 <= limit },
+                    _ => true,
+                },
+                "dependentRequired" | "dependencies" => match value {
+                    Value::Object(_) if keyword == "dependencies" || !draft7 => entries(argument).into_iter().all(|(key, needed)| !has(value, key) ||
+                        match needed {
+                            Value::Array(names) => names.iter().filter_map(json::text).all(|name| has(value, name)),
+                            _ => keyword == "dependentRequired" || self.evaluate(needed, base, value, None, scope),
+                        }),
+                    _ => true,
+                },
+                "dependentSchemas" => match value {
+                    Value::Object(_) if !draft7 => entries(argument).into_iter().all(|(key, node)|
+                        !has(value, key) || self.evaluate(node, base, value, evaluated.as_deref_mut(), scope)),
+                    _ => true,
+                },
+                "items" | "prefixItems" | "additionalItems" => match value {
+                    Value::Array(items) if !array_done => {
+                        array_done = true;
+                        self.accepts_items(node, base, items, evaluated.as_deref_mut(), scope)
+                    }
+                    _ => true,
+                },
+                "minItems" | "maxItems" => match (value, limit) {
+                    (Value::Array(items), Some(limit)) =>
+                        if keyword == "minItems" { items.len() as f64 >= limit } else { items.len() as f64 <= limit },
+                    _ => true,
+                },
+                "uniqueItems" => match (argument, value) { (Value::Bool(true), Value::Array(items)) => unique(items), _ => true },
+                "contains" => match value {
+                    Value::Array(items) => self.accepts_contained(node, argument, base, items, evaluated.as_deref_mut(), scope),
+                    _ => true,
+                },
+                "allOf" => match argument {
+                    Value::Array(all) => all.iter().all(|node| self.evaluate(node, base, value, evaluated.as_deref_mut(), scope)),
+                    _ => true,
+                },
+                "anyOf" | "oneOf" => match argument {
+                    Value::Array(branches) => {
+                        let count = self.matching(branches, base, value, evaluated.as_deref_mut(), scope);
+                        if keyword == "oneOf" { count == 1 } else { count > 0 }
+                    }
+                    _ => true,
+                },
+                "not" => !self.evaluate(argument, base, value, None, scope),
+                "if" => {
+                    let mut own = Evaluated::default();
+                    let holds = self.evaluate(argument, base, value, Some(&mut own), scope);
+                    if let Some(evaluated) = evaluated.as_deref_mut().filter(|_| holds) { evaluated.merge(own); }
+                    json::get(node, if holds { "then" } else { "else" })
+                        .is_none_or(|node| self.evaluate(node, base, value, evaluated.as_deref_mut(), scope))
+                }
+                "$ref" => json::text(argument).is_none_or(|reference| self.follow(reference, base, value, evaluated.as_deref_mut(), scope)),
+                "$dynamicRef" => match json::text(argument) {
+                    Some(reference) if !draft7 => self.follow_dynamic(reference, base, value, evaluated.as_deref_mut(), scope),
+                    _ => true,
+                },
+                _ => true,
+            };
+            if !accepted { return false; }
+        }
+        true
+    }
+
+    fn accepts_text(&self, keyword: &str, argument: &Value, text: &str) -> bool {
+        match keyword {
+            "minLength" => number(Some(argument)).is_none_or(|limit| text.chars().count() as f64 >= limit),
+            "maxLength" => number(Some(argument)).is_none_or(|limit| text.chars().count() as f64 <= limit),
+            "pattern" => json::text(argument).is_none_or(|pattern| regex::matches(pattern, text)),
+            _ => !self.options.formats || json::text(argument).is_none_or(|format| schema_formats::accepts(format, text)),
+        }
+    }
+
+    /// How many branches of a union accept the value.
+    fn matching(&self, branches: &'a [Value], base: &str, value: &Value, mut evaluated: Option<&mut Evaluated>, scope: &mut Scope) -> usize {
+        let mut count = 0;
+        for node in branches {
+            let mut own = Evaluated::default();
+            if !self.evaluate(node, base, value, if evaluated.is_some() { Some(&mut own) } else { None }, scope) { continue; }
+            count += 1;
+            if let Some(evaluated) = evaluated.as_deref_mut() { evaluated.merge(own); }
+        }
+        count
+    }
+
+    /// The schemas that apply to a property: its own and those of matching patterns, or else that of additional ones.
+    fn property_schemas(&self, node: &'a Value, key: &str) -> (Vec<&'a Value>, bool) {
+        let mut found: Vec<&Value> = map(node, "properties").and_then(|properties| json::get(properties, key)).into_iter().collect();
+        for (pattern, node) in map(node, "patternProperties").map(entries).unwrap_or_default() {
+            if regex::matches(pattern, key) { found.push(node); }
+        }
+        let additional = found.is_empty();
+        if additional { found.extend(json::get(node, "additionalProperties")); }
+        (found, additional)
+    }
+
+    fn accepts_properties(&self, node: &'a Value, base: &str, fields: &[(String, Value)], mut evaluated: Option<&mut Evaluated>, scope: &mut Scope) -> bool {
+        for (key, value) in fields {
+            let (schemas, _) = self.property_schemas(node, key);
+            if schemas.is_empty() { continue; }
+            if !schemas.into_iter().all(|node| self.evaluate(node, base, value, None, scope)) { return false; }
+            if let Some(evaluated) = evaluated.as_deref_mut() { evaluated.properties.push(key.clone()); }
+        }
+        true
+    }
+
+    fn accepts_items(&self, node: &'a Value, base: &str, items: &[Value], evaluated: Option<&mut Evaluated>, scope: &mut Scope) -> bool {
+        let (first, rest) = item_schemas(node, self.options.draft7);
+        for (index, item) in items.iter().enumerate() {
+            let Some(node) = first.get(index).or(rest) else { break; };
+            if !self.evaluate(node, base, item, None, scope) { return false; }
+        }
+        if let Some(evaluated) = evaluated {
+            evaluated.items = evaluated.items.max(items.len().min(first.len()));
+            evaluated.all_items |= rest.is_some();
+        }
+        true
+    }
+
+    fn accepts_contained(&self, node: &'a Value, wanted: &'a Value, base: &str, items: &[Value], evaluated: Option<&mut Evaluated>, scope: &mut Scope) -> bool {
+        let found: Vec<usize> = (0..items.len()).filter(|index| self.evaluate(wanted, base, &items[*index], None, scope)).collect();
+        let (least, most) = contains_bounds(node, self.options.draft7);
+        let count = found.len() as f64;
+        if let Some(evaluated) = evaluated { evaluated.indexes.extend(found); }
+        count >= least && count <= most
+    }
+
+    /// Why `value` is rejected: one problem for each failing keyword, or none.
+    pub fn problems(&self, value: &Value) -> Vec<Problem> {
+        if self.accepts(value) { return Vec::new(); }
+        let mut problems = Vec::new();
+        Explanation { schema: self, known: Vec::new(), depth: 0, endless: false }.walk(self.root, References::ROOT, value, "", &mut problems);
+        if problems.is_empty() { problems.push(Problem { path: String::new(), keyword: "schema", message: String::from("invalid") }); }
+        problems
+    }
+}
+
+struct Known<'a, 'v> { node: &'a Value, value: &'v Value, path: String, problems: Vec<Problem> }
+
+/// Walks a schema to report what fails. `known` keeps the problems of `$ref` targets, since every branch of a
+/// recursive union would find the same ones again.
+struct Explanation<'s, 'a, 'v> { schema: &'s Schema<'a>, known: Vec<Known<'a, 'v>>, depth: usize, endless: bool }
+
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Text(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        Value::Number(_) => match number(Some(value)) {
+            Some(value) if whole(value) => "integer",
+            Some(value) if value == f64::INFINITY => "Infinity",
+            Some(value) if value == f64::NEG_INFINITY => "-Infinity",
+            _ => "number",
+        },
+    }
+}
+
+/// The values as JSON, but no more than twenty.
+fn listed(values: &[&Value]) -> String {
+    const MOST: usize = 20;
+    let mut out: Vec<String> = values.iter().take(MOST).map(|value| shown(value)).collect();
+    if values.len() <= MOST { return format!("[{}]", out.join(",")); }
+    out.push(format!(" ... and {} more", values.len() - MOST));
+    format!("[{}]", out.join(","))
+}
+
+impl<'a, 'v> Explanation<'_, 'a, 'v> {
+    fn accepts(&self, node: &'a Value, base: &str, value: &Value) -> bool { self.schema.check(node, base, value) }
+
+    fn walk(&mut self, node: &'a Value, base: &str, value: &'v Value, path: &str, problems: &mut Vec<Problem>) {
+        self.endless |= self.depth == DEPTH;
+        if self.endless { return; }
+        self.depth += 1;
+        self.walk_node(node, base, value, path, problems);
+        self.depth -= 1;
+    }
+
+    fn walk_node(&mut self, node: &'a Value, base: &str, value: &'v Value, path: &str, problems: &mut Vec<Problem>) {
+        fn push(problems: &mut Vec<Problem>, path: &str, keyword: &'static str, message: String) {
+            problems.push(Problem { path: String::from(path), keyword, message });
+        }
+        match node {
+            Value::Bool(false) => return push(problems, path, "false", String::from("no value is allowed here")),
+            Value::Object(_) => (),
+            _ => return,
+        }
+        let draft7 = self.schema.options.draft7;
+        let base = &self.schema.references.base(node, base);
+        if self.accepts(node, base, value) { return; }
+        let start = problems.len();
+        if let Some(reference) = field(node, "$ref").filter(|_| draft7) { return self.walk_reference(reference, base, value, path, problems); }
+        if let Some(kind) = json::get(node, "type") {
+            if !types(kind).iter().any(|name| has_type(value, name)) {
+                let names: Vec<String> = match kind {
+                    Value::Array(names) => names.iter().map(|name| json::text(name).map_or_else(|| shown(name), String::from)).collect(),
+                    kind => vec![json::text(kind).map_or_else(|| shown(kind), String::from)],
+                };
+                return push(problems, path, "type", format!("expected {}, got {}", names.join(" or "), type_name(value)));
+            }
+        }
+        if let Some(values) = list(node, "enum") {
+            if !values.iter().any(|allowed| same(allowed, value)) {
+                push(problems, path, "enum", format!("expected one of {}", listed(&values.iter().collect::<Vec<_>>())));
+            }
+        }
+        if let Some(wanted) = json::get(node, "const") {
+            if !same(wanted, value) { push(problems, path, "const", format!("expected {}", shown(wanted))); }
+        }
+        if let Value::Text(text) = value {
+            for (keyword, words) in [("minLength", "at least"), ("maxLength", "at most")] {
+                if let Some(limit) = json::get(node, keyword).filter(|limit| !self.schema.accepts_text(keyword, limit, text)) {
+                    push(problems, path, keyword, format!("expected {} {} characters", words, shown(limit)));
+                }
+            }
+            for (keyword, words) in [("pattern", "to match"), ("format", "format")] {
+                if let Some(argument) = json::get(node, keyword).filter(|argument| !self.schema.accepts_text(keyword, argument, text)) {
+                    push(problems, path, keyword, format!("expected {} {}", words, json::text(argument).unwrap_or("")));
+                }
+            }
+        }
+        if let Some(actual) = number(Some(value)) {
+            let fails = |keyword: &str, limit: f64| match keyword {
+                "minimum" => actual < limit,
+                "maximum" => actual > limit,
+                "exclusiveMinimum" => actual <= limit,
+                "exclusiveMaximum" => actual >= limit,
+                _ => !is_multiple(actual, limit),
+            };
+            for (keyword, words) in [("minimum", ">="), ("maximum", "<="), ("exclusiveMinimum", ">"), ("exclusiveMaximum", "<"), ("multipleOf", "a multiple of")] {
+                let argument = json::get(node, keyword);
+                if number(argument).is_some_and(|limit| fails(keyword, limit)) {
+                    push(problems, path, keyword, format!("expected {} {}", words, argument.map(shown).unwrap_or_default()));
+                }
+            }
+        }
+        if let Value::Object(_) = value { self.walk_object(node, base, value, path, problems); }
+        if let Value::Array(items) = value { self.walk_array(node, base, items, path, problems); }
+        for node in list(node, "allOf").into_iter().flatten() { self.walk(node, base, value, path, problems); }
+        for keyword in ["anyOf", "oneOf"] {
+            if let Some(branches) = list(node, keyword) { self.walk_union(branches, base, value, path, problems, keyword); }
+        }
+        if json::get(node, "not").is_some_and(|node| self.accepts(node, base, value)) {
+            push(problems, path, "not", String::from("must not match the schema in not"));
+        }
+        if let Some(condition) = json::get(node, "if") {
+            let branch = json::get(node, if self.accepts(condition, base, value) { "then" } else { "else" });
+            if let Some(node) = branch { self.walk(node, base, value, path, problems); }
+        }
+        if let Some(reference) = field(node, "$ref") { self.walk_reference(reference, base, value, path, problems); }
+        if problems.len() == start && (has(node, "unevaluatedProperties") || has(node, "unevaluatedItems")) {
+            self.walk_unevaluated(node, base, value, path, problems);
+        }
+        if problems.len() == start && field(node, "$dynamicRef").is_some() {
+            push(problems, path, "$dynamicRef", String::from("does not match the dynamically referenced schema"));
+        }
+    }
+
+    fn walk_reference(&mut self, reference: &str, base: &str, value: &'v Value, path: &str, problems: &mut Vec<Problem>) {
+        let Ok((node, target)) = self.schema.references.find(reference, base) else {
+            problems.push(Problem { path: String::from(path), keyword: "$ref", message: format!("unresolved reference {}", reference) });
+            return;
+        };
+        if !matches!(node, Value::Object(_)) || !matches!(value, Value::Object(_) | Value::Array(_)) {
+            return self.walk(node, &target, value, path, problems);
+        }
+        if let Some(known) = self.known.iter().find(|known| std::ptr::eq(known.node, node) && std::ptr::eq(known.value, value) && known.path == path) {
+            problems.extend(known.problems.iter().cloned());
+            return;
+        }
+        let mut found = Vec::new();
+        self.walk(node, &target, value, path, &mut found);
+        problems.extend(found.iter().cloned());
+        self.known.push(Known { node, value, path: String::from(path), problems: found });
+    }
+
+    fn walk_object(&mut self, node: &'a Value, base: &str, value: &'v Value, path: &str, problems: &mut Vec<Problem>) {
+        let draft7 = self.schema.options.draft7;
+        for name in list(node, "required").into_iter().flatten().filter_map(json::text) {
+            if !has(value, name) { problems.push(Problem { path: pointer(path, name), keyword: "required", message: String::from("missing") }); }
+        }
+        let declared = map(node, "properties").map(entries).unwrap_or_default();
+        for (key, node) in &declared {
+            if let Some(value) = json::get(value, key) { self.walk(node, base, value, &pointer(path, key), problems); }
+        }
+        let fields = entries(value);
+        for (key, value) in &fields {
+            let at = pointer(path, key);
+            let (schemas, additional) = self.schema.property_schemas(node, key);
+            let is_declared = declared.iter().any(|(name, _)| name == key);
+            for node in schemas.into_iter().skip(usize::from(is_declared)) {
+                if additional && matches!(node, Value::Bool(false)) {
+                    problems.push(Problem { path: at.clone(), keyword: "additionalProperties", message: String::from("unknown field") });
+                } else { self.walk(node, base, value, &at, problems); }
+            }
+            if json::get(node, "propertyNames").is_some_and(|node| !self.accepts(node, base, &wire::text(key))) {
+                problems.push(Problem { path: at, keyword: "propertyNames", message: String::from("invalid property name") });
+            }
+        }
+        let count = fields.len() as f64;
+        for (keyword, words) in [("minProperties", "at least"), ("maxProperties", "at most")] {
+            let argument = json::get(node, keyword);
+            if number(argument).is_some_and(|limit| if keyword == "minProperties" { count < limit } else { count > limit }) {
+                problems.push(Problem { path: String::from(path), keyword, message: format!("expected {} {} properties", words, argument.map(shown).unwrap_or_default()) });
+            }
+        }
+        for (key, needed) in dependencies(node, draft7) {
+            if !has(value, key) { continue; }
+            let Value::Array(names) = needed else {
+                self.walk(needed, base, value, path, problems);
+                continue;
+            };
+            for name in names.iter().filter_map(json::text).filter(|name| !has(value, name)) {
+                problems.push(Problem { path: pointer(path, name), keyword: "dependentRequired", message: format!("required when {} is present", key) });
+            }
+        }
+        if draft7 { return; }
+        for (key, node) in map(node, "dependentSchemas").map(entries).unwrap_or_default() {
+            if has(value, key) { self.walk(node, base, value, path, problems); }
+        }
+    }
+
+    fn walk_array(&mut self, node: &'a Value, base: &str, items: &'v [Value], path: &str, problems: &mut Vec<Problem>) {
+        let draft7 = self.schema.options.draft7;
+        let (first, rest) = item_schemas(node, draft7);
+        for (index, item) in items.iter().enumerate() {
+            if let Some(node) = first.get(index).or(rest) { self.walk(node, base, item, &format!("{}/{}", path, index), problems); }
+        }
+        let mut push = |keyword: &'static str, message: String| problems.push(Problem { path: String::from(path), keyword, message });
+        let count = items.len() as f64;
+        for (keyword, words) in [("minItems", "at least"), ("maxItems", "at most")] {
+            let argument = json::get(node, keyword);
+            if number(argument).is_some_and(|limit| if keyword == "minItems" { count < limit } else { count > limit }) {
+                push(keyword, format!("expected {} {} items", words, argument.map(shown).unwrap_or_default()));
+            }
+        }
+        if wire::is_true(json::get(node, "uniqueItems")) && !unique(items) { push("uniqueItems", String::from("expected unique items")); }
+        if let Some(wanted) = json::get(node, "contains") {
+            let count = items.iter().filter(|item| self.accepts(wanted, base, item)).count() as f64;
+            let (least, most) = contains_bounds(node, draft7);
+            if count < least || count > most {
+                let print = |number: f64| shown(&wire::decimal(number));
+                let noun = |number: f64| if number == 1.0 { "item" } else { "items" };
+                push("contains", if most == f64::INFINITY { format!("expected at least {} matching {}", print(least), noun(least)) }
+                    else if least == 0.0 { format!("expected at most {} matching {}", print(most), noun(most)) }
+                    else { format!("expected between {} and {} matching items", print(least), print(most)) });
+            }
+        }
+    }
+
+    fn walk_union(&mut self, branches: &'a [Value], base: &str, value: &'v Value, path: &str, problems: &mut Vec<Problem>, keyword: &'static str) {
+        let matching = branches.iter().filter(|node| self.accepts(node, base, value)).count();
+        if matching == 1 || (keyword == "anyOf" && matching > 0) { return; }
+        let problem = |path: String, message: String| Problem { path, keyword, message };
+        if matching > 1 { return problems.push(problem(String::from(path), String::from("matches more than one alternative"))); }
+        let is_object = matches!(value, Value::Object(_));
+        let targets: Vec<&'a Value> = branches.iter().map(|node| self.target(node, base)).collect();
+        // Objects tagged by a constant are blamed on the branch of their tag.
+        if let Some((key, tags)) = tag(&targets).filter(|_| is_object) {
+            match json::get(value, key).and_then(|tag| tags.iter().position(|known| same(known, tag))) {
+                Some(index) => self.walk(&branches[index], base, value, path, problems),
+                None => problems.push(problem(pointer(path, key), format!("expected one of {}", listed(&tags)))),
+            }
+            return;
+        }
+        // Others on the branch that declares most of their properties, then on the one whose first problem is deepest.
+        let mut best: Option<(usize, Vec<Problem>)> = None;
+        for (node, target) in branches.iter().zip(targets) {
+            let mut found = Vec::new();
+            self.walk(node, base, value, path, &mut found);
+            if found.is_empty() { continue; }
+            let declared = map(target, "properties").map_or(0, |properties|
+                entries(value).iter().filter(|(key, _)| has(properties, key)).count());
+            let better = best.as_ref().is_none_or(|(most, problems)|
+                declared > *most || (declared == *most && wire::units(&found[0].path) > wire::units(&problems[0].path)));
+            if better { best = Some((declared, found)); }
+        }
+        match best {
+            Some((_, found)) => problems.extend(found),
+            None => problems.push(problem(String::from(path), String::from("matches no alternative"))),
+        }
+    }
+
+    /// The schema that `node` refers to, or `node` itself.
+    fn target(&self, node: &'a Value, base: &str) -> &'a Value {
+        let Some(reference) = field(node, "$ref") else { return node; };
+        let base = self.schema.references.base(node, base);
+        self.schema.references.find(reference, &base).map_or(&Value::Bool(false), |(node, _)| node)
+    }
+
+    fn walk_unevaluated(&mut self, node: &'a Value, base: &str, value: &'v Value, path: &str, problems: &mut Vec<Problem>) {
+        let mut evaluated = Evaluated::default();
+        self.schema.keywords(node, base, value, Some(&mut evaluated), &mut Scope::default());
+        if let Some(rest) = json::get(node, "unevaluatedProperties").filter(|_| !evaluated.all_properties) {
+            for (key, value) in entries(value) {
+                if evaluated.properties.iter().any(|known| known == key) { continue; }
+                if matches!(rest, Value::Bool(false)) {
+                    problems.push(Problem { path: pointer(path, key), keyword: "unevaluatedProperties", message: String::from("unknown field") });
+                } else { self.walk(rest, base, value, &pointer(path, key), problems); }
+            }
+        }
+        let (Some(rest), Value::Array(items)) = (json::get(node, "unevaluatedItems").filter(|_| !evaluated.all_items), value) else { return; };
+        for (index, item) in items.iter().enumerate().skip(evaluated.items) {
+            if evaluated.indexes.contains(&index) { continue; }
+            let at = format!("{}/{}", path, index);
+            if matches!(rest, Value::Bool(false)) {
+                problems.push(Problem { path: at, keyword: "unevaluatedItems", message: String::from("unexpected item") });
+            } else { self.walk(rest, base, item, &at, problems); }
+        }
+    }
+}
+
+/// The property that has a different constant in each branch, and those constants.
+fn tag<'a>(branches: &[&'a Value]) -> Option<(&'a str, Vec<&'a Value>)> {
+    let first = map(branches.first()?, "properties")?;
+    for (key, _) in entries(first) {
+        let tags: Vec<&Value> = branches.iter().filter_map(|node| {
+            let tag = json::get(json::get(map(node, "properties")?, key)?, "const")?;
+            if matches!(tag, Value::Array(_) | Value::Object(_)) { None } else { Some(tag) }
+        }).collect();
+        let distinct = tags.iter().enumerate().all(|(index, tag)| !tags[..index].iter().any(|other| same(other, tag)));
+        if tags.len() == branches.len() && distinct { return Some((key, tags)); }
+    }
+    None
+}
