@@ -9,7 +9,7 @@ wire operation each must exercise. The runner preserves the raw report and
 writes the full names of all uncredited green cases to
 `build/simulation-uncredited.json`. Lack of evidence is not an upstream skip.
 
-Some cases call Pi's TypeScript classes directly, so nothing of them can run natively as written. For 54 of them
+Some cases call Pi's TypeScript classes directly, so nothing of them can run natively as written. For 57 of them
 `tests/simulation-native-cases.ts` has bodies that check the same behavior in the native program, through extensions,
 RPC, or its terminal screen; `tests/simulation-native-cases.mjs` puts them in the disposable checkout. Several MCP sign-in,
 shutdown, and fork cases have replacements in `tests/simulation-*.ts` files of their own. These count as credited, but

@@ -772,27 +772,33 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     }
     if (ready && JS_IsObject(store.values) && !JS_IsException(store.changes) && !JS_IsException(store.text) &&
         !JS_IsException(store.console) && !JS_IsException(store.images) && JS_SetPrototype(ctx, store.values, JS_NULL) >= 0) {
-        JSValue fn = JS_Eval(ctx, source, size, "codemode.js", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT);
-        if (JS_IsFunction(ctx, fn)) {
-            JSValue search = JS_NewString(ctx, "#searchTools");
-            JSValue describe = JS_NewString(ctx, "#describeTool");
-            JSValue describe_namespace = JS_NewString(ctx, "#describeNamespace");
-            JSValue api = JS_NewString(ctx, "#api");
-            JSValue args[] = {JS_NewCFunction(ctx, script_load, "load", 1), JS_NewCFunction(ctx, script_store, "store", 2),
-                JS_NewCFunctionMagic(ctx, script_output, "text", 1, JS_CFUNC_generic_magic, 0), JS_DupValue(ctx, console),
-                JS_NewCFunction(ctx, script_image, "image", 1), JS_DupValue(ctx, tools), JS_DupValue(ctx, list),
-                JS_NewCFunctionData(ctx, script_call, 2, 1, 1, &search),
-                JS_NewCFunctionData(ctx, script_call, 1, 1, 1, &describe),
-                JS_NewCFunctionData(ctx, script_call, 1, 1, 1, &describe_namespace),
-                JS_NewCFunctionData(ctx, script_call, 0, 1, 1, &api),
-                JS_NewCFunction(ctx, script_exit, "exit", 0), script_models(ctx, catalog)};
-            JS_FreeValue(ctx, search);
-            JS_FreeValue(ctx, describe);
-            JS_FreeValue(ctx, describe_namespace);
-            JS_FreeValue(ctx, api);
-            result = JS_Call(ctx, fn, JS_UNDEFINED, sizeof(args) / sizeof(args[0]), args);
-            for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) JS_FreeValue(ctx, args[i]);
+        JSValue search = JS_NewString(ctx, "#searchTools");
+        JSValue describe = JS_NewString(ctx, "#describeTool");
+        JSValue describe_namespace = JS_NewString(ctx, "#describeNamespace");
+        JSValue api = JS_NewString(ctx, "#api");
+        struct { const char *name; JSValue value; } globals[] = {
+            {"load", JS_NewCFunction(ctx, script_load, "load", 1)}, {"store", JS_NewCFunction(ctx, script_store, "store", 2)},
+            {"text", JS_NewCFunctionMagic(ctx, script_output, "text", 1, JS_CFUNC_generic_magic, 0)}, {"console", JS_DupValue(ctx, console)},
+            {"image", JS_NewCFunction(ctx, script_image, "image", 1)}, {"tools", JS_DupValue(ctx, tools)}, {"ALL_TOOLS", JS_DupValue(ctx, list)},
+            {"searchTools", JS_NewCFunctionData(ctx, script_call, 2, 1, 1, &search)},
+            {"describeTool", JS_NewCFunctionData(ctx, script_call, 1, 1, 1, &describe)},
+            {"describeNamespace", JS_NewCFunctionData(ctx, script_call, 1, 1, 1, &describe_namespace)},
+            {"api", JS_NewCFunctionData(ctx, script_call, 0, 1, 1, &api)},
+            {"exit", JS_NewCFunction(ctx, script_exit, "exit", 0)}, {"models", script_models(ctx, catalog)}};
+        JS_FreeValue(ctx, search);
+        JS_FreeValue(ctx, describe);
+        JS_FreeValue(ctx, describe_namespace);
+        JS_FreeValue(ctx, api);
+        JSValue global = JS_GetGlobalObject(ctx);
+        int defined = 1;
+        for (size_t i = 0; i < sizeof(globals) / sizeof(globals[0]); i++) {
+            /* A script without models has no `models`. */
+            if (JS_IsUndefined(globals[i].value)) continue;
+            defined = JS_DefinePropertyValueStr(ctx, global, globals[i].name, globals[i].value, JS_PROP_ENUMERABLE) >= 0 && defined;
         }
+        JS_FreeValue(ctx, global);
+        JSValue fn = defined ? JS_Eval(ctx, source, size, "codemode.js", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_STRICT) : JS_EXCEPTION;
+        if (JS_IsFunction(ctx, fn)) result = JS_Call(ctx, fn, JS_UNDEFINED, 0, NULL);
         if (JS_IsException(fn)) result = JS_EXCEPTION;
         JS_FreeValue(ctx, fn);
     }

@@ -95,6 +95,12 @@ def delta(finish=None, **fields):
     return {"id": "live", "choices": [{"index": 0, "delta": fields, "finish_reason": finish}]}
 
 
+def tool_calls(*calls):
+    """A reply that calls tools by their names and arguments."""
+    return ("feed", delta(tool_calls=[{"index": index, "id": f"call-{index}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+                                      for index, (name, args) in enumerate(calls)]), delta("tool_calls"), END)
+
+
 def bash_call(command):
     return delta(tool_calls=[{"index": 0, "id": "call", "type": "function",
                               "function": {"name": "bash", "arguments": json.dumps({"command": command})}}])
@@ -102,10 +108,14 @@ def bash_call(command):
 
 DOCS = """import { createInterface } from "node:readline";
 const names = ["search", "read_page", ...Array.from({ length: 14 }, (_, index) => `tool_${index}`)];
+const answer = ({ name, arguments: given }) => name === "search" ? { content: [{ type: "text", text: `Found\\t${given.query}` }] }
+    : name === "read_page" ? { content: [{ type: "text", text: Array.from({ length: 12 }, (_, index) => `line ${index} ${"word ".repeat(index * 4)}`).join("\\n") }] }
+    : name === "tool_1" ? { content: [] } : { content: [{ type: "text", text: "No such page" }], isError: true };
 createInterface({ input: process.stdin }).on("line", (line) => {
     const { id, method } = JSON.parse(line);
     if (id === undefined) return;
     const result = method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {}, resources: {} }, serverInfo: { name: "docs", version: "1" } }
+        : method === "tools/call" ? answer(JSON.parse(line).params)
         : { tools: names.map((name) => ({ name, description: `Does ${name}.\\nIn detail.`, inputSchema: { type: "object" } })) };
     console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
 });
@@ -191,6 +201,7 @@ class Screen:
         for row in self.rows():
             row = re.sub("[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]", "*", row)
             row = re.sub(r"\b\d+(\.\d+)?s\b", "Ns", row)
+            row = re.sub(r"\b\d+ms\b", "Nms", row)
             row = re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-(7)[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}\b", r"ID \1", row)
             row = re.sub(r'^("?)~/project', r"\1PROJECT", row)
             row = re.sub(r"127\.0\.0\.1:\d+", "HOST", row)
@@ -535,6 +546,31 @@ SCENARIOS = {
         *after_each("\x1b[A\x1b[A", "\r"), ("sleep", 0.8), ("screen",), *after_each("\x1b", "\x1b[B\x1b[B\x1b[B", "\r", "\r"), ("sleep", 0.8), ("screen",), *after_each("\x1b", "\x1b"),
         ("type", "/mcp reconnect docs\r"), ("sleep", 1), ("screen",), ("type", "/mcp reconnect\r"), ("sleep", 0.5), ("screen",), ("type", "\r"), ("sleep", 0.8), ("screen",),
     ]},
+    "MCP tools": {"arguments": ["--model", "fixture/demo", "--approve"], "mcp": ({"my.docs": {"command": "node", "args": ["$DIR/docs.mjs"], "exposure": "direct"}}, {}), "steps": [
+        ("sleep", 1.5), ("type", "look\r"), ("request", ["look"]),
+        tool_calls(("mcp__my_docs__search", {"query": "pi"}), ("mcp__my_docs__read_page", {"url": "https://docs.test/" + "long/" * 25, "deep": {"levels": [1, 2]}}), ("mcp__my_docs__tool_1", {}),
+                   ("mcp__my_docs__tool_2", {"text": "two\nlines"}), ("mcp__other__thing", {"a": 1})),
+        ("request", ["look"]), ANSWER, ("sleep", 0.6), ("screen",), ("type", "\x0f"), ("sleep", 0.4), ("screen",),
+    ]},
+    "codemode scripts": {"arguments": ["--model", "fixture/demo", "--approve"], "mcp": ({"docs": {"command": "node", "args": ["$DIR/docs.mjs"]}}, {}), "steps": [
+        ("sleep", 1.5), ("type", "count\r"), ("request", ["count"]),
+        tool_calls(("codemode", {"code": "// Counts.\nconst found = await tools.mcp__docs__search({ query: \"pi\" });\ntext(found);\n" + "".join(f"text('row {row}');\n" for row in range(12))})),
+        ("request", ["count"]), tool_calls(("codemode", {"code": "for (let row = 0; row < 10; row++) await tools.mcp__docs__search({ query: \"q\".repeat(row * 12) }).catch(() => {});\nawait tools.mcp__docs__tool_2({});"}),
+                                           ("codemode", {"code": "return 1"})),
+        ("request", ["count"]), ANSWER, ("sleep", 0.6), ("screen",), ("type", "\x0f"), ("sleep", 0.4), ("screen",),
+        ("type", "wait\r"), ("request", ["count", "wait"]), tool_calls(("codemode", {"code": "await tools.bash({ command: \"echo start; sleep 1.6\" });"})), ("sleep", 0.6), ("screen",), ("sleep", 0.8), ("screen",),
+        ("request", ["count", "wait"]), ANSWER, ("sleep", 0.6), ("screen",),
+    ]},
+    "messages of a new session": {"settings": {"quietStartup": False}, "extensions": ["""
+export default (pi) => {
+    pi.on("session_start", ({ reason }, ctx) => {
+        // Pi writes the text of its latest status over earlier ones when it draws them again.
+        if (reason !== "reload") ctx.ui.notify("notified " + reason);
+        if (reason !== "startup") pi.sendMessage({ customType: "session-start", content: "custom from " + reason, display: true });
+    });
+    pi.registerCommand("fresh", { handler: (args, ctx) => ctx.newSession() });
+};
+"""], "steps": [("sleep", 0.5), ("screen",), ("type", "/new\r"), ("sleep", 0.8), ("screen",), ("type", "/fresh\r"), ("sleep", 0.8), ("screen",), ("type", "/reload\r"), ("sleep", 1.2), ("screen",)]},
     "signing in to an MCP server": {"signs in": True, "arguments": ["--model", "fixture/demo", "--approve"], "mcp": (
         {"locked": {"url": "http://127.0.0.1:PORT/locked", "oauth": {"clientId": "fixture-client"}}}, {}), "steps": [
         ("sleep", 1.5), ("screen",), ("type", "/mcp\r"), ("screen",), ("type", "\r"), ("screen",), ("type", "\r"), ("wait", "Approve access"), ("screen",),

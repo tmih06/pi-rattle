@@ -1,0 +1,204 @@
+#![dialect(Rust)]
+//! How the terminal shows the calls of MCP tools and codemode scripts.
+
+use crate::json::{self, Value};
+use crate::models::field;
+use crate::terminal::{safe_text, tool_duration, tool_text};
+use crate::tui::{Box, Component, Spacer, Text};
+use crate::width;
+use std::string::String;
+use std::vec::Vec;
+
+const OUTPUT_ROWS: usize = 5;
+const CODE_ROWS: usize = 10;
+const CALLS: usize = 8;
+
+/// What the user chose about all tools.
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub expanded: bool,
+    pub pad: usize,
+    /// Whether the terminal shows images, so that the text need not name them.
+    pub images: bool,
+}
+
+/// The start of a text, or its end, by the rows that it takes on the screen, and how many more there are.
+pub struct Preview<'a> {
+    pub text: &'a str,
+    pub rows: usize,
+    pub from_end: bool,
+}
+
+impl Component for Preview<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let rows = Text::new(self.text, 0, 0).rendered_lines(columns);
+        let hidden = rows.len().saturating_sub(self.rows);
+        let hint = || width::truncate(&expand_hint(hidden, if self.from_end { "earlier lines" } else { "more lines" }), columns, "...", false);
+        if !self.from_end {
+            lines.extend_from_slice(&rows.as_ref()[..rows.len() - hidden]);
+            if hidden != 0 { lines.push(hint()); }
+            return;
+        }
+        if hidden != 0 { lines.push(hint()); }
+        lines.extend_from_slice(&rows.as_ref()[hidden..]);
+    }
+}
+
+fn expand_hint(hidden: usize, what: &str) -> String {
+    format!("\x1b[2m... ({} {},\x1b[22m \x1b[2mctrl+o to expand)\x1b[22m", hidden, what)
+}
+
+fn muted(text: &str) -> String { format!("\x1b[2m{}\x1b[22m", text) }
+
+fn mcp_call(label: &str, args: &Value, expanded: bool) -> String {
+    let title = format!("\x1b[1m{}\x1b[22m", safe_text(label));
+    let whole = [(String::from("args"), args.clone())];
+    let entries = match args {
+        Value::Null => return title,
+        Value::Object(fields) => fields.as_slice(),
+        _ => &whole[..],
+    };
+    if entries.is_empty() { return title; }
+    if !expanded {
+        let pairs: Vec<String> = entries.iter().map(|(key, value)| format!("{}={}", key, json::stringify(value))).collect();
+        return format!("{} {}", title, muted(&safe_text(&crate::codemode::preview(pairs.join(" "), 100))));
+    }
+    let lines: Vec<String> = entries.iter().map(|(key, value)| {
+        let shown = match value { Value::Text(value) => value.clone(), value => json::stringify_pretty(value) };
+        format!("  {}: {}", safe_text(key), safe_text(&shown).replace('\t', "   ").replace('\r', "").replace('\n', "\n    "))
+    }).collect();
+    format!("{}\n{}", title, muted(&lines.join("\n")))
+}
+
+fn failed(result: &Value) -> bool { matches!(json::get(result, "isError"), Some(Value::Bool(true))) }
+
+fn styled(output: &str, error: bool) -> String {
+    let (on, off) = if error { ("\x1b[31m", "\x1b[39m") } else { ("\x1b[2m", "\x1b[22m") };
+    output.replace('\t', "   ").split('\n').map(|line| format!("{}{}{}", on, line, off)).collect::<Vec<_>>().join("\n")
+}
+
+/// Where all of an output is that was cut.
+fn full_output(result: &Value, look: Look) -> String {
+    let path = json::get(result, "details").and_then(|details| field(details, "fullOutputPath")).filter(|_| !look.expanded);
+    path.map(|path| muted(&format!("Full output: {}", safe_text(path)))).unwrap_or_default()
+}
+
+/// Shows parts with an empty row before each one that is not empty, but for the first and those that are close.
+fn frame(parts: &[(&dyn Component, bool)], look: Look, columns: usize, lines: &mut Vec<String>) {
+    let gap = Spacer::new(1);
+    let mut children: Vec<&dyn Component> = Vec::new();
+    for (part, apart) in parts {
+        if *apart { children.push(&gap); }
+        children.push(*part);
+    }
+    lines.push(String::new());
+    Box::new(children, look.pad, 1, None).render(columns, lines);
+}
+
+pub fn render_mcp(label: &str, args: &Value, result: Option<&Value>, look: Look, columns: usize, lines: &mut Vec<String>) {
+    let call = mcp_call(label, args, look.expanded);
+    let call = Text::new(&call, 0, 0);
+    let output = result.map(|result| tool_text(result, 0, look.images)).unwrap_or_default();
+    let (Some(result), false) = (result, output.trim().is_empty()) else { return frame(&[(&call, false)], look, columns, lines); };
+    let output = styled(output.trim(), failed(result));
+    let path = full_output(result, look);
+    let path = Text::new(&path, 0, 0);
+    let whole = Text::new(&output, 0, 0);
+    let preview = Preview { text: &output, rows: OUTPUT_ROWS, from_end: false };
+    let body: &dyn Component = if look.expanded { &whole } else { &preview };
+    frame(&[(&call, false), (body, true), (&path, false)], look, columns, lines);
+}
+
+/// Cents for larger amounts, two significant digits for less than one.
+fn cost(value: &Value) -> Option<(f64, String)> {
+    let Value::Number(value) = value else { return None; };
+    let value = value.parse::<f64>().ok().filter(|value| *value != 0.0)?;
+    Some((value, format_cost(value)))
+}
+
+fn format_cost(value: f64) -> String {
+    if value >= 0.01 { return format!("${:.2}", value); }
+    let rounded = format!("{:.1e}", value);
+    let exponent = rounded.split_once('e').and_then(|(_, exponent)| exponent.parse::<i32>().ok()).unwrap_or(0);
+    if exponent < -6 { return format!("${}", rounded); }
+    format!("${:.*}", (1 - exponent) as usize, value)
+}
+
+/// One call that a script made.
+fn script_call(call: &Value, expanded: bool) -> String {
+    let icon = match field(call, "status") {
+        Some("running") => "\x1b[33m…\x1b[39m",
+        Some("ok") => "\x1b[32m✓\x1b[39m",
+        Some("error") => "\x1b[31m✗\x1b[39m",
+        _ => "\x1b[2m⊘\x1b[22m",
+    };
+    let mut line = format!("{} {}", icon, safe_text(field(call, "name").unwrap_or("")));
+    let args = safe_text(field(call, "args").unwrap_or(""));
+    let args = if expanded { args } else { crate::codemode::preview(args, 80) };
+    if !args.is_empty() { line.push_str(&format!(" {}", muted(&args))); }
+    if let Some(Value::Number(ms)) = json::get(call, "durationMs") {
+        let ms = ms.parse::<f64>().unwrap_or(0.0);
+        let shown = if ms < 1000.0 { format!("{:.0}ms", ms) } else { format!("{:.1}s", ms / 1000.0) };
+        line.push_str(&format!(" {}", muted(&shown)));
+    }
+    if let Some((_, cost)) = json::get(call, "cost").and_then(cost) { line.push_str(&format!(" {}", muted(&cost))); }
+    if let Some(error) = field(call, "error").filter(|error| expanded && !error.is_empty()) {
+        line.push_str(&format!("\n    \x1b[31m{}\x1b[39m", safe_text(error).replace('\n', "\n    ")));
+    }
+    line
+}
+
+/// Whether a block is only the head of a script's output, which says how it ended and when.
+fn is_header(block: &Value) -> bool {
+    let Some(text) = field(block, "text").and_then(|text| text.strip_prefix("Script ")) else { return false; };
+    text.strip_prefix("completed").or_else(|| text.strip_prefix("failed")).and_then(|text| text.strip_prefix("\nWall time "))
+        .and_then(|text| text.strip_suffix(" seconds\nOutput:\n"))
+        .is_some_and(|seconds| !seconds.is_empty() && seconds.chars().all(|ch| ch == '.' || ch.is_ascii_digit()))
+}
+
+pub fn render_codemode(args: &Value, result: Option<&Value>, look: Look, columns: usize, lines: &mut Vec<String>) {
+    let title = "\x1b[1mcodemode\x1b[22m";
+    let (title, code) = match json::get(args, "code") {
+        Some(Value::Text(code)) => (String::from(title), safe_text(code).replace('\r', "").replace('\t', "   ")),
+        None | Some(Value::Null) => (String::from(title), String::new()),
+        _ => (format!("{} \x1b[31m[invalid arg]\x1b[39m", title), String::new()),
+    };
+    let title = Text::new(&title, 0, 0);
+    let code = if code.is_empty() { code } else { crate::highlight::highlight(code.trim_end(), "javascript").join("\n") };
+    let whole_code = Text::new(&code, 0, 0);
+    let code_preview = Preview { text: &code, rows: CODE_ROWS, from_end: false };
+    let mut parts: Vec<(&dyn Component, bool)> = vec![(&title, false)];
+    if !code.is_empty() { parts.push((if look.expanded { &whole_code } else { &code_preview }, false)); }
+    let Some(result) = result else { return frame(&parts, look, columns, lines); };
+
+    let calls = match json::get(result, "details").and_then(|details| json::get(details, "calls")) {
+        Some(Value::Array(calls)) => calls.as_slice(),
+        _ => &[],
+    };
+    let hidden = if look.expanded { 0 } else { calls.len().saturating_sub(CALLS) };
+    let mut shown: Vec<String> = calls[hidden..].iter().map(|call| script_call(call, look.expanded)).collect();
+    if hidden > 0 { shown.insert(0, expand_hint(hidden, "earlier calls")); }
+    let costs: Vec<f64> = calls.iter().filter_map(|call| json::get(call, "cost").and_then(cost)).map(|(cost, _)| cost).collect();
+    if costs.len() > 1 { shown.push(muted(&format!("Model calls: {}", format_cost(costs.iter().sum())))); }
+    let shown = shown.join("\n");
+    let shown = Text::new(&shown, 0, 0);
+    if !calls.is_empty() { parts.push((&shown, true)); }
+
+    let partial = field(result, "role") != Some("toolResult");
+    let headed = matches!(json::get(result, "content"), Some(Value::Array(blocks)) if blocks.first().is_some_and(is_header));
+    let output = if partial { String::new() } else { tool_text(result, headed as usize, look.images) };
+    let empty = output.trim().is_empty();
+    let output = styled(output.trim(), failed(result));
+    let path = full_output(result, look);
+    let path = Text::new(&path, 0, 0);
+    let whole = Text::new(&output, 0, 0);
+    let preview = Preview { text: &output, rows: OUTPUT_ROWS, from_end: false };
+    if !empty {
+        parts.push((if look.expanded { &whole } else { &preview }, true));
+        parts.push((&path, false));
+    }
+    let duration = tool_duration(result).map(|duration| muted(&duration)).unwrap_or_default();
+    let timer = Text::new(&duration, 0, 0);
+    if !duration.is_empty() { parts.push((&timer, true)); }
+    frame(&parts, look, columns, lines);
+}

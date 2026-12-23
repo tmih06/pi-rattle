@@ -637,7 +637,17 @@ fn open_saved_session(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value)
     Ok(Ok((path, journal)))
 }
 
+/// The codemode script that runs, for the terminal.
+struct Script {
+    id: String,
+    started: Instant,
+    /// The seconds that the terminal shows.
+    shown: u128,
+    partial: Value,
+}
+
 pub struct PrintTransport<'b> {
+    script: Option<Script>,
     pub args: &'b Args<'b>,
     pub agent_dir: &'b PathBuf,
     pub trusted: bool,
@@ -915,6 +925,21 @@ impl LiveTransport for PrintTransport<'_> {
         }).collect()
     }
 
+    fn script_progress(&mut self, id: &str, args: &Value, calls: Value) {
+        let partial = object([("content", Value::Array(Vec::new())), ("details", object([("calls", calls)]))]);
+        if self.json_output || self.extensions.handles("tool_execution_update") {
+            let event = object([("type", text("tool_execution_update")), ("toolCallId", text(id)), ("toolName", text("codemode")),
+                ("args", self.extended.asked(id, args)), ("partialResult", partial.clone())]);
+            self.notify(&event, None, None);
+            if self.json_output { let _ = write_json(&event); }
+        }
+        let started = self.script.take().filter(|script| script.id == id).map_or_else(Instant::now, |script| script.started);
+        self.script = Some(Script { id: String::from(id), started, shown: 0, partial });
+        let mut screen = self.screen.take();
+        if let Some(screen) = screen.as_mut() { self.show_script(screen); }
+        self.screen = screen;
+    }
+
     fn script_models(&self) -> Option<Value> {
         current_catalog(self.args, self.agent_dir, &self.params).ok().map(|catalog| catalog.scripted())
     }
@@ -1030,8 +1055,11 @@ impl LiveTransport for PrintTransport<'_> {
         let mut on_update = |partial: Value| {
             let mut transport = transport.borrow_mut();
             if transport.json_output || transport.extensions.handles("tool_execution_update") {
-                let event = object([("type", text("tool_execution_update")), ("toolCallId", text(id)), ("toolName", text("bash")),
+                let mut event = object([("type", text("tool_execution_update")), ("toolCallId", text(id)), ("toolName", text("bash")),
                     ("args", transport.extended.asked(id, args)), ("partialResult", partial.clone())]);
+                if let (Value::Object(fields), Some(caller)) = (&mut event, transport.extended.nested.caller(id)) {
+                    fields.push((String::from("parentToolCallId"), text(caller)));
+                }
                 transport.notify(&event, None, None);
                 if transport.json_output { let _ = write_json(&event); }
             }
@@ -1142,7 +1170,10 @@ impl LiveTransport for PrintTransport<'_> {
         }
         match (field(&event, "type"), field(&event, "toolCallId"), json::get(&event, "args")) {
             (Some("tool_execution_start"), Some(id), Some(args)) => self.extended.calls.push((String::from(id), args.clone())),
-            (Some("tool_execution_end"), Some(id), _) => self.extended.calls.retain(|(call, _)| call != id),
+            (Some("tool_execution_end"), Some(id), _) => {
+                if self.script.as_ref().is_some_and(|script| script.id == id) { self.script = None; }
+                self.extended.calls.retain(|(call, _)| call != id);
+            }
             _ => (),
         }
         if field(&event, "type") == Some("queue_update") {
@@ -1284,6 +1315,17 @@ impl PrintTransport<'_> {
         screen.poll_redraw()
     }
 
+    fn show_script(&mut self, screen: &mut Terminal) {
+        let Some(script) = self.script.as_mut() else { return; };
+        let elapsed = script.started.elapsed().as_millis();
+        script.shown = elapsed / 1000;
+        let mut shown = script.partial.clone();
+        set_param(&mut shown, "toolCallId", text(&script.id));
+        set_param(&mut shown, "elapsedMs", Value::Number(elapsed.to_string()));
+        screen.tool_update(shown);
+        let _ = screen.refresh();
+    }
+
     /// Takes in what the user sent while the agent works: whether to end the run, and whether to end only the wait
     /// before a retry.
     fn listen(&mut self, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>, retry: bool) -> Result<(bool, bool), &'static str> {
@@ -1304,6 +1346,7 @@ impl PrintTransport<'_> {
         if !self.interactive { return Ok((false, false)); }
         loop {
             let Some(screen) = screen.as_deref_mut() else { return Ok((Terminal::signal() != 0, false)); };
+            if self.script.as_ref().is_some_and(|script| script.started.elapsed().as_millis() / 1000 != script.shown) { self.show_script(screen); }
             let action = screen.poll()?;
             if Terminal::signal() != 0 || screen.lost() { return Ok((true, false)); }
             let Some(action) = action else {
@@ -1480,7 +1523,7 @@ fn open_agent<'b>(args: &'b Args<'b>, agent_dir: &'b PathBuf, params: Value, set
     let codemode_only = json::get(settings, "codemode").and_then(|codemode| field(codemode, "mode")) == Some("only");
     let mut extended = Extended::new()?;
     if let Some(Value::Array(scoped)) = json::get(&params, "scopedModels") { extended.scoped = scoped.clone(); }
-    let transport = PrintTransport { args, agent_dir, trusted, extended, builtin_tools: Vec::new(), switched: None, spoken: false, params, settings: settings.clone(), tools: Vec::new(), mcp_tools, codemode_only, hidden: Vec::new(), listed: None, extensions,
+    let transport = PrintTransport { script: None, args, agent_dir, trusted, extended, builtin_tools: Vec::new(), switched: None, spoken: false, params, settings: settings.clone(), tools: Vec::new(), mcp_tools, codemode_only, hidden: Vec::new(), listed: None, extensions,
         extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false,
         screen: None, waiting: Default::default(), deferred: VecDeque::new(), resources: None, kept: Vec::new(), ledger: None,
         retrying: false, compacting: false, leaving: false, manual_compaction: false,
@@ -1791,7 +1834,10 @@ fn refresh_tools(session: &mut Session, transport: &mut PrintTransport<'_>) -> R
 /// Runs the agent with the terminal in its hands.
 fn with_screen<'b, T>(terminal: &mut Option<Terminal>, transport: &mut PrintTransport<'b>, run: impl FnOnce(&mut PrintTransport<'b>) -> T)
     -> Result<T, &'static str> {
-    if let Some(terminal) = terminal.as_mut() { terminal.begin_run()?; }
+    if let Some(terminal) = terminal.as_mut() {
+        terminal.mcp_labels = transport.mcp_tools.labels();
+        terminal.begin_run()?;
+    }
     transport.screen = terminal.take();
     let result = run(transport);
     *terminal = transport.screen.take();
@@ -2204,6 +2250,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         session.configure(&object([("settings", current_settings.clone())]));
                         transport.codemode_only = json::get(&current_settings, "codemode")
                             .and_then(|codemode| field(codemode, "mode")) == Some("only");
+                        terminal.clear_conversation();
+                        for message in shown_messages(journal) { render_interactive_message(terminal, message, false)?; }
                         transport.tell_session(Some(terminal), journal, "session_start", "reload", None)?;
                         show_resources(terminal, &transport, &current_settings, &[])?;
                         sections = refresh_tools(&mut session, &mut transport)?;
@@ -2656,7 +2704,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     match forked {
                         Ok(Some(draft)) => {
                             interactive_title(terminal, journal, &cwd)?;
-                            terminal.new_session(false)?;
+                            terminal.new_session()?;
                             for message in shown_messages(journal) { render_interactive_message(terminal, message, false)?; }
                             terminal.status(String::from(if at { "Cloned to new session" } else { "Forked to new session" }), StatusKind::Replace)?;
                             if let Some(draft) = draft { terminal.set_draft(draft); }
@@ -2783,10 +2831,13 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 session.restore(journal.messages());
                 if let Some(terminal) = terminal.as_mut() {
                     interactive_title(terminal, journal, &cwd)?;
-                    terminal.new_session(job.is_none())?;
+                    terminal.new_session()?;
                 }
                 transport.tell_session(terminal.as_mut(), journal, "session_start", "new", previous.as_deref())?;
-                if let Some(terminal) = terminal.as_mut() { show_resources(terminal, &transport, &current_settings, &[])?; }
+                if let Some(terminal) = terminal.as_mut() {
+                    show_resources(terminal, &transport, &current_settings, &[])?;
+                    if job.is_none() { terminal.announce_session()?; }
+                }
                 sections = refresh_tools(&mut session, &mut transport)?;
                 outcome = Some(cancelled(false));
                 continue;

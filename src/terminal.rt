@@ -15,7 +15,7 @@ use crate::autocomplete::{Argument, Autocomplete, Confirmed};
 use crate::terminal_image::{self, ImageProtocol, TerminalCapabilities};
 use crate::extension_view::{Place, Request, View};
 use crate::tui::{editor_border, Box, Component, Container, EditorViewport, Input, Spacer, Text, TruncatedText, Tui};
-use crate::{width, wrap};
+use crate::{tool_views, width, wrap};
 use core::cell::RefCell;
 use std::env;
 use std::fs;
@@ -59,6 +59,8 @@ pub struct Terminal {
     editor_viewport: EditorViewport,
     /// What extensions draw.
     pub view: View,
+    /// The names of MCP tools and how their calls are titled.
+    pub mcp_labels: Vec<(String, String)>,
     /// How many entries of the transcript extensions could draw so far, which gives each its key.
     keyed: usize,
     escape: Vec<u8>,
@@ -275,6 +277,7 @@ pub enum StatusKind { Replace, Info, Warning, Error }
 
 struct Transcript<'a> {
     view: &'a View,
+    mcp_labels: &'a [(String, String)],
     entries: &'a [TranscriptEntry],
     /// Entries before this one are left out.
     first: usize,
@@ -782,26 +785,19 @@ impl Component for Transcript<'_> {
                     continue;
                 }
                 TranscriptEntry::GenericTool { name, args, result, .. } => {
-                    let mut text = format!("\x1b[1m{}\x1b[22m\n\n{}", safe_text(name), json::stringify_pretty(args));
-                    if let Some(Value::Array(blocks)) = result.as_ref().and_then(|value| json::get(value, "content")) {
-                        let output: Vec<_> = blocks.iter().filter_map(|block| match field(block, "type") {
-                            Some("text") => {
-                                let text = field(block, "text").unwrap_or("");
-                                let mut decoder = crate::bash_output::Decoder::default();
-                                let mut output = decoder.push(text.as_bytes());
-                                output.push_str(&decoder.finish());
-                                Some(safe_text(&output))
-                            }
-                            Some("image") if self.images.is_none() => {
-                                let mime = field(block, "mimeType").unwrap_or("image/unknown");
-                                let size = field(block, "data").and_then(|data| terminal_image::image_dimensions(data, mime));
-                                Some(terminal_image::image_fallback(mime, size, None, None, false))
-                            }
-                            _ => None,
-                        }).collect();
-                        let output = output.join("\n");
-                        if !output.is_empty() { text.push('\n'); text.push_str(&output); }
+                    let look = tool_views::Look { expanded: self.expanded, pad: self.pad, images: self.images.is_some() };
+                    if name == "codemode" {
+                        tool_views::render_codemode(args, result.as_ref(), look, width, lines);
+                        continue;
                     }
+                    let label = self.mcp_labels.iter().find(|(tool, _)| tool == name).map(|(_, label)| label.clone());
+                    if let Some(label) = label.or_else(|| crate::export_html::mcp_label(name)) {
+                        tool_views::render_mcp(&label, args, result.as_ref(), look, width, lines);
+                        continue;
+                    }
+                    let mut text = format!("\x1b[1m{}\x1b[22m\n\n{}", safe_text(name), json::stringify_pretty(args));
+                    let output = result.as_ref().map(|result| tool_text(result, 0, self.images.is_some())).unwrap_or_default();
+                    if !output.is_empty() { text.push('\n'); text.push_str(&output); }
                     lines.push(String::new());
                     Text::new(&text, self.pad, 1).render(width, lines);
                     continue;
@@ -1212,18 +1208,34 @@ fn cleaned_tool_text(text: &str) -> String {
     cleaned.replace('\r', "")
 }
 
-struct ShellPreview<'a>(&'a str);
+/// What the result of a tool says after its first `skip` blocks. Images are named if they are not shown.
+pub fn tool_text(result: &Value, skip: usize, images: bool) -> String {
+    let Some(Value::Array(blocks)) = json::get(result, "content") else { return String::new(); };
+    let blocks = || blocks.iter().skip(skip);
+    let texts = blocks().filter(|block| field(block, "type") == Some("text")).map(|block| safe_text(&cleaned_tool_text(field(block, "text").unwrap_or(""))));
+    let named = blocks().filter(|block| !images && field(block, "type") == Some("image")).map(|block| {
+        let mime = field(block, "mimeType").unwrap_or("image/unknown");
+        let size = field(block, "data").and_then(|data| terminal_image::image_dimensions(data, mime));
+        terminal_image::image_fallback(mime, size, None, None, false)
+    });
+    let named: Vec<String> = named.collect();
+    let mut output = texts.collect::<Vec<_>>().join("\n");
+    if !named.is_empty() && !output.is_empty() { output.push('\n'); }
+    output.push_str(&named.join("\n"));
+    output
+}
 
-impl Component for ShellPreview<'_> {
-    fn render(&self, columns: usize, lines: &mut Vec<String>) {
-        let rows = Text::new(self.0, 0, 0).rendered_lines(columns);
-        let hidden = rows.len().saturating_sub(5);
-        if hidden != 0 {
-            let hint = format!("\x1b[2m... ({} earlier lines,\x1b[22m \x1b[2mctrl+o to expand)\x1b[22m", hidden);
-            lines.push(width::truncate(&hint, columns, "...", false));
-        }
-        lines.extend_from_slice(&rows.as_ref()[hidden..]);
-    }
+/// How long a tool ran, or runs so far.
+pub fn tool_duration(result: &Value) -> Option<String> {
+    let (value, label) = json::get(result, "durationMs").map(|value| (value, "Took"))
+        .or_else(|| json::get(result, "elapsedMs").map(|value| (value, "Elapsed")))?;
+    let Value::Number(ms) = value else { return None; };
+    let ms = ms.parse::<f64>().ok()? as u64;
+    let seconds = ms / 1000;
+    let shown = if seconds < 60 { format!("{:.1}s", ms as f64 / 1000.0) }
+        else if seconds < 3600 { format!("{}m {}s", seconds / 60, seconds % 60) }
+        else { format!("{}h {}m {}s", seconds / 3600, seconds / 60 % 60, seconds % 60) };
+    Some(format!("{} {}", label, shown))
 }
 
 fn render_shell_tool(args: &Value, result: Option<&Value>, expanded: bool, columns: usize, pad: usize,
@@ -1249,22 +1261,13 @@ fn render_shell_tool(args: &Value, result: Option<&Value>, expanded: bool, colum
         .map(|row| format!("\x1b[2m{}\x1b[22m", row)).collect::<Vec<_>>().join("\n");
     if expanded { styled.insert(0, '\n'); }
     let body = Text::new(&styled, 0, 0);
-    let preview = ShellPreview(&styled);
+    let preview = tool_views::Preview { text: &styled, rows: 5, from_end: true };
     let gap = Spacer::new(1);
     if !cleaned.trim().is_empty() {
         if expanded { children.push(&body); }
         else { children.push(&gap); children.push(&preview); }
     }
-    let duration = result.and_then(|message| json::get(message, "durationMs"))
-        .map(|value| (value, "Took")).or_else(|| json::get(result?, "elapsedMs").map(|value| (value, "Elapsed")))
-        .and_then(|(value, label)| match value { Value::Number(ms) => Some((ms.parse::<u64>().ok()?, label)), _ => None })
-        .map(|(ms, label)| {
-            let seconds = ms / 1000;
-            let shown = if seconds < 60 { format!("{:.1}s", ms as f64 / 1000.0) }
-                else if seconds < 3600 { format!("{}m {}s", seconds / 60, seconds % 60) }
-                else { format!("{}h {}m {}s", seconds / 3600, seconds / 60 % 60, seconds % 60) };
-            format!("\n\x1b[2m{} {}\x1b[22m", label, shown)
-        }).unwrap_or_default();
+    let duration = result.and_then(tool_duration).map(|duration| format!("\n\x1b[2m{}\x1b[22m", duration)).unwrap_or_default();
     let timer = Text::new(&duration, 0, 0);
     children.push(&timer);
     lines.push(String::new());
@@ -1407,7 +1410,7 @@ impl Terminal {
         let tui = Tui::new(fullscreen).preserve_inline_height(env::var("TERMUX_VERSION").is_ok_and(|value| !value.is_empty()));
         markdown.hyperlinks = capabilities.hyperlinks;
         let mut terminal = Self { fullscreen, print_transcript_on_exit: false, tui, transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
-            editor: Editor::new(), editor_viewport: EditorViewport::default(), view: View::default(), keyed: 0, pressed: None, question: None, external_editor,
+            editor: Editor::new(), editor_viewport: EditorViewport::default(), view: View::default(), mcp_labels: Vec::new(), keyed: 0, pressed: None, question: None, external_editor,
             history_keys: Self::history_bindings(keybindings),
             escape: Vec::new(), escape_timeout: crate::terminal_input::escape_timeout(
                 env::var("PI_TUI_ESC_TIMEOUT").ok().as_deref(),
@@ -1528,7 +1531,7 @@ impl Terminal {
         self.drawn = Instant::now();
         let stable = if self.live { self.streaming.unwrap_or(self.transcript.len()).min(self.transcript.len()) } else { 0 };
         let mut settled = std::mem::take(&mut self.settled);
-        let mut transcript = Transcript { view: &self.view, entries: &self.transcript[..stable], first: 0, hide_thinking: self.hide_thinking,
+        let mut transcript = Transcript { view: &self.view, mcp_labels: &self.mcp_labels, entries: &self.transcript[..stable], first: 0, hide_thinking: self.hide_thinking,
             pad: self.output_pad, expanded: self.expanded, unfolded: self.unfolded,
             hyperlinks: self.capabilities.hyperlinks, true_color: self.capabilities.true_color,
             markdown: &self.markdown,
@@ -1679,10 +1682,15 @@ impl Terminal {
         self.push_status(format!("Tool output: {}", if self.expanded { "expanded" } else { "collapsed" }), StatusKind::Replace);
     }
 
-    pub fn new_session(&mut self, announce: bool) -> Result<(), &'static str> {
+    /// Says that the session is a new one.
+    pub fn announce_session(&mut self) -> Result<(), &'static str> {
+        self.transcript.push(TranscriptEntry::NewSession);
+        self.render(None)
+    }
+
+    pub fn new_session(&mut self) -> Result<(), &'static str> {
         self.program_status.borrow_mut().report("idle", "")?;
         self.transcript.retain(|entry| matches!(entry, TranscriptEntry::Header(_)));
-        if announce { self.transcript.push(TranscriptEntry::NewSession); }
         self.render(None)
     }
 
@@ -2118,6 +2126,12 @@ impl Terminal {
             self.draw_editor()?;
         }
         Ok(None)
+    }
+
+    /// Draws what changed, unless it was only just drawn.
+    pub fn refresh(&mut self) -> Result<(), &'static str> {
+        if self.live && self.drawn.elapsed().as_millis() >= REDRAW { self.poll_redraw()?; }
+        Ok(())
     }
 
     pub fn poll_redraw(&mut self) -> Result<(), &'static str> {

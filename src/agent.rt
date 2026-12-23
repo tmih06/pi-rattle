@@ -104,6 +104,8 @@ pub trait LiveTransport {
     fn nested_mcp_namespaces(&self) -> Vec<Value>;
     /// The models that scripts may list, and those that they can run.
     fn script_models(&self) -> Option<Value>;
+    /// Shows the calls that the script of a call has made so far.
+    fn script_progress(&mut self, id: &str, args: &Value, calls: Value);
     /// `model` with what requests to it need, and its key.
     fn script_model(&self, model: &Value) -> Result<(Value, String), String>;
     fn wait_for_namespace(&mut self, name: &str);
@@ -2017,6 +2019,7 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
         let mut nested = NestedCalls { parent: String::from(id), ..NestedCalls::default() };
         let cancelled = nested.cancelled.clone();
         let session_id = journal.as_ref().map(|journal| String::from(journal.id()));
+        let script = args;
         let ran = crate::codemode::run_tool(args, journal.as_deref_mut(), &catalog, &namespaces, id, &mut |name, nested_id, args| {
             if name.as_str() == "#models" {
                 return Ok(Answer::Value(match control.stream_fixture.as_mut() {
@@ -2029,6 +2032,17 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
                 let answer = start_model_call(nested_id, args, session_id.as_deref(), &mut nested, control)?;
                 if matches!(answer, Answer::Started) && nested.models.len() == running { nested.started.push(text(nested_id)); }
                 return Ok(answer);
+            }
+            if name.as_str() == "#progress" {
+                if !nested_id.is_empty() {
+                    nested.progress = Some(args.clone());
+                } else if let Some(transport) = control.transport.as_mut() { transport.script_progress(id, script, args.clone()); }
+                return Ok(Answer::Value(Value::Null));
+            }
+            if name.as_str() == "#failure" {
+                // A call that was running when the session stopped has no end of its own.
+                if control.aborted { return Ok(Answer::Started); }
+                return Ok(Answer::Value(nested.failure.take().map_or(Value::Null, Value::Text)));
             }
             if name.as_str() == "#next" {
                 return next_nested_call(&mut nested, native, control);
@@ -2057,9 +2071,10 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
             }
             if control.registry().is_some_and(|registry| registry.waits_for(name.as_str())) {
                 nested.waiting.push((String::from(nested_id), name.clone(), args.clone()));
+                if let (Some(transport), Some(calls)) = (control.transport.as_mut(), nested.progress.take()) { transport.script_progress(id, script, calls); }
                 return Ok(Answer::Started);
             }
-            call_nested_tool(name.as_str(), nested_id, args, native, &mut nested, control)
+            call_nested_tool(name.as_str(), nested_id, args, Some(script), native, &mut nested, control)
         });
         // What the script did not wait for ends with it.
         cancelled.store(1, Ordering::Relaxed);
@@ -2121,6 +2136,9 @@ struct NestedCalls {
     /// What the last call that ended returned, whether that is an error, and how long it took. When the last tool began.
     ended: Option<(Value, bool, Option<u64>)>,
     began: Option<Instant>,
+    /// The text of the last call when it failed, and the script's calls as they are shown once the next one starts.
+    failure: Option<String>,
+    progress: Option<Value>,
     started: Vec<Value>,
     tools: Vec<(String, Value)>,
     /// Calls of tools whose namespace is still connecting: call id, name, and arguments.
@@ -2219,13 +2237,17 @@ fn prepare_codemode_loadout(params: &mut Value) -> Vec<Value> {
 }
 
 /// Runs a script's call of `name`, or starts it when the session answers later.
-fn call_nested_tool(name: &str, id: &str, args: &Value, native: &[Value], nested: &mut NestedCalls,
+fn call_nested_tool(name: &str, id: &str, args: &Value, script: Option<&Value>, native: &[Value], nested: &mut NestedCalls,
                     control: &mut Control<'_>) -> Result<Answer, String> {
+    nested.failure = None;
     let Some(transport) = control.transport.as_mut() else { return run_nested_tool(name, id, args, native, nested, control); };
     let parent = text(&nested.parent);
     transport.nested_started(&nested.parent, id, name, args);
     control.emit(object([("type", text("tool_execution_start")), ("toolCallId", text(id)), ("toolName", text(name)), ("args", args.clone()),
         ("parentToolCallId", parent.clone())]))?;
+    if let (Some(transport), Some(script), Some(calls)) = (control.transport.as_mut(), script, nested.progress.take()) {
+        transport.script_progress(&nested.parent, script, calls);
+    }
     (nested.ended, nested.began) = (None, None);
     let answer = run_nested_tool(name, id, args, native, nested, control);
     let (result, is_error, took) = nested.ended.take().unwrap_or_else(|| {
@@ -2294,7 +2316,7 @@ fn next_nested_call(nested: &mut NestedCalls, native: &[Value], control: &mut Co
         let ready = nested.waiting.iter().position(|(_, name, _)| !control.registry().is_some_and(|registry| registry.waits_for(name.as_str())));
         if let Some(index) = ready {
             let (id, name, args) = nested.waiting.remove(index);
-            match call_nested_tool(name.as_str(), id.as_str(), &args, native, nested, control) {
+            match call_nested_tool(name.as_str(), id.as_str(), &args, None, native, nested, control) {
                 Ok(Answer::Value(value)) => return Ok(Answer::Ended(id, Ok(value))),
                 Ok(_) => continue,
                 Err(error) => return Ok(Answer::Ended(id, Err(error))),
@@ -2340,6 +2362,7 @@ fn end_nested_tool(name: &str, id: &str, args: &Value, mut result: Value, resolv
     let mut is_error = matches!(json::get(&result, "isError"), Some(Value::Bool(true)));
     let took = nested.began.map(Ran::rounded);
     apply_tool_result_hooks(name, id, Some(&nested.parent), args, &mut result, &mut is_error, control).map_err(String::from)?;
+    nested.failure = is_error.then(|| message_text(&result));
     nested.ended = Some((result.clone(), is_error, took));
     if let Some(next) = json::get(&result, "usage").filter(|_| control.transport.is_none()) {
         nested.usage = Some(match nested.usage.take() {

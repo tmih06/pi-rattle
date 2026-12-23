@@ -41,6 +41,8 @@ struct ScriptHost<'a> {
     namespaces: Vec<Value>,
     parent: &'a str,
     calls: Vec<Value>,
+    /// The id each call runs under, which `calls` shows once a tool ended, and when it began.
+    ids: Vec<String>,
     started: Vec<std::time::Instant>,
     tool_calls: usize,
     models: Option<Value>,
@@ -101,7 +103,7 @@ fn value_reply(value: Option<Value>) -> Value {
     }
 }
 
-fn preview(value: String, limit: usize) -> String {
+pub fn preview(value: String, limit: usize) -> String {
     if value.encode_utf16().count() <= limit { return value; }
     let mut units = 0;
     let mut shown: String = value.chars().take_while(|ch| {
@@ -113,11 +115,28 @@ fn preview(value: String, limit: usize) -> String {
 }
 
 impl ScriptHost<'_> {
+    /// Notes a call. That of a tool has no id of its own to show until it ends.
     fn begin(&mut self, id: String, name: &str, args: String) -> usize {
-        self.calls.push(object([("id", Value::Text(id)), ("name", text(name)),
+        let model = name.starts_with("models.");
+        let shown = if model { id.clone() } else { format!("{}/?", self.parent) };
+        let starting = if model { String::new() } else { id.clone() };
+        self.calls.push(object([("id", Value::Text(shown)), ("name", text(name)),
             ("args", Value::Text(preview(args, ARGS_PREVIEW))), ("status", text("running"))]));
+        self.ids.push(id);
         self.started.push(std::time::Instant::now());
+        self.publish(starting.as_str());
         self.calls.len() - 1
+    }
+
+    /// Shows the calls so far while the script runs, or once the tool call `starting` started.
+    fn publish(&mut self, starting: &str) {
+        let calls = Value::Array(self.calls.clone());
+        if let Some(call) = self.call.as_deref_mut() { let _ = call(&mut String::from("#progress"), starting, &calls); }
+    }
+
+    /// Notes that a call was cut off by the end of the script.
+    fn stop(&mut self, call: usize) {
+        if let Value::Object(fields) = &mut self.calls[call] { json::set_entry(fields, String::from("status"), text("cancelled")); }
     }
 
     fn end(&mut self, call: usize, status: &str, error: Option<&str>) {
@@ -129,6 +148,7 @@ impl ScriptHost<'_> {
                 json::set_entry(fields, String::from("error"), Value::Text(preview(String::from(error), ERROR_PREVIEW)));
             }
         }
+        self.publish("");
     }
 
     fn call_tool(&mut self, requested: &str, args: Value) -> Result<Value, String> {
@@ -138,8 +158,9 @@ impl ScriptHost<'_> {
             let name = args.first().and_then(json::text).ok_or_else(|| String::from("Invalid failed tool name"))?;
             (String::from(name), args.get(1).cloned().unwrap_or(Value::Null))
         } else { (String::from(requested), args) };
-        self.tool_calls += 1;
-        let id = format!("{}/{}", self.parent, self.tool_calls);
+        // A tool that cannot be called does not count.
+        if !failed { self.tool_calls += 1; }
+        let id = if failed { String::new() } else { format!("{}/{}", self.parent, self.tool_calls) };
         let index = self.begin(id.clone(), name.as_str(), json::stringify(&args));
         let failed_namespace = self.namespaces.iter().filter_map(|namespace| {
             let namespace_name = field(namespace, "name")?;
@@ -166,10 +187,22 @@ impl ScriptHost<'_> {
     }
 
     fn end_tool(&mut self, call: usize, result: Result<Value, String>) -> Value {
+        let id = self.ids[call].clone();
+        if let Value::Object(fields) = &mut self.calls[call] {
+            if !id.is_empty() { json::set_entry(fields, String::from("id"), Value::Text(id)); }
+        }
+        // A call can fail and still have a value for the script.
+        let failed = match self.call.as_deref_mut().map(|host| host(&mut String::from("#failure"), "", &Value::Null)) {
+            Some(Ok(Answer::Value(Value::Text(error)))) => Some(error),
+            Some(Ok(Answer::Started)) => {
+                self.stop(call);
+                return object([("error", text("Operation aborted"))]);
+            }
+            _ => None,
+        };
         match result {
             Ok(value) => {
-                let failed = matches!(json::get(&value, "isError"), Some(Value::Bool(true)));
-                self.end(call, if failed { "error" } else { "ok" }, None);
+                self.end(call, if failed.is_some() { "error" } else { "ok" }, failed.as_deref());
                 object([("value", value)])
             }
             Err(error) => {
@@ -198,7 +231,7 @@ impl ScriptHost<'_> {
     /// Starts the first queued model call and returns its result when the session answers at once.
     fn start_model(&mut self) -> Option<(usize, Value)> {
         let ModelCall { call, request } = self.model_queue.pop_front()?;
-        let id = field(&self.calls[call], "id").map(String::from)?;
+        let id = self.ids[call].clone();
         let started = self.call.as_deref_mut().map(|host| host(&mut String::from("#model"), id.as_str(), &request));
         match started {
             Some(Ok(Answer::Value(result))) => {
@@ -234,7 +267,7 @@ impl ScriptHost<'_> {
     fn next_call(&mut self) -> Option<Value> {
         if let Some((call, result)) = self.answered.pop() { return Some(ended(call, object([("value", result)]))); }
         let Ok(Answer::Ended(id, result)) = (self.call.as_deref_mut()?)(&mut String::from("#next"), "", &Value::Null) else { return None; };
-        let call = self.calls.iter().position(|call| field(call, "id") == Some(id.as_str()))?;
+        let call = self.ids.iter().position(|call| *call == id)?;
         if !field(&self.calls[call], "name")?.starts_with("models.") { return Some(ended(call, self.end_tool(call, result))); }
         self.models_running -= 1;
         let result = match result {
@@ -554,7 +587,8 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
         Ok(options) => options,
         Err(error) => return Ok((object([("isError", Value::Bool(true)), ("error", Value::Text(error))]), Vec::new())),
     };
-    let mut source = format!("(async function(load, store, text, console, image, tools, ALL_TOOLS, searchTools, describeTool, describeNamespace, api, exit, models) {{{}\n}})", code);
+    if let Some(call) = call.as_deref_mut() { let _ = call(&mut String::from("#progress"), "", &Value::Array(Vec::new())); }
+    let mut source = format!("(async () => {{{}\n}})", code);
     let mut state = match journal.as_ref().map(|journal| store_state(journal.branch_values())) {
         Some(Value::Object(state)) => json::stringify(&Value::Object(state.into_iter()
             .map(|(key, value)| (key, text(&json::stringify(&value)))).collect())),
@@ -583,12 +617,12 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
     let names_size = names.len();
     names.push('\0');
     let mut host = ScriptHost { call, catalog: catalog.to_vec(), namespaces: namespaces.to_vec(), parent, calls: Vec::new(),
-        started: Vec::new(), tool_calls: 0, models, model_calls: 0, model_queue: std::collections::VecDeque::new(),
+        ids: Vec::new(), started: Vec::new(), tool_calls: 0, models, model_calls: 0, model_queue: std::collections::VecDeque::new(),
         models_running: 0, answered: Vec::new(), generated_images: 0, usage: None };
     let status = unsafe { pi_script_run(source.as_bytes().as_ptr(), size, state.as_bytes().as_ptr(), state_size,
         timeout, receive, &mut output, names.as_bytes().as_ptr(), names_size, script_call, script_next, &mut host) };
     for call in 0..host.calls.len() {
-        if field(&host.calls[call], "status") == Some("running") { host.end(call, "cancelled", None); }
+        if field(&host.calls[call], "status") == Some("running") { host.stop(call); }
     }
     let failure = if status == 0 { None } else {
         Some(match status {
@@ -625,15 +659,17 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
                 ("data", object([("set", Value::Object(set)), ("delete", Value::Array(deleted))]))])])?;
         }
     }
-    let mut reply = vec![(String::from("isError"), Value::Bool(failure.is_some()))];
+    let mut reply = if tool { Vec::new() } else { vec![(String::from("isError"), Value::Bool(failure.is_some()))] };
+    let failing = failure.is_some();
     if let Some(value) = json::get(&result, "value") { reply.push((String::from("value"), value.clone())); }
     let mut blocks = format_output(&result);
     if let Some(failure) = failure {
         let error = field(&result, "error").unwrap_or(failure);
         let mut message = format!("Script error:\n{}", error);
-        if let Some(stack) = field(&result, "stack").filter(|stack| !stack.is_empty()) {
+        // The frames of the host's own members say nothing about the script.
+        for frame in field(&result, "stack").unwrap_or("").lines().filter(|frame| !frame.trim().is_empty() && !frame.contains("<codemode tools>")) {
             message.push('\n');
-            message.push_str(stack.trim_end());
+            message.push_str(frame.trim_end());
         }
         message.push_str("\n\n");
         if host.calls.is_empty() {
@@ -666,7 +702,7 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
             content.push(object([("type", text("image")), ("data", text(data)), ("mimeType", text(mime))]));
         }
     }
-    if !output.is_empty() { reply.push((String::from("output"), Value::Text(output))); }
+    if !tool && !output.is_empty() { reply.push((String::from("output"), Value::Text(output))); }
     if sessionless || tool { content.insert(0, header(failure.is_none(), started)); }
     if sessionless || tool || !labels.is_empty() { reply.push((String::from("content"), Value::Array(content))); }
     if tool {
@@ -674,6 +710,7 @@ fn run_script<'a>(code: &str, journal: Option<&mut Journal>, tool: bool, catalog
         if let Some(path) = path.as_ref() { details.push((String::from("fullOutputPath"), text(path.as_str()))); }
         reply.push((String::from("details"), Value::Object(details)));
         if let Some(usage) = host.usage { reply.push((String::from("usage"), usage)); }
+        if failing { reply.push((String::from("isError"), Value::Bool(true))); }
     }
     if let Some(path) = path { reply.push((String::from("fullOutputPath"), Value::Text(path))); }
     Ok((Value::Object(reply), entries))

@@ -64,6 +64,31 @@ async function terminal(spec: { files?: Record<string, string>; args?: string[];
     return JSON.parse(stdout) as { raw: string; parts: string[]; entries: Entry[]; files: Record<string, string>; root: string };
 }
 
+/** The text of a session file with one reply. */
+const savedSession = (content: unknown[]) => [
+    { type: "session", version: 3, id: "test-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: "$ROOT" },
+    { type: "message", id: "00000001", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: { role: "user", content: "question", timestamp: 1 } },
+    { type: "message", id: "00000002", parentId: "00000001", timestamp: "2026-01-01T00:00:00.000Z", message: { role: "assistant", api: "openai-completions", provider: "fixture", model: "demo",
+        stopReason: "stop", timestamp: 2, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, content } },
+].map((entry) => `${JSON.stringify(entry)}\n`).join("");
+const thoughtful = savedSession([{ type: "thinking", thinking: "secret thought" }, { type: "text", text: "answer" }]);
+
+/** Hands a task to an agent of the project with Pi's own subagent example, and refuses if the user is asked. */
+async function delegated(trust: string) {
+    const rpc = await startRpc({ toolArgs: [trust], async extension(root) {
+        await mkdir(join(root, ".pi/agents"), { recursive: true });
+        await writeFile(join(root, ".pi/agents/project-agent.md"), "---\nname: project-agent\ndescription: Project test agent\n---\n\nHandle the delegated task.\n");
+        return fileURLToPath(new URL("../../examples/extensions/subagent/index.ts", import.meta.url));
+    }, replies: [`call:subagent:${JSON.stringify({ agent: "project-agent", task: "Test project trust", agentScope: "project", cwd: "missing-cwd" })}`, "done"] });
+    const questions = () => rpc.records.filter((record) => record.type === "extension_ui_request" && (record as { method?: string }).method === "confirm");
+    await rpc.send({ type: "prompt", message: "Delegate this task" });
+    await rpc.waitFor(({ type }) => type === "agent_settled" || questions().length > 0);
+    for (const { id } of questions()) rpc.answer({ id, confirmed: false });
+    await rpc.waitFor(({ type }) => type === "agent_settled");
+    const result = (await rpc.entries()).find(({ message }) => message?.role === "toolResult")?.message as { content: Array<{ text?: string }> } | undefined;
+    return { asked: questions().length, result: result?.content.map(({ text }) => text).join("") ?? "" };
+}
+
 const noParameters = `parameters: { type: "object", properties: {} }`;
 
 /** An MCP server with one tool, which notes each start. */
@@ -486,13 +511,62 @@ export const native = {
         expect(shown.indexOf("user from start")).toBeLessThan(shown.indexOf("fixture reply"));
         expect(roles(entries)).toEqual(["system", "user", "assistant"]);
     },
+    "renders replacement session state before session_start handlers can notify": async () => {
+        const { parts } = await terminal({
+            files: { "s.jsonl": thoughtful, "own.ts": `export default (pi) => {
+                pi.on("session_start", ({ reason }, ctx) => { if (reason === "resume") ctx.ui.notify("Hello Error", "error"); });
+                pi.registerCommand("switch", { handler: (args, ctx) => ctx.switchSession(ctx.cwd + "/s.jsonl") });
+            };` },
+            args: ["--extension", "$ROOT/own.ts"], steps: [ready, { send: "/switch" }, { idle: 0.3 }, { send: "\r" }, { wait: "Hello Error" }, { idle: 0.3 }],
+        });
+        const shown = parts.at(-1) ?? "";
+        expect(shown.indexOf("secret thought")).toBeGreaterThan(-1);
+        expect(shown.indexOf("secret thought")).toBeLessThan(shown.indexOf("Error: Hello Error"));
+    },
+    "subscribes before replacement session_start handlers send messages": async () => {
+        const extension = `export default (pi) => pi.on("session_start", ({ reason }) => { if (reason === "new") pi.sendMessage({ customType: "session-start", content: "custom from start", display: true }); });`;
+        const { parts } = await terminal({ files: { "own.ts": extension }, args: ["--extension", "$ROOT/own.ts"],
+            steps: [ready, { send: "/new" }, { idle: 0.3 }, { send: "\r" }, { wait: "New session started" }, { idle: 0.3 }] });
+        expect(parts.at(-1)).toContain("custom from start");
+        const rpc = await start(extension, own);
+        await rpc.send({ type: "new_session" });
+        const messages = rpc.records.filter(({ type }) => type === "message_start" || type === "message_end") as unknown as Array<{ type: string; message: { role: string; content: unknown } }>;
+        expect(messages.map(({ type, message }) => `${type}:${message.role}:${message.content}`)).toEqual(["message_start:custom:custom from start", "message_end:custom:custom from start"]);
+    },
+    "runs the reload render hook before reload session_start handlers can notify": async () => {
+        const { parts, files } = await terminal({
+            files: { "s.jsonl": thoughtful, "own.ts": `import { appendFileSync } from "node:fs"; export default (pi) => pi.on("session_start", ({ reason }, ctx) => {
+                appendFileSync("starts", reason + " ");
+                ctx.ui.notify("notify:" + reason, "error");
+            });` },
+            args: ["--session", "$ROOT/s.jsonl", "--extension", "$ROOT/own.ts"],
+            steps: [{ wait: "notify:startup" }, { idle: 0.3 }, { write: ["agent/settings.json", '{"hideThinkingBlock":true}'] }, { send: "/reload" }, { idle: 0.3 }, { send: "\r" }, { wait: "notify:reload" }, { idle: 0.3 }],
+        });
+        const shown = parts.at(-1) ?? "";
+        expect(shown.indexOf("Thinking...")).toBeGreaterThan(-1);
+        expect(shown.indexOf("Thinking...")).toBeLessThan(shown.indexOf("notify:reload"));
+        expect(files.starts).toBe("startup reload ");
+    },
+    "renders calls to MCP tools that are not registered": async () => {
+        const call = (id: string, name: string) => ({ type: "toolCall", id, name, arguments: { query: "pi" } });
+        const { parts } = await terminal({ files: { "s.jsonl": savedSession([call("call-1", "mcp__my_docs__search"), call("call-2", "not_mcp")]) },
+            args: ["--session", "$ROOT/s.jsonl"], steps: [{ wait: "not_mcp" }, { idle: 0.3 }] });
+        expect(parts[0]).toContain('my_docs/search query="pi"');
+        expect(parts[0]).not.toContain('not_mcp query="pi"');
+    },
+    "skips per-call confirmation for trusted projects": async () => {
+        const { asked, result } = await delegated("--approve");
+        expect(asked).toBe(0);
+        expect(result).not.toContain("Canceled:");
+        expect(result).not.toBe("");
+    },
+    "keeps confirmation for untrusted interactive projects": async () => {
+        const { asked, result } = await delegated("--no-approve");
+        expect(asked).toBe(1);
+        expect(result).toContain("Canceled: project-local agents not approved.");
+    },
     "refreshes hideThinkingBlock before rebuilding chat during reload": async () => {
-        const session = [{ type: "session", version: 3, id: "test-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: "$ROOT" },
-            { type: "message", id: "00000001", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: { role: "user", content: "question", timestamp: 1 } },
-            { type: "message", id: "00000002", parentId: "00000001", timestamp: "2026-01-01T00:00:00.000Z", message: { role: "assistant", api: "openai-completions", provider: "fixture", model: "demo",
-                stopReason: "stop", timestamp: 2, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-                content: [{ type: "thinking", thinking: "secret thought" }, { type: "text", text: "answer" }] } }];
-        const { parts } = await terminal({ files: { "s.jsonl": `${session.map((entry) => JSON.stringify(entry)).join("\n")}\n` }, args: ["--session", "$ROOT/s.jsonl"],
+        const { parts } = await terminal({ files: { "s.jsonl": thoughtful }, args: ["--session", "$ROOT/s.jsonl"],
             steps: [{ wait: "secret thought" }, { idle: 0.3 }, { write: ["agent/settings.json", '{"hideThinkingBlock":true}'] }, { send: "/reload" }, { idle: 0.3 }, { send: "\r" }, { wait: "Reloaded" }, { idle: 0.3 }] });
         expect(parts.at(-1)).toContain("Thinking...");
         expect(parts.at(-1)).not.toContain("secret thought");

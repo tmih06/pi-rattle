@@ -47,11 +47,14 @@ export const nativeCases = new Map([
     ["regressions/7829-invalid-settings-warning.test.ts", ["renders startup diagnostics inside the transcript"]],
     ["regressions/5943-session-start-notify.test.ts", ["renders loaded resources before restored messages without stale entries",
         "subscribes before replacement session_start handlers send user messages", "refreshes hideThinkingBlock before rebuilding chat during reload",
-        "keeps the reload blocker focused until async reload completes"]],
+        "keeps the reload blocker focused until async reload completes", "renders replacement session state before session_start handlers can notify",
+        "subscribes before replacement session_start handlers send messages", "runs the reload render hook before reload session_start handlers can notify"]],
+    ["regressions/10285-mcp-tool-renderers.test.ts", ["renders calls to MCP tools that are not registered"]],
+    ["regressions/8261-subagent-project-trust.test.ts", ["skips per-call confirmation for trusted projects", "keeps confirmation for untrusted interactive projects"]],
 ]);
 for (const [path, titles] of nativeCases) {
     const file = path.split("/").at(-1);
-    const terminal = /^(9068|7829|5943|6949)/.test(file);
+    const terminal = /^(9068|7829|5943|6949|10285)/.test(file);
     cover(file, terminal ? "interactive.run" : "rpc.get_state", titles.flatMap((title) => title.includes("%s") ? (terminal ? ["!pwd", "!!pwd"] : title.startsWith("prefers") ? ["my-docs", "my_docs"] : ["drops", "keeps"]).map((input) => title.replace("%s", input)) : [title]));
 }
 
