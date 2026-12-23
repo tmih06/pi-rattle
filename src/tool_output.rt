@@ -1,0 +1,289 @@
+#![dialect(Rust)]
+
+// Collects a command's output while it runs. The model sees the last lines; once they don't hold everything, the whole
+// output goes to a temporary file that the model can read.
+
+use crate::json::Value;
+use crate::tools::format_size;
+use crate::wire::{entry, integer, object, text};
+use std::{env, fs};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+const MAX_LINES: usize = 2000;
+const MAX_BYTES: usize = 50 * 1024;
+const RETAINED: usize = MAX_BYTES * 2;
+/// How much output a program such as a codemode script receives.
+const WHOLE: usize = 1024 * 1024;
+
+#[derive(Default)]
+/// Decodes UTF-8 that arrives in pieces, without a leading byte order mark.
+pub struct Utf8 { held: Vec<u8>, started: bool }
+
+impl Utf8 {
+    pub fn keeping_mark() -> Self { Self { held: Vec::new(), started: true } }
+
+    pub fn push(&mut self, bytes: &[u8], last: bool) -> String {
+        self.held.extend_from_slice(bytes);
+        let mut decoded = String::new();
+        let mut rest = self.held.as_slice();
+        let mut incomplete = 0;
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(text) => { decoded.push_str(text); break; }
+                Err(error) => {
+                    decoded.push_str(std::str::from_utf8(&rest[..error.valid_up_to()]).unwrap_or(""));
+                    rest = &rest[error.valid_up_to()..];
+                    match error.error_len() {
+                        Some(length) => { decoded.push('\u{fffd}'); rest = &rest[length..]; }
+                        None if last => { decoded.push('\u{fffd}'); break; }
+                        None => { incomplete = rest.len(); break; }
+                    }
+                }
+            }
+        }
+        let done = self.held.len() - incomplete;
+        self.held.drain(..done);
+        if !self.started && !decoded.is_empty() {
+            self.started = true;
+            if decoded.starts_with('\u{feff}') { decoded.drain(..'\u{feff}'.len_utf8()); }
+        }
+        decoded
+    }
+}
+
+/// The full output on disk, or why it could not be saved.
+enum Saved { File(PathBuf, fs::File), Failed(String) }
+
+struct Tail {
+    content: String,
+    lines: usize,
+    partial: bool,
+    by: Option<&'static str>,
+}
+
+fn blank(line: &str) -> bool { line.trim_matches('\u{feff}').trim().is_empty() }
+
+/// The last lines that fit. An over-long last line keeps its end.
+fn last_lines(content: &str) -> Tail {
+    let mut lines: Vec<&str> = if content.is_empty() { Vec::new() } else { content.split('\n').collect() };
+    if content.ends_with('\n') { lines.pop(); }
+    if lines.len() <= MAX_LINES && content.len() <= MAX_BYTES {
+        return Tail { content: String::from(content), lines: lines.len(), partial: false, by: None };
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut bytes = 0;
+    let mut partial = false;
+    let mut by = "lines";
+    for line in lines.iter().rev() {
+        if kept.len() == MAX_LINES { break; }
+        let separator = usize::from(!kept.is_empty());
+        if bytes + line.len() + separator > MAX_BYTES {
+            by = "bytes";
+            let room = (MAX_BYTES - bytes).saturating_sub(separator);
+            if kept.is_empty() || (!blank(line) && kept.iter().all(|line| blank(line)) && room > 0) {
+                let mut start = line.len().saturating_sub(room);
+                while !line.is_char_boundary(start) { start += 1; }
+                kept.push(&line[start..]);
+                bytes += line.len() - start + separator;
+                partial = true;
+            }
+            break;
+        }
+        kept.push(*line);
+        bytes += line.len() + separator;
+    }
+    if kept.len() >= MAX_LINES && bytes <= MAX_BYTES { by = "lines"; }
+    kept.reverse();
+    Tail { content: kept.join("\n"), lines: kept.len(), partial, by: Some(by) }
+}
+
+pub struct Snapshot {
+    pub content: String,
+    /// The tool's `details` when lines are missing from `content`.
+    pub details: Option<Value>,
+    /// The sentence that tells the model what it is missing.
+    notice: String,
+}
+
+impl Snapshot {
+    /// The output as the model reads it.
+    pub fn text(&self, empty: &str) -> String {
+        let mut text = String::from(if self.content.is_empty() { empty } else { self.content.as_str() });
+        text.push_str(&self.notice);
+        text
+    }
+}
+
+#[derive(Default)]
+pub struct Collector {
+    decoder: Utf8,
+    raw: Vec<u8>,
+    raw_bytes: usize,
+    tail: String,
+    /// Whether `tail` begins in the middle of a line.
+    cut: bool,
+    bytes: usize,
+    completed: usize,
+    line_bytes: usize,
+    saved: Option<Saved>,
+}
+
+impl Collector {
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.raw_bytes += bytes.len();
+        let decoded = self.decoder.push(bytes, false);
+        self.append(&decoded);
+        if self.saved.is_some() || self.oversized() {
+            self.save();
+            self.record(bytes);
+        } else { self.raw.extend_from_slice(bytes); }
+    }
+
+    pub fn finish(&mut self) {
+        let decoded = self.decoder.push(&[], true);
+        self.append(&decoded);
+        if self.oversized() { self.save(); }
+    }
+
+    fn append(&mut self, decoded: &str) {
+        if decoded.is_empty() { return; }
+        self.bytes += decoded.len();
+        self.tail.push_str(decoded);
+        if self.tail.len() > RETAINED * 2 {
+            let mut start = self.tail.len() - RETAINED;
+            while !self.tail.is_char_boundary(start) { start += 1; }
+            self.cut = !self.tail[..start].ends_with('\n');
+            self.tail.drain(..start);
+        }
+        let newlines = decoded.bytes().filter(|byte| *byte == b'\n').count();
+        self.completed += newlines;
+        match decoded.rfind('\n') {
+            Some(last) => self.line_bytes = decoded.len() - last - 1,
+            None => self.line_bytes += decoded.len(),
+        }
+    }
+
+    fn lines(&self) -> usize { self.completed + usize::from(self.line_bytes > 0) }
+
+    fn oversized(&self) -> bool { self.raw_bytes > MAX_BYTES || self.bytes > MAX_BYTES || self.lines() > MAX_LINES }
+
+    fn save(&mut self) {
+        if self.saved.is_some() { return; }
+        let id = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap_or_default().replace('-', "");
+        let path = env::temp_dir().join(format!("pi-bash-{}.log", id.get(..16).unwrap_or("output")));
+        let mut options = fs::OpenOptions::new();
+        self.saved = Some(match options.create_new(true).read(true).write(true).mode(0o600).open(&path) {
+            Ok(file) => Saved::File(path, file),
+            Err(error) => Saved::Failed(format!("{}, open '{}'", error, path.to_str().unwrap_or(""))),
+        });
+        let raw = std::mem::take(&mut self.raw);
+        self.record(&raw);
+    }
+
+    fn record(&mut self, bytes: &[u8]) {
+        let failure = match self.saved.as_mut() {
+            Some(Saved::File(path, file)) => file.write_all(bytes).err().map(|error| (path.clone(), format!("{}, write", error))),
+            _ => None,
+        };
+        if let Some((path, error)) = failure {
+            // A partial file would pass for the full output.
+            let _ = fs::remove_file(&path);
+            self.saved = Some(Saved::Failed(error));
+        }
+    }
+
+    /// The part of the retained output that may be shown: whole lines, or the end of a line that is all there is.
+    fn retained(&self) -> &str {
+        let clipped = if !self.cut { self.tail.as_str() }
+            else { self.tail.split_once('\n').map_or(self.tail.as_str(), |(_, rest)| rest) };
+        if blank(clipped) { self.tail.as_str() } else { clipped }
+    }
+
+    pub fn snapshot(&mut self) -> Snapshot {
+        let tail = last_lines(self.retained());
+        let total = self.lines();
+        if total <= MAX_LINES && self.bytes <= MAX_BYTES {
+            return Snapshot { content: tail.content, details: None, notice: String::new() };
+        }
+        self.save();
+        let by = tail.by.unwrap_or(if self.bytes > MAX_BYTES { "bytes" } else { "lines" });
+        let mut details = vec![entry("truncation", object([
+            ("content", text(&tail.content)), ("truncated", Value::Bool(true)), ("truncatedBy", text(by)),
+            ("totalLines", integer(total as u64)), ("totalBytes", integer(self.bytes as u64)),
+            ("outputLines", integer(tail.lines as u64)), ("outputBytes", integer(tail.content.len() as u64)),
+            ("lastLinePartial", Value::Bool(tail.partial)), ("firstLineExceedsLimit", Value::Bool(false)),
+            ("maxLines", integer(MAX_LINES as u64)), ("maxBytes", integer(MAX_BYTES as u64)),
+        ]))];
+        let file = match self.saved.as_ref() {
+            Some(Saved::Failed(error)) => {
+                details.push(entry("fullOutputError", text(error)));
+                format!("Could not save the full output: {}", error)
+            }
+            Some(Saved::File(path, _)) => {
+                let path = path.to_str().unwrap_or("");
+                details.push(entry("fullOutputPath", text(path)));
+                format!("Full output: {}", path)
+            }
+            None => String::new(),
+        };
+        let first = total - tail.lines + 1;
+        let notice = if tail.partial {
+            format!("\n\n[Showing last {} of line {} (line is {}). {}]", format_size(tail.content.len()), first,
+                format_size(self.line_bytes), file)
+        } else if by == "lines" {
+            format!("\n\n[Showing lines {}-{} of {}. {}]", first, total, total, file)
+        } else {
+            format!("\n\n[Showing lines {}-{} of {} ({} limit). {}]", first, total, total, format_size(MAX_BYTES), file)
+        };
+        Snapshot { content: tail.content, details: Some(Value::Object(details)), notice }
+    }
+
+    /// The output for a program, as fields of the tool's structured result: everything, or its first and last part.
+    pub fn whole(&mut self) -> Vec<(String, Value)> {
+        let path = match self.saved.as_mut() {
+            None => {
+                let raw = String::from_utf8_lossy(&self.raw);
+                let output = text(raw.strip_prefix('\u{feff}').unwrap_or(&raw));
+                return vec![entry("output", output), entry("truncated", Value::Bool(false))];
+            }
+            Some(Saved::File(path, file)) => {
+                if let Some((output, truncated)) = read_ends(file) {
+                    let mut fields = vec![entry("output", Value::Text(output)), entry("truncated", Value::Bool(truncated))];
+                    if truncated { fields.push(entry("full_output_path", text(path.to_str().unwrap_or("")))); }
+                    return fields;
+                }
+                String::from("Could not read the full output")
+            }
+            Some(Saved::Failed(error)) => error.clone(),
+        };
+        let retained = self.retained();
+        let mut start = retained.len().saturating_sub(WHOLE);
+        while !retained.is_char_boundary(start) { start += 1; }
+        let omitted = self.bytes - (retained.len() - start);
+        if omitted == 0 { return vec![entry("output", text(&retained[start..])), entry("truncated", Value::Bool(false))]; }
+        vec![entry("output", Value::Text(format!("[... {} bytes omitted ...]\n\n{}", omitted, &retained[start..]))),
+            entry("truncated", Value::Bool(true)), entry("full_output_error", Value::Text(path))]
+    }
+}
+
+fn read_ends(file: &mut fs::File) -> Option<(String, bool)> {
+    let size = file.metadata().ok()?.len() as usize;
+    file.seek(SeekFrom::Start(0)).ok()?;
+    if size <= WHOLE {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        return Some((Utf8::default().push(&bytes, true), false));
+    }
+    let mut head = vec![0u8; WHOLE / 2];
+    file.read_exact(&mut head).ok()?;
+    let mut tail = vec![0u8; WHOLE - WHOLE / 2];
+    file.seek(SeekFrom::Start((size - tail.len()) as u64)).ok()?;
+    file.read_exact(&mut tail).ok()?;
+    let start = tail.iter().position(|byte| byte & 0xc0 != 0x80).unwrap_or(tail.len());
+    Some((format!("{}\n\n[... {} bytes omitted ...]\n\n{}", Utf8::default().push(&head, false), size - WHOLE,
+        Utf8::default().push(&tail[start..], true)), true))
+}

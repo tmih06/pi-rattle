@@ -1,0 +1,298 @@
+#![dialect(Rust)]
+
+// The changes between two versions of a file, line by line: as shown to the user and as a unified patch. Lines are
+// matched the way the `diff` package matches them, which Pi uses.
+
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Same, Added, Removed }
+
+struct Part<'a> { kind: Kind, lines: Vec<&'a str> }
+
+struct Step { kind: Kind, count: usize, previous: Option<usize> }
+
+#[derive(Clone, Copy)]
+struct Path { old: isize, last: Option<usize> }
+
+fn extend(steps: &mut Vec<Step>, path: Path, kind: Kind, count: usize) -> Option<usize> {
+    if let Some(last) = path.last {
+        if steps[last].kind == kind {
+            let step = Step { kind, count: steps[last].count + count, previous: steps[last].previous };
+            steps.push(step);
+            return Some(steps.len() - 1);
+        }
+    }
+    steps.push(Step { kind, count, previous: path.last });
+    Some(steps.len() - 1)
+}
+
+/// Follows equal lines from where `path` ends. Returns the position in the new text.
+fn follow(steps: &mut Vec<Step>, path: &mut Path, old: &[&str], new: &[&str], diagonal: isize) -> isize {
+    let mut at = path.old - diagonal;
+    let mut common = 0;
+    while at + 1 < new.len() as isize && path.old + 1 < old.len() as isize && old[(path.old + 1) as usize] == new[(at + 1) as usize] {
+        at += 1;
+        path.old += 1;
+        common += 1;
+    }
+    if common > 0 {
+        steps.push(Step { kind: Kind::Same, count: common, previous: path.last });
+        path.last = Some(steps.len() - 1);
+    }
+    at
+}
+
+fn parts<'a>(old_text: &'a str, new_text: &'a str) -> Vec<Part<'a>> {
+    let old: Vec<&str> = old_text.split_inclusive('\n').collect();
+    let new: Vec<&str> = new_text.split_inclusive('\n').collect();
+    let (old_length, new_length) = (old.len() as isize, new.len() as isize);
+    let longest = old_length + new_length;
+    let mut steps = Vec::new();
+    // The furthest path on each diagonal, from -longest - 1 to longest + 1.
+    let mut best: Vec<Option<Path>> = Vec::new();
+    best.resize((2 * longest + 3) as usize, None);
+    let slot = |diagonal: isize| (diagonal + longest + 1) as usize;
+    let mut path = Path { old: -1, last: None };
+    let at = follow(&mut steps, &mut path, &old, &new, 0);
+    let mut last = path.last;
+    let mut done = path.old + 1 >= old_length && at + 1 >= new_length;
+    best[slot(0)] = Some(path);
+    let (mut lowest, mut highest) = (-longest, longest);
+    let mut length = 1;
+    while !done && length <= longest {
+        let mut diagonal = lowest.max(-length);
+        // Every edit changes the diagonal by one, so a round only visits those as odd or even as its length.
+        while diagonal <= highest.min(length) {
+            let remove = best[slot(diagonal - 1)].take();
+            let add = best[slot(diagonal + 1)];
+            let can_add = add.is_some_and(|add| { let at = add.old - diagonal; 0 <= at && at < new_length });
+            let can_remove = remove.is_some_and(|remove| remove.old + 1 < old_length);
+            let mut path = match (add, remove) {
+                (Some(add), remove) if can_add && (!can_remove || remove.is_some_and(|remove| remove.old < add.old)) =>
+                    Path { old: add.old, last: extend(&mut steps, add, Kind::Added, 1) },
+                (_, Some(remove)) if can_remove => Path { old: remove.old + 1, last: extend(&mut steps, remove, Kind::Removed, 1) },
+                _ => {
+                    best[slot(diagonal)] = None;
+                    diagonal += 2;
+                    continue;
+                }
+            };
+            let at = follow(&mut steps, &mut path, &old, &new, diagonal);
+            if path.old + 1 >= old_length && at + 1 >= new_length {
+                last = path.last;
+                done = true;
+                break;
+            }
+            best[slot(diagonal)] = Some(path);
+            if path.old + 1 >= old_length { highest = highest.min(diagonal - 1); }
+            if at + 1 >= new_length { lowest = lowest.max(diagonal + 1); }
+            diagonal += 2;
+        }
+        length += 1;
+    }
+    let mut order = Vec::new();
+    while let Some(step) = last {
+        order.push(step);
+        last = steps[step].previous;
+    }
+    let (mut old_at, mut new_at) = (0, 0);
+    let mut parts = Vec::new();
+    for &step in order.iter().rev() {
+        let Step { kind, count, .. } = steps[step];
+        let lines = if kind == Kind::Removed { &old[old_at..old_at + count] } else { &new[new_at..new_at + count] };
+        if kind != Kind::Added { old_at += count; }
+        if kind != Kind::Removed { new_at += count; }
+        parts.push(Part { kind, lines: lines.to_vec() });
+    }
+    parts
+}
+
+struct Hunk { old_start: usize, old_lines: usize, new_start: usize, new_lines: usize, lines: Vec<String> }
+
+fn push_row(rows: &mut Vec<String>, mark: char, line: &str) {
+    let mut row = String::new();
+    row.push(mark);
+    row.push_str(line.strip_suffix('\n').unwrap_or(line));
+    rows.push(row);
+    if !line.ends_with('\n') { rows.push(String::from("\\ No newline at end of file")); }
+}
+
+fn hunks(parts: &[Part<'_>], context: usize) -> Vec<Hunk> {
+    let mut hunks = Vec::new();
+    let (mut old_line, mut new_line) = (1, 1);
+    let mut open: Option<Hunk> = None;
+    for (index, part) in parts.iter().enumerate() {
+        if part.kind != Kind::Same {
+            let hunk = open.get_or_insert_with(|| {
+                let mut lines = Vec::new();
+                let mut count = 0;
+                if let Some(previous) = index.checked_sub(1).map(|index| &parts[index]) {
+                    let shown = &previous.lines[previous.lines.len().saturating_sub(context)..];
+                    for line in shown { push_row(&mut lines, ' ', line); }
+                    count = shown.len();
+                }
+                Hunk { old_start: old_line - count, old_lines: 0, new_start: new_line - count, new_lines: 0, lines }
+            });
+            let mark = if part.kind == Kind::Added { '+' } else { '-' };
+            for line in &part.lines { push_row(&mut hunk.lines, mark, line); }
+            if part.kind == Kind::Added { new_line += part.lines.len(); } else { old_line += part.lines.len(); }
+            continue;
+        }
+        if let Some(hunk) = open.as_mut() {
+            if part.lines.len() <= context * 2 && index + 1 < parts.len() {
+                for line in &part.lines { push_row(&mut hunk.lines, ' ', line); }
+            } else {
+                let shown = &part.lines[..part.lines.len().min(context)];
+                for line in shown { push_row(&mut hunk.lines, ' ', line); }
+                hunk.old_lines = old_line - hunk.old_start + shown.len();
+                hunk.new_lines = new_line - hunk.new_start + shown.len();
+                hunks.extend(open.take());
+            }
+        }
+        old_line += part.lines.len();
+        new_line += part.lines.len();
+    }
+    if let Some(mut hunk) = open {
+        hunk.old_lines = old_line - hunk.old_start;
+        hunk.new_lines = new_line - hunk.new_start;
+        hunks.push(hunk);
+    }
+    hunks
+}
+
+struct Display { rows: Vec<String>, first_changed: Option<usize> }
+
+fn display(parts: &[Part<'_>], mut old_line: usize, mut new_line: usize, width: usize, context: usize) -> Display {
+    let mut rows = Vec::new();
+    let mut first_changed = None;
+    let row = |mark: char, number: usize, line: &str|
+        format!("{}{:>width$} {}", mark, number, line.strip_suffix('\n').unwrap_or(line));
+    let changed = |part: Option<&Part<'_>>| part.is_some_and(|part| part.kind != Kind::Same);
+    for (index, part) in parts.iter().enumerate() {
+        let count = part.lines.len();
+        if part.kind != Kind::Same {
+            if first_changed.is_none() { first_changed = Some(new_line); }
+            for line in &part.lines {
+                if part.kind == Kind::Added {
+                    rows.push(row('+', new_line, line));
+                    new_line += 1;
+                } else {
+                    rows.push(row('-', old_line, line));
+                    old_line += 1;
+                }
+            }
+            continue;
+        }
+        let leading = if changed(index.checked_sub(1).map(|index| &parts[index])) { context } else { 0 };
+        let trailing = if changed(parts.get(index + 1)) { context } else { 0 };
+        if leading + trailing > 0 {
+            let head = leading.min(count);
+            let tail = count.saturating_sub(trailing).max(head);
+            for (offset, line) in part.lines[..head].iter().enumerate() { rows.push(row(' ', old_line + offset, line)); }
+            if tail > head { rows.push(skip_marker(width)); }
+            for (offset, line) in part.lines[tail..].iter().enumerate() { rows.push(row(' ', old_line + tail + offset, line)); }
+        }
+        old_line += count;
+        new_line += count;
+    }
+    Display { rows, first_changed }
+}
+
+fn skip_marker(width: usize) -> String { format!(" {} ...", " ".repeat(width)) }
+
+/// `length` bytes at `start` that become `text`.
+pub struct Replacement { pub start: usize, pub length: usize, pub text: String }
+
+/// Matching ranges of the old and new text around one or more replacements, with their first lines counted from 0.
+struct Window { old_start: usize, old_end: usize, old_line: usize, new_start: usize, new_end: usize, new_line: usize }
+
+/// Unchanged lines compared on each side of a replacement, well above the lines shown.
+const MARGIN: usize = 32;
+
+fn newlines(text: &str) -> usize { text.bytes().filter(|byte| *byte == b'\n').count() }
+
+fn line_start(text: &str, offset: usize) -> usize {
+    text.as_bytes()[..offset].iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1)
+}
+
+fn line_end(text: &str, offset: usize) -> usize {
+    text.as_bytes()[offset..].iter().position(|byte| *byte == b'\n').map_or(text.len(), |at| offset + at + 1)
+}
+
+/// `value + after - before`, where the change may shrink the text.
+fn moved(value: usize, after: usize, before: usize) -> usize { (value + after).saturating_sub(before) }
+
+/// Whole-line windows around the replacements, which are sorted and disjoint. Overlapping windows merge.
+fn windows(old: &str, replacements: &[Replacement]) -> Vec<Window> {
+    let mut windows: Vec<Window> = Vec::new();
+    let (mut added, mut removed) = (0, 0);
+    let (mut added_lines, mut removed_lines) = (0, 0);
+    let (mut counted, mut line) = (0, 0);
+    for replacement in replacements {
+        let match_end = replacement.start + replacement.length;
+        let mut start = line_start(old, replacement.start);
+        for _ in 0..MARGIN {
+            if start == 0 { break; }
+            start = line_start(old, start - 1);
+        }
+        let mut end = match_end;
+        for step in 0..=MARGIN {
+            if end >= old.len() { break; }
+            end = line_end(old, if step == 0 { match_end.saturating_sub(1).max(replacement.start) } else { end });
+        }
+        let overlaps = windows.last().is_some_and(|last| start <= last.old_end);
+        if !overlaps {
+            line += newlines(&old[counted..start]);
+            counted = start;
+            windows.push(Window { old_start: start, old_end: end, old_line: line, new_start: moved(start, added, removed), new_end: 0,
+                new_line: moved(line, added_lines, removed_lines) });
+        }
+        added += replacement.text.len();
+        removed += replacement.length;
+        added_lines += newlines(&replacement.text);
+        removed_lines += newlines(&old[replacement.start..match_end]);
+        if let Some(last) = windows.last_mut() {
+            last.old_end = last.old_end.max(end);
+            last.new_end = moved(last.old_end, added, removed);
+        }
+    }
+    windows
+}
+
+pub struct Difference {
+    /// The changed lines with their numbers and some lines around them.
+    pub shown: String,
+    pub patch: String,
+    /// The first changed line in the new text, counted from 1.
+    pub first_changed: Option<usize>,
+}
+
+/// What `replacements` changed from `old` to `new`, comparing only the lines around them.
+pub fn difference(path: &str, old: &str, new: &str, replacements: &[Replacement]) -> Difference {
+    const CONTEXT: usize = 4;
+    let width = (newlines(old).max(newlines(new)) + 1).to_string().len();
+    let marker = skip_marker(width);
+    let mut rows: Vec<String> = Vec::new();
+    let mut patch = format!("--- {}\n+++ {}\n", path, path);
+    let mut first_changed = None;
+    for window in windows(old, replacements) {
+        let parts = parts(&old[window.old_start..window.old_end], &new[window.new_start..window.new_end]);
+        let shown = display(&parts, window.old_line + 1, window.new_line + 1, width, CONTEXT);
+        if first_changed.is_none() { first_changed = shown.first_changed; }
+        // Both windows around unchanged lines mark them as skipped.
+        let repeated = rows.last() == Some(&marker) && shown.rows.first() == Some(&marker);
+        rows.extend(shown.rows.into_iter().skip(usize::from(repeated)));
+        for hunk in hunks(&parts, CONTEXT) {
+            let start = |line: usize, count: usize, before: usize| (line + before).saturating_sub(usize::from(count == 0));
+            patch.push_str(&format!("@@ -{},{} +{},{} @@\n", start(hunk.old_start, hunk.old_lines, window.old_line), hunk.old_lines,
+                start(hunk.new_start, hunk.new_lines, window.new_line), hunk.new_lines));
+            for line in &hunk.lines {
+                patch.push_str(line);
+                patch.push('\n');
+            }
+        }
+    }
+    Difference { shown: rows.join("\n"), patch, first_changed }
+}

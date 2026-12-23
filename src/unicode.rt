@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+
+// Unicode normalization forms, and the order in which people expect names.
+
+use std::cmp::Ordering;
+use std::slice;
+use std::string::String;
+use std::vec::Vec;
+
+unsafe extern "C" {
+    fn pi_unicode_normalize(text: *const u32, length: i32, compatible: i32, normalized: &mut *mut u32) -> i32;
+    fn pi_unicode_free(text: *mut u32);
+}
+
+fn normalize(text: &str, compatible: bool) -> String {
+    if text.is_ascii() { return String::from(text); }
+    let points: Vec<u32> = text.chars().map(|ch| ch as u32).collect();
+    let mut normalized = std::ptr::null_mut();
+    let length = unsafe { pi_unicode_normalize(points.as_ptr(), points.len() as i32, i32::from(compatible), &mut normalized) };
+    if length < 0 { return String::from(text); }
+    let result = unsafe { slice::from_raw_parts(normalized as *const u32, length as usize) }
+        .iter().map(|point| char::from_u32(*point).unwrap_or('\u{fffd}')).collect();
+    unsafe { pi_unicode_free(normalized); }
+    result
+}
+
+/// `text` with every character split into its base and its marks (NFD).
+pub fn decomposed(text: &str) -> String { normalize(text, false) }
+
+/// `text` with compatibility variants such as full-width letters replaced (NFKC).
+pub fn compatible(text: &str) -> String { normalize(text, true) }
+
+/// Whether JavaScript's `trim` removes `ch`.
+pub fn is_space(ch: char) -> bool { ch == '\u{feff}' || (ch.is_whitespace() && ch != '\u{85}') }
+
+/// The symbols that come before digits, in the order of the Unicode collation's root.
+const SYMBOLS: &str = "\t\n\u{b}\u{c}\r _‾-‐‑‒–—―,;:!¡?¿.․‥…·'‘’‚‛‹›\"“”„‟«»()[]{}§¶@*/\\&#%‰†‡•′″`´˜^¯¨°©®+±÷×<=>¬|¦~¤¢$£¥€";
+
+fn key(text: &str) -> (Vec<u32>, Vec<u32>) {
+    let (mut letters, mut marks) = (Vec::new(), Vec::new());
+    for ch in decomposed(text).chars() {
+        let (letter, extra) = match ch {
+            '\u{300}'..='\u{36f}' => { marks.push(ch as u32); continue; }
+            'ß' => { letters.push(LETTERS + 's' as u32); ('s', 1) }
+            'æ' => { letters.push(LETTERS + 'a' as u32); ('e', 1) }
+            'œ' => { letters.push(LETTERS + 'o' as u32); ('e', 1) }
+            'ø' => ('o', 1),
+            'ł' => ('l', 1),
+            '\0'..='\u{8}' | '\u{e}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{200b}'..='\u{200f}' | '\u{feff}' => continue,
+            ch if ch != '\t' && is_space(ch) && !matches!(ch, '\n' | '\r' | '\u{b}' | '\u{c}') => (' ', 0),
+            ch => (ch, 0),
+        };
+        letters.push(match SYMBOLS.chars().position(|symbol| symbol == letter) {
+            Some(place) => place as u32,
+            None if letter.is_numeric() || letter.is_alphabetic() => LETTERS + letter as u32,
+            None => OTHER_SYMBOLS + letter as u32,
+        });
+        // A mark belongs to the letter before it, so each letter opens its own place.
+        marks.push(0);
+        if extra > 0 { marks.push(extra); }
+    }
+    (letters, marks)
+}
+
+const OTHER_SYMBOLS: u32 = 0x1000;
+const LETTERS: u32 = 0x20_0000;
+
+/// Compares two lowercase names as `localeCompare` does for the names that people use: symbols, digits, then
+/// letters, where accents only decide between names that are otherwise the same.
+pub fn compare_names(left: &str, right: &str) -> Ordering { key(left).cmp(&key(right)) }

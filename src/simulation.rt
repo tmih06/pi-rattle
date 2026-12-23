@@ -39,6 +39,13 @@ mod sse;
 mod storage;
 mod system_prompt;
 mod tool_arguments;
+mod edits;
+mod search;
+mod text_diff;
+mod tool_output;
+mod tool_paths;
+mod truncation;
+mod unicode;
 mod tools;
 mod transcript;
 mod trust;
@@ -825,8 +832,7 @@ fn custom_bash(params: &Value) -> Result<Value, &'static str> {
             json::get(args, "timeout").cloned().unwrap_or(Value::Null)])),
     ]);
     io::write_all(1, json::stringify_record(&request).as_bytes()).map_err(|_| "could not request bash callback")?;
-    let mut output = Vec::new();
-    let mut truncated = false;
+    let mut output = crate::tool_output::Collector::default();
     let mut line = String::new();
     loop {
         line.clear();
@@ -838,17 +844,19 @@ fn custom_bash(params: &Value) -> Result<Value, &'static str> {
             return Err("unexpected bash callback result");
         }
         if let Some(Value::Array(chunk)) = json::get(&reply, "chunk") {
+            let mut bytes = Vec::new();
             for byte in chunk {
                 let Value::Number(byte) = byte else { return Err("invalid bash output byte"); };
-                let byte = byte.as_str().parse::<u8>().map_err(|_| "invalid bash output byte")?;
-                if output.len() < 1024 * 1024 { output.push(byte); } else { truncated = true; }
+                bytes.push(byte.as_str().parse::<u8>().map_err(|_| "invalid bash output byte")?);
             }
+            output.push(&bytes);
             continue;
         }
         let Some(Value::Number(code)) = json::get(&reply, "result").and_then(|value| json::get(value, "exitCode"))
             else { return Err("Command terminated without an exit code"); };
         let code = code.as_str().parse::<i32>().map_err(|_| "invalid bash exit code")?;
-        return Ok(tools::bash_fixture_result(code, &output, truncated, started));
+        output.finish();
+        return Ok(tools::bash_result(code, output, started));
     }
 }
 
@@ -872,7 +880,7 @@ fn custom_find(params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, 
         (String::from("limit"), Value::Number(limit.saturating_add(1).to_string())),
     ]);
     let matches = fixture_callback(params, "glob", vec![simulation_text(pattern), simulation_text(root.as_str()), options], deferred)?;
-    tools::custom_find_result(root.as_str(), &matches, limit)
+    search::custom_find_result(root.as_str(), &matches, limit)
 }
 
 fn summarize_faux_branch(session: &mut agent::Session, params: &Value, model: &Value, faux: &mut faux::Provider,

@@ -6,6 +6,7 @@
 #include <strings.h>
 #include <time.h>
 #include "quickjs.h"
+#include "libunicode.h"
 
 typedef int (*thinking_fn)(const char *, size_t, const char *, size_t);
 typedef void (*receive_fn)(void *, const char *, size_t);
@@ -1090,3 +1091,18 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     JS_FreeRuntime(execution.runtime);
     return status;
 }
+
+static void *unicode_realloc(void *opaque, void *data, size_t size) {
+    (void)opaque;
+    if (size) return realloc(data, size);
+    free(data);
+    return NULL;
+}
+
+/* The canonical decomposition (NFD) of `text`, or its compatibility composition (NFKC), as code points that
+   pi_unicode_free releases. Returns how many there are, or -1. */
+int32_t pi_unicode_normalize(const uint32_t *text, int32_t length, int32_t compatible, uint32_t **normalized) {
+    return unicode_normalize(normalized, text, length, compatible ? UNICODE_NFKC : UNICODE_NFD, NULL, unicode_realloc);
+}
+
+void pi_unicode_free(uint32_t *text) { free(text); }

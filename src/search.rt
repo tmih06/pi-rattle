@@ -1,0 +1,307 @@
+#![dialect(Rust)]
+
+// The grep and find tools, which run ripgrep and fd as Pi's core/tools/grep.ts and find.ts do.
+
+use crate::base64;
+use crate::json::{self, Value};
+use crate::process;
+use crate::tool_paths::{self, find_entry};
+use crate::tools::{format_size, relativize_find_path, required, result};
+use crate::truncation::{self, MAX_BYTES, NO_LIMIT};
+use crate::wire::{clip, entry, field, integer, is_true, number, units};
+use std::cell::Cell;
+use std::fs;
+use std::path::PathBuf;
+use std::string::{String, ToString};
+use std::vec::Vec;
+
+const LINE_UNITS: usize = 500;
+
+/// `limit` as a whole number of at least one.
+pub fn limit(args: &Value, default: usize) -> usize {
+    number(json::get(args, "limit")).map_or(default, |limit| limit.floor().clamp(1.0, NO_LIMIT as f64) as usize)
+}
+
+fn directory_argument(args: &Value) -> &str { field(args, "path").filter(|path| !path.is_empty()).unwrap_or(".") }
+
+/// Output lines joined with line feeds. Lines past the byte limit are counted, not kept.
+#[derive(Default)]
+struct Rows { text: String, count: usize, bytes: usize }
+
+impl Rows {
+    fn push(&mut self, row: &str) {
+        if self.bytes <= MAX_BYTES + 1 {
+            if self.count > 0 { self.text.push('\n'); }
+            self.text.push_str(row);
+        }
+        self.bytes += row.len() + 1;
+        self.count += 1;
+    }
+
+    fn cut(self) -> truncation::Head {
+        let mut head = truncation::head(&self.text, NO_LIMIT);
+        head.total_lines = self.count;
+        head.total_bytes = self.bytes - 1;
+        head
+    }
+}
+
+fn with_notices(head: truncation::Head, notices: &[String], mut details: Vec<(String, Value)>, last: Option<(String, Value)>) -> Value {
+    let mut output = head.content.clone();
+    if head.by.is_some() { details.push(entry("truncation", head.into_value())); }
+    details.extend(last);
+    if !notices.is_empty() { output.push_str(&format!("\n\n[{}]", notices.join(". "))); }
+    result(output, if details.is_empty() { None } else { Some(Value::Object(details)) })
+}
+
+/// Splits what a program writes into lines.
+#[derive(Default)]
+struct Lines { rest: Vec<u8> }
+
+impl Lines {
+    fn feed(&mut self, bytes: &[u8], each: &mut dyn FnMut(&str)) {
+        self.rest.extend_from_slice(bytes);
+        let mut start = 0;
+        while let Some(length) = self.rest[start..].iter().position(|byte| *byte == b'\n') {
+            each(&String::from_utf8_lossy(&self.rest[start..start + length]));
+            start += length + 1;
+        }
+        self.rest.drain(..start);
+    }
+
+    fn finish(self, each: &mut dyn FnMut(&str)) {
+        if !self.rest.is_empty() { each(&String::from_utf8_lossy(&self.rest)); }
+    }
+}
+
+fn run_error(program: &str, command: &str, error: i32) -> String {
+    let failure = tool_paths::failure(error, "", None);
+    format!("Failed to run {}: spawn {} {}", program, command, failure.code)
+}
+
+struct Grep {
+    directory: Option<String>,
+    limit: usize,
+    context: usize,
+    rows: Rows,
+    matches: usize,
+    last_file: String,
+    /// Set at the last match that is shown: the last line of its trailing context.
+    context_end: Option<u64>,
+    more_matches: bool,
+    lines_cut: bool,
+    done: bool,
+}
+
+/// ripgrep sends text that isn't UTF-8 as base64.
+fn event_text(data: &Value, key: &str) -> String {
+    let Some(value) = json::get(data, key) else { return String::new(); };
+    if let Some(text) = field(value, "text") { return String::from(text); }
+    field(value, "bytes").and_then(base64::decode).map_or_else(String::new, |bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+impl Grep {
+    fn shown_path(&self, file: &str) -> String {
+        if let Some(directory) = &self.directory {
+            let relative = relativize_find_path(&format!("{}/{}", directory, file), directory);
+            if !relative.is_empty() && !relative.starts_with("..") { return relative; }
+        }
+        String::from(file.trim_end_matches('/').rsplit('/').next().unwrap_or(file))
+    }
+
+    fn push(&mut self, file: &str, line: u64, text: &str, matched: bool) {
+        self.last_file = String::from(file);
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let cut = units(text) > LINE_UNITS;
+        if cut { self.lines_cut = true; }
+        let mark = if matched { ':' } else { '-' };
+        let row = format!("{}{}{}{} {}{}", self.shown_path(file), mark, line, mark, clip(text, LINE_UNITS),
+            if cut { "... [truncated]" } else { "" });
+        self.rows.push(&row);
+    }
+
+    fn event(&mut self, line: &str) {
+        if self.done { return; }
+        let Ok(event) = json::parse(line) else { return; };
+        let matched = match field(&event, "type") { Some("match") => true, Some("context") => false, _ => return };
+        let Some(data) = json::get(&event, "data") else { return; };
+        let file = event_text(data, "path");
+        let Some(number) = number(json::get(data, "line_number")).map(|line| line as u64).filter(|_| !file.is_empty()) else { return; };
+        let text = event_text(data, "lines");
+        let Some(end) = self.context_end else {
+            self.push(&file, number, &text, matched);
+            if matched {
+                self.matches += 1;
+                if self.matches >= self.limit { self.context_end = Some(number.saturating_add(self.context as u64)); }
+            }
+            return;
+        };
+        // A match inside the last match's trailing context is shown as context.
+        let within = file == self.last_file && number <= end;
+        if within { self.push(&file, number, &text, false); }
+        // Only another match proves that the limit cut results off.
+        if matched { self.more_matches = true; }
+        if self.more_matches && !(within && number < end) { self.done = true; }
+    }
+}
+
+pub fn grep(args: &Value) -> Result<Value, String> {
+    let pattern = required(args, "pattern")?;
+    let tool = SearchTool::resolve("rg")?;
+    let path = find_entry(directory_argument(args))?.path;
+    let is_directory = match fs::metadata(&path) {
+        Ok(metadata) => metadata.is_dir(),
+        Err(error) => {
+            let failure = tool_paths::failure(error.raw_os_error().unwrap_or(0), "stat", Some(&path));
+            return Err(if failure.code == "ENOENT" { format!("Path not found: {}", path) }
+                else { format!("Could not check {}: {}", path, failure.message) });
+        }
+    };
+    let context = number(json::get(args, "context")).filter(|context| *context > 0.0)
+        .map_or(0, |context| context.floor().min(NO_LIMIT as f64) as usize);
+    let context_text = context.to_string();
+    let limit = limit(args, 100);
+    let mut argv = vec![tool.path(), "--no-config", "--json", "--line-number", "--color=never", "--hidden"];
+    if is_true(json::get(args, "ignoreCase")) { argv.push("--ignore-case"); }
+    if is_true(json::get(args, "literal")) { argv.push("--fixed-strings"); }
+    let glob = field(args, "glob").filter(|glob| !glob.is_empty()).map(|glob| {
+        // ripgrep never matches a leading "./"; "!" negates.
+        let (negated, mut glob) = match glob.strip_prefix('!') { Some(rest) => ("!", rest), None => ("", glob) };
+        while let Some(rest) = glob.strip_prefix("./") { glob = rest; }
+        format!("{}{}", negated, glob)
+    });
+    if let Some(glob) = &glob { argv.extend_from_slice(&["--glob", glob]); }
+    if context > 0 { argv.extend_from_slice(&["--context", &context_text]); }
+    // A glob applies to paths below ripgrep's own directory, so a directory is searched from inside.
+    argv.extend_from_slice(&["--", pattern, if is_directory { "." } else { &path }]);
+    let mut grep = Grep { directory: if is_directory { Some(path.clone()) } else { None }, limit, context, rows: Rows::default(),
+        matches: 0, last_file: String::new(), context_end: None, more_matches: false, lines_cut: false, done: false };
+    let mut lines = Lines::default();
+    let done = Cell::new(false);
+    let ended = process::follow(&argv, if is_directory { &path } else { "" }, &mut |bytes| {
+        lines.feed(bytes, &mut |line| grep.event(line));
+        done.set(grep.done);
+    }, &mut || done.get());
+    lines.finish(&mut |line| grep.event(line));
+    let (status, errors) = ended.map_err(|error| run_error("ripgrep", tool.path(), error))?;
+    if let Some(status) = status.filter(|status| !matches!(status, 0 | 1)) {
+        let errors = errors.trim_matches(crate::unicode::is_space);
+        return Err(if errors.is_empty() { format!("ripgrep exited with code {}", status) } else { String::from(errors) });
+    }
+    if grep.matches == 0 { return Ok(result(String::from("No matches found"), None)); }
+    let mut notices = Vec::new();
+    let mut details = Vec::new();
+    if grep.more_matches {
+        notices.push(format!("{} matches limit reached. Use limit={} for more, or refine pattern", limit, limit.saturating_mul(2)));
+        details.push(entry("matchLimitReached", integer(limit as u64)));
+    }
+    let lines_cut = grep.lines_cut;
+    let head = grep.rows.cut();
+    if head.by.is_some() { notices.push(format!("{} limit reached", format_size(MAX_BYTES))); }
+    if lines_cut { notices.push(format!("Some lines truncated to {} chars. Use read tool to see full lines", LINE_UNITS)); }
+    Ok(with_notices(head, &notices, details, if lines_cut { Some(entry("linesTruncated", Value::Bool(true))) } else { None }))
+}
+
+fn found(rows: Rows, limited: bool, limit: usize, hint: &str) -> Value {
+    if rows.count == 0 { return result(String::from("No files found matching pattern"), None); }
+    let mut notices = Vec::new();
+    let mut details = Vec::new();
+    if limited {
+        notices.push(format!("{} results limit reached{}", limit, hint));
+        details.push(entry("resultLimitReached", integer(limit as u64)));
+    }
+    let head = rows.cut();
+    if head.by.is_some() { notices.push(format!("{} limit reached", format_size(MAX_BYTES))); }
+    with_notices(head, &notices, details, None)
+}
+
+pub fn find(args: &Value) -> Result<Value, String> {
+    let mut pattern = required(args, "pattern")?;
+    let path = find_entry(directory_argument(args))?.path;
+    let limit = limit(args, 1000);
+    let tool = SearchTool::resolve("fd")?;
+    let mut argv = vec![tool.path(), "--color=never", "--hidden"];
+    // Outside a repository fd ignores .gitignore unless told otherwise; inside, its rules stop at nested repositories.
+    let root = PathBuf::from(path.as_str());
+    let mut directory = Some(root.as_path());
+    while let Some(current) = directory {
+        if process::path_access(&current.join(".git").as_path().to_string_lossy(), process::EXISTS).is_none() { break; }
+        directory = current.parent();
+    }
+    if directory.is_none() { argv.push("--no-require-git"); }
+    // One result past the limit tells "exactly as many" apart from "more".
+    let most = limit.saturating_add(1).to_string();
+    argv.extend_from_slice(&["--glob", "--max-results", &most]);
+    while let Some(rest) = pattern.strip_prefix("./") { pattern = rest; }
+    let mut anchored = String::new();
+    if pattern.contains('/') {
+        argv.push("--full-path");
+        if !pattern.starts_with('/') {
+            // fd matches whole paths, so a relative pattern starts at the directory that is searched. The case of
+            // that directory must not make the search case-sensitive.
+            for ch in path.trim_end_matches('/').chars() {
+                if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}') { anchored.push('\\'); }
+                anchored.push(ch);
+            }
+            anchored.push('/');
+            anchored.push_str(pattern);
+            if pattern == pattern.to_lowercase() { argv.push("--ignore-case"); }
+            pattern = &anchored;
+        }
+    }
+    argv.extend_from_slice(&["--", pattern, &path]);
+    let mut rows = Rows::default();
+    let mut limited = false;
+    let mut lines = Lines::default();
+    let mut each = |line: &str| {
+        let line = line.trim_matches(crate::unicode::is_space);
+        if line.is_empty() { return; }
+        if rows.count == limit { limited = true; } else { rows.push(&relativize_find_path(line, &path)); }
+    };
+    let ended = process::follow(&argv, "", &mut |bytes| lines.feed(bytes, &mut each), &mut || false);
+    lines.finish(&mut each);
+    let (status, errors) = ended.map_err(|error| run_error("fd", tool.path(), error))?;
+    if let Some(status) = status.filter(|status| *status != 0 && rows.count == 0) {
+        let errors = errors.trim_matches(crate::unicode::is_space);
+        return Err(if errors.is_empty() { format!("fd exited with code {}", status) } else { String::from(errors) });
+    }
+    Ok(found(rows, limited, limit, &format!(". Use limit={} for more, or refine pattern", limit.saturating_mul(2))))
+}
+
+/// The result of find for paths that an extension's own search returned.
+pub fn custom_find_result(root: &str, matches: &Value, limit: usize) -> Result<Value, &'static str> {
+    let Value::Array(paths) = matches else { return Err("expected find results"); };
+    let mut rows = Rows::default();
+    for path in paths.iter().take(limit) {
+        rows.push(&relativize_find_path(json::text(path).ok_or("expected find path")?, root));
+    }
+    Ok(found(rows, paths.len() > limit, limit, ""))
+}
+
+enum SearchTool { Installed(String), Bundled(process::EmbeddedExecutable) }
+
+impl SearchTool {
+    fn resolve(name: &str) -> Result<Self, String> {
+        let bin = process::managed_bin().map(PathBuf::from)
+            .unwrap_or_else(|| crate::settings::agent_directory(None).join("bin"));
+        let managed = bin.join(name);
+        if let Some(path) = managed.as_path().to_str().filter(|_| fs::metadata(&managed).is_ok_and(|meta| meta.is_file())) {
+            return Ok(Self::Installed(String::from(path)));
+        }
+        let names: &[&str] = if name == "fd" { &["fd", "fdfind"] } else { &["rg"] };
+        for &candidate in names {
+            if process::run(&[candidate, "--help"], 2000).is_ok_and(|(code, output, _)| code == 0 && output.contains("--no-require-git")) {
+                return Ok(Self::Installed(String::from(candidate)));
+            }
+        }
+        process::EmbeddedExecutable::search_tool(name == "fd").map(Self::Bundled).map_err(String::from)
+    }
+
+    fn path(&self) -> &str {
+        match self {
+            Self::Installed(path) => path.as_str(),
+            Self::Bundled(tool) => tool.path(),
+        }
+    }
+}

@@ -123,8 +123,32 @@ int32_t pi_process_clipboard(const char *packed, size_t length, const char *data
     return 0;
 }
 
-int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
+/* The environment with `overrides` applied: `KEY=value` sets a variable and `KEY` removes it. */
+static char **changed_env(const char *overrides, size_t length) {
+    size_t base = 0, extra = 0;
+    while (environ[base]) base++;
+    for (size_t i = 0; i < length; i += strlen(overrides + i) + 1) extra++;
+    char **env = calloc(base + extra + 1, sizeof(*env));
+    if (!env) return NULL;
+    memcpy(env, environ, base * sizeof(*env));
+    for (size_t i = 0; i < length; i += strlen(overrides + i) + 1) {
+        const char *entry = overrides + i;
+        const char *equals = strchr(entry, '=');
+        size_t key_length = equals ? (size_t)(equals - entry) : strlen(entry);
+        size_t index = 0;
+        while (env[index] && (strncmp(env[index], entry, key_length) || env[index][key_length] != '=')) index++;
+        if (equals) env[index] = (char *)entry;
+        else for (; env[index]; index++) env[index] = env[index + 1];
+    }
+    return env;
+}
+
+/* Runs a program in `cwd`, or in the current directory when it is empty. Its errors arrive with its output, or, when
+   `errors` is a buffer, are kept apart: the first `*errors_length` bytes, and how many were written. */
+int32_t pi_process_run(const char *packed, size_t length, const char *cwd, int32_t timeout_ms,
                        pi_process_chunk chunk, pi_process_cancel cancel, void *context,
+                       const char *overrides, size_t env_length,
+                       char *errors, size_t *errors_length,
                        int32_t *exit_code, int64_t *exit_ms) {
     if (length == 0 || packed[length - 1] != 0) return -EINVAL;
     char *copy = malloc(length);
@@ -138,26 +162,40 @@ int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
     }
     if (!argv[0][0]) { free(copy); return -EINVAL; }
 
+    char **env = env_length ? changed_env(overrides, env_length) : environ;
+    if (!env) { free(copy); return -ENOMEM; }
+    int error;
     int fds[2] = {-1, -1};
-    if (pipe2(fds, O_CLOEXEC) != 0) { free(copy); return -errno; }
+    if (pipe2(fds, O_CLOEXEC) != 0) { error = errno; free(copy); if (env_length) free(env); return -error; }
+    int errors_fd = errors ? memfd_create("pi-errors", MFD_CLOEXEC) : -1;
+    if (errors && errors_fd < 0) {
+        error = errno;
+        free(copy);
+        if (env_length) free(env);
+        close(fds[0]);
+        close(fds[1]);
+        return -error;
+    }
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
-    int error = posix_spawn_file_actions_init(&actions);
+    error = posix_spawn_file_actions_init(&actions);
     int actions_ready = !error;
     if (!error) error = posix_spawnattr_init(&attrs);
     int attrs_ready = !error;
     if (!error) error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     if (!error) error = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
-    if (!error) error = posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+    if (!error) error = posix_spawn_file_actions_adddup2(&actions, errors ? errors_fd : fds[1], STDERR_FILENO);
+    if (!error && *cwd) error = posix_spawn_file_actions_addchdir_np(&actions, cwd);
     if (!error) error = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP);
     if (!error) error = posix_spawnattr_setpgroup(&attrs, 0);
     pid_t pid;
-    if (!error) error = posix_spawnp(&pid, argv[0], &actions, &attrs, argv, environ);
+    if (!error) error = posix_spawnp(&pid, argv[0], &actions, &attrs, argv, env);
     if (attrs_ready) posix_spawnattr_destroy(&attrs);
     if (actions_ready) posix_spawn_file_actions_destroy(&actions);
     free(copy);
+    if (env_length) free(env);
     close(fds[1]);
-    if (error) { close(fds[0]); return -error; }
+    if (error) { close(fds[0]); if (errors) close(errors_fd); return -error; }
 
     int64_t start = monotonic_ms();
     int64_t deadline = timeout_ms > 0 ? start + timeout_ms : 0;
@@ -212,6 +250,11 @@ int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
         }
     }
     if (output.fd >= 0) close(output.fd);
+    if (errors) {
+        ssize_t size = pread(errors_fd, errors, *errors_length, 0);
+        *errors_length = size > 0 ? (size_t)size : 0;
+        close(errors_fd);
+    }
     if (error) {
         kill(-pid, SIGKILL);
         if (!finished) while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
@@ -219,23 +262,6 @@ int32_t pi_process_run(const char *packed, size_t length, int32_t timeout_ms,
         return error == ETIMEDOUT ? -256 : -error;
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-}
-
-static char **duplex_env(const char *overrides, size_t length) {
-    size_t base = 0, extra = 0;
-    while (environ[base]) base++;
-    for (size_t i = 0; i < length; i += strlen(overrides + i) + 1) extra++;
-    char **env = calloc(base + extra + 1, sizeof(*env));
-    if (!env) return NULL;
-    memcpy(env, environ, base * sizeof(*env));
-    for (size_t i = 0; i < length; i += strlen(overrides + i) + 1) {
-        const char *entry = overrides + i;
-        size_t key_length = (size_t)(strchr(entry, '=') - entry) + 1;
-        size_t index = 0;
-        while (env[index] && strncmp(env[index], entry, key_length)) index++;
-        env[index] = (char *)entry;
-    }
-    return env;
 }
 
 int32_t pi_duplex_open(const char *packed, size_t length, const char *cwd,
@@ -249,7 +275,7 @@ int32_t pi_duplex_open(const char *packed, size_t length, const char *cwd,
     }
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds)) return -1;
-    char **env = env_length ? duplex_env(overrides, env_length) : environ;
+    char **env = env_length ? changed_env(overrides, env_length) : environ;
     if (!env) { close(fds[0]); close(fds[1]); return -1; }
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
@@ -317,4 +343,9 @@ void pi_duplex_close(int32_t fd, int32_t child) {
     close(fd);
     kill(-child, SIGKILL);
     while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+/* Whether this process may use `path` in `mode` (access(2)): 0 or the error number. */
+int32_t pi_path_access(const char *path, int32_t mode) {
+    return access(path, mode) ? errno : 0;
 }

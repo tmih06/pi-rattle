@@ -1,0 +1,215 @@
+#![dialect(Rust)]
+
+// Exact and near-exact text replacement, following Pi's core/tools/edit-diff.ts. Edits are matched in a copy of the
+// file with plain line feeds and written back so that untouched lines keep their bytes.
+
+use crate::json::{self, Value};
+use crate::text_diff::Replacement;
+use crate::unicode;
+use crate::wire;
+use std::string::String;
+use std::vec::Vec;
+
+pub struct Edit { pub old: String, pub new: String }
+
+pub struct Applied { pub text: String, pub replacements: Vec<Replacement> }
+
+pub fn with_line_feeds(text: &str) -> String { text.replace("\r\n", "\n").replace('\r', "\n") }
+
+/// The arguments as models send them: `edits` may be a JSON string or a single edit, and old models put one edit
+/// beside the path.
+pub fn prepare(args: &mut Value) {
+    let single = |value: &Value| wire::field(value, "oldText").is_some() && wire::field(value, "newText").is_some();
+    let top_level = single(args);
+    let Value::Object(fields) = args else { return; };
+    if let Some((_, edits)) = fields.iter_mut().find(|(key, _)| key == "edits") {
+        let parsed = match edits { Value::Text(text) => json::parse(text).ok(), _ => None };
+        match parsed {
+            Some(Value::Array(parsed)) => *edits = Value::Array(parsed),
+            Some(parsed) if single(&parsed) => *edits = Value::Array(vec![parsed]),
+            Some(_) => (),
+            None if single(edits) => *edits = Value::Array(vec![edits.clone()]),
+            None => (),
+        }
+    }
+    if !top_level { return; }
+    let mut take = |name: &str| fields.iter().position(|(key, _)| key == name).map(|index| fields.remove(index));
+    let edit = Value::Object(take("oldText").into_iter().chain(take("newText")).collect());
+    let mut edits = match take("edits") { Some((_, Value::Array(edits))) => edits, _ => Vec::new() };
+    edits.push(edit);
+    fields.push(wire::entry("edits", Value::Array(edits)));
+}
+
+/// Text in which near-identical characters are equal: no trailing spaces, and plain quotes, dashes and spaces.
+fn loosened(text: &str) -> String {
+    let mut out = String::new();
+    for (index, line) in unicode::compatible(text).split('\n').enumerate() {
+        if index > 0 { out.push('\n'); }
+        for ch in line.trim_end_matches(unicode::is_space).chars() {
+            out.push(match ch {
+                '\u{2018}'..='\u{201b}' => '\'',
+                '\u{201c}'..='\u{201f}' => '"',
+                '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+                '\u{a0}' | '\u{2002}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}' => ' ',
+                ch => ch,
+            });
+        }
+    }
+    out
+}
+
+/// How often `loose_old` occurs in `loose`, counted as JavaScript splits a text.
+fn occurrences(loose: &str, loose_old: &str) -> usize {
+    if loose_old.is_empty() { return wire::units(loose).saturating_sub(1); }
+    loose.match_indices(loose_old).count()
+}
+
+struct Match { edit: usize, start: usize, length: usize }
+
+/// Applies `edits`, which all refer to `original`, a text with plain line feeds. `path` names the file in errors.
+pub fn apply(original: &str, edits: &[Edit], path: &str) -> Result<Applied, String> {
+    let single = edits.len() == 1;
+    let edits: Vec<Edit> = edits.iter().map(|edit| Edit { old: with_line_feeds(&edit.old), new: with_line_feeds(&edit.new) }).collect();
+    if let Some(index) = edits.iter().position(|edit| edit.old.is_empty()) {
+        return Err(if single { format!("oldText must not be empty in {}.", path) }
+            else { format!("edits[{}].oldText must not be empty in {}.", index, path) });
+    }
+    let loose = loosened(original);
+    // One edit that only matches loosely makes all of them match in the loosened text.
+    let loosely = edits.iter().any(|edit| !original.contains(edit.old.as_str()) && loose.contains(loosened(&edit.old).as_str()));
+    let base: &str = if loosely { &loose } else { original };
+    let mut matches = Vec::new();
+    for (index, edit) in edits.iter().enumerate() {
+        let loose_old = loosened(&edit.old);
+        let found = base.find(edit.old.as_str()).map(|start| (start, edit.old.len()))
+            .or_else(|| if loosely { base.find(loose_old.as_str()).map(|start| (start, loose_old.len())) } else { None });
+        let Some((start, length)) = found else {
+            return Err(if single {
+                format!("Could not find the exact text in {}. The old text must match exactly including all whitespace and newlines.", path)
+            } else {
+                format!("Could not find edits[{}] in {}. The oldText must match exactly including all whitespace and newlines.", index, path)
+            });
+        };
+        let count = occurrences(&loose, &loose_old);
+        if count > 1 {
+            return Err(if single {
+                format!("Found {} occurrences of the text in {}. The text must be unique. Please provide more context to make it unique.", count, path)
+            } else {
+                format!("Found {} occurrences of edits[{}] in {}. Each oldText must be unique. Please provide more context to make it unique.", count, index, path)
+            });
+        }
+        matches.push(Match { edit: index, start, length });
+    }
+    matches.sort_by_key(|found| found.start);
+    for pair in matches.windows(2) {
+        if pair[0].start + pair[0].length > pair[1].start {
+            return Err(format!("edits[{}] and edits[{}] overlap in {}. Merge them into one edit or target disjoint regions.",
+                pair[0].edit, pair[1].edit, path));
+        }
+    }
+    let replacements: Vec<Replacement> = matches.into_iter()
+        .map(|found| Replacement { start: found.start, length: found.length, text: edits[found.edit].new.clone() }).collect();
+    let replacements = if loosely { widened(original, base, replacements)? } else { replacements };
+    let text = replaced(original, &replacements);
+    if text == original {
+        return Err(if single {
+            format!("No changes made to {}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.", path)
+        } else {
+            format!("No changes made to {}. The replacements produced identical content.", path)
+        });
+    }
+    Ok(Applied { text, replacements })
+}
+
+fn replaced(text: &str, replacements: &[Replacement]) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    for replacement in replacements {
+        out.push_str(&text[at..replacement.start]);
+        out.push_str(&replacement.text);
+        at = replacement.start + replacement.length;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        starts.push(at);
+        at += line.len();
+    }
+    starts.push(at);
+    starts
+}
+
+/// Replacements of whole lines of `original` for `replacements` of `loose`, which has the same lines. Only the lines
+/// they touch are rewritten from the loosened text.
+fn widened(original: &str, loose: &str, replacements: Vec<Replacement>) -> Result<Vec<Replacement>, String> {
+    let original_starts = line_starts(original);
+    let starts = line_starts(loose);
+    if original_starts.len() != starts.len() {
+        return Err(String::from("Cannot preserve unchanged lines because the base content has a different line count."));
+    }
+    let lines = starts.len() - 1;
+    let mut groups: Vec<(usize, usize, Vec<Replacement>)> = Vec::new();
+    for replacement in replacements {
+        let end = replacement.start + replacement.length;
+        let first = (0..lines).find(|line| replacement.start >= starts[*line] && replacement.start < starts[*line + 1]);
+        let last = first.and_then(|first| (first..lines).find(|line| starts[*line + 1] >= end));
+        let (Some(first), Some(last)) = (first, last) else {
+            return Err(String::from("Replacement range is outside the base content."));
+        };
+        match groups.last_mut() {
+            Some(group) if first < group.1 => {
+                group.1 = group.1.max(last + 1);
+                group.2.push(replacement);
+            }
+            _ => groups.push((first, last + 1, vec![replacement])),
+        }
+    }
+    Ok(groups.into_iter().map(|(first, end, mut replacements)| {
+        for replacement in replacements.iter_mut() { replacement.start -= starts[first]; }
+        let start = original_starts[first];
+        Replacement { start, length: original_starts[end] - start, text: replaced(&loose[starts[first]..starts[end]], &replacements) }
+    }).collect())
+}
+
+/// Line ending of the line that holds `offset`. A lone CR only counts in a file without any LF.
+fn line_ending(text: &str, offset: usize) -> &'static str {
+    let bytes = text.as_bytes();
+    let next = bytes[offset..].iter().position(|byte| *byte == b'\n').map(|at| offset + at)
+        .or_else(|| bytes[..offset].iter().rposition(|byte| *byte == b'\n'));
+    match next {
+        None => if bytes.contains(&b'\r') { "\r" } else { "\n" },
+        Some(at) => if at > 0 && bytes[at - 1] == b'\r' { "\r\n" } else { "\n" },
+    }
+}
+
+/// Applies replacements of `with_line_feeds(original)` to `original` itself. New lines end like the line where the
+/// replaced text starts.
+pub fn restore(original: &str, replacements: &[Replacement]) -> String {
+    fn push(out: &mut String, part: &str) {
+        // Joining a kept CR and an LF would make one line break of two.
+        if out.ends_with('\r') && part.starts_with('\n') { out.push('\n'); }
+        out.push_str(part);
+    }
+    // Only CRLF changes the length, so an offset moves by the number of CRLFs before it.
+    let breaks: Vec<usize> = original.match_indices("\r\n").map(|(at, _)| at).collect();
+    let mut passed = 0;
+    let mut to_original = |offset: usize| {
+        while passed < breaks.len() && breaks[passed] - passed < offset { passed += 1; }
+        offset + passed
+    };
+    let mut out = String::new();
+    let mut at = 0;
+    for replacement in replacements {
+        let start = to_original(replacement.start);
+        push(&mut out, &original[at..start]);
+        push(&mut out, &replacement.text.replace('\n', line_ending(original, start)));
+        at = to_original(replacement.start + replacement.length);
+    }
+    push(&mut out, &original[at..]);
+    out
+}

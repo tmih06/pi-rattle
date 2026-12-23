@@ -1,0 +1,72 @@
+#![dialect(Rust)]
+
+// The beginning of a long tool result, as Pi's core/tools/truncate.ts keeps it.
+
+use crate::json::Value;
+use crate::wire::{entry, integer, text};
+use std::string::String;
+use std::vec::Vec;
+
+pub const MAX_LINES: usize = 2000;
+pub const MAX_BYTES: usize = 50 * 1024;
+/// JavaScript's largest exact integer, which stands for no limit.
+pub const NO_LIMIT: usize = 9007199254740991;
+
+/// The whole lines that fit and what they were cut from.
+pub struct Head {
+    pub content: String,
+    /// `lines` or `bytes` when something was cut.
+    pub by: Option<&'static str>,
+    pub total_lines: usize,
+    pub total_bytes: usize,
+    pub lines: usize,
+    /// The first line alone is too long, so nothing is shown.
+    pub first_too_long: bool,
+    max_lines: usize,
+}
+
+pub fn head(content: &str, max_lines: usize) -> Head {
+    let counted = content.strip_suffix('\n').unwrap_or(content);
+    let total_lines = if content.is_empty() { 0 } else { counted.split('\n').count() };
+    let mut head = Head { content: String::new(), by: None, total_lines, total_bytes: content.len(), lines: total_lines,
+        first_too_long: false, max_lines };
+    if total_lines <= max_lines && content.len() <= MAX_BYTES {
+        head.content = String::from(content);
+        return head;
+    }
+    let (mut lines, mut end) = (0, 0);
+    head.by = Some("lines");
+    for line in counted.split('\n').take(max_lines) {
+        let next = end + line.len() + usize::from(lines > 0);
+        if next > MAX_BYTES {
+            head.by = Some("bytes");
+            break;
+        }
+        end = next;
+        lines += 1;
+    }
+    head.first_too_long = lines == 0;
+    head.content = String::from(&counted[..end]);
+    head.lines = lines;
+    head
+}
+
+impl Head {
+    pub fn into_value(self) -> Value {
+        let fields: Vec<(String, Value)> = vec![
+            entry("truncated", Value::Bool(self.by.is_some())),
+            entry("truncatedBy", self.by.map_or(Value::Null, text)),
+            entry("totalLines", integer(self.total_lines as u64)),
+            entry("totalBytes", integer(self.total_bytes as u64)),
+            entry("outputLines", integer(self.lines as u64)),
+            entry("outputBytes", integer(self.content.len() as u64)),
+            entry("lastLinePartial", Value::Bool(false)),
+            entry("firstLineExceedsLimit", Value::Bool(self.first_too_long)),
+            entry("maxLines", integer(self.max_lines as u64)),
+            entry("maxBytes", integer(MAX_BYTES as u64)),
+        ];
+        let mut all = vec![entry("content", Value::Text(self.content))];
+        all.extend(fields);
+        Value::Object(all)
+    }
+}
