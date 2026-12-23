@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -10,6 +11,7 @@ typedef int (*thinking_fn)(const char *, size_t, const char *, size_t);
 typedef void (*receive_fn)(void *, const char *, size_t);
 typedef int (*cancel_fn)(void *);
 typedef void (*script_call_fn)(void *, const char *, size_t, const char *, size_t, receive_fn, void *);
+typedef void (*script_next_fn)(void *, receive_fn, void *);
 
 typedef struct {
     JSRuntime *runtime;
@@ -550,20 +552,56 @@ typedef struct {
     size_t output_bytes;
     int overflow;
     script_call_fn call;
+    script_next_fn next;
     void *host;
+    Extension *execution;
+    JSValue waiting;
+    uint32_t waiting_count;
+    int unlimited;
+    int exited;
 } ScriptStore;
 
 typedef struct { JSContext *ctx; JSValue value; } ScriptReply;
+
+/* Image references of models.generateImages() travel as call arguments. */
+#define SCRIPT_CALL_LIMIT (32 * 1024 * 1024)
+/* Milliseconds a script without `timeout_ms` may run itself. */
+#define SCRIPT_RUN_LIMIT 60000
 
 static void script_call_reply(void *opaque, const char *bytes, size_t size) {
     ScriptReply *reply = opaque;
     reply->value = JS_ParseJSON(reply->ctx, bytes, size, "<tool result>");
 }
 
+/* Resolves or rejects a call's promise with the host's {"value"} or {"error"} reply. */
+static void script_settle(JSContext *ctx, JSValueConst resolve, JSValueConst reject, JSValueConst reply) {
+    JSValue error = JS_GetPropertyStr(ctx, reply, "error");
+    JSValue value;
+    int failed = !JS_IsUndefined(error);
+    if (failed) {
+        value = JS_NewError(ctx);
+        JS_SetPropertyStr(ctx, value, "message", error);
+    } else {
+        value = JS_GetPropertyStr(ctx, reply, "value");
+    }
+    JSValue done = JS_Call(ctx, failed ? reject : resolve, JS_UNDEFINED, 1, &value);
+    if (JS_IsException(done)) JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, done);
+    JS_FreeValue(ctx, value);
+}
+
+/* A script without a timeout is only limited by the time it runs itself, not by the calls it waits for. */
+static void script_waited(ScriptStore *store, uint64_t started) {
+    if (store->unlimited) store->execution->deadline += now_ms() - started;
+}
+
 static JSValue script_call(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv,
                            int magic, JSValue *data) {
     (void)self;
     ScriptStore *store = JS_GetContextOpaque(ctx);
+    JSValue functions[2];
+    JSValue promise = JS_NewPromiseCapability(ctx, functions);
+    if (JS_IsException(promise)) return promise;
     size_t name_size = 0, args_size = 0;
     const char *name = JS_ToCStringLen(ctx, &name_size, data[0]);
     JSValue input = argc ? JS_DupValue(ctx, argv[0]) : JS_UNDEFINED;
@@ -576,26 +614,93 @@ static JSValue script_call(JSContext *ctx, JSValueConst self, int argc, JSValueC
     JS_FreeValue(ctx, input);
     const char *bytes = JS_IsString(args) ? JS_ToCStringLen(ctx, &args_size, args) : NULL;
     ScriptReply reply = {ctx, JS_UNDEFINED};
-    if (name && bytes && args_size <= 1024 * 1024) {
+    if (name && bytes && args_size <= SCRIPT_CALL_LIMIT) {
+        uint64_t started = now_ms();
         store->call(store->host, name, name_size, bytes, args_size, script_call_reply, &reply);
+        script_waited(store, started);
     }
     if (name) JS_FreeCString(ctx, name);
     if (bytes) JS_FreeCString(ctx, bytes);
-    JS_FreeValue(ctx, args);
-    if (JS_IsException(reply.value)) return JS_EXCEPTION;
-    if (JS_IsUndefined(reply.value)) return JS_ThrowTypeError(ctx, "Invalid tool call");
-    JSValue error = JS_GetPropertyStr(ctx, reply.value, "error");
-    JSValue value = JS_UNDEFINED;
-    if (JS_IsUndefined(error)) {
-        value = JS_GetPropertyStr(ctx, reply.value, "value");
-        JS_FreeValue(ctx, error);
+    if (JS_IsException(args) || JS_IsException(reply.value) || !JS_IsObject(reply.value)) {
+        JSValue thrown = JS_HasException(ctx) ? JS_GetException(ctx) : JS_UNDEFINED;
+        if (JS_IsUndefined(thrown)) {
+            JS_ThrowTypeError(ctx, "Invalid tool call");
+            thrown = JS_GetException(ctx);
+        }
+        JS_FreeValue(ctx, JS_Call(ctx, functions[1], JS_UNDEFINED, 1, &thrown));
+        JS_FreeValue(ctx, thrown);
     } else {
-        JSValue thrown = JS_NewError(ctx);
-        JS_SetPropertyStr(ctx, thrown, "message", error);
-        value = JS_Throw(ctx, thrown);
+        JSValue pending = JS_GetPropertyStr(ctx, reply.value, "pending");
+        uint32_t index = 0;
+        if (JS_IsNumber(pending) && JS_ToUint32(ctx, &index, pending) == 0) {
+            JSValue waiting = JS_NewArray(ctx);
+            JS_SetPropertyUint32(ctx, waiting, 0, JS_DupValue(ctx, functions[0]));
+            JS_SetPropertyUint32(ctx, waiting, 1, JS_DupValue(ctx, functions[1]));
+            if (JS_SetPropertyUint32(ctx, store->waiting, index, waiting) >= 0) store->waiting_count++;
+        } else {
+            script_settle(ctx, functions[0], functions[1], reply.value);
+        }
+        JS_FreeValue(ctx, pending);
+    }
+    JS_FreeValue(ctx, args);
+    JS_FreeValue(ctx, reply.value);
+    JS_FreeValue(ctx, functions[0]);
+    JS_FreeValue(ctx, functions[1]);
+    return promise;
+}
+
+/* Waits for one of the calls the script has in flight and settles its promise. */
+static int script_next(JSContext *ctx, ScriptStore *store) {
+    ScriptReply reply = {ctx, JS_UNDEFINED};
+    uint64_t started = now_ms();
+    store->next(store->host, script_call_reply, &reply);
+    script_waited(store, started);
+    uint32_t index = 0;
+    JSValue call = JS_IsObject(reply.value) ? JS_GetPropertyStr(ctx, reply.value, "call") : JS_UNDEFINED;
+    int found = JS_IsNumber(call) && JS_ToUint32(ctx, &index, call) == 0;
+    JS_FreeValue(ctx, call);
+    if (found) {
+        store->waiting_count--;
+        JSValue waiting = JS_GetPropertyUint32(ctx, store->waiting, index);
+        JSValue resolve = JS_GetPropertyUint32(ctx, waiting, 0);
+        JSValue reject = JS_GetPropertyUint32(ctx, waiting, 1);
+        script_settle(ctx, resolve, reject, reply.value);
+        JS_FreeValue(ctx, resolve);
+        JS_FreeValue(ctx, reject);
+        JS_FreeValue(ctx, waiting);
+        JS_SetPropertyUint32(ctx, store->waiting, index, JS_UNDEFINED);
     }
     JS_FreeValue(ctx, reply.value);
-    return value;
+    return found;
+}
+
+static JSValue script_exit(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    (void)self;
+    (void)argc;
+    (void)argv;
+    ScriptStore *store = JS_GetContextOpaque(ctx);
+    store->exited = 1;
+    JS_ThrowInternalError(ctx, "exit");
+    JSValue error = JS_GetException(ctx);
+    JS_SetUncatchableError(ctx, error);
+    return JS_Throw(ctx, error);
+}
+
+static JSPromiseStateEnum script_drain(JSContext *ctx, ScriptStore *store, JSValueConst result) {
+    Extension *execution = store->execution;
+    for (;;) {
+        if (store->exited) return JS_PROMISE_FULFILLED;
+        if (JS_IsException(result)) return JS_PROMISE_REJECTED;
+        while (!store->exited && JS_IsJobPending(execution->runtime)) {
+            JSContext *job;
+            if (interrupted(execution->runtime, execution)) return JS_PROMISE_REJECTED;
+            if (JS_ExecutePendingJob(execution->runtime, &job) < 0 && !store->exited) return JS_PROMISE_REJECTED;
+        }
+        if (store->exited) continue;
+        JSPromiseStateEnum state = JS_PromiseState(ctx, result);
+        if (state != JS_PROMISE_PENDING || !store->waiting_count) return state;
+        if (interrupted(execution->runtime, execution) || !script_next(ctx, store)) return JS_PROMISE_REJECTED;
+    }
 }
 
 static JSValue script_output(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv, int console) {
@@ -831,20 +936,40 @@ static const char script_tool_members[] =
     " return guard(tools, Object.keys(tools), '');"
     "})";
 
+/* The `models` global, when the session has a model catalog. */
+static JSValue script_models(JSContext *ctx, JSValueConst catalog) {
+    static const char *methods[] = {"getModelsOfType", "getAvailableOfType", "getModelOfType", "classify", "generateImages"};
+    JSValue enabled = JS_GetPropertyStr(ctx, catalog, "models");
+    int declared = JS_ToBool(ctx, enabled);
+    JS_FreeValue(ctx, enabled);
+    if (declared <= 0) return JS_UNDEFINED;
+    JSValue models = JS_NewObject(ctx);
+    for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "models.%s", methods[i]);
+        JSValue data = JS_NewString(ctx, name);
+        JS_SetPropertyStr(ctx, models, methods[i], JS_NewCFunctionData(ctx, script_call, 2, 1, 1, &data));
+        JS_FreeValue(ctx, data);
+    }
+    JS_FreezeObject(ctx, models);
+    return models;
+}
+
 int pi_script_run(const char *source, size_t size, const char *state, size_t state_size,
                   uint32_t timeout, receive_fn receive, void *output, const char *names, size_t names_size,
-                  script_call_fn call, void *host) {
+                  script_call_fn call, script_next_fn next, void *host) {
     Extension execution = {0};
     execution.runtime = JS_NewRuntime();
     if (!execution.runtime) return -1;
     JS_SetMemoryLimit(execution.runtime, 32 * 1024 * 1024);
     JS_SetMaxStackSize(execution.runtime, 512 * 1024);
-    execution.deadline = now_ms() + timeout;
+    execution.deadline = now_ms() + (timeout ? timeout : SCRIPT_RUN_LIMIT);
     JS_SetInterruptHandler(execution.runtime, interrupted, &execution);
     JSContext *ctx = execution.ctx = JS_NewContext(execution.runtime);
     if (!ctx) { JS_FreeRuntime(execution.runtime); return -1; }
     ScriptStore store = {.values = JS_ParseJSON(ctx, state, state_size, "<store>"), .changes = JS_NewArray(ctx),
-        .text = JS_NewArray(ctx), .console = JS_NewArray(ctx), .images = JS_NewArray(ctx), .call = call, .host = host};
+        .text = JS_NewArray(ctx), .console = JS_NewArray(ctx), .images = JS_NewArray(ctx), .call = call,
+        .next = next, .host = host, .execution = &execution, .waiting = JS_NewArray(ctx), .unlimited = !timeout};
     JS_SetContextOpaque(ctx, &store);
     JSValue result = JS_EXCEPTION;
     JSValue console = JS_NewObject(ctx);
@@ -905,7 +1030,8 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
                 JS_NewCFunctionData(ctx, script_call, 2, 1, 1, &search),
                 JS_NewCFunctionData(ctx, script_call, 1, 1, 1, &describe),
                 JS_NewCFunctionData(ctx, script_call, 1, 1, 1, &describe_namespace),
-                JS_NewCFunctionData(ctx, script_call, 0, 1, 1, &api)};
+                JS_NewCFunctionData(ctx, script_call, 0, 1, 1, &api),
+                JS_NewCFunction(ctx, script_exit, "exit", 0), script_models(ctx, catalog)};
             JS_FreeValue(ctx, search);
             JS_FreeValue(ctx, describe);
             JS_FreeValue(ctx, describe_namespace);
@@ -916,13 +1042,14 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
         if (JS_IsException(fn)) result = JS_EXCEPTION;
         JS_FreeValue(ctx, fn);
     }
-    JSPromiseStateEnum settled = drain(&execution, result);
+    JSPromiseStateEnum settled = script_drain(ctx, &store, result);
     int status = interrupted(execution.runtime, &execution) ? -2 : store.overflow ? -3 : -1;
     int fulfilled = settled == JS_PROMISE_FULFILLED && status == -1;
     int ok = 1;
     JSValue envelope = JS_NewObject(ctx);
     if (fulfilled) {
-        ok = JS_SetPropertyStr(ctx, envelope, "value", JS_PromiseResult(ctx, result)) >= 0 &&
+        ok = JS_SetPropertyStr(ctx, envelope, "value",
+                 store.exited ? JS_UNDEFINED : JS_PromiseResult(ctx, result)) >= 0 &&
              JS_SetPropertyStr(ctx, envelope, "changes", JS_DupValue(ctx, store.changes)) >= 0;
     } else {
         JSValue error = JS_IsException(result) ? JS_GetException(ctx)
@@ -952,6 +1079,7 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     JS_FreeValue(ctx, store.text);
     JS_FreeValue(ctx, store.console);
     JS_FreeValue(ctx, store.images);
+    JS_FreeValue(ctx, store.waiting);
     JS_FreeValue(ctx, console);
     JS_FreeValue(ctx, tools);
     JS_FreeValue(ctx, list);

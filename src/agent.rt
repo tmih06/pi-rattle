@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+use crate::codemode::Answer;
+use crate::codemode_section;
 use crate::provider_errors::{context_overflow, transient};
 use crate::faux::Provider;
 use crate::json::{self, Value};
@@ -27,6 +29,7 @@ pub struct Session {
     configured_mcp_builtins: Vec<Value>,
     mcp_tools: crate::mcp::DirectTools,
     codemode_only: bool,
+    codemode_budget: usize,
     tool_loadout: Option<Value>,
     compact_enabled: bool,
     compact_reserve: u64,
@@ -81,6 +84,7 @@ impl Session {
             native_tools: ["read", "write", "edit", "bash"].into_iter().map(text).collect(),
             configured_mcp_builtins: Vec::new(), mcp_tools: crate::mcp::DirectTools::default(),
             codemode_only: false,
+            codemode_budget: 0,
             tool_loadout: None, compact_enabled: true, compact_reserve: 16384, compact_keep: 20000, overflow_recovery_attempted: false,
             compact_overrides: Vec::new(), compaction_hooks: Value::Null, message_start_hook: Value::Null, message_end_hook: Value::Null,
             before_start_hook: Value::Null, next_turn_custom: Vec::new(), queued_steer: VecDeque::new(), queued_follow_up: VecDeque::new(), routing_models: Vec::new(), prompt_preflights: 0 }
@@ -91,16 +95,24 @@ impl Session {
     }
 
     pub fn set_tool_loadout(&mut self, params: &Value) -> Result<Value, &'static str> {
+        if json::get(params, "registry").is_some() {
+            let mut params = params.clone();
+            if let Value::Object(fields) = &mut params {
+                json::set_entry(fields, String::from("codemodeOnly"), Value::Bool(self.codemode_only));
+            }
+            return set_tool_loadout(&mut self.tool_loadout, &params);
+        }
         if matches!(json::get(params, "nativeCodemode"), Some(Value::Bool(true))) &&
             self.native_tools.iter().any(|name| json::text(name) == Some("codemode")) {
-            let Some((description, parameters)) = tools::definition("codemode") else { return Err("expected codemode definition"); };
+            let Some((_, parameters)) = tools::definition("codemode") else { return Err("expected codemode definition"); };
+            let description = crate::codemode::description(true);
             let mut params = params.clone();
             if let Value::Object(fields) = &mut params {
                 for (key, value) in fields {
                     if matches!(key.as_str(), "tools" | "modelTools") {
                         if let Value::Array(declarations) = value {
                             if !declarations.iter().any(|tool| value_field(tool, "name") == Some("codemode")) {
-                                declarations.insert(0, object([("name", text("codemode")), ("description", text(description)),
+                                declarations.insert(0, object([("name", text("codemode")), ("description", Value::Text(description.clone())),
                                     ("parameters", parameters.clone()), ("builtin", Value::Bool(true))]));
                             }
                         }
@@ -160,7 +172,7 @@ impl Session {
         let mut declarations: Vec<Value> = self.native_tools.iter().filter_map(|name| {
             let name = json::text(name)?;
             let (description, schema) = crate::tools::definition(name)?;
-            Some(object([("name", text(name)), ("description", text(description)),
+            Some(object([("name", text(name)), ("description", Value::Text(description)),
                 ("parameters", schema), ("builtin", Value::Bool(true))]))
         }).collect();
         declarations.extend(tools.active_declarations(codemode));
@@ -230,6 +242,9 @@ impl Session {
     pub fn apply_settings(&mut self, settings: &Value) {
         if let Some(mode) = json::get(settings, "codemode").and_then(|codemode| value_field(codemode, "mode")) {
             self.codemode_only = mode == "only";
+        }
+        if let Some(codemode) = json::get(settings, "codemode") {
+            self.codemode_budget = setting(codemode, "inlineBudget", self.codemode_budget as u64) as usize;
         }
         if let Some(compaction) = json::get(settings, "compaction") {
             if let Some(Value::Bool(enabled)) = json::get(compaction, "enabled") { self.compact_enabled = *enabled; }
@@ -493,13 +508,14 @@ impl Session {
         if control.aborted { Ok(Value::Null) } else { Ok(response) }
     }
 
-    pub fn prompt(&mut self, args: &Value, faux: &mut Provider, model: &Value, thinking: &str, deferred: &mut VecDeque<Value>, journal: Option<&mut Journal>) -> Result<Value, &'static str> {
-        self.run_prompt(args, faux, model, thinking, deferred, journal, None)
+    pub fn prompt<'a>(&'a mut self, args: &Value, faux: &'a mut Provider, model: &Value, thinking: &str, deferred: &'a mut VecDeque<Value>,
+                  journal: Option<&mut Journal>, stream_fixture: &'a mut StreamFixture<'a>) -> Result<Value, &'static str> {
+        self.run_prompt(args, faux, model, thinking, deferred, journal, None, Some(stream_fixture))
     }
 
     pub fn live_prompt(&mut self, args: &Value, model: &Value, thinking: &str, transport: &mut dyn LiveTransport,
                        journal: Option<&mut Journal>) -> Result<Value, &'static str> {
-        self.run_prompt(args, &mut Provider::new(), model, thinking, &mut VecDeque::new(), journal, Some(transport))
+        self.run_prompt(args, &mut Provider::new(), model, thinking, &mut VecDeque::new(), journal, Some(transport), None)
     }
 
     pub fn live_compact(&mut self, journal: &mut Journal, model: &Value, instructions: Option<&str>,
@@ -532,7 +548,7 @@ impl Session {
 
     fn run_prompt<'a>(&'a mut self, args: &Value, faux: &'a mut Provider, model: &Value, thinking: &str,
                       deferred: &'a mut VecDeque<Value>, mut journal: Option<&mut Journal>,
-                      transport: Option<&'a mut dyn LiveTransport>) -> Result<Value, &'static str> {
+                      transport: Option<&'a mut dyn LiveTransport>, stream_fixture: Option<&'a mut StreamFixture<'a>>) -> Result<Value, &'static str> {
         self.overflow_recovery_attempted = false;
         let Value::Array(args) = args else { return Err("expected prompt arguments"); };
         if args.len() > 2 {
@@ -612,6 +628,7 @@ impl Session {
         control.steer.append(&mut self.queued_steer);
         control.follow_up.append(&mut self.queued_follow_up);
         control.transport = transport;
+        control.stream_fixture = stream_fixture;
         control.mcp_tools = Some(&mut self.mcp_tools);
         if mcp_startup_timed_out {
             control.emit(object([("type", text("mcp_startup_notice")),
@@ -672,6 +689,24 @@ impl Session {
                         current.push(Value::Object(fields));
                     }
                 }
+            }
+        }
+        if let Some(section) = list_codemode_tools(control.tool_loadout, self.codemode_only, self.codemode_budget) {
+            let previous = self.messages.iter().rev().filter(|message| is_system(message))
+                .find_map(|message| json::get(message, "sections").and_then(|sections| json::get(sections, "codemode")))
+                .and_then(json::text);
+            let next = (previous != section.as_deref()).then(|| section.map(Value::Text).unwrap_or(Value::Null));
+            if next.is_some() && !current.first().is_some_and(is_system) {
+                current.insert(0, object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
+                next_turn_position += 1;
+            }
+            if let Some(Value::Object(fields)) = current.first_mut().filter(|message| is_system(message)) {
+                let mut sections = match json::get(&Value::Object(fields.clone()), "sections") {
+                    Some(Value::Object(sections)) => sections.clone(), _ => Vec::new(),
+                };
+                sections.retain(|(name, _)| name.as_str() != "codemode");
+                if let Some(next) = next { sections.push((String::from("codemode"), next)); }
+                json::set_entry(fields, String::from("sections"), Value::Object(sections));
             }
         }
         let mut initial = current.split_off(next_turn_position);
@@ -1320,7 +1355,7 @@ fn summarize_compaction(journal: &mut Journal, model: &Value, keep_from: &str, h
         .map_err(String::from), false))
 }
 
-fn combine_usage(previous: Value, next: &Value) -> Value {
+pub fn combine_usage(previous: Value, next: &Value) -> Value {
     fn add_fields(fields: &mut Vec<(String, Value)>, next: &Value) {
         if let Value::Object(values) = next {
             for (key, value) in values {
@@ -1794,7 +1829,7 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
             let error = if let Some(callback @ Value::Number(_)) = callback {
                 control.extension_hook(callback, text(name))?
             } else { Value::Null };
-            let error = mcp_error.or_else(|| json::text(&error).map(String::from)).unwrap_or_else(|| format!("Tool {} not found", name));
+            let error = mcp_error.or_else(|| script_only_error(loadout.as_ref(), name)).or_else(|| json::text(&error).map(String::from)).unwrap_or_else(|| format!("Tool {} not found", name));
             Some(tool_error(error.as_str(), false))
         } else { blocked };
         if sequential {
@@ -1829,7 +1864,7 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
         let mut catalog: Vec<Value> = native.iter().filter_map(|name| {
             let name = json::text(name)?;
             let (description, parameters) = tools::definition(name)?;
-            Some(object([("name", text(name)), ("description", text(description)), ("parameters", parameters)]))
+            Some(object([("name", text(name)), ("description", Value::Text(description)), ("parameters", parameters)]))
         }).collect();
         if let Some(transport) = control.transport.as_ref() {
             for tool in transport.nested_tool_catalog() {
@@ -1841,27 +1876,43 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
         if let Some(mcp) = control.mcp_tools.as_ref() {
             catalog.extend(mcp.nested_catalog());
         }
-        let fixture_tools = match control.tool_loadout.as_ref().and_then(|loadout| json::get(loadout, "fixtureTools")) {
-            Some(Value::Array(tools)) if control.transport.is_none() => tools.clone(),
-            _ => Vec::new(),
-        };
-        for tool in &fixture_tools {
-            if !catalog.iter().any(|existing| value_field(existing, "name") == value_field(tool, "name")) {
-                catalog.push(tool.clone());
+        if let Some(Value::Array(tools)) = control.fixture_tools() {
+            for tool in tools {
+                if !catalog.iter().any(|existing| value_field(existing, "name") == value_field(tool, "name")) {
+                    catalog.push(tool.clone());
+                }
             }
         }
+        let registry = control.registry().map(|registry| (registry.callable(), registry.namespaces()));
+        if let Some((tools, _)) = &registry { catalog = tools.clone(); }
         catalog.retain(|tool| !matches!(crate::models::field(tool, "name"), Some("codemode" | "tool_search")));
-        let namespaces = if let Some(transport) = control.transport.as_ref() { transport.nested_mcp_namespaces() }
+        let namespaces = if let Some((_, namespaces)) = registry { namespaces }
+            else if let Some(transport) = control.transport.as_ref() { transport.nested_mcp_namespaces() }
             else { control.mcp_tools.as_ref().map(|tools| tools.nested_namespaces()).unwrap_or_default() };
-        let mut usage = None;
+        let mut nested = NestedCalls::default();
+        let session_id = journal.as_ref().map(|journal| String::from(journal.id()));
         let (mut result, entries) = match crate::codemode::run_tool(args, journal.as_deref_mut(), &catalog, &namespaces, id, &mut |name, nested_id, args| {
+            if name.as_str() == "#models" {
+                return Ok(Answer::Value(match control.stream_fixture.as_mut() {
+                    Some(fixture) => fixture(&object([("modelCatalog", Value::Bool(true))]), control.deferred).map_err(String::from)?,
+                    None => Value::Null,
+                }));
+            }
+            if name.as_str() == "#model" {
+                let answer = start_model_call(nested_id, args, session_id.as_deref(), control)?;
+                if matches!(answer, Answer::Started) { nested.started.push(text(nested_id)); }
+                return Ok(answer);
+            }
+            if name.as_str() == "#next" {
+                return next_nested_call(&mut nested, native, control);
+            }
             if nested_id.is_empty() && name.as_str() == "#discoverMcp" {
-                let Some(mcp) = control.mcp_tools.as_mut() else { return Ok(Value::Null); };
+                let Some(mcp) = control.mcp_tools.as_mut() else { return Ok(Answer::Value(Value::Null)); };
                 if let Value::Array(names) = args {
                     for namespace in names.iter().filter_map(json::text) { mcp.wait_for_namespace(namespace); }
                 }
-                return Ok(object([("tools", Value::Array(mcp.nested_catalog())),
-                    ("namespaces", Value::Array(mcp.nested_namespaces()))]));
+                return Ok(Answer::Value(object([("tools", Value::Array(mcp.nested_catalog())),
+                    ("namespaces", Value::Array(mcp.nested_namespaces()))])));
             }
             if !matches!(args, Value::Object(_)) { return Err(String::from("Expected tool arguments object")); }
             if let Some(mcp) = control.mcp_tools.as_mut() {
@@ -1869,62 +1920,17 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
                     *name = canonical;
                 }
             }
-            let name = name.as_str();
-            let mut args = args.clone();
-            if let Some(Value::Array(hooks)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "beforeTool")).cloned() {
-                for hook in hooks {
-                    let event = object([("type", text("tool_call")), ("toolName", text(name)),
-                        ("toolCallId", text(nested_id)), ("input", args.clone())]);
-                    let reply = control.extension_hook(hook, event).map_err(String::from)?;
-                    if control.aborted { return Err(String::from("Operation aborted")); }
-                    if let Some(error) = value_field(&reply, "error") { return Err(String::from(error)); }
-                    if matches!(json::get(&reply, "block"), Some(Value::Bool(true))) {
-                        return Err(String::from(value_field(&reply, "reason").filter(|reason| !reason.is_empty())
-                            .unwrap_or("Tool execution was blocked")));
-                    }
-                    if let Some(input) = json::get(&reply, "input") { args = input.clone(); }
-                }
+            if control.registry().is_some_and(|registry| registry.waits_for(name.as_str())) {
+                nested.waiting.push((String::from(nested_id), name.clone(), args.clone()));
+                return Ok(Answer::Started);
             }
-            if let Some(result) = control.mcp_tools.as_mut().and_then(|tools| tools.call_nested(name, &args))
-                .or_else(|| control.transport.as_mut().and_then(|transport| transport.execute_nested_mcp(name, &args))) {
-                return result;
-            }
-            let mut result = if native.iter().any(|item| json::text(item) == Some(name)) {
-                tools::run(name, &args)
-            } else if fixture_tools.iter().any(|tool| value_field(tool, "name") == Some(name)) {
-                let callback = text(nested_id);
-                write_frame(object([("kind", text("tool")), ("callback", callback.clone()),
-                    ("toolCall", object([("type", text("toolCall")), ("name", text(name)), ("id", text(nested_id)),
-                        ("arguments", args.clone())]))])).map_err(String::from)?;
-                let reply = control.wait(Some(&callback)).map_err(String::from)?;
-                Some(match reply.as_ref().and_then(|reply| json::get(reply, "result")) {
-                    Some(result) => Ok(result.clone()),
-                    None => Err(String::from(reply.as_ref().and_then(|reply| value_field(reply, "error")).unwrap_or("Tool failed"))),
-                })
-            } else {
-                control.mcp_tools.as_mut().and_then(|tools| tools.call(name, &args))
-                    .or_else(|| control.transport.as_mut().and_then(|transport| transport.execute_tool(name, nested_id, &args)))
-            }.ok_or_else(|| format!("Tool {} not found", name))??;
-            let mut is_error = matches!(json::get(&result, "isError"), Some(Value::Bool(true)));
-            apply_tool_result_hooks(name, nested_id, &args, &mut result, &mut is_error, control).map_err(String::from)?;
-            if let Some(next) = json::get(&result, "usage") {
-                usage = Some(match usage.take() {
-                    Some(previous) => combine_usage(previous, next),
-                    None => next.clone(),
-                });
-            }
-            if control.aborted { return Err(String::from("Operation aborted")); }
-            if name == "bash" && native.iter().any(|item| json::text(item) == Some(name)) {
-                if let Some(value) = json::get(&result, "structuredContent") { return Ok(value.clone()); }
-            }
-            if is_error { return Err(message_text(&result)); }
-            if let Some(value) = json::get(&result, "structuredContent") { return Ok(value.clone()); }
-            Ok(Value::Text(message_text(&result)))
+            call_nested_tool(name.as_str(), nested_id, args, native, &mut nested, control)
         }) {
             Ok(result) => result,
             Err(error) => return Ok((Some(Err(String::from(error))), true)),
         };
-        if let (Value::Object(fields), Some(usage)) = (&mut result, usage) {
+        if let (Value::Object(fields), Some(mut usage)) = (&mut result, nested.usage) {
+            if let Some((_, models)) = fields.iter().find(|(key, _)| key.as_str() == "usage") { usage = combine_usage(usage, models); }
             json::set_entry(fields, String::from("usage"), usage);
         }
         if let Some(journal) = journal {
@@ -1966,6 +1972,231 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
         write_frame(object([("kind", text("tool")), ("callback", callback.clone()), ("toolCall", call)]))?;
     }
     Ok((local, true))
+}
+
+/// The calls a codemode script has in flight.
+#[derive(Default)]
+struct NestedCalls {
+    started: Vec<Value>,
+    tools: Vec<(String, Value)>,
+    /// Calls of tools whose namespace is still connecting: call id, name, and arguments.
+    waiting: Vec<(String, String, Value)>,
+    usage: Option<Value>,
+}
+
+/// The session's tools as a script's host sees them, from the loadout.
+struct Registry<'a> { tools: &'a [Value], pending: &'a [Value], active: Vec<Value> }
+
+impl<'a> Registry<'a> {
+    fn new(loadout: &'a Value) -> Option<Self> {
+        let registry = json::get(loadout, "registry")?;
+        let list = |value: Option<&'a Value>| -> &'a [Value] {
+            match value { Some(Value::Array(items)) => items.as_slice(), _ => &[] }
+        };
+        Some(Self { tools: list(json::get(registry, "tools")), pending: list(json::get(registry, "pending")),
+            active: list(json::get(loadout, "tools")).iter().filter_map(|tool| json::get(tool, "name").cloned()).collect() })
+    }
+
+    fn tool(&self, name: &str) -> Option<&'a Value> {
+        self.tools.iter().find(|tool| value_field(tool, "name") == Some(name) && codemode_section::callable(tool, &self.active))
+    }
+
+    fn callable(&self) -> Vec<Value> {
+        self.tools.iter().filter(|tool| codemode_section::callable(tool, &self.active)).map(codemode_section::script_declaration).collect()
+    }
+
+    fn namespaces(&self) -> Vec<Value> { codemode_section::namespaces(self.tools, self.pending, &self.active) }
+
+    /// Whether `name` is a tool of a connecting namespace that is not there yet.
+    fn waits_for(&self, name: &str) -> bool {
+        self.tool(name).is_none() && self.pending.iter().any(|namespace| value_field(namespace, "name")
+            .is_some_and(|namespace| name.strip_prefix(namespace).is_some_and(|rest| rest.starts_with("__"))))
+    }
+}
+
+/// The tool registry's answer to a direct call of a tool that only scripts reach.
+fn script_only_error(loadout: Option<&Value>, name: &str) -> Option<String> {
+    let registry = Registry::new(loadout?)?;
+    if !registry.active.iter().any(|tool| json::text(tool) == Some("codemode")) { return None; }
+    registry.tool(name)?;
+    Some(format!("Tool {} is not available as a direct tool call: call it from a codemode script, as `await tools.{}(args)`",
+        name, crate::codemode::identifier(name)))
+}
+
+/// Records the direct tools a prompt lists and returns its `codemode` section. `None` without a tool registry.
+fn list_codemode_tools(loadout: &mut Option<Value>, only: bool, budget: usize) -> Option<Option<String>> {
+    let registry = Registry::new(loadout.as_ref()?)?;
+    let direct: Vec<Value> = registry.active.iter().filter(|name| registry.tools.iter().any(|tool|
+        value_field(tool, "name") == json::text(name) && value_field(tool, "exposure") == Some("direct"))).cloned().collect();
+    let active = registry.active.iter().any(|name| json::text(name) == Some("codemode"));
+    let section = if active {
+        codemode_section::section(registry.tools, registry.pending, if only { direct.as_slice() } else { &[] }, budget)
+    } else { None };
+    if let Some(params @ Value::Object(_)) = loadout.as_mut() {
+        if let Value::Object(fields) = params {
+            json::set_entry(fields, String::from("codemodeOnly"), Value::Bool(only));
+            json::set_entry(fields, String::from("codemodeListed"), Value::Array(direct));
+        }
+        prepare_codemode_loadout(params);
+    }
+    Some(section)
+}
+
+fn names(list: &[Value], name: Option<&str>) -> bool { list.iter().any(|entry| json::text(entry) == name) }
+
+/// Applies the codemode presentation to the declared tools: in mode `only`, requests leave out the listed direct tools;
+/// otherwise descriptions say what script calls resolve to. Returns the hidden tools.
+fn prepare_codemode_loadout(params: &mut Value) -> Vec<Value> {
+    let Some(registry) = Registry::new(params) else { return Vec::new(); };
+    if !registry.active.iter().any(|name| json::text(name) == Some("codemode")) { return Vec::new(); }
+    let only = matches!(json::get(params, "codemodeOnly"), Some(Value::Bool(true)));
+    let hidden: Vec<Value> = registry.active.iter().filter(|name| only && json::text(name).and_then(|name| registry.tool(name))
+        .is_some_and(|tool| value_field(tool, "exposure") == Some("direct")) &&
+        !matches!(json::get(params, "codemodeListed"), Some(Value::Array(listed)) if !names(listed, json::text(name)))).cloned().collect();
+    let Some(Value::Array(tools)) = json::get(params, "tools") else { return Vec::new(); };
+    let mut tools = tools.clone();
+    for tool in &mut tools {
+        let Some(registered) = value_field(tool, "name").and_then(|name| registry.tool(name)) else { continue; };
+        let description = if only { None } else { codemode_section::declared_description(registered) };
+        let description = description.map(Value::Text).or_else(|| json::get(registered, "description").cloned());
+        if let (Value::Object(fields), Some(description)) = (tool, description) {
+            json::set_entry(fields, String::from("description"), description);
+        }
+    }
+    let model_tools = tools.iter().filter(|tool| !json::get(tool, "name").is_some_and(|name| names(&hidden, json::text(name)))).cloned().collect();
+    if let Value::Object(fields) = params {
+        json::set_entry(fields, String::from("tools"), Value::Array(tools));
+        json::set_entry(fields, String::from("modelTools"), Value::Array(model_tools));
+    }
+    hidden
+}
+
+/// Runs a script's call of `name`, or starts it when the session answers later.
+fn call_nested_tool(name: &str, id: &str, args: &Value, native: &[Value], nested: &mut NestedCalls,
+                    control: &mut Control<'_>) -> Result<Answer, String> {
+    let mut args = args.clone();
+    if let Some(Value::Array(hooks)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "beforeTool")).cloned() {
+        for hook in hooks {
+            let event = object([("type", text("tool_call")), ("toolName", text(name)),
+                ("toolCallId", text(id)), ("input", args.clone())]);
+            let reply = control.extension_hook(hook, event).map_err(String::from)?;
+            if control.aborted { return Err(String::from("Operation aborted")); }
+            if let Some(error) = value_field(&reply, "error") { return Err(String::from(error)); }
+            if matches!(json::get(&reply, "block"), Some(Value::Bool(true))) {
+                return Err(String::from(value_field(&reply, "reason").filter(|reason| !reason.is_empty())
+                    .unwrap_or("Tool execution was blocked")));
+            }
+            if let Some(input) = json::get(&reply, "input") { args = input.clone(); }
+        }
+    }
+    if let Some(result) = control.mcp_tools.as_mut().and_then(|tools| tools.call_nested(name, &args))
+        .or_else(|| control.transport.as_mut().and_then(|transport| transport.execute_nested_mcp(name, &args))) {
+        return result.map(Answer::Value);
+    }
+    let registered = control.registry().and_then(|registry| registry.tool(name)).map(|tool|
+        matches!(json::get(tool, "builtin"), Some(Value::Bool(true))));
+    let builtin = registered.unwrap_or_else(|| native.iter().any(|item| json::text(item) == Some(name)));
+    let fixture = registered == Some(false) || matches!(control.fixture_tools(), Some(Value::Array(tools))
+        if tools.iter().any(|tool| value_field(tool, "name") == Some(name)));
+    let result = if builtin {
+        tools::run(name, &args)
+    } else if fixture {
+        let call = object([("type", text("toolCall")), ("name", text(name)), ("id", text(id)), ("arguments", args)]);
+        write_frame(object([("kind", text("tool")), ("callback", text(id)), ("toolCall", call.clone())])).map_err(String::from)?;
+        nested.started.push(text(id));
+        nested.tools.push((String::from(id), call));
+        return Ok(Answer::Started);
+    } else {
+        control.mcp_tools.as_mut().and_then(|tools| tools.call(name, &args))
+            .or_else(|| control.transport.as_mut().and_then(|transport| transport.execute_tool(name, id, &args)))
+    }.ok_or_else(|| format!("Tool {} not found", name))??;
+    let resolves = name == "bash" && builtin;
+    end_nested_tool(name, id, &args, result, resolves, &mut nested.usage, control).map(Answer::Value)
+}
+
+/// Waits for one of the calls a script has in flight to end.
+fn next_nested_call(nested: &mut NestedCalls, native: &[Value], control: &mut Control<'_>) -> Result<Answer, String> {
+    loop {
+        let ready = nested.waiting.iter().position(|(_, name, _)| !control.registry().is_some_and(|registry| registry.waits_for(name.as_str())));
+        if let Some(index) = ready {
+            let (id, name, args) = nested.waiting.remove(index);
+            match call_nested_tool(name.as_str(), id.as_str(), &args, native, nested, control) {
+                Ok(Answer::Value(value)) => return Ok(Answer::Ended(id, Ok(value))),
+                Ok(_) => continue,
+                Err(error) => return Ok(Answer::Ended(id, Err(error))),
+            }
+        }
+        control.watch_loadout = !nested.waiting.is_empty();
+        let reply = control.wait_any(&nested.started);
+        control.watch_loadout = false;
+        let reply = reply.map_err(String::from)?.ok_or_else(|| String::from("Operation aborted"))?;
+        let Some(id) = value_field(&reply, "callback").map(String::from) else { continue; };
+        nested.started.retain(|callback| json::text(callback) != Some(id.as_str()));
+        let result = match json::get(&reply, "result") {
+            Some(result) => Ok(result.clone()),
+            None => Err(String::from(value_field(&reply, "error").unwrap_or("Tool failed"))),
+        };
+        let Some(index) = nested.tools.iter().position(|(callback, _)| *callback == id) else {
+            return Ok(Answer::Ended(id, result));
+        };
+        let (_, call) = nested.tools.swap_remove(index);
+        let result = result.and_then(|result| end_nested_tool(value_field(&call, "name").unwrap_or(""), id.as_str(),
+            json::get(&call, "arguments").unwrap_or(&Value::Null), result, false, &mut nested.usage, control));
+        return Ok(Answer::Ended(id, result));
+    }
+}
+
+/// Applies the result hooks to a script's nested tool result and returns the value the script sees. With `resolves`,
+/// a failed call's structured value reaches the script too.
+fn end_nested_tool(name: &str, id: &str, args: &Value, mut result: Value, resolves: bool, usage: &mut Option<Value>,
+                   control: &mut Control<'_>) -> Result<Value, String> {
+    let mut is_error = matches!(json::get(&result, "isError"), Some(Value::Bool(true)));
+    apply_tool_result_hooks(name, id, args, &mut result, &mut is_error, control).map_err(String::from)?;
+    if let Some(next) = json::get(&result, "usage") {
+        *usage = Some(match usage.take() {
+            Some(previous) => combine_usage(previous, next),
+            None => next.clone(),
+        });
+    }
+    if control.aborted { return Err(String::from("Operation aborted")); }
+    if is_error && !(resolves && json::get(&result, "structuredContent").is_some()) { return Err(message_text(&result)); }
+    if let Some(value) = json::get(&result, "structuredContent") { return Ok(value.clone()); }
+    Ok(Value::Text(message_text(&result)))
+}
+
+/// Starts a script's checked `models.*` call with the provider's credentials. Failures are results, as from the provider.
+fn start_model_call(id: &str, request: &Value, session_id: Option<&str>, control: &mut Control<'_>) -> Result<Answer, String> {
+    let model = json::get(request, "model").unwrap_or(&Value::Null);
+    let method = value_field(request, "method").unwrap_or("");
+    let failed = |error: String| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis()).unwrap_or(0);
+        let output = if method == "models.classify" { ("answers", object([])) } else { ("output", Value::Array(Vec::new())) };
+        Answer::Value(object([("api", json::get(model, "api").cloned().unwrap_or(Value::Null)),
+            ("provider", json::get(model, "provider").cloned().unwrap_or(Value::Null)),
+            ("model", json::get(model, "id").cloned().unwrap_or(Value::Null)), output,
+            ("stopReason", text("error")), ("errorMessage", Value::Text(error)), ("timestamp", Value::Number(now.to_string()))]))
+    };
+    let images = matches!(json::get(request, "context").and_then(|context| json::get(context, "images")), Some(Value::Array(images)) if !images.is_empty());
+    let accepts = matches!(json::get(model, "input"), Some(Value::Array(input)) if input.iter().any(|kind| json::text(kind) == Some("image")));
+    if method == "models.classify" && images && !accepts {
+        return Ok(failed(format!("Model {}/{} does not accept image input", value_field(model, "provider").unwrap_or(""),
+            value_field(model, "id").unwrap_or(""))));
+    }
+    let mut request = request.clone();
+    if let (Value::Object(fields), Some(session_id)) = (&mut request, session_id) {
+        if let Some((_, Value::Object(options))) = fields.iter_mut().find(|(key, _)| key.as_str() == "options") {
+            options.push((String::from("sessionId"), text(session_id)));
+        }
+    }
+    let Some(fixture) = control.stream_fixture.as_mut() else { return Ok(failed(String::from("Models are unavailable"))); };
+    let prepared = match fixture(&object([("prepareModel", request)]), control.deferred) {
+        Ok(prepared) => prepared,
+        Err(error) => return Ok(failed(String::from(error))),
+    };
+    write_frame(object([("kind", text("model")), ("callback", text(id)),
+        ("run", json::get(&prepared, "callback").cloned().unwrap_or(Value::Null)),
+        ("args", json::get(&prepared, "args").cloned().unwrap_or(Value::Null))])).map_err(String::from)?;
+    Ok(Answer::Started)
 }
 
 fn tool_error(error: &str, terminate: bool) -> Value {
@@ -2210,6 +2441,9 @@ struct Control<'a> {
     pending_bash: Vec<Value>,
     passive_custom: Vec<Value>,
     tool_replies: Vec<Value>,
+    awaited: Vec<Value>,
+    /// Whether waiting for a callback also ends when the tool loadout changes.
+    watch_loadout: bool,
     routing_models: &'a [Value],
     prompt_preflights: Option<&'a mut usize>,
 }
@@ -2220,7 +2454,7 @@ impl<'a> Control<'a> {
     Self { deferred, faux, transport: None, mcp_tools: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, retry_cancelled: false,
         compaction_hooks, message_start_hook, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, summary_auth: None, summary_auth_callback: None, stream_fixture: None, compacting: false, compaction_only: false, compaction_aborted: false,
         keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(),
-        passive_custom: Vec::new(), tool_replies: Vec::new(), routing_models: &[], prompt_preflights: None }
+        passive_custom: Vec::new(), tool_replies: Vec::new(), awaited: Vec::new(), watch_loadout: false, routing_models: &[], prompt_preflights: None }
  }
 
  fn loadout_hook(&self, kind: &str) -> Option<Value> {
@@ -2420,6 +2654,26 @@ impl<'a> Control<'a> {
     self.wait_with_boundary(callback, None)
  }
 
+ fn registry(&self) -> Option<Registry<'_>> { self.tool_loadout.as_ref().and_then(Registry::new) }
+
+ fn fixture_tools(&self) -> Option<&Value> {
+    if self.transport.is_some() { return None; }
+    self.tool_loadout.as_ref().and_then(|loadout| json::get(loadout, "fixtureTools"))
+ }
+
+ /// Waits for the reply to any of `callbacks`, or for a new loadout while `watch_loadout` is set.
+ fn wait_any(&mut self, callbacks: &[Value]) -> Result<Option<Value>, &'static str> {
+    if let Some(index) = self.tool_replies.iter().position(|reply|
+        callbacks.iter().any(|callback| same_callback(Some(callback), json::get(reply, "callback")))) {
+        return Ok(Some(self.tool_replies.remove(index)));
+    }
+    if callbacks.is_empty() && !self.watch_loadout { return Err("no call to wait for"); }
+    self.awaited = callbacks.to_vec();
+    let reply = self.wait(Some(&Value::Null));
+    self.awaited.clear();
+    reply
+ }
+
  fn stream_routed_faux(&mut self, request: &Value) -> Result<Value, &'static str> {
     let model = json::get(request, "model").ok_or("expected model")?;
     let Some(Value::Array(messages)) = json::get(request, "context").and_then(|context| json::get(context, "messages")) else {
@@ -2456,7 +2710,8 @@ impl<'a> Control<'a> {
         if let Some(reply_id) = json::get(&reply, "callback") {
             if let Some(update) = json::get(&reply, "update") {
                 write_frame(object([("kind", text("event")), ("event", update.clone())]))?;
-            } else if same_callback(callback, Some(reply_id)) {
+            } else if same_callback(callback, Some(reply_id)) ||
+                self.awaited.iter().any(|callback| same_callback(Some(callback), Some(reply_id))) {
                 return Ok(Some(reply));
             } else if matches!(reply_id, Value::Text(_)) {
                 self.tool_replies.push(reply);
@@ -2580,6 +2835,7 @@ impl<'a> Control<'a> {
             Some("session.setToolLoadout") => {
                 let result = set_tool_loadout(self.tool_loadout, json::get(&reply, "params").unwrap_or(&Value::Null));
                 respond(id, result)?;
+                if self.watch_loadout { return Ok(Some(Value::Null)); }
             }
             Some("tool.run") => {
                 let params = json::get(&reply, "params").unwrap_or(&Value::Null);
@@ -2647,6 +2903,18 @@ fn set_tool_loadout(loadout: &mut Option<Value>, params: &Value) -> Result<Value
         }) { return Err("expected active model tool name"); }
     }
     let mut params = params.clone();
+    if json::get(&params, "registry").is_some() {
+        if let (Value::Object(fields), Some(previous)) = (&mut params, loadout.as_ref()) {
+            for key in ["codemodeOnly", "codemodeListed"] {
+                if fields.iter().any(|(name, _)| name.as_str() == key) { continue; }
+                if let Some(value) = json::get(previous, key) { fields.push((String::from(key), value.clone())); }
+            }
+        }
+        let hidden = prepare_codemode_loadout(&mut params);
+        let reply = object([("tools", json::get(&params, "tools").cloned().unwrap_or(Value::Null)), ("hidden", Value::Array(hidden))]);
+        *loadout = Some(params);
+        return Ok(reply);
+    }
     let mut model_tools = Value::Null;
     if matches!(json::get(&params, "nativeCodemode"), Some(Value::Bool(true))) &&
         tools.iter().any(|tool| value_field(tool, "name") == Some("codemode")) {

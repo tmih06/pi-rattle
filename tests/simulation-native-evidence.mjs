@@ -44,6 +44,22 @@ cover("9340-9777-auto-compaction-cancellation.test.ts", "session.autoCompact", [
     "reports matching error text as a failure",
     "reports an unrelated AbortError as a failure",
 ]);
+cover("agent-session-codemode.test.ts", ["tools.declaration", "session.setToolLoadout", "session.prompt"], [
+    "presents callable tools per codemode.mode",
+    "keeps a direct tool activated during a run declared in mode only until the codemode section lists it",
+    "lists the namespaces of codemode and deferred tools, and names only the codemode tools",
+    "says a tool only scripts reach is callable from a codemode script when the model calls it directly",
+    "lists a pending namespace as connecting, and a script's call to its tool waits for the tool",
+    "lists hidden direct tools with their guidelines whatever the budget, and shows them through api()",
+    "runs nested calls in parallel and returns only the script result",
+    "lists models and classifies with catalog auth, ignoring script-supplied fields",
+    "generates images with catalog auth and attaches them through image()",
+    "notes generated images that the script did not show",
+    "reports provider errors as results and invalid arguments as exceptions",
+]);
+cover("agent-session-codemode.test.ts", ["tools.declaration", "session.setToolLoadout"], [
+    "declares models only for the session's own codemode tool",
+]);
 cover("10285-mcp-tool-renderers.test.ts", "session.exportToHtml", ["renders them in HTML exports too"]);
 
 certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prompt"], [

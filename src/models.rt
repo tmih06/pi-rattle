@@ -112,6 +112,31 @@ impl Registry {
         self.extension(provider).and_then(|config| json::get(config, "streamCallback"))
     }
 
+    /// The provider's `models.classify` or `models.generateImages` implementation for `api`.
+    fn model_callback(&self, provider: &str, method: &str, api: &str) -> Option<&Value> {
+        let kind = if method == "models.classify" { "classifierCallbacks" } else { "imagesCallbacks" };
+        self.extension(provider).and_then(|config| json::get(config, kind)).and_then(|callbacks| json::get(callbacks, api))
+    }
+
+    /// Models of every type for scripts, and those whose provider has credentials.
+    pub fn typed_catalog(&self) -> Value {
+        object([("models", self.list()), ("available", Value::Array(self.configured_models().into_iter().cloned().collect()))])
+    }
+
+    fn configured_models(&self) -> Vec<&Value> {
+        let credentials = self.auth_path.as_ref().and_then(|path| storage::read(path, true).ok())
+            .map(Value::Object).unwrap_or(Value::Null);
+        self.models.iter().filter(|model| {
+            let provider = model.provider.as_str();
+            let oauth = self.extension(provider).and_then(|config| json::get(config, "oauthAuth"));
+            field(&model.fields, "api") == Some("pi-virtual")
+                || self.auth_callback(provider).is_some()
+                || matches!(oauth, Some(Value::Number(_))) &&
+                    json::get(&credentials, provider).is_some_and(|credential| field(credential, "type") == Some("oauth"))
+                || !matches!(self.auth(provider), Value::Null)
+        }).map(|model| &model.fields).collect()
+    }
+
     pub fn auth_status(&self, provider: &str) -> Result<Value, &'static str> {
         let config = self.extension(provider);
         let stored = match self.auth_path.as_ref() {
@@ -235,11 +260,14 @@ impl Registry {
         &self, request: &Value, resolve: F,
     ) -> Result<(Value, Vec<Value>), &'static str> {
         let requested = json::get(request, "model").ok_or("expected model")?;
-        let catalog = self.resolve(requested).ok_or("unknown model")?;
-        let model = if field(requested, "api").is_some() { requested } else { catalog };
+        let model = if field(requested, "api").is_some() && (field(request, "method").is_some() || self.resolve(requested).is_some()) { requested }
+            else { self.resolve(requested).ok_or("unknown model")? };
         let provider = field(model, "provider").ok_or("expected provider")?;
-        let callback = self.stream_callback(provider)
-            .ok_or("no stream implementation registered for provider")?;
+        let callback = match field(request, "method") {
+            Some(method) => self.model_callback(provider, method, field(model, "api").unwrap_or(""))
+                .ok_or("no implementation registered for model API")?,
+            None => self.stream_callback(provider).ok_or("no stream implementation registered for provider")?,
+        };
         let transcript = json::get(request, "context").cloned().ok_or("expected provider context")?;
         let options = json::get(request, "options").unwrap_or(&Value::Null);
         let auth_request = object([
@@ -342,8 +370,6 @@ impl Registry {
     }
 
     pub fn snapshot(&self) -> Value {
-        let credentials = self.auth_path.as_ref().and_then(|path| storage::read(path, true).ok())
-            .map(Value::Object).unwrap_or(Value::Null);
         let mut providers = Vec::new();
         for name in std::iter::once(&self.faux_provider).chain(self.configured.iter().chain(self.extensions.iter()).map(|entry| &entry.0)) {
             if providers.iter().any(|provider| field(provider, "id") == Some(name.as_str())) { continue; }
@@ -358,22 +384,14 @@ impl Registry {
             }
             providers.push(Value::Object(fields));
         }
-        let available = self.models.iter().filter(|model| {
-            let provider = model.provider.as_str();
-            let oauth = self.extension(provider).and_then(|config| json::get(config, "oauthAuth"));
-            is_chat(&model.fields) && (field(&model.fields, "api") == Some("pi-virtual")
-                || self.auth_callback(provider).is_some()
-                || matches!(oauth, Some(Value::Number(_))) &&
-                    json::get(&credentials, provider).is_some_and(|credential| field(credential, "type") == Some("oauth"))
-                || !matches!(self.auth(provider), Value::Null))
-        }).map(|model| model.fields.clone()).collect();
+        let available = self.configured_models().into_iter().filter(|model| is_chat(model)).cloned().collect();
         object([("models", self.list()), ("available", Value::Array(available)), ("providers", Value::Array(providers))])
     }
 
     pub fn register_provider(&mut self, params: &Value) -> Result<Value, &'static str> {
         let name = field(params, "provider").filter(|name| !name.trim().is_empty()).ok_or("expected provider ID")?;
         let Some(Value::Object(config)) = json::get(params, "config") else { return Err("expected provider config"); };
-        if config.iter().any(|(name, _)| !matches!(name.as_str(), "name" | "api" | "baseUrl" | "apiKey" | "models" | "headers" | "authHeader" | "streamCallback" | "authCallback" | "oauthAuth" | "oauthRefresh")) {
+        if config.iter().any(|(name, _)| !matches!(name.as_str(), "name" | "api" | "baseUrl" | "apiKey" | "models" | "headers" | "authHeader" | "streamCallback" | "classifierCallbacks" | "imagesCallbacks" | "authCallback" | "oauthAuth" | "oauthRefresh")) {
             return Err("unsupported provider config field");
         }
         self.compose(name, &Value::Object(config.clone()))?;

@@ -1,3 +1,4 @@
+import { getPackageDir } from "../../src/config.ts";
 import { createAssistantMessageEventStream, getCurrentSystemMessage, validateToolArguments } from "@earendil-works/pi-ai";
 import { runToolCall } from "@earendil-works/pi-agent-core";
 import type { AgentToolCall, AgentToolUpdateCallback, ThinkingLevel } from "@earendil-works/pi-agent-core";
@@ -36,7 +37,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     if (!state) throw new Error("Native simulation harness used outside a test");
     const tempDir = mkdtempSync(join(tmpdir(), "pi-rattle-suite-"));
-    const native = new NativeSimulation(process.env.PI_RATTLE_SIMULATION, tempDir);
+    const native = new NativeSimulation(process.env.PI_RATTLE_SIMULATION, tempDir, { ...process.env, PI_PACKAGE_DIR: getPackageDir() });
     state.sessions.push(native);
     let write = Promise.resolve<unknown>(undefined);
     let closing: Promise<void> | undefined;
@@ -174,11 +175,21 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 getAllModels: () => models };
         },
         registerProvider(provider: string, config: ProviderConfig) {
-            if (config.images || config.classifiers || config.oauth?.modifyModels ||
+            if (config.oauth?.modifyModels ||
                 config.refreshModels || config.getDefaultModelId) {
                 throw new Error("Unsupported native simulation: callable provider registration");
             }
-            const { streamSimple, oauth, ...fields } = config;
+            const { streamSimple, oauth, images, classifiers, ...fields } = config;
+            const register = (calls: Record<string, ((...args: any[]) => Promise<unknown>) | undefined>) =>
+                Object.fromEntries(Object.entries(calls).map(([api, call]) => {
+                    const callback = ++nextCallback;
+                    if (call) native.callbacks.set(callback, call);
+                    return [api, callback];
+                }));
+            const classifierCallbacks = register(Object.fromEntries(Object.entries(classifiers ?? {})
+                .map(([api, provider]) => [api, provider && ((...args: Parameters<typeof provider.classify>) => provider.classify(...args))])));
+            const imagesCallbacks = register(Object.fromEntries(Object.entries(images ?? {})
+                .map(([api, provider]) => [api, provider && ((...args: Parameters<typeof provider.generateImages>) => provider.generateImages(...args))])));
             const oauthAuth = oauth && ++nextCallback;
             const oauthRefresh = oauth && ++nextCallback;
             if (oauth && oauthAuth && oauthRefresh) {
@@ -198,7 +209,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             }
             write = write.then(async () => {
                 catalog = await native.request("models.registerProvider", { provider, config: {
-                    ...fields, streamCallback, oauthAuth, oauthRefresh,
+                    ...fields, streamCallback, oauthAuth, oauthRefresh, classifierCallbacks, imagesCallbacks,
                 } });
             });
             void write.catch(() => {});
@@ -343,6 +354,11 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
     const extensionTools = new Map<string, Parameters<ExtensionAPI["registerTool"]>[0]>();
     const builtins = new Map([...allToolNames].filter((name) => name !== "powershell")
         .map((name) => [name as string, createToolDefinition(name, tempDir)]));
+    if (options.nativeCodemode) {
+        builtins.set("codemode", { label: "codemode", ...await native.request("tools.declaration", "codemode"), execute: () => {
+            throw new Error("The native codemode tool runs in the native process");
+        } });
+    }
     const excluded = createToolNameMatcher(options.excludedToolNames ?? []);
     const allowed = options.allowedToolNames && createToolNameMatcher(options.allowedToolNames);
     const allowlistFiltersMcp = options.allowedToolNames?.length === 0 ||
@@ -430,9 +446,11 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
     let settledTriggers: CustomMessageEntryDraft[] | undefined;
     let declaredTools: ToolLoadout["declared"] = [];
     let hiddenDeclarations = new Set<string>();
-    const getExposure = (name: string) => extensionTools.get(name)?.exposure ?? "direct";
+    const getExposure = (name: string) => extensionTools.get(name)?.exposure ??
+        (name === "codemode" && options.nativeCodemode ? "model-only" : "direct");
     const activatable = (name: string) => enabled(name) && getExposure(name) !== "hidden" &&
         (!allowed || allowed(name) || (getExposure(name) !== "direct" && extensionTools.has("tool_search")));
+    const promptDefinition = (name: string) => extensionTools.get(name) ?? (options.tools ? undefined : builtins.get(name));
     function registeredTools() {
         const available = new Map<string, NonNullable<HarnessOptions["tools"]>[number] | Parameters<ExtensionAPI["registerTool"]>[0]>(
             options.tools ? tools : builtins,
@@ -455,13 +473,13 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             }),
             getExposure,
             getNamespace: (name) => extensionTools.get(name)?.namespace,
-            getPromptGuidelines: (name) => extensionTools.get(name)?.promptGuidelines ?? [],
+            getPromptGuidelines: (name) => promptDefinition(name)?.promptGuidelines ?? [],
         };
     }
     const extensionErrorListeners = new Set<(error: ExtensionError) => void>();
     const getAllTools = () => nativeMcpTools?.all ?? registeredTools().map((tool) => ({
         ...tool, exposure: getExposure(tool.name), namespace: extensionTools.get(tool.name)?.namespace,
-        promptGuidelines: extensionTools.get(tool.name)?.promptGuidelines,
+        promptGuidelines: promptDefinition(tool.name)?.promptGuidelines,
     }));
     function reportExtensionError(event: string, cause: unknown, extensionPath = "<inline>") {
         const error = cause instanceof Error ? cause.message : String(cause);
@@ -475,7 +493,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         hiddenTools: [...hiddenDeclarations],
         toolSnippets: Object.fromEntries([...builtins, ...extensionTools].flatMap(([name, tool]) =>
             tool.promptSnippet ? [[name, tool.promptSnippet]] : [])),
-        toolGuidelines: Object.fromEntries([...extensionTools].flatMap(([name, tool]) =>
+        toolGuidelines: Object.fromEntries([...(options.tools ? [] : builtins), ...extensionTools].flatMap(([name, tool]) =>
             tool.promptGuidelines ? [[name, tool.promptGuidelines]] : [])),
     });
     let basePromptOptions = buildPromptOptions();
@@ -500,19 +518,31 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         });
         basePromptOptions = buildPromptOptions();
         systemPrompt = buildSystemPrompt({ ...basePromptOptions, selectedTools: declarations.map(({ name }) => name) });
-        const params = { tools: declarations, persistToolDeclarations: true, nativeCodemode: options.nativeCodemode,
-            fixtureTools: options.nativeCodemode ? declarations.filter(({ builtin }) => !builtin) : undefined,
+        const params = { tools: declarations, persistToolDeclarations: true, registry: options.nativeCodemode ? {
+                tools: getAllTools().map((tool) => ({
+                    name: tool.name, description: tool.description, parameters: tool.parameters, outputSchema: tool.outputSchema,
+                    promptGuidelines: tool.promptGuidelines, exposure: tool.exposure, namespace: tool.namespace,
+                    builtin: !options.tools && !extensionTools.has(tool.name),
+                })),
+                pending: [...pendingNamespaces.values()].map(({ namespace }) => namespace),
+            } : undefined,
             modelTools: declarations.filter(({ name }) => !hiddenDeclarations.has(name)),
             systemPrompt, missingTool: missingToolCallback, ...toolHookIds,
             turnStart: turnStartCallback, turnEnd: turnEndCallback, beforeSettle: beforeSettleCallback,
             agentStart: agentStartCallback, agentEnd: agentEndCallback, context: contextCallbacks, routeModel: routeModelCallback, prepareRequest: prepareRequestCallback };
         write = write.then(async () => {
-            const modelTools = await (setup ? native.setup("session.setToolLoadout", params) : native.request("session.setToolLoadout", params));
-            if (options.nativeCodemode && modelTools) {
-                declaredTools = declaredTools.map((tool) => ({
-                    ...tool, description: modelTools.find(({ name }: { name: string }) => name === tool.name)?.description ?? tool.description,
-                }));
-            }
+            const request = (params: object) =>
+                setup ? native.setup("session.setToolLoadout", params) : native.request("session.setToolLoadout", params);
+            const loadout = await request(params);
+            if (!options.nativeCodemode) return;
+            declaredTools = declaredTools.map((tool) => ({
+                ...tool, description: loadout.tools.find(({ name }: { name: string }) => name === tool.name)?.description ?? tool.description,
+            }));
+            if (loadout.hidden.length === hiddenDeclarations.size) return;
+            hiddenDeclarations = new Set(loadout.hidden);
+            basePromptOptions = buildPromptOptions();
+            systemPrompt = buildSystemPrompt({ ...basePromptOptions, selectedTools: declarations.map(({ name }) => name) });
+            await request({ ...params, systemPrompt });
         });
         void write.catch(() => {});
     }
@@ -651,7 +681,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             while (pendingPrompts.size) await Promise.allSettled([...pendingPrompts]);
         },
         state: {
-            get tools() { return nativeMcpTools?.modelTools ?? declaredTools; },
+            get tools() { return nativeMcpTools?.modelTools ?? (declaredTools.length || bridgedTools ? declaredTools : getToolLoadout().declared); },
             get model() { return model; },
             set model(next: Model | undefined) {
                 model = next;
@@ -969,6 +999,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 pendingNamespaces.set(namespace.name, entry);
                 const finish = () => {
                     if (pendingNamespaces.get(namespace.name) === entry) pendingNamespaces.delete(namespace.name);
+                    if (options.nativeCodemode && extensionsInstalled) applyToolLoadout();
                 };
                 void entry.ready.then(finish, finish);
             },
@@ -1445,7 +1476,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         } else if (reloading) {
             await native.request("extension.setMessageEndHook", null);
         }
-        if (startHandlers.size > 0) {
+        if (startHandlers.size > 0 || options.nativeCodemode) {
             const id = ++nextCallback;
             native.callbacks.set(id, async (input: BeforeAgentStartEvent) => {
                 const systemPromptOptions = structuredClone(basePromptOptions);
@@ -1487,7 +1518,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         }
     }
     await installExtensions();
-    if (!options.tools && !options.nativeMcpServers && !options.nativeCodemode && !bridgedTools) applyToolLoadout(true);
+    if (!options.tools && !options.nativeMcpServers && !options.nativeCodemode && !bridgedTools && !options.initialActiveToolNames?.includes("codemode")) applyToolLoadout(true);
     await write;
     function enqueue(method: string, responses: Parameters<Harness["setResponses"]>[0]) {
         const steps = responses.map((response) => {
@@ -2080,9 +2111,9 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
                 }
                 if (overrides.codemode) {
                     modelSettings = { ...modelSettings, codemode: { ...modelSettings.codemode, ...overrides.codemode } };
-                    if (extensionTools.size > 0) applyToolLoadout();
                 }
                 write = write.then(async () => { compactionSettings = await native.request("session.applySettings", overrides); });
+                if (overrides.codemode && (extensionTools.size > 0 || options.nativeCodemode)) applyToolLoadout();
                 void write.catch(() => {});
             },
         }, {

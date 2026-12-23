@@ -37,6 +37,10 @@ export class NativeSimulation {
                     void this.#answerCallback(response);
                     return;
                 }
+                if (response.kind === "model") {
+                    void this.#answerModel(response);
+                    return;
+                }
                 if (response.kind === "tool") {
                     void this.#answerTool(response);
                     return;
@@ -113,6 +117,18 @@ export class NativeSimulation {
             reply = JSON.stringify({ callback, error: "Simulation callback failed", message: error instanceof Error ? error.message : String(error) });
         }
         if (!this.#fault) this.#child.stdin.write(reply + "\n");
+    }
+
+    async #answerModel({ callback, run, args }) {
+        let reply;
+        try {
+            const call = this.callbacks.get(run);
+            if (!call) throw new Error("Unknown simulation callback");
+            reply = { callback, result: await call(...args) };
+        } catch (error) {
+            reply = { callback, error: error instanceof Error ? error.message : String(error) };
+        }
+        if (!this.#fault) this.#child.stdin.write(JSON.stringify(reply) + "\n");
     }
 
     async #answerTool({ callback, toolCall }) {

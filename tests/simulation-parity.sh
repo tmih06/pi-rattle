@@ -349,13 +349,17 @@ sed -i '/it("reports script failures as results that keep partial output and the
         s/^[[:space:]]*\]);$/        ], true);/
         s/harness.session.setActiveToolsByName(/await harness.session.setActiveToolsByName(/
     };
-    s/async function setup(extensionFactories?: HarnessOptions\["extensionFactories"\])/async function setup(extensionFactories?: HarnessOptions["extensionFactories"], nativeCodemode = false)/;
+    s/async function setup(extensionFactories?: HarnessOptions\["extensionFactories"\])/async function setup(extensionFactories?: HarnessOptions["extensionFactories"], nativeCodemode = true)/;
     s/extensionFactories: \[createCodemodeExtension(), registerTools/nativeCodemode, extensionFactories: [...(nativeCodemode ? [] : [createCodemodeExtension()]), registerTools/' "$codemode"
 sed -i '/it("marks where each text item starts/,/const harness = await setup();/s/const harness = await setup();/const harness = await createHarness({ initialActiveToolNames: ["codemode"] }); harnesses.push(harness);/' "$codemode"
 sed -i -e '/it("resolves bash calls to structured results/,/harnesses.push(harness);/{ /extensionFactories: \[createCodemodeExtension()\],/d; }' \
     -e '/it("resolves read calls to text/,/harnesses.push(harness);/{ /extensionFactories: \[createCodemodeExtension()\],/d; }' "$codemode"
 sed -i '/^\s*it("applies the timeout_ms option/,/^\s*it("resolves bash calls/{ /^\s*it("resolves bash calls/!d; }' "$codemode"
 sed -i '/^describe("codemode options and store"/,$ { /extensionFactories: \[createCodemodeExtension()\],/d; }' "$codemode"
+sed -i '/it("presents callable tools per codemode.mode"/,/^\t});/s/harness.session.setActiveToolsByName(/await harness.session.setActiveToolsByName(/' "$codemode"
+sed -i '/^describe("codemode models"/,$ { s/initialActiveToolNames: \["codemode"\],/initialActiveToolNames: ["codemode"], nativeCodemode: true,/;
+    s/harness.session.setActiveToolsByName(/await harness.session.setActiveToolsByName(/;
+    s/expect(harness.session.getSessionStats()/expect((await harness.session.getSessionStats())/; }' "$codemode"
 sed -i -e 's|from "../../src/extensions/codemode/execute.ts"|from "./simulation-codemode-store.ts"|' \
     -e '/runs without a session/,/^\s*});/{ /const tool = createCodemodeTool();/d; s/await tool.execute("direct", { code: increment })/await runSessionless(increment)/; }' \
     -e 's/it("folds store entries from the root, ignoring malformed data", () => {/it("folds store entries from the root, ignoring malformed data", async () => {/' \

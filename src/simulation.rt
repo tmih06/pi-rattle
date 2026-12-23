@@ -6,6 +6,8 @@ mod cli;
 mod cli_files;
 mod base64;
 mod codemode;
+mod codemode_models;
+mod codemode_section;
 mod color;
 mod context_files;
 mod credentials;
@@ -670,10 +672,10 @@ fn main() -> u8 {
             "session.prompt" => {
                 match selected_model.as_ref() {
                     Some(model) => {
-                        if field(model, "api") == Some("pi-virtual") {
-                            session.set_routing_models(registry.as_ref().unwrap().list());
-                        }
-                        session.prompt(&params, &mut faux, model, thinking_level, &mut deferred, journal.as_mut())
+                        let registry = registry.as_ref().unwrap();
+                        if field(model, "api") == Some("pi-virtual") { session.set_routing_models(registry.list()); }
+                        let mut stream = |params: &Value, deferred: &mut VecDeque<Value>| stream_fixture(registry, params, deferred);
+                        session.prompt(&params, &mut faux, model, thinking_level, &mut deferred, journal.as_mut(), &mut stream)
                             .map_err(|message| ("SESSION", message))
                     }
                     None => Err(("SESSION", "No model selected.")),
@@ -720,6 +722,14 @@ fn main() -> u8 {
                 ]);
                 io::write_all(1, json::stringify_record(&frame).as_bytes()).is_ok()
             }).map_err(|message| ("PROVIDER", message)),
+            "tools.declaration" => json::text(&params).and_then(|name| {
+                let Value::Object(mut tool) = tools::declaration(name)? else { return None; };
+                if name == "codemode" {
+                    tool.insert(0, (String::from("description"), Value::Text(codemode::description(true))));
+                }
+                tool.insert(0, (String::from("name"), simulation_text(name)));
+                Some(Value::Object(tool))
+            }).ok_or(("PARAMS", "expected built-in tool name")),
             "tool.run" => {
                 let name = json::get(&params, "name").and_then(json::text).unwrap_or("");
                 let args = json::get(&params, "arguments").unwrap_or(&Value::Null);
@@ -884,6 +894,13 @@ fn summarize_faux_branch(session: &mut agent::Session, params: &Value, model: &V
 fn stream_fixture(registry: &models::Registry, params: &Value, deferred: &mut VecDeque<Value>) -> Result<Value, &'static str> {
     if let Some(request) = json::get(params, "resolveAuth") {
         return resolve_model_auth(registry, field(request, "provider").ok_or("expected provider ID")?, request, deferred);
+    }
+    if json::get(params, "modelCatalog").is_some() { return Ok(registry.typed_catalog()); }
+    if let Some(request) = json::get(params, "prepareModel") {
+        let (callback, args) = registry.stream_fixture(request, |provider, request| resolve_model_auth(registry, provider, request, deferred))?;
+        let Value::Object(mut frame) = callback else { return Err("expected model callback"); };
+        frame.push((String::from("args"), Value::Array(args)));
+        return Ok(Value::Object(frame));
     }
     registry.stream_fixture(params, |provider, request| resolve_model_auth(registry, provider, request, deferred))
         .and_then(|(callback, args)| fixture_callback(&callback, "callback", args, deferred))
