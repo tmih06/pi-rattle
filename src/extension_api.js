@@ -1538,9 +1538,9 @@ return {
     },
     load,
     call: async (method, args) => methods[method](args),
-    /** Waits for the next timer, and says whether there was one. */
+    /** Waits for the next timer, or for the user to end the run, and says whether there is something to wait for. */
     wait() {
-        const ms = pi.due();
+        const ms = pi.due() ?? (run && !run.signal.aborted && host("listens") ? 1000 : undefined);
         if (ms === undefined) return false;
         if (host("wait", { ms }) === false) run?.controller.abort();
         pi.tick();

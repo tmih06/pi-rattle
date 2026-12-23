@@ -1,0 +1,360 @@
+#![dialect(Rust)]
+
+// `pi mcp`: adds, removes and checks MCP servers, and signs in to them, without a session.
+
+use crate::json::{self, Value};
+use crate::mcp::{self, CheckError, SignIn, SignInPrompt};
+use crate::mcp_config::{self, Entry, Loaded};
+use crate::trust;
+use crate::wire::field;
+use std::fs;
+use std::io::{self, IsTerminal};
+use std::path::PathBuf;
+use std::string::{String, ToString};
+use std::sync::{mpsc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+const HINT: &str = "Use \"pi mcp --help\" for usage.";
+
+fn log(line: &str) { crate::write(1, &format!("{}\n", line)); }
+
+fn error(line: &str) -> u8 {
+    crate::write(2, &format!("{}\n", line));
+    1
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Flag, Value, List }
+
+#[derive(Default)]
+struct Options<'a> {
+    positional: Vec<&'a str>,
+    flags: Vec<&'a str>,
+    values: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Options<'a> {
+    /// Reads `--name value` options. `--` ends them, and so do `most` other arguments.
+    fn parse(args: &'a [String], known: &[(&str, Kind)], most: usize) -> Result<Self, u8> {
+        let mut options = Self::default();
+        let mut index = 0;
+        while index < args.len() {
+            let typed = args[index].as_str();
+            let arg = if typed == "-l" { "--local" } else { typed };
+            if arg == "--" || options.positional.len() >= most {
+                options.positional.extend(args[index + usize::from(arg == "--")..].iter().map(String::as_str));
+                break;
+            }
+            index += 1;
+            let Some(name) = arg.strip_prefix("--") else { options.positional.push(arg); continue; };
+            let Some((_, kind)) = known.iter().find(|(key, _)| *key == name) else {
+                return Err(error(&format!("Unknown option {}.\n{}", typed, HINT)));
+            };
+            if *kind == Kind::Flag { options.flags.push(name); continue; }
+            let Some(value) = args.get(index) else { return Err(error(&format!("{} needs a value.", arg))); };
+            index += 1;
+            if *kind == Kind::Value { options.values.retain(|(key, _)| *key != name); }
+            options.values.push((name, value));
+        }
+        Ok(options)
+    }
+
+    fn has(&self, name: &str) -> bool { self.flags.contains(&name) }
+
+    fn value(&self, name: &str) -> Option<&'a str> { self.values.iter().find(|(key, _)| *key == name).map(|(_, value)| *value) }
+
+    /// The `KEY=VALUE` pairs of an option.
+    fn pairs(&self, name: &str) -> Result<Vec<(String, Value)>, u8> {
+        let mut pairs = Vec::new();
+        for (_, pair) in self.values.iter().filter(|(key, _)| *key == name) {
+            let Some((key, value)) = pair.split_once('=').filter(|(key, _)| !key.is_empty()) else {
+                return Err(error(&format!("--{} expects KEY=VALUE, got \"{}\".", name, pair)));
+            };
+            json::set_entry(&mut pairs, String::from(key), Value::Text(String::from(value)));
+        }
+        Ok(pairs)
+    }
+}
+
+/// Runs `pi mcp` with the arguments after it.
+pub fn run(args: &[String], agent: &PathBuf, cwd: &PathBuf) -> u8 {
+    let command = args.first().map_or("help", String::as_str);
+    if command == "help" || args.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) {
+        crate::write(1, include_str!("mcp_help.txt"));
+        return 0;
+    }
+    let result = match command {
+        "add" => add(&args[1..], agent, cwd),
+        "remove" => remove(&args[1..], agent, cwd),
+        "list" => list(&args[1..], agent, cwd),
+        "login" | "logout" => sign(command, &args[1..], agent, cwd),
+        _ => Err(error(&format!("Unknown mcp command \"{}\".\n{}", command, HINT))),
+    };
+    result.map_or_else(|code| code, |code| code)
+}
+
+fn is_trusted(agent: &PathBuf, cwd: &PathBuf) -> bool { matches!(trust::decision(agent, cwd), Ok(Some(true))) }
+
+/// The servers, and a note if the project's are left out.
+fn load(agent: &PathBuf, cwd: &PathBuf) -> (Loaded, Option<String>) {
+    let trusted = is_trusted(agent, cwd);
+    let project = mcp_config::project_file(cwd);
+    let note = (!trusted && fs::metadata(&project).is_ok()).then(||
+        format!("{} is ignored because the project is not trusted. Start pi in the project to trust it.", mcp_config::shown(&project)));
+    (mcp_config::load(agent, cwd, trusted), note)
+}
+
+fn number(text: &str) -> Value {
+    match text.trim().parse::<f64>() {
+        Ok(number) if number.is_finite() => Value::Number(number.to_string()),
+        _ => Value::Null,
+    }
+}
+
+fn add(args: &[String], agent: &PathBuf, cwd: &PathBuf) -> Result<u8, u8> {
+    const HTTP: [&str; 7] = ["header", "bearer-token-env-var", "oauth-client-id", "oauth-client-secret", "oauth-callback-port",
+        "oauth-client-name", "oauth-client-registration"];
+    let mut known = vec![("local", Kind::Flag), ("url", Kind::Value), ("env", Kind::List), ("cwd", Kind::Value),
+        ("exposure", Kind::Value), ("description", Kind::Value)];
+    known.extend(HTTP.map(|name| (name, if name == "header" { Kind::List } else { Kind::Value })));
+    let options = Options::parse(args, &known, 2)?;
+    let url = options.value("url");
+    let name = options.positional.first().copied().unwrap_or("");
+    let command = options.positional.get(1..).unwrap_or(&[]);
+    if name.is_empty() || url.is_none() == command.is_empty() {
+        return Err(error(&format!("Usage: pi mcp add <server> [options] (--url <url> | -- <command> [args...])\n{}", HINT)));
+    }
+    let foreign: &[&str] = if url.is_none() { &HTTP } else { &["env", "cwd"] };
+    if let Some(option) = foreign.iter().find(|option| options.value(option).is_some()) {
+        return Err(error(&format!("--{} only applies to {}.", option, if url.is_none() { "HTTP servers (--url)" } else { "stdio servers" })));
+    }
+    let text = |value: &str| Value::Text(String::from(value));
+    let mut config = Vec::new();
+    let mut put = |key: &str, value: Value| config.push((String::from(key), value));
+    if let Some(url) = url {
+        let mut headers = options.pairs("header")?;
+        if let Some(name) = options.value("bearer-token-env-var") {
+            json::set_entry(&mut headers, String::from("Authorization"), Value::Text(format!("Bearer ${{{}}}", name)));
+        }
+        let mut oauth = Vec::new();
+        for (option, key) in [("oauth-client-id", "clientId"), ("oauth-client-secret", "clientSecret"), ("oauth-callback-port", "callbackPort"),
+            ("oauth-client-name", "clientName"), ("oauth-client-registration", "clientRegistration")] {
+            if let Some(value) = options.value(option) { oauth.push((String::from(key), if key == "callbackPort" { number(value) } else { text(value) })); }
+        }
+        put("url", text(url));
+        if !headers.is_empty() { put("headers", Value::Object(headers)); }
+        if !oauth.is_empty() { put("oauth", Value::Object(oauth)); }
+    } else {
+        let env = options.pairs("env")?;
+        put("command", text(command[0]));
+        if command.len() > 1 { put("args", Value::Array(command[1..].iter().map(|arg| text(arg)).collect())); }
+        if !env.is_empty() { put("env", Value::Object(env)); }
+        if let Some(cwd) = options.value("cwd") { put("cwd", text(cwd)); }
+    }
+    for key in ["exposure", "description"] { if let Some(value) = options.value(key) { put(key, text(value)); } }
+    let config = mcp_config::validate(name, &Value::Object(config)).map_err(|problem| error(&problem))?;
+
+    let project = options.has("local");
+    let path = if project { mcp_config::project_file(cwd) } else { mcp_config::global_file(agent) };
+    let shown = mcp_config::shown(&path);
+    let replaced = mcp_config::add(&path, name, &config).map_err(|problem| error(&format!("Could not update {}: {}", shown, problem)))?;
+    log(&format!("{} {} MCP server \"{}\" in {}.", if replaced { "Replaced" } else { "Added" }, if project { "project" } else { "global" }, name, shown));
+    if project && !is_trusted(agent, cwd) {
+        log(&format!("The project is not trusted, so {} is ignored until you start pi in the project and trust it.", shown));
+    }
+    log(&if mcp::uses_oauth(&config) { format!("Check it with: pi mcp list. If it requires sign-in: pi mcp login {}", name) }
+        else { String::from("Check it with: pi mcp list") });
+    Ok(0)
+}
+
+fn remove(args: &[String], agent: &PathBuf, cwd: &PathBuf) -> Result<u8, u8> {
+    let options = Options::parse(args, &[("local", Kind::Flag)], usize::MAX)?;
+    let [name] = options.positional.as_slice() else { return Err(error(&format!("Usage: pi mcp remove <server> [-l]\n{}", HINT))); };
+    let (scope, path) = if options.has("local") { ("project", mcp_config::project_file(cwd)) } else { ("global", mcp_config::global_file(agent)) };
+    let shown = mcp_config::shown(&path);
+    if mcp_config::remove(&path, name).map_err(|problem| error(&format!("Could not update {}: {}", shown, problem)))? {
+        log(&format!("Removed {} MCP server \"{}\" from {}.", scope, name, shown));
+        return Ok(0);
+    }
+    let elsewhere = mcp_config::load(agent, cwd, true).servers.into_iter().find(|server| server.name == *name && server.scope != scope)
+        .map_or(String::new(), |server| format!(" It is defined in {}{}.", server.source, if server.scope == "project" { "; use --local" } else { "; omit --local" }));
+    Err(error(&format!("No {} MCP server named \"{}\" in {}.{}", scope, name, shown, elsewhere)))
+}
+
+fn list(args: &[String], agent: &PathBuf, cwd: &PathBuf) -> Result<u8, u8> {
+    let options = Options::parse(args, &[("json", Kind::Flag)], usize::MAX)?;
+    if !options.positional.is_empty() { return Err(error(&format!("Usage: pi mcp list [--json]\n{}", HINT))); }
+    let (loaded, note) = load(agent, cwd);
+    let checks: Vec<_> = loaded.servers.iter().map(|entry| entry.enabled().then(|| {
+        let (agent, cwd, entry) = (agent.clone(), cwd.clone(), entry.clone());
+        thread::spawn(move || mcp::check(&agent, &cwd, &entry))
+    })).collect();
+    let text = |value: &str| Value::Text(String::from(value));
+    let mut reports = Vec::new();
+    for (entry, check) in loaded.servers.iter().zip(checks) {
+        let check = check.map(|check| check.join().unwrap_or_else(|_| Err(CheckError::Failed(String::from("MCP discovery worker failed")))));
+        let (state, tools, resources, problem) = match check {
+            None => ("disabled", Vec::new(), false, None),
+            Some(Ok((tools, resources))) => ("connected", tools, resources, None),
+            Some(Err(CheckError::NeedsSignIn(_))) => ("needs-auth", Vec::new(), false, None),
+            Some(Err(CheckError::Failed(problem))) => ("failed", Vec::new(), false, Some(problem)),
+        };
+        let names: Vec<&str> = tools.iter().filter_map(|tool| field(tool, "name")).collect();
+        let own: Vec<(String, Value)> = names.iter().map(|name| (*name, mcp::exposure(&entry.config, name).unwrap_or("codemode")))
+            .filter(|(_, exposure)| *exposure != entry.exposure()).map(|(name, exposure)| (String::from(name), text(exposure))).collect();
+        let mut report = Vec::new();
+        let mut put = |key: &str, value: Value| report.push((String::from(key), value));
+        put("name", text(&entry.name));
+        put("scope", text(entry.scope));
+        put("source", text(&entry.source));
+        if let Some(file) = &entry.changed_by { put("override", text(file)); }
+        put("enabled", Value::Bool(entry.enabled()));
+        put("exposure", text(entry.exposure()));
+        put("transport", Value::Text(entry.transport()));
+        if let Some(provider) = entry.provider() { put("authProvider", text(provider)); }
+        put("state", text(state));
+        put("tools", Value::Array(names.into_iter().map(text).collect()));
+        if !own.is_empty() { put("toolExposure", Value::Object(own)); }
+        if resources { put("resources", Value::Bool(true)); }
+        if let Some(problem) = problem { put("error", Value::Text(problem)); }
+        reports.push(Value::Object(report));
+    }
+    let failed = !loaded.errors.is_empty() || reports.iter().any(|report| !matches!(field(report, "state"), Some("connected" | "disabled")));
+    if options.has("json") {
+        let errors = loaded.errors.iter().map(|error| text(error)).collect();
+        let mut result = vec![(String::from("servers"), Value::Array(reports)), (String::from("errors"), Value::Array(errors))];
+        if let Some(note) = note { result.push((String::from("note"), Value::Text(note))); }
+        log(&json::stringify_pretty(&Value::Object(result)));
+        return Ok(u8::from(failed));
+    }
+    if reports.is_empty() && loaded.errors.is_empty() {
+        log(&format!("No MCP servers configured. Add them to {} or .pi/mcp.json.", mcp_config::shown(&mcp_config::global_file(agent))));
+    }
+    for report in &reports { describe(report); }
+    for error in &loaded.errors { log(&format!("config error: {}", error)); }
+    if let Some(note) = note { log(&note); }
+    Ok(u8::from(failed))
+}
+
+fn describe(report: &Value) {
+    let part = |key: &str| field(report, key).unwrap_or("");
+    let tools: Vec<&str> = match json::get(report, "tools") { Some(Value::Array(tools)) => tools.iter().filter_map(json::text).collect(), _ => Vec::new() };
+    let state = match part("state") {
+        "connected" => format!("connected, {} tool{}", tools.len(), if tools.len() == 1 { "" } else { "s" }),
+        "needs-auth" => String::from("needs sign-in"),
+        state => String::from(state),
+    };
+    log(&format!("{}: {} ({}, {})", part("name"), state, part("exposure"), part("scope")));
+    log(&format!("  {}", part("transport")));
+    if let Some(file) = field(report, "override") { log(&format!("  project override: {}", file)); }
+    if part("state") == "needs-auth" {
+        log(&match field(report, "authProvider") {
+            Some(provider) => format!("  sign in with: /login {} in pi", provider),
+            None => format!("  sign in with: pi mcp login {}", part("name")),
+        });
+    }
+    if !tools.is_empty() {
+        let own = json::get(report, "toolExposure").unwrap_or(&Value::Null);
+        let shown: Vec<String> = tools.iter().map(|tool| field(own, tool).map_or(String::from(*tool), |exposure| format!("{} [{}]", tool, exposure))).collect();
+        log(&format!("  tools: {}", shown.join(", ")));
+    }
+    if json::get(report, "resources").is_some() { log("  offers resources"); }
+    if let Some(error) = field(report, "error") { log(&format!("  {}", error.replace('\n', "\n  "))); }
+}
+
+/// The edits that make one name of another.
+fn distance(left: &str, right: &str) -> usize {
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    for (row, ch) in left.chars().enumerate() {
+        let mut current = vec![row + 1];
+        for (column, other) in right.iter().enumerate() {
+            current.push((previous[column + 1] + 1).min(current[column] + 1).min(previous[column] + usize::from(ch != *other)));
+        }
+        previous = current;
+    }
+    previous[right.len()]
+}
+
+fn sign(command: &str, args: &[String], agent: &PathBuf, cwd: &PathBuf) -> Result<u8, u8> {
+    let (loaded, note) = load(agent, cwd);
+    let known = [("local", Kind::Flag), ("timeout", Kind::Value)];
+    let options = Options::parse(args, if command == "login" { &known } else { &known[..1] }, usize::MAX)?;
+    let [name] = options.positional.as_slice() else { return Err(error(&format!("Usage: pi mcp {} <server> [-l]\n{}", command, HINT))); };
+    let Some(entry) = loaded.servers.iter().find(|server| server.name == *name) else {
+        let names: Vec<&str> = loaded.servers.iter().map(|server| server.name.as_str()).collect();
+        let suggestion = names.iter().find(|known| distance(known, name) <= 2).map_or(String::new(), |known| format!(" Did you mean \"{}\"?", known));
+        return Err(error(&format!("No MCP server named \"{}\".{}{} Configured: {}.", name, suggestion, note.map_or(String::new(), |note| format!(" {}", note)),
+            if names.is_empty() { String::from("none") } else { names.join(", ") })));
+    };
+    if options.has("local") && entry.scope != "project" {
+        return Err(error(&format!("MCP server \"{}\" is defined in {}, not in the project; omit --local.", name, entry.source)));
+    }
+    if let Some(provider) = entry.provider() {
+        return Err(error(&format!("MCP server \"{}\" uses the credentials of provider \"{}\". Run \"pi auth {} {}\".", name, provider, command, provider)));
+    }
+    if !mcp::uses_oauth(&entry.config) {
+        return Err(error(&format!("MCP server \"{}\" does not use OAuth. Only HTTP servers without an Authorization header do.", name)));
+    }
+    if command == "logout" {
+        let removed = mcp::forget_credentials(agent, entry).map_err(error)?;
+        log(&format!("{} MCP server \"{}\".", if removed { "Signed out of" } else { "No stored credentials for" }, name));
+        return Ok(0);
+    }
+    let seconds = options.value("timeout").map_or(Some(300.0), |value| value.trim().parse::<f64>().ok());
+    let Some(seconds) = seconds.filter(|seconds| seconds.is_finite() && *seconds > 0.0) else {
+        return Err(error("--timeout must be a positive number of seconds."));
+    };
+    login(entry, seconds, agent, cwd)
+}
+
+/// Shows the address on the terminal, where the user can paste the one that the browser was sent to.
+struct Console<'a> { name: &'a str, answer: Mutex<Option<mpsc::Receiver<Option<String>>>> }
+
+impl SignInPrompt for Console<'_> {
+    fn cancelled(&self) -> bool { false }
+
+    fn open(&self, url: &str) {
+        log(&format!("Sign in to MCP server \"{}\" in your browser:\n{}", self.name, url));
+        mcp::open_browser(url);
+        if !io::stdin().is_terminal() { return; }
+        crate::write(2, "If the browser cannot reach this machine, paste the URL it was redirected to: ");
+        let (send, receive) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut line = String::new();
+            let result = io::stdin().read_line(&mut line).ok().filter(|count| *count > 0).map(|_| line);
+            let _ = send.send(result);
+        });
+        if let Ok(mut answer) = self.answer.lock() { *answer = Some(receive); }
+    }
+
+    fn pasted(&self) -> Option<Option<String>> { self.answer.lock().ok()?.as_ref()?.try_recv().ok() }
+}
+
+fn login(entry: &Entry, seconds: f64, agent: &PathBuf, cwd: &PathBuf) -> Result<u8, u8> {
+    let name = entry.name.as_str();
+    // The answer to a connection says whether a sign-in is needed, and what for.
+    let challenge = match mcp::check(agent, cwd, entry) {
+        Ok((tools, _)) => {
+            log(&format!("Already signed in to MCP server \"{}\" ({} tools).", name, tools.len()));
+            return Ok(0);
+        }
+        Err(CheckError::NeedsSignIn(challenge)) => challenge,
+        Err(CheckError::Failed(problem)) => return Err(error(&format!("MCP server \"{}\" failed to connect: {}", name, problem))),
+    };
+    let prompt = Console { name, answer: Mutex::new(None) };
+    let deadline = Instant::now() + Duration::from_millis((seconds * 1000.0).min(1e12) as u64);
+    mcp::sign_in(agent, entry, &challenge, &SignIn { deadline, prompt: &prompt }).map_err(|problem| error(&if mcp::is_cancelled(problem) {
+        format!("Sign-in to MCP server \"{}\" was cancelled or not completed within {} seconds.", name, seconds.round())
+    } else { format!("Sign-in to MCP server \"{}\" failed: {}", name, problem) }))?;
+    match mcp::check(agent, cwd, entry) {
+        Ok((tools, _)) => {
+            log(&format!("Signed in to MCP server \"{}\" ({} tools).", name, tools.len()));
+            Ok(0)
+        }
+        Err(CheckError::NeedsSignIn(_)) => Err(error(&format!("Signed in, but MCP server \"{}\" requires sign-in. Run /mcp to sign in.", name))),
+        Err(CheckError::Failed(problem)) => Err(error(&format!("Signed in, but MCP server \"{}\" failed to connect: {}", name, problem))),
+    }
+}

@@ -1,0 +1,354 @@
+#![dialect(Rust)]
+
+// The MCP servers of mcp.json: the agent directory's file, and the project's where the project is trusted. An entry
+// of the project without `command`, `url` or `type` changes only a few settings of the global server of its name.
+
+use crate::json::{self, Value};
+use crate::json_errors;
+use crate::schema_formats::is_url;
+use crate::wire::field;
+use std::fs;
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone)]
+pub struct Entry {
+    pub name: String,
+    pub config: Value,
+    /// The file with the entry, or the extension that registered the server.
+    pub source: String,
+    /// "global", "project" or "extension".
+    pub scope: &'static str,
+    /// The project's file, if it changes settings of this global server.
+    pub changed_by: Option<String>,
+}
+
+impl Entry {
+    pub fn enabled(&self) -> bool { !matches!(json::get(&self.config, "enabled"), Some(Value::Bool(false))) }
+
+    pub fn exposure(&self) -> &str { field(&self.config, "exposure").unwrap_or("codemode") }
+
+    /// The address or the command line of the server.
+    pub fn transport(&self) -> String {
+        if let Some(url) = field(&self.config, "url") { return String::from(url); }
+        let mut words = vec![field(&self.config, "command").unwrap_or("")];
+        if let Some(Value::Array(args)) = json::get(&self.config, "args") { words.extend(args.iter().filter_map(json::text)); }
+        words.join(" ")
+    }
+
+    /// The provider whose key the server gets.
+    pub fn provider(&self) -> Option<&str> { provider(&self.config) }
+}
+
+pub fn provider(config: &Value) -> Option<&str> {
+    field(config, "url")?;
+    field(json::get(config, "auth")?, "provider")
+}
+
+#[derive(Default)]
+pub struct Loaded {
+    pub servers: Vec<Entry>,
+    pub auto_codemode: Option<bool>,
+    pub errors: Vec<String>,
+    /// The project's mcp.json where the project is trusted, which exists or not.
+    pub project: Option<PathBuf>,
+}
+
+const CHANGEABLE: [&str; 3] = ["enabled", "exposure", "toolExposure"];
+const EXPOSURES: [&str; 4] = ["codemode", "deferred", "direct", "hidden"];
+const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
+
+pub fn global_file(agent: &PathBuf) -> PathBuf { agent.join("mcp.json") }
+
+pub fn project_file(cwd: &PathBuf) -> PathBuf { cwd.join(".pi").join("mcp.json") }
+
+pub fn shown(path: &PathBuf) -> String { String::from(path.as_path().to_str().unwrap_or("mcp.json")) }
+
+pub fn namespace(name: &str) -> String { format!("mcp__{}", name.replace('-', "_")) }
+
+pub fn load(agent: &PathBuf, cwd: &PathBuf, trusted: bool) -> Loaded {
+    let mut loaded = Loaded::default();
+    loaded.read(&global_file(agent), "global");
+    if trusted {
+        let project = project_file(cwd);
+        loaded.read(&project, "project");
+        loaded.project = Some(project);
+    }
+    loaded
+}
+
+/// The object in a file, if there is a file.
+fn content(path: &PathBuf) -> Result<Option<(String, Vec<(String, Value)>)>, String> {
+    if fs::metadata(path).is_err() { return Ok(None); }
+    let text = fs::read_to_string(path).map_err(|_| String::from("could not read file"))?;
+    let text = String::from(text.strip_prefix('\u{feff}').unwrap_or(&text));
+    let parsed = json::parse(&text).map_err(|error| json_errors::describe(&text).unwrap_or_else(|| String::from(error.message)))?;
+    match parsed {
+        Value::Object(fields) if json::get(&Value::Object(fields.clone()), "mcpServers").is_none_or(|servers| matches!(servers, Value::Object(_))) =>
+            Ok(Some((text, fields))),
+        _ => Err(String::from("expected an object with an \"mcpServers\" object")),
+    }
+}
+
+fn is_change(entry: &Value) -> bool { ["command", "url", "type"].iter().all(|key| json::get(entry, key).is_none()) }
+
+impl Loaded {
+    fn read(&mut self, path: &PathBuf, scope: &'static str) {
+        let source = shown(path);
+        let config = match content(path) {
+            Ok(None) => return,
+            Ok(Some((_, fields))) => Value::Object(fields),
+            Err(error) => { self.errors.push(format!("{}: {}", source, error)); return; }
+        };
+        match json::get(&config, "autoEnableCodemode") {
+            Some(Value::Bool(enabled)) => self.auto_codemode = Some(*enabled),
+            None => (),
+            Some(_) => self.errors.push(format!("{}: autoEnableCodemode must be a boolean", source)),
+        }
+        let Some(Value::Object(servers)) = json::get(&config, "mcpServers") else { return; };
+        for (name, entry) in servers {
+            if let Err(problem) = self.add(name, entry, &source, scope) { self.errors.push(format!("{}: {}", source, problem)); }
+        }
+    }
+
+    fn add(&mut self, name: &str, entry: &Value, source: &str, scope: &'static str) -> Result<(), String> {
+        if let Value::Object(changes) = entry {
+            if scope == "project" && is_change(entry) {
+                let base = self.servers.iter_mut().find(|server| server.name == name)
+                    .ok_or_else(|| format!("server \"{}\" needs \"command\" or \"url\", or a global server to override", name))?;
+                if changes.iter().any(|(key, _)| !CHANGEABLE.contains(&key.as_str())) {
+                    return Err(format!("server \"{}\": an override can only set {}", name, CHANGEABLE.join(", ")));
+                }
+                let Value::Object(mut merged) = base.config.clone() else { return Ok(()); };
+                for (key, value) in changes { json::set_entry(&mut merged, key.clone(), value.clone()); }
+                base.config = validate(name, &Value::Object(merged))?;
+                base.changed_by = Some(String::from(source));
+                return Ok(());
+            }
+        }
+        let config = validate(name, entry)?;
+        // Names that differ only in `-` and `_` would share a namespace.
+        if let Some(other) = self.servers.iter().find(|server| server.name != name && namespace(&server.name) == namespace(name)) {
+            return Err(format!("server \"{}\" conflicts with \"{}\"", name, other.name));
+        }
+        if scope == "project" && provider(&config).is_some() {
+            return Err(format!("server \"{}\": auth is only allowed in the global mcp.json", name));
+        }
+        let entry = Entry { name: String::from(name), config, source: String::from(source), scope, changed_by: None };
+        match self.servers.iter_mut().find(|server| server.name == name) {
+            Some(known) => *known = entry,
+            None => self.servers.push(entry),
+        }
+        Ok(())
+    }
+}
+
+/// The current name of an exposure.
+fn exposure(value: &Value) -> Value {
+    if json::text(value) == Some("codemode-deferred") { Value::Text(String::from("codemode")) } else { value.clone() }
+}
+
+fn is_exposure(value: &Value) -> bool { json::text(value).is_some_and(|value| EXPOSURES.contains(&value)) }
+
+/// The entry with the current names of exposures, or what is wrong with it.
+pub fn validate(name: &str, entry: &Value) -> Result<Value, String> {
+    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)) {
+        return Err(format!("invalid server name \"{}\" (use letters, digits, \"_\" and \"-\")", name));
+    }
+    let Value::Object(fields) = entry else { return Err(format!("server \"{}\" must be an object", name)); };
+    let config = Value::Object(fields.iter().map(|(key, value)| (key.clone(), match (key.as_str(), value) {
+        ("exposure", value) => exposure(value),
+        ("toolExposure", Value::Object(tools)) => Value::Object(tools.iter().map(|(tool, value)| (tool.clone(), exposure(value))).collect()),
+        _ => value.clone(),
+    })).collect());
+    let part = |key: &str| json::get(&config, key);
+    let problem = |problem: String| format!("server \"{}\": {}", name, problem);
+    base_problem(&config).map_or(Ok(()), |error| Err(problem(error)))?;
+    let kind = part("type");
+    let is_kind = |kinds: &[&str]| kind.is_none_or(|kind| json::text(kind).is_some_and(|kind| kinds.contains(&kind)));
+    if kind.and_then(json::text) == Some("sse") {
+        return Err(problem(String::from("legacy SSE transport is not supported; use the streamable HTTP URL")));
+    }
+    let own = if let Some(url) = field(&config, "url").filter(|_| is_kind(&["http", "streamable-http"])) {
+        http_problem(&config, url).or_else(|| exposure_problem(&config)).or_else(|| auth_problem(part("auth"), url))
+    } else if field(&config, "command").is_some() && is_kind(&["stdio"]) {
+        stdio_problem(&config).or_else(|| exposure_problem(&config))
+    } else {
+        return Err(format!("server \"{}\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)", name));
+    };
+    match own { Some(error) => Err(problem(error)), None => Ok(config) }
+}
+
+fn number(value: &Value) -> Option<f64> { if let Value::Number(number) = value { number.parse().ok() } else { None } }
+
+fn is_text(value: &Value) -> bool { matches!(value, Value::Text(_)) }
+
+fn is_text_record(value: &Value) -> bool { matches!(value, Value::Object(fields) if fields.iter().all(|(_, value)| is_text(value))) }
+
+fn base_problem(config: &Value) -> Option<String> {
+    let wrong = |key: &str, right: &dyn Fn(&Value) -> bool| json::get(config, key).is_some_and(|value| !right(value));
+    Some(String::from(if wrong("enabled", &|value| matches!(value, Value::Bool(_))) { "enabled must be a boolean" }
+        else if wrong("protocol", &|value| matches!(json::text(value), Some("auto" | "2026-07-28"))) { "protocol must be \"auto\" or \"2026-07-28\"" }
+        else if wrong("description", &is_text) { "description must be a string" }
+        else if wrong("timeout", &|value| number(value).is_some_and(|seconds| seconds > 0.0)) { "timeout must be a positive number of seconds" }
+        else { return None; }))
+}
+
+fn exposure_problem(config: &Value) -> Option<String> {
+    let names = EXPOSURES.map(|name| format!("\"{}\"", name)).join(", ");
+    if json::get(config, "exposure").is_some_and(|value| !is_exposure(value)) { return Some(format!("exposure must be one of {}", names)); }
+    match json::get(config, "toolExposure") {
+        None => None,
+        Some(Value::Object(tools)) => tools.iter().find(|(_, value)| !is_exposure(value))
+            .map(|(tool, _)| format!("toolExposure \"{}\" must be one of {}", tool, names)),
+        Some(_) => Some(String::from("toolExposure must map tool names to exposures")),
+    }
+}
+
+fn stdio_problem(config: &Value) -> Option<String> {
+    let args = json::get(config, "args").is_none_or(|args| matches!(args, Value::Array(args) if args.iter().all(is_text)));
+    Some(String::from(if !args { "args must be an array of strings" }
+        else if json::get(config, "env").is_some_and(|value| !is_text_record(value)) { "env must map names to strings" }
+        else if json::get(config, "cwd").is_some_and(|value| !is_text(value)) { "cwd must be a string" }
+        else { return None; }))
+}
+
+/// The scheme, host, port and path of a web address, if it has no query and no fragment, and its scheme and host if it has.
+struct Address<'a> { scheme: String, host: String, port: &'a str, path: &'a str, plain: bool }
+
+fn address(url: &str) -> Option<Address<'_>> {
+    if !is_url(url) { return None; }
+    let (scheme, rest) = url.trim().split_once(':')?;
+    let rest = rest.trim_start_matches(['/', '\\']);
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let (authority, rest) = rest.split_at(end);
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let bracket = authority.find(']').map_or(0, |index| index + 1);
+    let (host, port) = match authority[bracket..].find(':') {
+        Some(index) => (&authority[..bracket + index], &authority[bracket + index + 1..]),
+        None => (authority, ""),
+    };
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let plain = rest[end..].chars().all(|ch| matches!(ch, '?' | '#'));
+    Some(Address { scheme: scheme.to_ascii_lowercase(), host: host.to_ascii_lowercase(), port, path: if end == 0 { "/" } else { &rest[..end] }, plain })
+}
+
+fn http_problem(config: &Value, url: &str) -> Option<String> {
+    if !address(url).is_some_and(|address| matches!(address.scheme.as_str(), "http" | "https")) {
+        return Some(String::from("url must be an http or https URL"));
+    }
+    if json::get(config, "headers").is_some_and(|value| !is_text_record(value)) { return Some(String::from("headers must map names to strings")); }
+    oauth_problem(json::get(config, "oauth")?).map(String::from)
+}
+
+fn oauth_problem(oauth: &Value) -> Option<&'static str> {
+    if !matches!(oauth, Value::Object(_)) { return Some("oauth must be an object"); }
+    let part = |key: &str| json::get(oauth, key);
+    let wrong = |key: &str| part(key).is_some_and(|value| !is_text(value));
+    if wrong("clientId") { return Some("oauth.clientId must be a string"); }
+    if wrong("clientSecret") { return Some("oauth.clientSecret must be a string"); }
+    let port = part("callbackPort").map(|port| number(port).filter(|port| port.fract() == 0.0 && (1.0..=65535.0).contains(port)));
+    if matches!(port, Some(None)) { return Some("oauth.callbackPort must be a port number"); }
+    let callback = part("callbackUrl").map(|url| json::text(url).and_then(address)
+        .filter(|url| url.scheme == "http" && LOOPBACK.contains(&url.host.as_str()) && url.plain));
+    if let Some(callback) = &callback {
+        let Some(url) = callback else {
+            return Some("oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment");
+        };
+        let own = url.port.parse::<f64>().ok().filter(|port| *port != 80.0);
+        if own.is_some_and(|own| port.flatten().is_some_and(|port| port != own)) {
+            return Some("oauth.callbackUrl and oauth.callbackPort name different ports");
+        }
+    }
+    if wrong("scope") { return Some("oauth.scope must be a string"); }
+    if part("clientName").is_some_and(|name| json::text(name).is_none_or(|name| name.trim().is_empty())) {
+        return Some("oauth.clientName must be a non-empty string");
+    }
+    match part("clientRegistration").map(json::text) {
+        None | Some(Some("auto" | "dcr")) => (),
+        Some(Some("cimd")) => {
+            if part("clientId").is_some() || part("clientName").is_some() {
+                return Some("oauth.clientRegistration \"cimd\" cannot be combined with oauth.clientId or oauth.clientName");
+            }
+            if callback.flatten().is_some_and(|url| url.host == "[::1]" || url.path != "/callback") {
+                return Some("oauth.clientRegistration \"cimd\" requires oauth.callbackUrl on localhost or 127.0.0.1 with path /callback");
+            }
+        }
+        Some(_) => return Some("oauth.clientRegistration must be \"auto\", \"dcr\", or \"cimd\""),
+    }
+    if part("authServerMetadataUrl").is_some_and(|url| !json::text(url).and_then(address).is_some_and(|url| is_safe(&url))) {
+        return Some("oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]");
+    }
+    None
+}
+
+fn is_safe(url: &Address<'_>) -> bool { url.scheme == "https" || url.scheme == "http" && LOOPBACK.contains(&url.host.as_str()) }
+
+fn auth_problem(auth: Option<&Value>, url: &str) -> Option<String> {
+    if field(auth?, "provider").is_none_or(str::is_empty) { return Some(String::from("auth.provider must be a provider name")); }
+    if address(url).is_some_and(|url| is_safe(&url)) { return None; }
+    Some(String::from("auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]"))
+}
+
+/// Lets `change` edit the servers of a file, and writes the file with its own indentation if it says so.
+fn edit(path: &PathBuf, change: &mut dyn FnMut(&mut Vec<(String, Value)>) -> Result<bool, String>) -> Result<(), String> {
+    let (text, mut fields) = content(path).map_err(|error| if error.starts_with("expected an object") { format!("{}: {}", shown(path), error) } else { error })?
+        .unwrap_or_default();
+    let mut servers = match json::get(&Value::Object(fields.clone()), "mcpServers") { Some(Value::Object(servers)) => servers.clone(), _ => Vec::new() };
+    if !change(&mut servers)? { return Ok(()); }
+    json::set_entry(&mut fields, String::from("mcpServers"), Value::Object(servers));
+    let indent = text.split('\n').find_map(|line| {
+        let rest = line.trim_start_matches([' ', '\t']);
+        (rest.len() < line.len() && !rest.trim().is_empty()).then(|| &line[..line.len() - rest.len()])
+    }).unwrap_or("  ");
+    // JSON.stringify uses at most ten characters.
+    let indent: String = indent.chars().take(10).collect();
+    let mut written = String::new();
+    for line in json::stringify_pretty(&Value::Object(fields)).split('\n') {
+        let rest = line.trim_start_matches(' ');
+        written.push_str(&indent.repeat((line.len() - rest.len()) / 2));
+        written.push_str(rest);
+        written.push('\n');
+    }
+    if let Some(parent) = path.as_path().parent() { fs::create_dir_all(parent).map_err(|_| String::from("could not create the directory"))?; }
+    fs::write(path, written.as_bytes()).map_err(|_| String::from("could not write file"))
+}
+
+/// Adds a server, and says whether it replaced one.
+pub fn add(path: &PathBuf, name: &str, config: &Value) -> Result<bool, String> {
+    let mut replaced = false;
+    edit(path, &mut |servers| {
+        replaced = servers.iter().any(|(key, _)| key == name);
+        json::set_entry(servers, String::from(name), config.clone());
+        Ok(true)
+    })?;
+    Ok(replaced)
+}
+
+/// Removes a server, and says whether there was one.
+pub fn remove(path: &PathBuf, name: &str) -> Result<bool, String> {
+    let mut removed = false;
+    edit(path, &mut |servers| {
+        let count = servers.len();
+        servers.retain(|(key, _)| key != name);
+        removed = servers.len() < count;
+        Ok(removed)
+    })?;
+    Ok(removed)
+}
+
+/// Changes a setting of a server. A server that the file does not have gets an entry with the setting alone if `adds`.
+pub fn change(path: &PathBuf, name: &str, key: &str, value: &Value, adds: bool) -> Result<(), String> {
+    edit(path, &mut |servers| {
+        if adds && !servers.iter().any(|(server, _)| server == name) { servers.push((String::from(name), Value::Object(Vec::new()))); }
+        let Some((_, Value::Object(fields))) = servers.iter_mut().find(|(server, _)| server == name) else {
+            return Err(format!("{} does not define MCP server \"{}\"", shown(path), name));
+        };
+        // An entry that changes a global server keeps the default, which replaces the global server's setting.
+        let is_default = matches!(value, Value::Bool(true)) || json::text(value) == Some("codemode");
+        if is_default && !is_change(&Value::Object(fields.clone())) { fields.retain(|(field, _)| field != key); }
+        else { json::set_entry(fields, String::from(key), value.clone()); }
+        Ok(true)
+    })
+}

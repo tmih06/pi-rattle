@@ -135,6 +135,13 @@ certify("agent-session-mcp.test.ts", ["session.configureMcpTools", "session.prom
 certify("agent-session-mcp-oauth.test.ts", ["rpc.get_tools", "rpc.close"], [
     "closes the session without refreshing an expiring token",
 ]);
+cover("agent-session-mcp-oauth.test.ts", "rpc.prompt", [
+    "signs in through the browser, refreshes expired tokens, and signs out",
+    "accepts a pasted redirect URL when the browser cannot reach the callback",
+    "uses the configured callback URL and scope",
+]);
+cover("agent-session-mcp-oauth.test.ts", "rpc.close", ["/.well-known/oauth-authorization-server", "/token"].map((path) =>
+    `cancels a sign-in waiting on ${path} when the session shuts down`));
 
 // File-wide entries are restricted to suites whose assertions all exercise
 // the same native entry point; mixed suites require individual case titles.

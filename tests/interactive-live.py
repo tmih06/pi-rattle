@@ -39,7 +39,24 @@ class Server(http.server.ThreadingHTTPServer):
 class Provider(http.server.BaseHTTPRequestHandler):
     """Streams what the scenario puts in `chunks`, up to END. A number is the status of a refusal."""
 
+    def do_GET(self):
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        known = self.path == "/.well-known/oauth-authorization-server"
+        body = json.dumps({"issuer": origin, "authorization_endpoint": f"{origin}/authorize", "token_endpoint": f"{origin}/token",
+                           "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"]}).encode() if known else b""
+        self.send_response(200 if known else 404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
+        if self.path == "/locked":
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", "Bearer")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.put([message_text(message) for message in request["messages"] if message["role"] == "user"])
         try:
@@ -83,6 +100,18 @@ def bash_call(command):
                               "function": {"name": "bash", "arguments": json.dumps({"command": command})}}])
 
 
+DOCS = """import { createInterface } from "node:readline";
+const names = ["search", "read_page", ...Array.from({ length: 14 }, (_, index) => `tool_${index}`)];
+createInterface({ input: process.stdin }).on("line", (line) => {
+    const { id, method } = JSON.parse(line);
+    if (id === undefined) return;
+    const result = method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {}, resources: {} }, serverInfo: { name: "docs", version: "1" } }
+        : { tools: names.map((name) => ({ name, description: `Does ${name}.\\nIn detail.`, inputSchema: { type: "object" } })) };
+    console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+});
+"""
+
+
 class Screen:
     """A running program with a terminal around it."""
 
@@ -103,7 +132,15 @@ class Screen:
             "baseUrl": f"http://127.0.0.1:{self.server.server_port}/v1", "api": "openai-completions", "apiKey": "key",
             "models": models}}}))
         (agent / "settings.json").write_text(json.dumps({"quietStartup": True, **scenario.get("settings", {})}))
+        # The servers of an mcp.json for the agent and one for the project. Without them there is no MCP support.
+        servers = scenario.get("mcp")
+        if servers:
+            (directory / "docs.mjs").write_text(DOCS)
+            (project / ".pi").mkdir()
+            for path, content in zip((agent, project / ".pi"), servers):
+                (path / "mcp.json").write_text(json.dumps({"mcpServers": content}).replace("PORT", str(self.server.server_port)).replace("$DIR", str(directory)))
         self.agent = agent
+        self.signs_in = scenario.get("signs in", False)
         env = {key: value for key, value in os.environ.items() if not key.startswith("AWS_") and not key.endswith("_API_KEY")}
         env.update(scenario.get("environment", {}))
         env.update(TERM="xterm-256color", NO_COLOR="1", PI_OFFLINE="1", PI_CODING_AGENT_DIR=str(agent), HOME=str(directory),
@@ -117,7 +154,7 @@ class Screen:
             extensions += ["--extension", str(path)]
         self.master, slave = pty.openpty()
         termios.tcsetwinsize(slave, (ROWS, 100))
-        self.child = subprocess.Popen([*command, *scenario.get("arguments", ["--model", "fixture/demo"]), "--no-extensions", *extensions, "--no-mcp",
+        self.child = subprocess.Popen([*command, *scenario.get("arguments", ["--model", "fixture/demo"]), *([] if servers else ["--no-extensions"]), *extensions, *([] if servers else ["--no-mcp"]),
                                        "--no-session", "--tui-mode", scenario.get("mode", "regular")], stdin=slave, stdout=slave, stderr=slave, cwd=project, env=env, process_group=0)
         os.close(slave)
         self.output = bytearray()
@@ -156,6 +193,9 @@ class Screen:
             row = re.sub(r"\b\d+(\.\d+)?s\b", "Ns", row)
             row = re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-(7)[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}\b", r"ID \1", row)
             row = re.sub(r'^("?)~/project', r"\1PROJECT", row)
+            row = re.sub(r"127\.0\.0\.1:\d+", "HOST", row)
+            # Each sign-in has its own address, which fills several rows.
+            row = re.sub(r"(\"| )[\w%&=.:/?+-]{40,}(?= *\")", r"\1ADDRESS", row) if self.signs_in else row
             rows.append(re.sub(r"(/pi-live-[^/]*/)[01]/", r"\1N/", row))
         return rows
 
@@ -485,6 +525,21 @@ SCENARIOS = {
             {"id": "a", "label": "Size", "prompt": "How big?", "options": [{"value": "s", "label": "Small"}, {"value": "l", "label": "Large"}]},
             {"id": "b", "prompt": "What color?", "options": [{"value": "r", "label": "Red"}]}]})}}]), delta("tool_calls"), END),
         ("sleep", 0.6), ("screen",), *after_each("\r", "\x1b[B", "\r", "blue", "\r", "\r"), ("request", ["ask me"]), ANSWER, ("sleep", 0.6), ("screen",),
+    ]},
+    "managing MCP servers": {"arguments": ["--model", "fixture/demo", "--approve"], "mcp": (
+        {"docs": {"command": "node", "args": ["$DIR/docs.mjs"], "exposure": "direct", "toolExposure": {"read_*": "codemode"}},
+         "locked": {"url": "http://127.0.0.1:PORT/locked"}, "off": {"command": "node", "args": ["$DIR/docs.mjs"], "enabled": False}, "odd": {}},
+        {"off": {"exposure": "deferred"}, "own": {"command": "node", "args": ["$DIR/docs.mjs"]}}), "steps": [
+        ("sleep", 1.5), ("screen",), *after_each("/mcp what\r", "/mcp logout nobody\r", "/mcp logout docs\r", "/mcp reconnect off\r", "/mcp\r", "\x1b[B", "\r", "\r", "\x1b[B", "\x1b[A\x1b[A", "\x1b"),
+        *after_each("\x1b[B\x1b[B", "\r", "\x1b[B", "\r", "\x1b[B\x1b[B\x1b[B", "\r"), ("sleep", 0.8), ("screen",),
+        *after_each("\x1b[A\x1b[A", "\r"), ("sleep", 0.8), ("screen",), *after_each("\x1b", "\x1b[B\x1b[B\x1b[B", "\r", "\r"), ("sleep", 0.8), ("screen",), *after_each("\x1b", "\x1b"),
+        ("type", "/mcp reconnect docs\r"), ("sleep", 1), ("screen",), ("type", "/mcp reconnect\r"), ("sleep", 0.5), ("screen",), ("type", "\r"), ("sleep", 0.8), ("screen",),
+    ]},
+    "signing in to an MCP server": {"signs in": True, "arguments": ["--model", "fixture/demo", "--approve"], "mcp": (
+        {"locked": {"url": "http://127.0.0.1:PORT/locked", "oauth": {"clientId": "fixture-client"}}}, {}), "steps": [
+        ("sleep", 1.5), ("screen",), ("type", "/mcp\r"), ("screen",), ("type", "\r"), ("screen",), ("type", "\r"), ("wait", "Approve access"), ("screen",),
+        *after_each("some", "\x7f\x7f", "\x1b[D", "X", "\x01", "\x0b", "\r"), ("type", "\x1b"), ("sleep", 0.5), ("screen",), *after_each("\x1b", "\x1b"),
+        ("type", "/mcp login locked\r"), ("wait", "Approve access"), ("type", "http://127.0.0.1/callback?code=a&state=wrong\r"), ("sleep", 0.8), ("screen",),
     ]},
     "leaving": {"steps": [
         ("type", "some text"), ("sleep", 0.2), ("type", "\x03"), ("sleep", 0.6), ("screen",),

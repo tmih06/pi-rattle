@@ -608,6 +608,7 @@ export const native = {
         await rpc.waitFor(({ type }) => type === "tool_execution_update");
         await rpc.send({ type: "abort" });
         await rpc.waitFor(({ type }) => type === "agent_settled");
+        expect(rpc.records.find(({ type }) => type === "tool_execution_end")).toMatchObject({ result: { content: [{ text: "tool aborted" }] } });
         const last = (await rpc.entries()).filter(({ message }) => message?.role === "assistant").at(-1)?.message as { stopReason?: string } | undefined;
         expect(last?.stopReason).toBe("aborted");
         expect(rpc.requests).toHaveLength(1);

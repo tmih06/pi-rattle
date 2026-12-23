@@ -1,10 +1,11 @@
 #![dialect(Rust)]
 
-use crate::{http, json, process::Duplex, storage, trust};
+use crate::{http, json, mcp_config, process::Duplex, storage};
+use crate::mcp_config::Entry;
 use crate::json::Value;
 use crate::models::field;
 use std::env;
-use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::string::{String, ToString};
 use std::path::PathBuf;
@@ -15,6 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
 const VERSION: &str = "2025-06-18";
+/// What a server that wants a sign-in answers. The errors of a connection go on with its challenge on the next line.
+const SIGN_IN_NEEDED: &str = "MCP server requires sign-in";
+const SESSION_ENDED: &str = "MCP session ended";
 const RESOURCE_TOOLS: [(&str, &str); 3] = [
     ("list_mcp_resources", "Lists resources provided by MCP servers. Resources allow servers to share data that provides context to language models, such as files, database schemas, or application-specific information. Prefer resources over web search when possible."),
     ("list_mcp_resource_templates", "Lists resource templates provided by MCP servers. Parameterized resource templates allow servers to share data that takes parameters and provides context to language models, such as files, database schemas, or application-specific information. Prefer resource templates over web search when possible."),
@@ -37,6 +41,9 @@ struct Client {
     tools_changed: bool,
     notification_stream: Option<NotificationStream>,
     cancellation: Option<Arc<AtomicU32>>,
+    /// How the server asked for a sign-in.
+    challenge: String,
+    has_tools: bool,
 }
 
 enum Transport { Http { url: String, headers: String, oauth: Option<OAuth> }, Stdio(Duplex) }
@@ -102,15 +109,15 @@ impl OAuth {
     fn refresh(&self, stale: Option<&str>) -> Result<String, &'static str> {
         storage::locked_with_attempts(&self.agent, AUTH_FILE, false, 1250, |path| {
             let states = Value::Object(storage::read(path, true)?);
-            let state = self.state(&states).ok_or("MCP server requires sign-in")?;
-            let tokens = json::get(state, "tokens").ok_or("MCP server requires sign-in")?;
+            let state = self.state(&states).ok_or(SIGN_IN_NEEDED)?;
+            let tokens = json::get(state, "tokens").ok_or(SIGN_IN_NEEDED)?;
             let current = field(tokens, "access_token");
             if current != stale {
-                return current.map(String::from).ok_or("MCP server requires sign-in");
+                return current.map(String::from).ok_or(SIGN_IN_NEEDED);
             }
-            let refresh = field(tokens, "refresh_token").filter(|token| !token.is_empty()).ok_or("MCP server requires sign-in")?;
-            let client = json::get(state, "clientInformation").ok_or("MCP server requires sign-in")?;
-            let id = field(client, "client_id").ok_or("MCP server requires sign-in")?;
+            let refresh = field(tokens, "refresh_token").filter(|token| !token.is_empty()).ok_or(SIGN_IN_NEEDED)?;
+            let client = json::get(state, "clientInformation").ok_or(SIGN_IN_NEEDED)?;
+            let id = field(client, "client_id").ok_or(SIGN_IN_NEEDED)?;
             let discovery = json::get(state, "discovery").ok_or("Missing stored MCP OAuth discovery")?;
             let metadata = json::get(discovery, "authorizationServerMetadata").ok_or("Missing stored MCP OAuth metadata")?;
             let endpoint = field(metadata, "token_endpoint").filter(|url| secure_oauth_endpoint(url))
@@ -146,6 +153,7 @@ impl OAuth {
             }
             let response = http::exchange(endpoint, headers.as_str(), form.as_str(), &mut |_| false)
                 .map_err(|_| "MCP OAuth refresh transfer failed")?;
+            if matches!(response.status, 400 | 401) { return Err(SIGN_IN_NEEDED); }
             if !(200..300).contains(&response.status) { return Err("MCP OAuth refresh was rejected"); }
             let body = std::str::from_utf8(&response.body).map_err(|_| "Invalid MCP OAuth token response")?;
             let updated = json::parse(body).map_err(|_| "Invalid MCP OAuth token response")?;
@@ -201,14 +209,26 @@ fn valid_bearer(token: &str) -> bool {
 const SIGN_IN_TIMEOUT: &str = "MCP OAuth sign-in timed out";
 const SIGN_IN_CANCELLED: &str = "MCP OAuth sign-in cancelled";
 
-struct SignIn<'a> {
-    deadline: Instant,
-    cancelled: &'a dyn Fn() -> bool,
+/// Whether a sign-in failed because it was given up or took too long.
+pub fn is_cancelled(error: &str) -> bool { error == SIGN_IN_TIMEOUT || error == SIGN_IN_CANCELLED }
+
+/// Where the user follows a sign-in.
+pub trait SignInPrompt {
+    fn cancelled(&self) -> bool;
+    /// Shows the address to open in the browser.
+    fn open(&self, url: &str);
+    /// The address that the browser was sent to, if the user pasted it. `Some(None)` gives up.
+    fn pasted(&self) -> Option<Option<String>>;
+}
+
+pub struct SignIn<'a> {
+    pub deadline: Instant,
+    pub prompt: &'a dyn SignInPrompt,
 }
 
 impl SignIn<'_> {
     fn check(&self) -> Result<(), &'static str> {
-        if (self.cancelled)() { Err(SIGN_IN_CANCELLED) }
+        if self.prompt.cancelled() { Err(SIGN_IN_CANCELLED) }
         else if Instant::now() >= self.deadline { Err(SIGN_IN_TIMEOUT) }
         else { Ok(()) }
     }
@@ -306,10 +326,16 @@ fn base64url(bytes: &[u8]) -> String {
     base64(bytes).trim_end_matches('=').replace('+', "-").replace('/', "_")
 }
 
-fn oauth_random() -> Result<String, &'static str> {
+fn oauth_bytes() -> Result<[u8; 32], &'static str> {
     let mut bytes = [0u8; 32];
     if unsafe { RAND_bytes(bytes.as_mut_ptr(), 32) } != 1 { return Err("Could not generate MCP OAuth randomness"); }
-    Ok(base64url(&bytes))
+    Ok(bytes)
+}
+
+fn oauth_random() -> Result<String, &'static str> { oauth_bytes().map(|bytes| base64url(&bytes)) }
+
+fn oauth_state() -> Result<String, &'static str> {
+    Ok(oauth_bytes()?.iter().map(|byte| format!("{:02x}", byte)).collect())
 }
 
 fn oauth_listener(config: &Value) -> Result<(TcpListener, String, String), &'static str> {
@@ -361,18 +387,15 @@ fn oauth_callback(target: &str, path: &str, state: &str, metadata: &Value) -> Re
 }
 
 fn oauth_wait(listener: &TcpListener, redirect: &str, path: &str, state: &str, metadata: &Value,
-    pasted: Option<mpsc::Receiver<Option<String>>>, sign_in: &SignIn<'_>)
-    -> Result<String, &'static str> {
+    sign_in: &SignIn<'_>) -> Result<String, &'static str> {
     loop {
         sign_in.check()?;
-        if let Some(pasted) = &pasted {
-            if let Ok(input) = pasted.try_recv() {
-                let input = input.as_deref().map(str::trim).filter(|input| !input.is_empty()).ok_or(SIGN_IN_TIMEOUT)?;
-                let (origin, _) = url_parts(redirect).ok_or("Invalid MCP OAuth callback URL")?;
-                let target = input.strip_prefix(origin).filter(|target| target.starts_with('/'))
-                    .ok_or("The redirect URL does not match this sign-in's redirect URI")?;
-                return oauth_callback(target, path, state, metadata);
-            }
+        if let Some(input) = sign_in.prompt.pasted() {
+            let input = input.as_deref().map(str::trim).filter(|input| !input.is_empty()).ok_or(SIGN_IN_CANCELLED)?;
+            let (origin, _) = url_parts(redirect).ok_or("Invalid MCP OAuth callback URL")?;
+            let target = input.strip_prefix(origin).filter(|target| target.starts_with('/'))
+                .ok_or("The redirect URL does not match this sign-in's redirect URI")?;
+            return oauth_callback(target, path, state, metadata);
         }
         let (mut stream, _) = match listener.accept() {
             Ok(socket) => socket,
@@ -409,9 +432,40 @@ fn oauth_wait(listener: &TcpListener, redirect: &str, path: &str, state: &str, m
     }
 }
 
-fn oauth_browser_sign_in(oauth: &OAuth, config: &Value, challenge: &str, sign_in: &SignIn<'_>,
-    open: &mut dyn FnMut(&str) -> Option<mpsc::Receiver<Option<String>>>)
-    -> Result<(), &'static str> {
+/// Signs in to a server that asked for it with a challenge.
+pub fn sign_in(agent: &PathBuf, entry: &Entry, challenge: &str, sign_in: &SignIn<'_>) -> Result<(), &'static str> {
+    let url = field(&entry.config, "url").unwrap_or("");
+    let oauth = OAuth::configured(agent, &entry.name, url, configured_headers(&entry.config)?.as_str())
+        .ok_or("Only HTTP MCP servers without an Authorization header use OAuth")?;
+    oauth_browser_sign_in(&oauth, json::get(&entry.config, "oauth").unwrap_or(&Value::Null), challenge, sign_in)
+}
+
+/// Removes the stored credentials, and says whether there were any.
+pub fn forget_credentials(agent: &PathBuf, entry: &Entry) -> Result<bool, &'static str> {
+    let headers = configured_headers(&entry.config)?;
+    let Some(oauth) = field(&entry.config, "url").and_then(|url| OAuth::configured(agent, &entry.name, url, headers.as_str())) else { return Ok(false); };
+    storage::locked_with_attempts(agent, AUTH_FILE, false, 1250, |path| {
+        let mut states = storage::read(path, true)?;
+        let key = if states.iter().any(|(key, _)| key == &oauth.key) { &oauth.key } else { &oauth.url };
+        let Some(index) = states.iter().position(|(item, _)| item == key) else { return Ok(false); };
+        states.remove(index);
+        storage::replace_private(path, &Value::Object(states))?;
+        Ok(true)
+    })
+}
+
+/// Whether users sign in to the server in the browser.
+pub fn uses_oauth(config: &Value) -> bool {
+    field(config, "url").is_some() && mcp_config::provider(config).is_none() &&
+        !matches!(json::get(config, "headers"), Some(Value::Object(headers)) if headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization")))
+}
+
+pub fn open_browser(url: &str) {
+    let url = String::from(url);
+    thread::spawn(move || { let _ = crate::process::run(&["xdg-open", url.as_str()], 10000); });
+}
+
+fn oauth_browser_sign_in(oauth: &OAuth, config: &Value, challenge: &str, sign_in: &SignIn<'_>) -> Result<(), &'static str> {
     let (listener, redirect, path) = oauth_listener(config)?;
     let discovery = oauth_discovery(oauth.url.as_str(), config, challenge, sign_in)?;
     let metadata = json::get(&discovery, "authorizationServerMetadata").unwrap();
@@ -423,6 +477,7 @@ fn oauth_browser_sign_in(oauth: &OAuth, config: &Value, challenge: &str, sign_in
         if !methods.iter().any(|method| json::text(method) == Some("S256"))) {
         return Err("MCP OAuth server does not support S256 PKCE");
     }
+    let scope = requested_scope(oauth, config, challenge, &discovery);
     let client = if let Some(id) = field(config, "clientId") {
         let mut client = vec![(String::from("client_id"), text(id))];
         if let Some(secret) = field(config, "clientSecret") {
@@ -433,35 +488,35 @@ fn oauth_browser_sign_in(oauth: &OAuth, config: &Value, challenge: &str, sign_in
     } else {
         if field(config, "clientRegistration") == Some("cimd") { return Err("MCP OAuth client metadata documents are not supported"); }
         let endpoint = field(metadata, "registration_endpoint").ok_or("Missing MCP OAuth client registration endpoint")?;
-        let registration = object([("client_name", text(field(config, "clientName").unwrap_or("pi"))),
+        let mut registration = object([("client_name", text(field(config, "clientName").unwrap_or("pi"))),
             ("application_type", text("native")), ("redirect_uris", Value::Array(vec![text(redirect.as_str())])),
             ("grant_types", Value::Array(vec![text("authorization_code"), text("refresh_token")])),
             ("response_types", Value::Array(vec![text("code")])), ("token_endpoint_auth_method", text("none"))]);
+        if let (Some(scope), Value::Object(fields)) = (scope.as_deref(), &mut registration) { fields.push((String::from("scope"), text(scope))); }
         oauth_post(endpoint, "Accept: application/json\nContent-Type: application/json",
             json::stringify(&registration).as_str(), sign_in)?
     };
     let id = field(&client, "client_id").filter(|id| !id.is_empty()).ok_or("Missing MCP OAuth client ID")?;
-    let scope = field(config, "scope").map(String::from).or_else(|| challenge_field(challenge, "scope")).or_else(|| {
-        let Value::Array(scopes) = json::get(metadata, "scopes_supported")? else { return None; };
-        Some(scopes.iter().filter_map(json::text).collect::<Vec<_>>().join(" "))
-    });
     let resource = json::get(&discovery, "resourceMetadata").and_then(|resource| field(resource, "resource"));
-    let state = oauth_random()?;
+    let state = oauth_state()?;
     let verifier = oauth_random()?;
     let mut digest = [0u8; 32];
     unsafe { SHA256(verifier.as_bytes().as_ptr(), verifier.len(), digest.as_mut_ptr()); }
     let mut query = String::from("response_type=code");
     form_field(&mut query, "client_id", id);
-    form_field(&mut query, "redirect_uri", redirect.as_str());
-    form_field(&mut query, "state", state.as_str());
     form_field(&mut query, "code_challenge", base64url(&digest).as_str());
     form_field(&mut query, "code_challenge_method", "S256");
-    if let Some(scope) = scope.as_deref() { form_field(&mut query, "scope", scope); }
+    form_field(&mut query, "redirect_uri", redirect.as_str());
+    form_field(&mut query, "state", state.as_str());
+    if let Some(scope) = scope.as_deref() {
+        form_field(&mut query, "scope", scope);
+        if scope.split_whitespace().any(|scope| scope == "offline_access") { form_field(&mut query, "prompt", "consent"); }
+    }
     if let Some(resource) = resource { form_field(&mut query, "resource", resource); }
     let url = format!("{}{}{}", authorization, if authorization.contains('?') { "&" } else { "?" }, query);
     sign_in.check()?;
-    let pasted = open(url.as_str());
-    let code = oauth_wait(&listener, redirect.as_str(), path.as_str(), state.as_str(), metadata, pasted, sign_in)?;
+    sign_in.prompt.open(url.as_str());
+    let code = oauth_wait(&listener, redirect.as_str(), path.as_str(), state.as_str(), metadata, sign_in)?;
     let mut form = String::from("grant_type=authorization_code");
     form_field(&mut form, "code", code.as_str());
     form_field(&mut form, "redirect_uri", redirect.as_str());
@@ -479,13 +534,38 @@ fn oauth_browser_sign_in(oauth: &OAuth, config: &Value, challenge: &str, sign_in
         form_field(&mut form, "client_id", id);
         if let Some(secret) = secret { form_field(&mut form, "client_secret", secret); }
     }
-    let tokens = oauth_post(token_url, headers.as_str(), form.as_str(), sign_in)?;
+    let mut tokens = oauth_post(token_url, headers.as_str(), form.as_str(), sign_in)?;
     if !field(&tokens, "access_token").is_some_and(valid_bearer) ||
         !field(&tokens, "token_type").is_some_and(|kind| kind.eq_ignore_ascii_case("bearer")) {
         return Err("Invalid MCP OAuth token response");
     }
+    // An answer without a scope grants what was asked for.
+    if let Some(scope) = scope.filter(|_| json::get(&tokens, "scope").is_none()) {
+        if let Value::Object(fields) = &mut tokens { fields.push((String::from("scope"), Value::Text(scope))); }
+    }
     sign_in.check()?;
     oauth.save_sign_in(client, discovery, tokens)
+}
+
+/// The configured scopes and those the server asks for, or else all that it advertises. A server that asks for
+/// more may name only what is missing, so the scopes granted so far are kept.
+fn requested_scope(oauth: &OAuth, config: &Value, challenge: &str, discovery: &Value) -> Option<String> {
+    let challenged = challenge_field(challenge, "scope").unwrap_or_default();
+    let mut granted = String::new();
+    if !challenged.is_empty() && challenge_field(challenge, "error").as_deref() == Some("insufficient_scope") {
+        let stored = oauth.load().unwrap_or(Value::Null);
+        granted = String::from(json::get(&stored, "tokens").and_then(|tokens| field(tokens, "scope")).unwrap_or(""));
+    }
+    let mut scopes: Vec<&str> = Vec::new();
+    for scope in [field(config, "scope").unwrap_or(""), granted.as_str(), challenged.as_str()] {
+        for scope in scope.split_whitespace() { if !scopes.contains(&scope) { scopes.push(scope); } }
+    }
+    if scopes.is_empty() {
+        if let Some(Value::Array(advertised)) = json::get(discovery, "resourceMetadata").and_then(|resource| json::get(resource, "scopes_supported")) {
+            scopes = advertised.iter().filter_map(json::text).collect();
+        }
+    }
+    Some(scopes.join(" ")).filter(|scopes| !scopes.is_empty())
 }
 
 fn form_field(form: &mut String, name: &str, value: &str) {
@@ -556,7 +636,7 @@ impl Client {
             Transport::Http { url, headers: configured, oauth } => {
                 headers.push_str(configured.as_str());
                 Self::http(url.as_str(), &mut self.session, headers.as_str(), record.as_str(), method, id.as_str(),
-                    notification, oauth.as_ref(), &mut self.last_token, &mut self.tools_changed, self.cancellation.as_deref())?
+                    notification, oauth.as_ref(), &mut self.last_token, &mut self.challenge, &mut self.tools_changed, self.cancellation.as_deref())?
             }
             Transport::Stdio(child) => {
                 child.write(record.as_bytes())?;
@@ -594,7 +674,7 @@ impl Client {
 
     fn http(url: &str, session: &mut Option<String>, headers: &str, record: &str, method: &str, id: &str,
             notification: bool, oauth: Option<&OAuth>, last_token: &mut Option<String>,
-            tools_changed: &mut bool, cancellation: Option<&AtomicU32>) -> Result<Value, &'static str> {
+            challenge: &mut String, tools_changed: &mut bool, cancellation: Option<&AtomicU32>) -> Result<Value, &'static str> {
         let mut reply = None;
         let mut request = |token: Option<&str>| {
           let mut headers = String::from(headers);
@@ -622,13 +702,16 @@ impl Client {
         let mut response = request(token.as_deref())?;
         if response.status == 401 {
             if let Some(oauth) = oauth {
+                *challenge = response.headers.iter().find(|(name, _)| name == "www-authenticate").map_or(String::new(), |(_, value)| value.clone());
                 let insufficient_scope = response.headers.iter().any(|(name, value)| name == "www-authenticate" &&
                     (value.contains("error=\"insufficient_scope\"") || value.contains("error=insufficient_scope")));
-                if insufficient_scope { return Err("MCP server requires sign-in"); }
+                if insufficient_scope { return Err(SIGN_IN_NEEDED); }
                 let refreshed = oauth.refresh(token.as_deref())?;
                 response = request(Some(refreshed.as_str()))?;
             }
         }
+        if response.status == 401 && oauth.is_some() { return Err(SIGN_IN_NEEDED); }
+        if response.status == 404 && session.is_some() { return Err(SESSION_ENDED); }
         if !(200..300).contains(&response.status) { return Err("MCP server rejected the HTTP request"); }
         if method == "initialize" {
             *session = response.headers.iter().find(|(name, _)| name == "mcp-session-id")
@@ -753,15 +836,19 @@ fn expand_home(value: &str) -> String {
 
 fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>,
            cancellation: Option<Arc<AtomicU32>>) -> Result<Client, String> {
-    if ["auth", "bearerTokenEnvVar"].iter().any(|key| json::get(params, key).is_some()) {
-        return Err(String::from("MCP transport options are not supported"));
-    }
     let transport = match (field(params, "url"), field(params, "command")) {
         (Some(url), None) => {
             if json::get(params, "env").is_some() || json::get(params, "cwd").is_some() {
                 return Err(String::from("MCP subprocess options require a command"));
             }
-            let headers = configured_headers(params)?;
+            let mut headers = configured_headers(params)?;
+            if let Some(provider) = mcp_config::provider(params) {
+                let catalog = credentials.and_then(|(agent, _)| crate::model_catalog::Catalog::load(agent, None).ok());
+                let key = catalog.and_then(|catalog| catalog.auth(provider).ok().flatten()).map(|auth| auth.key)
+                    .filter(|key| valid_bearer(key)).ok_or(SIGN_IN_NEEDED)?;
+                headers.push_str("\nauthorization: Bearer ");
+                headers.push_str(&key);
+            }
             let oauth = credentials.and_then(|(agent, name)| OAuth::configured(agent, name, url, headers.as_str()));
             Transport::Http { url: String::from(url), headers, oauth }
         }
@@ -792,14 +879,17 @@ fn connect(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)>,
         _ => return Err(String::from("Expected exactly one MCP server URL or command")),
     };
     let mut client = Client { transport, version: String::from(VERSION), session: None, last_token: None, next: 1,
-        resources: false, instructions: String::new(), tools_changed: false, notification_stream: None, cancellation };
+        resources: false, instructions: String::new(), tools_changed: false, notification_stream: None, cancellation,
+        challenge: String::new(), has_tools: true };
     let hello = client.send("initialize", object([("protocolVersion", text(VERSION)),
-        ("capabilities", object([])), ("clientInfo", object([("name", text("pi-rattle")), ("version", text("1.10.0"))]))]), false)?;
+        ("capabilities", object([])), ("clientInfo", object([("name", text("pi-rattle")), ("version", text("1.10.0"))]))]), false)
+        .map_err(|error| if error == SIGN_IN_NEEDED { format!("{}\n{}", error, client.challenge) } else { String::from(error) })?;
     let version = field(&hello, "protocolVersion").ok_or("Missing MCP protocol version")?;
     if !matches!(version, "2025-11-25" | "2025-06-18" | "2025-03-26") { return Err(String::from("Unsupported MCP protocol version")); }
     client.version = String::from(version);
     client.instructions = String::from(field(&hello, "instructions").unwrap_or(""));
     client.resources = matches!(json::get(&hello, "capabilities").and_then(|caps| json::get(caps, "resources")), Some(Value::Object(_)));
+    client.has_tools = matches!(json::get(&hello, "capabilities").and_then(|caps| json::get(caps, "tools")), Some(Value::Object(_)));
     client.send("notifications/initialized", object([]), true)?;
     if matches!(json::get(&hello, "capabilities").and_then(|caps| json::get(caps, "tools"))
         .and_then(|tools| json::get(tools, "listChanged")), Some(Value::Bool(true))) {
@@ -819,6 +909,7 @@ pub fn tools(params: &Value, cwd: &PathBuf, credentials: Option<(&PathBuf, &str)
 
 fn list_tools(client: &mut Client) -> Result<Vec<Value>, &'static str> {
     let mut tools = Vec::new();
+    if !client.has_tools { return Ok(tools); }
     let mut query = object([]);
     for _ in 0..100 {
         let page = client.send("tools/list", query, false)?;
@@ -870,9 +961,26 @@ pub struct DirectTools {
     /// The servers that could not be reached, with their configuration and the reason.
     failed: Vec<(String, Value, String)>,
     reported: bool,
-    /// The servers that extensions registered.
-    registered: Vec<(String, Value)>,
+    /// All servers of the configuration and of extensions, also those that are turned off.
+    pub servers: Vec<Entry>,
+    /// What is wrong with the configuration.
+    pub config_errors: Vec<String>,
+    /// The servers of extensions that the configuration has under the same name.
+    pub overridden: Vec<String>,
+    /// The project's mcp.json, where the project is trusted.
+    pub project: Option<PathBuf>,
+    /// The tools that connected servers listed, and whether they have resources.
+    offered: Vec<(String, Vec<Value>, bool)>,
+    /// How servers asked for a sign-in.
+    challenges: Vec<(String, String)>,
+    /// Connected servers that no longer take the credentials, and those whose process ended.
+    signed_out: Vec<String>,
+    closed: Vec<String>,
+    cwd: PathBuf,
+    agent: Option<PathBuf>,
 }
+
+pub enum State { Disabled, NeedsSignIn, Failed(String), Disconnected, Connecting, Connected }
 
 type Discovery = Result<(Client, Vec<Value>), String>;
 
@@ -938,7 +1046,7 @@ fn filters_mcp(allowed: Option<&str>) -> bool {
         allowed.split(',').any(|item| item.trim().starts_with("mcp__")))
 }
 
-fn exposure<'a>(config: &'a Value, remote: &str) -> Option<&'a str> {
+pub fn exposure<'a>(config: &'a Value, remote: &str) -> Option<&'a str> {
     if let Some(overrides @ Value::Object(fields)) = json::get(config, "toolExposure") {
         if let Some(exact) = field(overrides, remote) { return Some(exact); }
         if let Some((_, value)) = fields.iter().find(|(pattern, _)| pattern.contains('*') && tool_name_matches(remote, pattern)) {
@@ -1018,203 +1126,54 @@ fn declarable(value: &Value) -> bool {
 }
 
 /// Connects the configured servers and those that extensions `registered`.
-pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Option<&str>, excluded: &str, registered: Vec<(String, Value)>) -> DirectTools {
-    let (mut servers, disable_auto_codemode) = configured_servers(agent, cwd, trusted);
-    let registered = not_configured(registered, &servers);
-    servers.extend(registered.iter().cloned());
-    let mut tools = DirectTools::discover_servers(servers, cwd, Some(agent), allowed, excluded, true);
-    tools.disable_auto_codemode = disable_auto_codemode;
-    tools.registered = registered;
+pub fn direct_tools(agent: &PathBuf, cwd: &PathBuf, trusted: bool, allowed: Option<&str>, excluded: &str, registered: Vec<Entry>) -> DirectTools {
+    let loaded = mcp_config::load(agent, cwd, trusted);
+    let mut servers = loaded.servers;
+    let (registered, overridden) = not_configured(registered, &servers);
+    servers.extend(registered);
+    let started = servers.iter().map(|entry| (entry.name.clone(), entry.config.clone())).collect();
+    let mut tools = DirectTools::discover_servers(started, cwd, Some(agent), allowed, excluded, true);
+    tools.disable_auto_codemode = loaded.auto_codemode == Some(false);
+    tools.config_errors = loaded.errors;
+    tools.project = loaded.project;
+    tools.overridden = overridden;
+    tools.servers = servers;
     tools
 }
 
-/// Without the servers that the configuration has under a name with the same tools.
-fn not_configured(mut registered: Vec<(String, Value)>, servers: &[(String, Value)]) -> Vec<(String, Value)> {
-    registered.retain(|(name, _)| !servers.iter().any(|(server, _)| server.replace('-', "_") == name.replace('-', "_")));
-    registered
-}
-
-/// The servers that extensions registered and the configuration does not override.
-pub fn registered_servers(registered: Vec<(String, Value)>, agent: &PathBuf, cwd: &PathBuf, trusted: bool) -> Vec<(String, Value)> {
-    not_configured(registered, &configured_servers(agent, cwd, trusted).0)
-}
-
-fn configured_servers(agent: &PathBuf, cwd: &PathBuf, trusted: bool) -> (Vec<(String, Value)>, bool) {
-    let mut servers = Vec::new();
-    let mut disabled = false;
-    for path in [Some(agent.join("mcp.json")), if trusted { Some(cwd.join(".pi").join("mcp.json")) } else { None }].into_iter().flatten() {
-        let Ok(config) = storage::read(&path, false) else { continue; };
-        let config = Value::Object(config);
-        if let Some(Value::Bool(enabled)) = json::get(&config, "autoEnableCodemode") { disabled = !*enabled; }
-        if let Some(Value::Object(entries)) = json::get(&config, "mcpServers") {
-            for (name, server) in entries { json::set_entry(&mut servers, name.clone(), server.clone()); }
+/// Without the servers that the configuration has under a name with the same tools, and what these are.
+fn not_configured(registered: Vec<Entry>, servers: &[Entry]) -> (Vec<Entry>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut overridden = Vec::new();
+    for entry in registered {
+        let known = servers.iter().find(|server| server.scope != "extension" && mcp_config::namespace(&server.name) == mcp_config::namespace(&entry.name));
+        match known {
+            Some(known) => overridden.push(format!("\"{}\" registered by {} is overridden by \"{}\" in {}", entry.name, entry.source, known.name, known.source)),
+            None => kept.push(entry),
         }
     }
-    (servers, disabled)
+    (kept, overridden)
 }
 
-pub fn login(agent: &PathBuf, cwd: &PathBuf, args: &[String], write: &mut dyn FnMut(u32, &str) -> bool) -> u8 {
-    login_with(agent, cwd, args, matches!(trust::decision(agent, cwd), Ok(Some(true))), &|| false, true, write)
+/// Connects to a server. Returns the connection's tools and whether it has resources, or why it failed.
+pub fn check(agent: &PathBuf, cwd: &PathBuf, entry: &Entry) -> Result<(Vec<Value>, bool), CheckError> {
+    let result = connect(&entry.config, cwd, Some((agent, &entry.name)), None)
+        .and_then(|mut client| list_tools(&mut client).map(|tools| (tools, client.resources)).map_err(String::from));
+    result.map_err(|error| match error.strip_prefix(SIGN_IN_NEEDED) {
+        Some(challenge) => CheckError::NeedsSignIn(String::from(challenge.trim_start())),
+        None => CheckError::Failed(error),
+    })
 }
 
-pub fn login_interactive(agent: &PathBuf, cwd: &PathBuf, args: &[String], trusted: bool,
-    cancelled: &dyn Fn() -> bool, write: &mut dyn FnMut(u32, &str) -> bool) {
-    login_with(agent, cwd, args, trusted, cancelled, false, write);
-}
-
-fn login_with(agent: &PathBuf, cwd: &PathBuf, args: &[String], trusted: bool, cancelled: &dyn Fn() -> bool,
-    terminal_paste: bool, write: &mut dyn FnMut(u32, &str) -> bool) -> u8 {
-    let mut name = None;
-    let mut seconds = 300.0f64;
-    let mut local = false;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-l" | "--local" => local = true,
-            "--timeout" => {
-                let parsed = args.next().and_then(|value| value.parse::<f64>().ok());
-                let Some(value) = parsed.filter(|value| value.is_finite() && *value > 0.0 && *value < 86400.0) else {
-                    write(2, "--timeout must be a positive number of seconds.\n");
-                    return 1;
-                };
-                seconds = value;
-            }
-            arg if !arg.starts_with('-') && name.is_none() => name = Some(arg),
-            _ => { write(2, "Usage: pi mcp login <server> [-l] [--timeout <seconds>]\n"); return 1; }
-        }
-    }
-    let (servers, _) = configured_servers(agent, cwd, trusted);
-    let name = name.or_else(|| {
-        if terminal_paste { return None; }
-        let mut eligible = servers.iter().filter(|(name, config)| {
-            !matches!(json::get(config, "enabled"), Some(Value::Bool(false))) &&
-                field(config, "url").is_some_and(|url| configured_headers(config).ok()
-                    .is_some_and(|headers| OAuth::configured(agent, name, url, headers.as_str()).is_some()))
-        });
-        let (name, _) = eligible.next()?;
-        eligible.next().is_none().then_some(name.as_str())
-    });
-    let Some(name) = name else { write(2, "Usage: pi mcp login <server> [-l] [--timeout <seconds>]\n"); return 1; };
-    let Some((_, config)) = servers.iter().find(|(key, _)| key == name) else {
-        let names: Vec<_> = servers.iter().map(|(name, _)| name.as_str()).collect();
-        write(2, format!("No MCP server named \"{}\". Configured: {}.\n", name,
-            if names.is_empty() { String::from("none") } else { names.join(", ") }).as_str());
-        return 1;
-    };
-    if local && !(trusted && storage::read(&cwd.join(".pi").join("mcp.json"), false).ok().is_some_and(|config|
-        json::get(&Value::Object(config), "mcpServers").is_some_and(|servers| json::get(servers, name).is_some()))) {
-        write(2, format!("MCP server \"{}\" is not defined in the project; omit --local.\n", name).as_str());
-        return 1;
-    }
-    let result = (|| {
-        let url = field(config, "url").ok_or("Only HTTP MCP servers without an Authorization header use OAuth")?;
-        let headers = configured_headers(config)?;
-        let oauth = OAuth::configured(agent, name, url, headers.as_str())
-            .ok_or("Only HTTP MCP servers without an Authorization header use OAuth")?;
-        let sign_in = SignIn { deadline: Instant::now() + Duration::from_millis((seconds * 1000.0) as u64), cancelled };
-        sign_in.check()?;
-        let token = oauth.load().ok().and_then(|state| json::get(&state, "tokens").and_then(|tokens| field(tokens, "access_token")).map(String::from));
-        let mut probe = format!("Content-Type: application/json\nAccept: application/json, text/event-stream\nMCP-Protocol-Version: {}{}", VERSION, headers);
-        if let Some(token) = token.as_deref().filter(|token| valid_bearer(token)) {
-            probe.push_str("\nAuthorization: Bearer ");
-            probe.push_str(token);
-        }
-        let initialize = object([("jsonrpc", text("2.0")), ("id", Value::Number(String::from("1"))),
-            ("method", text("initialize")), ("params", object([("protocolVersion", text(VERSION)),
-            ("capabilities", object([])), ("clientInfo", object([("name", text("pi-rattle")), ("version", text("1.10.0"))]))]))]);
-        let reply = http::cancellable_exchange(url, probe.as_str(), json::stringify(&initialize).as_str(),
-            &mut |event| !json::parse(event.data.as_str()).is_ok_and(|message| matches_id(&message, "1")),
-            &mut || sign_in.check().is_ok());
-        sign_in.check()?;
-        let reply = reply.map_err(|_| "MCP connection failed")?;
-        if (200..300).contains(&reply.status) {
-            if let Some((_, session)) = reply.headers.iter().find(|(header, value)| header == "mcp-session-id" &&
-                !value.is_empty() && value.bytes().all(|byte| (33..=126).contains(&byte))) {
-                http::delete(url, format!("{}\nMcp-Session-Id: {}", probe, session).as_str());
-            }
-            let mut client = connect(config, cwd, Some((agent, name)), None).map_err(|_| "MCP connection failed")?;
-            return Ok((true, list_tools(&mut client)?.len()));
-        }
-        if reply.status != 401 { return Err("MCP server rejected the HTTP request"); }
-        let settings = json::get(config, "oauth").unwrap_or(&Value::Null);
-        let challenge = reply.headers.iter().find(|(name, _)| name == "www-authenticate").map_or("", |(_, value)| value.as_str());
-        oauth_browser_sign_in(&oauth, settings, challenge, &sign_in, &mut |url| {
-            write(1, format!("Sign in to MCP server \"{}\" in your browser:\n{}\n", name, url).as_str());
-            let url = String::from(url);
-            thread::spawn(move || { let _ = crate::process::run(&["xdg-open", url.as_str()], 10000); });
-            if !terminal_paste || !io::stdin().is_terminal() { return None; }
-            write(2, "If the browser cannot reach this machine, paste the URL it was redirected to: ");
-            let (send, receive) = mpsc::sync_channel(1);
-            thread::spawn(move || {
-                let mut line = String::new();
-                let result = io::stdin().read_line(&mut line).ok().filter(|count| *count > 0).map(|_| line);
-                let _ = send.send(result);
-            });
-            Some(receive)
-        })?;
-        let mut client = connect(config, cwd, Some((agent, name)), None).map_err(|_| "Signed in, but MCP connection failed")?;
-        Ok((false, list_tools(&mut client)?.len()))
-    })();
-    if cancelled() { return 1; }
-    match result {
-        Ok((already, count)) => {
-            write(1, format!("{} MCP server \"{}\" ({} tools).\n", if already { "Already signed in to" } else { "Signed in to" }, name, count).as_str());
-            0
-        }
-        Err(message) => {
-            if message == SIGN_IN_TIMEOUT {
-                write(2, format!("Sign-in to MCP server \"{}\" was cancelled or not completed within {} seconds.\n", name, seconds.round() as u64).as_str());
-            } else {
-                write(2, format!("Sign-in to MCP server \"{}\" failed: {}\n", name, message).as_str());
-            }
-            1
-        }
-    }
-}
-
-pub fn logout(agent: &PathBuf, cwd: &PathBuf, name: &str, local: bool,
-    write: &mut dyn FnMut(u32, &str) -> bool) -> u8 {
-    let trusted = matches!(trust::decision(agent, cwd), Ok(Some(true)));
-    let (servers, _) = configured_servers(agent, cwd, trusted);
-    let result = (|| {
-        let Some((_, config)) = servers.iter().find(|(key, _)| key == name) else {
-            let names: Vec<&str> = servers.iter().map(|(key, _)| key.as_str()).collect();
-            return Err(format!("No MCP server named \"{}\". Configured: {}.", name,
-                if names.is_empty() { String::from("none") } else { names.join(", ") }));
-        };
-        if local {
-            let project = cwd.join(".pi").join("mcp.json");
-            let from_project = trusted && storage::read(&project, false).ok().is_some_and(|config|
-                json::get(&Value::Object(config), "mcpServers").is_some_and(|servers| json::get(servers, name).is_some()));
-            if !from_project {
-                let source = agent.join("mcp.json");
-                return Err(format!("MCP server \"{}\" is defined in {}, not in the project; omit --local.", name,
-                    source.as_path().to_str().unwrap_or("mcp.json")));
-            }
-        }
-        let headers = configured_headers(config).map_err(String::from)?;
-        let oauth = field(config, "url").and_then(|url| OAuth::configured(agent, name, url, headers.as_str()))
-            .ok_or_else(|| format!("MCP server \"{}\" does not use OAuth. Only HTTP servers without an Authorization header do.", name))?;
-        storage::locked_with_attempts(agent, AUTH_FILE, false, 1250, |path| {
-            let mut states = storage::read(path, true)?;
-            let key = if states.iter().any(|(key, _)| key == &oauth.key) { &oauth.key } else { &oauth.url };
-            let Some(index) = states.iter().position(|(item, _)| item == key) else { return Ok(false); };
-            states.remove(index);
-            storage::replace_private(path, &Value::Object(states))?;
-            Ok(true)
-        }).map_err(String::from)
-    })();
-    match result {
-        Ok(true) => if write(1, format!("Signed out of MCP server \"{}\".\n", name).as_str()) { 0 } else { 1 },
-        Ok(false) => if write(1, format!("No stored credentials for MCP server \"{}\".\n", name).as_str()) { 0 } else { 1 },
-        Err(message) => { write(2, format!("{}\n", message).as_str()); 1 }
-    }
-}
+pub enum CheckError { NeedsSignIn(String), Failed(String) }
 
 impl DirectTools {
     pub fn has_pending_discovery(&self) -> bool {
         !self.pending.is_empty()
     }
+
+    /// Whether something is still to be said about the servers that were started.
+    pub fn is_settling(&self) -> bool { !self.pending.is_empty() || !self.reported }
 
     pub fn has_connections(&self) -> bool {
         !self.connections.is_empty() || !self.pending.is_empty()
@@ -1250,7 +1209,7 @@ impl DirectTools {
   pub fn discover_servers(servers: Vec<(String, Value)>, cwd: &PathBuf, agent: Option<&PathBuf>, allowed: Option<&str>,
                           excluded: &str, background: bool) -> Self {
     let mut direct = Self { allowed: allowed.map(String::from), excluded: String::from(excluded),
-        startup_wait_ms: background.then_some(10_000), ..Self::default() };
+        startup_wait_ms: background.then_some(10_000), cwd: cwd.clone(), agent: agent.cloned(), ..Self::default() };
     for (server, config) in servers { direct.connect_server(server, config, cwd, agent, background); }
     direct.update_resource_definitions();
     direct
@@ -1263,8 +1222,6 @@ impl DirectTools {
         }
         let overrides = json::get(&config, "toolExposure");
         let default = field(&config, "exposure");
-        if default == Some("hidden") && !matches!(overrides, Some(Value::Object(fields))
-            if fields.iter().any(|(_, value)| matches!(json::text(value), Some("direct" | "codemode" | "deferred")))) { return; }
         if background {
             let waits = default == Some("direct") ||
                 matches!(overrides, Some(Value::Object(fields)) if fields.iter().any(|(_, value)| json::text(value) == Some("direct")));
@@ -1302,23 +1259,175 @@ impl DirectTools {
   }
 
   /// Connects and disconnects servers until those that extensions registered are `registered`.
-  pub fn follow_registered(&mut self, registered: Vec<(String, Value)>, cwd: &PathBuf, agent: &PathBuf) {
-    let gone: Vec<String> = self.registered.iter().filter(|(name, config)| !registered.iter().any(|(key, now)|
-        key == name && json::stringify(now) == json::stringify(config))).map(|(name, _)| name.clone()).collect();
+  pub fn follow_registered(&mut self, registered: Vec<Entry>) {
+    let (registered, overridden) = not_configured(registered, &self.servers);
+    self.overridden = overridden;
+    let gone: Vec<String> = self.servers.iter().filter(|old| old.scope == "extension" && !registered.iter().any(|new|
+        new.name == old.name && json::stringify(&new.config) == json::stringify(&old.config))).map(|old| old.name.clone()).collect();
     for name in &gone { self.disconnect_server(name); }
-    self.registered.retain(|(name, _)| !gone.contains(name));
-    let added: Vec<(String, Value)> = registered.into_iter().filter(|(name, _)| !self.registered.iter().any(|(key, _)| key == name)).collect();
-    for (name, config) in added {
-        self.registered.push((name.clone(), config.clone()));
-        self.connect_server(name, config, cwd, Some(agent), true);
+    self.servers.retain(|entry| entry.scope != "extension" || !gone.contains(&entry.name));
+    for entry in registered {
+        if self.servers.iter().any(|known| known.name == entry.name) { continue; }
+        self.servers.push(entry.clone());
+        self.start(entry);
     }
     self.update_resource_definitions();
+  }
+
+  fn start(&mut self, entry: Entry) {
+    let (cwd, agent) = (self.cwd.clone(), self.agent.clone());
+    self.connect_server(entry.name, entry.config, &cwd, agent.as_ref(), true);
+  }
+
+  pub fn server(&self, name: &str) -> Option<&Entry> { self.servers.iter().find(|entry| entry.name == name) }
+
+  /// The tools that the server lists.
+  pub fn offered(&self, name: &str) -> &[Value] {
+    self.offered.iter().find(|(server, _, _)| server == name).map_or(&[], |(_, tools, _)| tools.as_slice())
+  }
+
+  pub fn has_resources(&self, name: &str) -> bool { self.offered.iter().any(|(server, _, resources)| server == name && *resources) }
+
+  pub fn challenge(&self, name: &str) -> String {
+    self.challenges.iter().find(|(server, _)| server == name).map_or(String::new(), |(_, challenge)| challenge.clone())
+  }
+
+  /// The tools of the server that are left to scripts, although it is `direct`.
+  pub fn demoted(&self, name: &str) -> Vec<String> {
+    let Some(entry) = self.server(name) else { return Vec::new(); };
+    self.offered(name).iter().filter_map(|tool| field(tool, "name")).filter(|remote| exposure(&entry.config, remote) == Some("direct") &&
+        self.definitions.iter().any(|tool| tool.server == name && tool.remote == *remote && tool.exposure == "codemode")).map(String::from).collect()
+  }
+
+  pub fn state(&self, entry: &Entry) -> State {
+    let name = &entry.name;
+    if !entry.enabled() { return State::Disabled; }
+    if self.pending.iter().any(|pending| &pending.server == name) { return State::Connecting; }
+    if self.signed_out.contains(name) { return State::NeedsSignIn; }
+    if let Some((_, _, error)) = self.failed.iter().find(|(server, _, _)| server == name) {
+        return if error == SIGN_IN_NEEDED { State::NeedsSignIn } else { State::Failed(error.clone()) };
+    }
+    if self.closed.contains(name) { return State::Disconnected; }
+    if self.offered.iter().any(|(server, _, _)| server == name) { State::Connected } else { State::Connecting }
+  }
+
+  /// Connects the server again while `goes_on` says so. Returns what is wrong if that fails.
+  pub fn reconnect(&mut self, name: &str, goes_on: &mut dyn FnMut() -> bool) -> Result<(), String> {
+    let Some(entry) = self.server(name).filter(|entry| entry.enabled()).cloned() else { return Err(format!("MCP server \"{}\" is disabled.", name)); };
+    self.disconnect_server(name);
+    self.start(entry.clone());
+    while self.pending.iter().any(|pending| pending.server == name) {
+        if !goes_on() { return Ok(()); }
+        self.refresh_changed_tools();
+        thread::sleep(Duration::from_millis(5));
+    }
+    match self.state(&entry) {
+        State::NeedsSignIn => Err(self.sign_in_message(name)),
+        State::Failed(error) => Err(format!("MCP server \"{}\" failed to connect: {}", name, error)),
+        _ => Ok(()),
+    }
+  }
+
+  /// Forgets the credentials of the server, and says whether there were any.
+  pub fn sign_out(&mut self, name: &str) -> bool {
+    let (Some(entry), Some(agent)) = (self.server(name).cloned(), self.agent.clone()) else { return false; };
+    let removed = forget_credentials(&agent, &entry).unwrap_or(false);
+    self.note_signed_out(name);
+    removed
+  }
+
+  /// Waits for a sign-in to a server that is connected.
+  fn note_signed_out(&mut self, name: &str) {
+    let Some(entry) = self.server(name).cloned() else { return; };
+    if !self.signed_out.iter().any(|server| server == name) { self.signed_out.push(String::from(name)); }
+    if self.awaiting_oauth.iter().any(|waiting| waiting.server == name) { return; }
+    self.awaiting_oauth.extend(AwaitingOAuth::new(name, &entry.config, &self.cwd, self.agent.as_ref()));
+  }
+
+  fn sign_in_message(&self, name: &str) -> String {
+    let provider = self.server(name).and_then(Entry::provider);
+    format!("MCP server \"{}\" requires sign-in. Run {} to sign in.", name, provider.map_or(String::from("/mcp"), |provider| format!("/login {}", provider)))
+  }
+
+  /// Saves a setting of a server, in the project's file if `in_project`. What extensions registered changes for the session alone.
+  fn save(&mut self, name: &str, key: &str, value: Value, in_project: bool) -> Result<(), String> {
+    let project = self.project.as_ref().filter(|_| in_project).map(mcp_config::shown);
+    let entry = self.servers.iter_mut().find(|entry| entry.name == name).ok_or("This server is no longer configured.")?;
+    let changed_by = project.or_else(|| entry.changed_by.clone());
+    if entry.scope != "extension" {
+        let file = changed_by.clone().unwrap_or_else(|| entry.source.clone());
+        mcp_config::change(&PathBuf::from(file.as_str()), name, key, &value, changed_by.is_some())
+            .map_err(|error| format!("Could not update {}: {}", file, error))?;
+    }
+    entry.changed_by = changed_by;
+    if let Value::Object(fields) = &mut entry.config { json::set_entry(fields, String::from(key), value); }
+    Ok(())
+  }
+
+  /// Turns a server on or off.
+  pub fn enable(&mut self, name: &str, enabled: bool, in_project: bool) -> Result<(), String> {
+    self.save(name, "enabled", Value::Bool(enabled), in_project)?;
+    self.disconnect_server(name);
+    if let Some(entry) = self.server(name).filter(|_| enabled).cloned() { self.start(entry); }
+    self.update_resource_definitions();
+    Ok(())
+  }
+
+  pub fn expose(&mut self, name: &str, exposure: &str) -> Result<(), String> {
+    self.save(name, "exposure", text(exposure), false)?;
+    let Some(entry) = self.server(name).cloned() else { return Ok(()); };
+    if let Some(index) = self.namespaces.iter().position(|(server, _)| server == name) {
+        self.connection_configs[index] = entry.config.clone();
+        self.redefine(index, self.offered(name).to_vec());
+        self.resources.retain(|(server, _)| server != name);
+        if self.has_resources(name) && exposure != "hidden" { self.resources.push((String::from(name), index)); }
+    } else if entry.enabled() && !matches!(self.state(&entry), State::NeedsSignIn | State::Failed(_)) {
+        // Nothing of the server was in use, so its connection is gone.
+        self.disconnect_server(name);
+        self.start(entry);
+    }
+    self.update_resource_definitions();
+    Ok(())
+  }
+
+  /// Asks a connected server, which gets a new connection if the old one is gone.
+  fn ask(&mut self, index: usize, method: &str, params: Value) -> Result<Value, String> {
+    let server = self.namespaces[index].0.clone();
+    for first in [true, false] {
+        if self.closed.contains(&server) { self.reopen(index).map_err(|error| if error.starts_with(SIGN_IN_NEEDED) { self.sign_in_message(&server) } else {
+            format!("MCP server \"{}\" failed to connect: {}", server, error)
+        })?; }
+        match self.connections[index].send(method, params.clone(), false) {
+            Err(SESSION_ENDED) if first => self.closed.push(server.clone()),
+            Err(SIGN_IN_NEEDED) => {
+                let challenge = self.connections[index].challenge.clone();
+                self.challenges.retain(|(name, _)| name != &server);
+                self.challenges.push((server.clone(), challenge));
+                self.note_signed_out(&server);
+                return Err(self.sign_in_message(&server));
+            }
+            result => return result.map_err(String::from),
+        }
+    }
+    Err(String::from(SESSION_ENDED))
+  }
+
+  fn reopen(&mut self, index: usize) -> Result<(), String> {
+    let server = self.namespaces[index].0.clone();
+    let credentials = self.agent.as_ref().map(|agent| (agent, server.as_str()));
+    let mut client = connect(&self.connection_configs[index], &self.cwd, credentials, None)?;
+    client.tools_changed = true;
+    self.connections[index] = client;
+    self.closed.retain(|name| name != &server);
+    Ok(())
   }
 
   /// Forgets a server and its tools.
   fn disconnect_server(&mut self, name: &str) {
     self.pending.retain(|pending| pending.server != name);
     self.awaiting_oauth.retain(|entry| entry.server != name);
+    self.offered.retain(|(server, _, _)| server != name);
+    for names in [&mut self.signed_out, &mut self.closed] { names.retain(|server| server != name); }
     self.failed.retain(|(server, _, _)| server != name);
     let namespace = format!("mcp__{}", name.replace('-', "_"));
     self.failed_namespaces.retain(|(server, _)| server != &namespace);
@@ -1336,7 +1445,15 @@ impl DirectTools {
   }
 
     fn settle_connection(&mut self, server: String, config: Value, awaiting: Option<AwaitingOAuth>, connection: Discovery) {
-        if matches!(&connection, Err(error) if error == "MCP server requires sign-in") { self.awaiting_oauth.extend(awaiting); }
+        let connection = connection.map_err(|error| match error.strip_prefix(SIGN_IN_NEEDED) {
+            Some(challenge) => {
+                self.challenges.retain(|(name, _)| name != &server);
+                self.challenges.push((server.clone(), String::from(challenge.trim_start())));
+                self.awaiting_oauth.extend(awaiting);
+                String::from(SIGN_IN_NEEDED)
+            }
+            None => error,
+        });
         self.register_connection(server, config, connection);
     }
 
@@ -1344,9 +1461,10 @@ impl DirectTools {
     pub fn take_report(&mut self) -> Option<String> {
         if self.reported || !self.pending.is_empty() { return None; }
         self.reported = true;
-        let mut lines: Vec<String> = self.failed.iter().map(|(server, _, error)| if error == "MCP server requires sign-in" {
+        let mut lines: Vec<String> = self.config_errors.iter().map(|error| format!("config: {}", error)).collect();
+        lines.extend(self.failed.iter().map(|(server, _, error)| if error == SIGN_IN_NEEDED {
             format!("{}: needs sign-in", server)
-        } else { format!("{}: failed: {}", server, error.lines().next().unwrap_or("unknown error")) }).collect();
+        } else { format!("{}: failed: {}", server, error.lines().next().unwrap_or("unknown error")) }));
         lines.extend(self.schema_problems.iter().cloned());
         (!lines.is_empty()).then(|| format!("MCP servers need attention:\n  {}\nRun /mcp to fix.", lines.join("\n  ")))
     }
@@ -1386,6 +1504,7 @@ impl DirectTools {
                 if default.is_none_or(|exposure| matches!(exposure, "codemode" | "deferred")) ||
                     matches!(overrides, Some(Value::Object(fields)) if fields.iter().any(|(_, value)|
                         matches!(json::text(value), Some("codemode" | "deferred")))) {
+                    let error = if error == SIGN_IN_NEEDED { format!("it needs a sign-in (/mcp login {})", server) } else { error };
                     self.failed_namespaces.push((format!("mcp__{}", server.replace('-', "_")), error));
                 }
                 return;
@@ -1393,6 +1512,7 @@ impl DirectTools {
         };
         let connection = self.connections.len();
         let start = self.definitions.len();
+        self.offered.push((server.clone(), definitions.clone(), client.resources));
         self.add_definitions(server.as_str(), &config, connection, definitions);
         let resources = client.resources && matches!(default, None | Some("direct" | "codemode" | "deferred"));
         if resources {
@@ -1512,34 +1632,28 @@ impl DirectTools {
             changed = true;
         }
         let mut waiting = Vec::new();
-        for mut entry in std::mem::take(&mut self.awaiting_oauth) {
+        for entry in std::mem::take(&mut self.awaiting_oauth) {
             let tokens = entry.oauth.load().ok().and_then(|state| {
                 let tokens = json::get(&state, "tokens")?;
                 field(tokens, "access_token").filter(|token| valid_bearer(token))?;
                 Some(json::stringify(tokens))
             });
-            let Some(tokens) = tokens.filter(|tokens| tokens != &entry.tokens) else {
+            if tokens.is_none_or(|tokens| tokens == entry.tokens) {
                 waiting.push(entry);
                 continue;
-            };
+            }
+            let awaiting = AwaitingOAuth::new(&entry.server, &entry.config, &entry.cwd, Some(&entry.oauth.agent));
             let connection = (|| {
                 let mut client = connect(&entry.config, &entry.cwd, Some((&entry.oauth.agent, entry.server.as_str())), None)?;
                 let definitions = list_tools(&mut client).map_err(String::from)?;
                 Ok::<_, String>((client, definitions))
             })();
-            let namespace = format!("mcp__{}", entry.server.replace('-', "_"));
-            self.failed_namespaces.retain(|(name, _)| name != &namespace);
-            self.failed.retain(|(name, _, _)| name != &entry.server);
-            if matches!(&connection, Err(error) if error == "MCP server requires sign-in") {
-                entry.tokens = tokens;
-                self.register_connection(entry.server.clone(), entry.config.clone(), connection);
-                waiting.push(entry);
-            } else {
-                self.register_connection(entry.server, entry.config, connection);
-            }
+            self.disconnect_server(&entry.server);
+            self.settle_connection(entry.server, entry.config, awaiting, connection);
             self.update_resource_definitions();
             changed = true;
         }
+        waiting.append(&mut self.awaiting_oauth);
         self.awaiting_oauth = waiting;
         for index in 0..self.connections.len() {
             let client = &mut self.connections[index];
@@ -1548,7 +1662,15 @@ impl DirectTools {
             }
             if let Transport::Stdio(child) = &mut client.transport {
                 for _ in 0..256 {
-                    let Ok(Some(line)) = child.try_read_record() else { break; };
+                    let line = match child.try_read_record() {
+                        Ok(Some(line)) => line,
+                        Ok(None) => break,
+                        Err(_) => {
+                            let server = &self.namespaces[index].0;
+                            if !self.closed.contains(server) { self.closed.push(server.clone()); }
+                            break;
+                        }
+                    };
                     if let Ok(message) = json::parse_record(line.as_str()) {
                         client.tools_changed |= is_tools_changed(&message);
                     }
@@ -1557,29 +1679,36 @@ impl DirectTools {
             if !std::mem::take(&mut client.tools_changed) { continue; }
             let Ok(definitions) = list_tools(client) else { continue; };
             let server = self.namespaces[index].0.clone();
-            let config = self.connection_configs[index].clone();
-            let mut previous = Vec::new();
-            self.definitions.retain(|tool| {
-                if tool.connection != Some(index) { return true; }
-                previous.push((tool.name.clone(), tool.exposure.clone(), tool.active));
-                false
-            });
-            let warning = format!("{}: ", server);
-            self.schema_problems.retain(|entry| !entry.starts_with(warning.as_str()));
-            let start = self.definitions.len();
-            self.add_definitions(server.as_str(), &config, index, definitions);
-            for tool in &mut self.definitions[start..] {
-                if let Some((_, _, active)) = previous.iter().find(|(name, exposure, _)|
-                    name == &tool.name && exposure == &tool.exposure) {
-                    tool.active = *active;
-                }
-            }
-            let insertion = self.definitions[..start].iter().position(|tool|
-                tool.connection.is_none_or(|connection| connection > index)).unwrap_or(start);
-            self.definitions[insertion..].rotate_left(start - insertion);
+            if let Some((_, tools, _)) = self.offered.iter_mut().find(|(name, _, _)| name == &server) { *tools = definitions.clone(); }
+            self.redefine(index, definitions);
             changed = true;
         }
         changed
+    }
+
+    /// Replaces the tools of a connected server.
+    fn redefine(&mut self, index: usize, definitions: Vec<Value>) {
+        let server = self.namespaces[index].0.clone();
+        let config = self.connection_configs[index].clone();
+        let mut previous = Vec::new();
+        self.definitions.retain(|tool| {
+            if tool.connection != Some(index) { return true; }
+            previous.push((tool.name.clone(), tool.exposure.clone(), tool.active));
+            false
+        });
+        let warning = format!("{}: ", server);
+        self.schema_problems.retain(|entry| !entry.starts_with(warning.as_str()));
+        let start = self.definitions.len();
+        self.add_definitions(server.as_str(), &config, index, definitions);
+        for tool in &mut self.definitions[start..] {
+            if let Some((_, _, active)) = previous.iter().find(|(name, exposure, _)|
+                name == &tool.name && exposure == &tool.exposure) {
+                tool.active = *active;
+            }
+        }
+        let insertion = self.definitions[..start].iter().position(|tool|
+            tool.connection.is_none_or(|connection| connection > index)).unwrap_or(start);
+        self.definitions[insertion..].rotate_left(start - insertion);
     }
 
     pub fn call(&mut self, name: &str, arguments: &Value) -> Option<Result<Value, String>> {
@@ -1587,9 +1716,9 @@ impl DirectTools {
         if !tool.active && tool.searchable_exposure() { return Some(Err(Self::codemode_only(name))); }
         if !tool.active { return None; }
         let Some(connection) = tool.connection else { return Some(self.run_resource(name, arguments)); };
-        let client = &mut self.connections[connection];
-        let result = client.send("tools/call", object([("name", text(tool.remote.as_str())), ("arguments", arguments.clone())]), false);
-        Some(result.map(|result| tool.result(result)).map_err(String::from))
+        let params = object([("name", text(tool.remote.as_str())), ("arguments", arguments.clone())]);
+        let result = self.ask(connection, "tools/call", params);
+        Some(result.map(|result| self.result(name, result)))
     }
 
     pub fn nested_names(&self) -> Vec<Value> {
@@ -1865,9 +1994,13 @@ impl DirectTools {
         let Some(connection) = tool.connection else {
             return Some(self.run_resource(name, arguments));
         };
-        let client = &mut self.connections[connection];
-        Some(client.send("tools/call", object([("name", text(tool.remote.as_str())), ("arguments", arguments.clone())]), false)
-            .map(|result| tool.result(result)).map_err(String::from))
+        let params = object([("name", text(tool.remote.as_str())), ("arguments", arguments.clone())]);
+        let result = self.ask(connection, "tools/call", params);
+        Some(result.map(|result| self.result(name, result)))
+    }
+
+    fn result(&self, name: &str, result: Value) -> Value {
+        match self.definitions.iter().find(|tool| tool.name == name) { Some(tool) => tool.result(result), None => result }
     }
 
     pub fn parameters(&self, name: &str) -> Option<Value> {
@@ -1895,7 +2028,7 @@ impl DirectTools {
             let server = selected.ok_or_else(|| String::from("server must be provided"))?;
             let uri = resource_arg(args, "uri")?.ok_or_else(|| String::from("uri must be provided"))?;
             let index = find(server)?;
-            let result = self.connections[index].send("resources/read", object([("uri", text(uri))]), false).map_err(String::from)?;
+            let result = self.ask(index, "resources/read", object([("uri", text(uri))]))?;
             let Some(Value::Array(items)) = json::get(&result, "contents") else { return Err(String::from("Invalid MCP resource contents")); };
             let mut contents = Vec::new();
             let mut blocks = Vec::new();
@@ -1922,7 +2055,7 @@ impl DirectTools {
         let mut payload = Vec::new();
         if let Some(server) = selected {
             let index = find(server)?;
-            let (items, next) = resource_page(&mut self.connections[index], server, method, key, cursor).map_err(String::from)?;
+            let (items, next) = self.resource_page(index, server, method, key, cursor)?;
             payload.push((String::from("server"), text(server)));
             payload.push((String::from(key), Value::Array(items)));
             if let Some(next) = next { payload.push((String::from("nextCursor"), Value::Text(next))); }
@@ -1930,10 +2063,10 @@ impl DirectTools {
             if cursor.is_some() { return Err(String::from("cursor can only be used when a server is specified")); }
             let mut items = Vec::new();
             let mut errors = Vec::new();
-            for (server, index) in &self.resources {
-                match resource_pages(&mut self.connections[*index], server.as_str(), method, key) {
+            for (server, index) in self.resources.clone() {
+                match self.resource_pages(index, server.as_str(), method, key) {
                     Ok(list) => items.extend(list),
-                    Err(error) => errors.push(object([("server", text(server.as_str())), ("error", text(error))])),
+                    Err(error) => errors.push(object([("server", text(server.as_str())), ("error", Value::Text(error))])),
                 }
             }
             payload.push((String::from(key), Value::Array(items)));
@@ -1942,6 +2075,30 @@ impl DirectTools {
         let payload = Value::Object(payload);
         let blocks = vec![object([("type", text("text")), ("text", Value::Text(json::stringify(&payload)))])];
         Ok(resource_result(name, selected.unwrap_or(""), payload, blocks))
+    }
+
+    fn resource_page(&mut self, index: usize, server: &str, method: &str, key: &str, cursor: Option<&str>) -> Result<(Vec<Value>, Option<String>), String> {
+        let params = cursor.map_or_else(|| object([]), |cursor| object([("cursor", text(cursor))]));
+        let reply = self.ask(index, method, params)?;
+        let Some(Value::Array(items)) = json::get(&reply, key) else { return Err(String::from("Invalid MCP resource list")); };
+        let items = items.iter().filter(|item| {
+            !field(item, if key == "resources" { "uri" } else { "uriTemplate" }).is_some_and(|uri| uri.starts_with("ui://")) &&
+                !field(item, "mimeType").is_some_and(|mime| mime.split(';').skip(1).filter_map(|part| part.split_once('='))
+                    .any(|(key, value)| key.trim().eq_ignore_ascii_case("profile") && value.trim().trim_matches('"').eq_ignore_ascii_case("mcp-app")))
+        }).filter_map(|item| resource_fields(item, Some(server))).collect();
+        Ok((items, field(&reply, "nextCursor").map(String::from)))
+    }
+
+    fn resource_pages(&mut self, index: usize, server: &str, method: &str, key: &str) -> Result<Vec<Value>, String> {
+        let mut result = Vec::new();
+        let mut cursor = None;
+        for _ in 0..100 {
+            let (items, next) = self.resource_page(index, server, method, key, cursor.as_deref())?;
+            result.extend(items);
+            if next.as_ref().is_none_or(|next| next.is_empty()) { return Ok(result); }
+            cursor = next;
+        }
+        Err(String::from("Too many MCP resource pages"))
     }
 }
 
@@ -1987,30 +2144,6 @@ fn resource_fields(item: &Value, server: Option<&str>) -> Option<Value> {
         fields.push((key.clone(), value.clone()));
     }
     Some(Value::Object(fields))
-}
-
-fn resource_page(client: &mut Client, server: &str, method: &str, key: &str, cursor: Option<&str>) -> Result<(Vec<Value>, Option<String>), &'static str> {
-    let params = cursor.map_or_else(|| object([]), |cursor| object([("cursor", text(cursor))]));
-    let reply = client.send(method, params, false)?;
-    let Some(Value::Array(items)) = json::get(&reply, key) else { return Err("Invalid MCP resource list"); };
-    let items = items.iter().filter(|item| {
-        !field(item, if key == "resources" { "uri" } else { "uriTemplate" }).is_some_and(|uri| uri.starts_with("ui://")) &&
-            !field(item, "mimeType").is_some_and(|mime| mime.split(';').skip(1).filter_map(|part| part.split_once('='))
-                .any(|(key, value)| key.trim().eq_ignore_ascii_case("profile") && value.trim().trim_matches('"').eq_ignore_ascii_case("mcp-app")))
-    }).filter_map(|item| resource_fields(item, Some(server))).collect();
-    Ok((items, field(&reply, "nextCursor").map(String::from)))
-}
-
-fn resource_pages(client: &mut Client, server: &str, method: &str, key: &str) -> Result<Vec<Value>, &'static str> {
-    let mut result = Vec::new();
-    let mut cursor = None;
-    for _ in 0..100 {
-        let (items, next) = resource_page(client, server, method, key, cursor.as_deref())?;
-        result.extend(items);
-        if next.as_ref().is_none_or(|next| next.is_empty()) { return Ok(result); }
-        cursor = next;
-    }
-    Err("Too many MCP resource pages")
 }
 
 impl DirectTool {
@@ -2075,87 +2208,4 @@ fn inline_tool(tool: &DirectTool) -> String {
 fn script_result(mut result: Value) -> Value {
     if let Value::Object(fields) = &mut result { fields.retain(|(key, _)| key != "_meta"); }
     result
-}
-
-pub fn list(agent: &PathBuf, cwd: &PathBuf, as_json: bool, write: &mut dyn FnMut(u32, &str) -> bool) -> u8 {
-    let global = agent.join("mcp.json");
-    let project = cwd.join(".pi").join("mcp.json");
-    let trusted = matches!(trust::decision(agent, cwd), Ok(Some(true)));
-    let note = if !trusted && std::fs::metadata(&project).is_ok() {
-        Some(format!("{} is ignored because the project is not trusted. Start pi in the project to trust it.",
-            project.as_path().to_str().unwrap_or(".pi/mcp.json")))
-    } else { None };
-    let mut entries = Vec::new();
-    let mut errors = Vec::new();
-    for (path, scope) in [(&global, "global"), (&project, "project")] {
-        if scope == "project" && !trusted { continue; }
-        let source = path.as_path().to_str().unwrap_or("mcp.json");
-        let config = match storage::read(path, false) {
-            Ok(config) => Value::Object(config),
-            Err(error) => { errors.push(text(format!("{}: {}", source, error).as_str())); continue; }
-        };
-        let Some(servers) = json::get(&config, "mcpServers") else { continue; };
-        let Value::Object(servers) = servers else {
-            errors.push(text(format!("{}: expected an object with an \"mcpServers\" object", source).as_str()));
-            continue;
-        };
-        for (name, config) in servers {
-            let key = name.as_str();
-            let transport = field(config, "url").or_else(|| field(config, "command"));
-            let Some(transport) = transport else {
-                errors.push(text(format!("{}: server \"{}\" needs \"command\" or \"url\"", source, key).as_str()));
-                continue;
-            };
-            let mut label = String::from(transport);
-            if field(config, "url").is_none() {
-                if let Some(Value::Array(args)) = json::get(config, "args") {
-                    for arg in args.iter().filter_map(json::text) { label.push(' '); label.push_str(arg); }
-                }
-            }
-            let enabled = !matches!(json::get(config, "enabled"), Some(Value::Bool(false)));
-            let exposure = field(config, "exposure").filter(|value| *value != "codemode-deferred").unwrap_or("codemode");
-            let result = if !enabled { Ok(Value::Array(Vec::new())) } else { tools(config, cwd, Some((agent, key))) };
-            let state = if !enabled { "disabled" } else if result.is_ok() { "connected" } else { "error" };
-            let mut names = Vec::new();
-            if let Ok(Value::Array(tools)) = &result {
-                names.extend(tools.iter().filter_map(|tool| field(tool, "name")).map(text));
-            }
-            let mut report = vec![(String::from("name"), text(key)), (String::from("scope"), text(scope)),
-                (String::from("source"), text(source)), (String::from("enabled"), Value::Bool(enabled)),
-                (String::from("exposure"), text(exposure)), (String::from("transport"), Value::Text(label)),
-                (String::from("state"), text(state)), (String::from("tools"), Value::Array(names))];
-            if let Err(message) = result { report.push((String::from("error"), Value::Text(message))); }
-            json::set_entry(&mut entries, name.clone(), Value::Object(report));
-        }
-    }
-    let reports: Vec<Value> = entries.into_iter().map(|(_, report)| report).collect();
-    let failed = !errors.is_empty() || reports.iter().any(|report| field(report, "state") == Some("error"));
-    if as_json {
-        let mut result = vec![(String::from("servers"), Value::Array(reports)), (String::from("errors"), Value::Array(errors))];
-        if let Some(note) = note { result.push((String::from("note"), Value::Text(note))); }
-        write(1, (json::stringify_pretty(&Value::Object(result)) + "\n").as_str());
-    } else {
-        if reports.is_empty() && errors.is_empty() {
-            write(1, format!("No MCP servers configured. Add them to {} or .pi/mcp.json.\n",
-                global.as_path().to_str().unwrap_or("mcp.json")).as_str());
-        }
-        for report in &reports {
-            let state = field(report, "state").unwrap_or("error");
-            let names: Vec<&str> = match json::get(report, "tools") {
-                Some(Value::Array(values)) => values.iter().filter_map(json::text).collect(),
-                _ => Vec::new(),
-            };
-            let display = if state == "connected" {
-                format!("connected, {} tool{}", names.len(), if names.len() == 1 { "" } else { "s" })
-            } else { String::from(state) };
-            write(1, format!("{}: {} ({}, {})\n  {}\n", field(report, "name").unwrap_or(""), display,
-                field(report, "exposure").unwrap_or(""), field(report, "scope").unwrap_or(""),
-                field(report, "transport").unwrap_or("")).as_str());
-            if !names.is_empty() { write(1, format!("  tools: {}\n", names.join(", ")).as_str()); }
-            if let Some(error) = field(report, "error") { write(1, format!("  {}\n", error).as_str()); }
-        }
-        for error in errors.iter().filter_map(json::text) { write(1, format!("config error: {}\n", error).as_str()); }
-        if let Some(note) = note { write(1, format!("{}\n", note).as_str()); }
-    }
-    if failed { 1 } else { 0 }
 }

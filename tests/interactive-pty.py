@@ -185,11 +185,9 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
             os.write(master, b"/mcp login issues\r")
             if Provider.stall_path != "/.well-known/oauth-authorization-server":
                 read_until(b"/authorize?")
-                start = output.rfind(b"\x1b[?2026h")
                 read_until(b"\x1b[?2026l", output.index(b"/authorize?"))
-                frame = bytes(output[start:]).split(b"\x1b[?2026l", 1)[0]
-                plain = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\r\n", b"", frame)
-                authorization = plain[plain.index(b"http://"):].decode()
+                # The whole URL stands in the hyperlink, while its text is wrapped.
+                authorization = re.search(rb"\x1b\]8;[^;]*;(http://[^\x07\x1b]*/authorize\?[^\x07\x1b]*)", output)[1].decode()
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(authorization).query)
                 redirect = query["redirect_uri"][0] + "?" + urllib.parse.urlencode({
                     "code": "fixture-code", "state": query["state"][0],

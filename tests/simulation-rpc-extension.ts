@@ -127,6 +127,8 @@ export default function (pi: { on: Function; appendEntry: Function }) {
         .map((entry) => entry.data);
     await send({ type: "get_state" });
     return {
+        /** Answers a question of the program. */
+        answer: (reply: object) => child.stdin.write(JSON.stringify({ type: "extension_ui_response", ...reply }) + "\n"),
         send, starts, streamedStartEntries, entries, records, root, agent, requests, waitFor, stderr: () => stderr,
         async close() {
             child.stdin.end();

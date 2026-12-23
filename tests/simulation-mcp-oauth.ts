@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -190,5 +190,144 @@ export async function testNativeMcpLoginNextTurn() {
         await rpc.close();
     } finally {
         await server.close();
+    }
+}
+
+/** A session with a server that wants a sign-in. Its browser notes the addresses it is told to open. */
+async function signInSession(oauth?: object) {
+    const server = await startOAuthMcpServer();
+    const rpc = await startRpc({
+        extension: false, toolArgs: [], replies: ["call:mcp__issues__whoami", "done", "call:mcp__issues__whoami", "done", "call:mcp__issues__whoami", "done", "call:mcp__issues__whoami", "done"],
+        async env(root) {
+            await writeFile(join(root, "agent/mcp.json"), JSON.stringify({ mcpServers: { issues: { url: server.url, exposure: "direct", oauth } } }));
+            await mkdir(join(root, "bin"));
+            await writeFile(join(root, "bin/xdg-open"), `#!/bin/sh\necho "$1" >> '${root}/opened'\n`, { mode: 0o755 });
+            return { PATH: `${join(root, "bin")}:${process.env.PATH}` };
+        },
+    });
+    const store = join(rpc.agent, "mcp-auth.json");
+    const requests = (method: string) => (rpc.records as Array<{ type: string; id?: string; method?: string; message?: string }>)
+        .filter((record) => record.type === "extension_ui_request" && record.method === method);
+    const session = {
+        server, rpc, store, requests,
+        notified: () => requests("notify").map(({ message }) => message),
+        async opened() {
+            await expect.poll(() => readFile(join(rpc.root, "opened"), "utf8").catch(() => ""), { timeout: 4000 }).toContain("/authorize?");
+            return new URL((await readFile(join(rpc.root, "opened"), "utf8")).trim());
+        },
+        command: (message: string) => rpc.send({ type: "prompt", message }),
+        /** Runs `/mcp login` and approves in the browser. */
+        async login(name = "") {
+            const login = session.command(`/mcp login${name}`);
+            const url = await session.opened();
+            expect((await fetch(url)).status).toBe(200);
+            await login;
+            return url;
+        },
+        async whoami() {
+            const count = (await rpc.entries()).length;
+            const from = rpc.records.length;
+            await session.command("who am i");
+            await rpc.waitFor(({ type }) => type === "agent_settled", from);
+            const result = (await rpc.entries()).slice(count).find(({ message }) => message?.role === "toolResult")?.message as
+                { isError?: boolean; content: Array<{ text: string }> } | undefined;
+            return { isError: result?.isError, text: result?.content[0]?.text };
+        },
+        async expire(time: number) {
+            const states = JSON.parse(await readFile(store, "utf8"));
+            for (const state of Object.values(states) as Array<{ tokensExpireAt?: number }>) state.tokensExpireAt = time;
+            await writeFile(store, JSON.stringify(states));
+        },
+    };
+    return session;
+}
+
+const signedIn = 'Signed in to MCP server "issues" (1 tools).';
+
+export async function testNativeMcpSignIn() {
+    const { server, rpc, store, notified, command, login, whoami, expire } = await signInSession();
+    try {
+        await command("/mcp");
+        expect(notified()).toContain("MCP servers need attention:\n  issues: needs sign-in\nRun /mcp to fix.");
+        expect(notified().at(-1)).toBe("issues: needs sign-in, run /mcp login issues (direct)");
+        await login(" issues");
+        expect(notified().at(-1)).toBe(signedIn);
+        expect(server.log).toEqual(["401 none", "register", "token code"]);
+        expect(await readFile(store, "utf8")).toContain('"access-1"');
+        expect((await whoami()).text).toBe("token access-1");
+        server.expireAccessTokens();
+        expect((await whoami()).text).toBe("token access-2");
+        expect(server.log.slice(-3)).toEqual(["401 access-1", "token refresh", "call access-2"]);
+        await expire(Date.now() - 1000);
+        expect((await whoami()).text).toBe("token access-3");
+        expect(server.log.slice(-2)).toEqual(["token refresh", "call access-3"]);
+        await command("/mcp logout issues");
+        expect(notified().at(-1)).toBe('Signed out of MCP server "issues".');
+        expect(await whoami()).toEqual({ isError: true, text: 'MCP server "issues" requires sign-in. Run /mcp to sign in.' });
+        await rpc.close();
+    } finally {
+        await server.close();
+    }
+}
+
+export async function testNativeMcpPastedRedirect() {
+    const { server, rpc, requests, opened, notified, command, whoami } = await signInSession();
+    try {
+        const login = command("/mcp login");
+        const location = (await fetch(await opened(), { redirect: "manual" })).headers.get("location");
+        await expect.poll(() => requests("input").length).toBe(1);
+        rpc.answer({ id: requests("input")[0]?.id, value: location });
+        await login;
+        expect(notified().at(-1)).toBe(signedIn);
+        expect((await whoami()).text).toBe("token access-1");
+        expect(server.log).toContain("token code");
+        await rpc.close();
+    } finally {
+        await server.close();
+    }
+}
+
+export async function testNativeMcpSignInShutdown(path: string) {
+    const { server, rpc, opened, notified, command } = await signInSession();
+    try {
+        server.stall.add(path);
+        const login = command("/mcp login issues").catch(() => undefined);
+        const browser = path === "/token" ? fetch(await opened()).catch(() => undefined) : undefined;
+        await expect.poll(() => server.stalled.length, { timeout: 5000 }).toBe(1);
+        const started = performance.now();
+        await rpc.close();
+        expect(performance.now() - started).toBeLessThan(2000);
+        await login;
+        await browser;
+        await expect.poll(() => server.stalled[0]?.request.socket.destroyed).toBe(true);
+        expect(notified().filter((message) => message?.startsWith("Sign-in"))).toEqual([]);
+    } finally {
+        await server.close();
+    }
+}
+
+export async function testNativeMcpConfiguredCallback() {
+    for (let attempt = 1; ; attempt++) {
+        // Another process can take the port between this and the sign-in.
+        const port = await new Promise<number>((resolve) => {
+            const probe = createServer().listen(0, "127.0.0.1", () => {
+                const address = probe.address();
+                probe.close(() => resolve(address && typeof address !== "string" ? address.port : 0));
+            });
+        });
+        const callback = `http://localhost:${port}/callback`;
+        const { server, rpc, notified, login, whoami } = await signInSession({ callbackUrl: callback, scope: "issues:read" });
+        try {
+            const url = await login(" issues").catch((error) => { if (attempt === 5) throw error; });
+            if (!url) continue;
+            expect(notified().at(-1)).toBe(signedIn);
+            expect(url.searchParams.get("redirect_uri")).toBe(callback);
+            expect(url.searchParams.get("scope")).toBe("issues:read");
+            expect((await whoami()).text).toBe("token access-1");
+            await rpc.close();
+            return;
+        } finally {
+            await server.close();
+        }
     }
 }

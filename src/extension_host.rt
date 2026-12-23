@@ -148,11 +148,11 @@ impl Listener for Waiting<'_> {
     fn keep_going(&mut self) -> bool { !(self.0)() }
 }
 
-type Queues<'a> = (&'a mut VecDeque<Value>, &'a mut VecDeque<Value>);
+pub type Queues<'a> = (&'a mut VecDeque<Value>, &'a mut VecDeque<Value>);
 
-struct Reach<'a, 'b> {
-    transport: &'a mut PrintTransport<'b>,
-    terminal: Option<&'a mut Terminal>,
+pub struct Reach<'a, 'b> {
+    pub transport: &'a mut PrintTransport<'b>,
+    pub terminal: Option<&'a mut Terminal>,
     queues: Queues<'a>,
     /// Whether the terminal takes input while an extension works, although no run does.
     listening: bool,
@@ -200,6 +200,12 @@ impl<'b> PrintTransport<'b> {
         if own_queues { self.waiting = waiting; }
         if !self.extended.running { self.extended.stopped = false; }
         result
+    }
+
+    /// When an idle program has something to do: a timer of an extension, or news of a server that connects.
+    pub fn next_due(&self) -> Option<Instant> {
+        let news = self.mcp_tools.is_settling().then(|| Instant::now() + Duration::from_millis(50));
+        self.extensions.due().into_iter().chain(news).min()
     }
 
     /// Runs the timers of extensions that are due, and draws what they show.
@@ -335,27 +341,34 @@ impl<'b> PrintTransport<'b> {
     }
 
     /// Takes in what MCP servers did meanwhile. Returns whether tools changed.
-    pub fn refresh_mcp(&mut self) -> bool {
+    pub fn refresh_mcp(&mut self) -> bool { self.refresh_mcp_on(None) }
+
+    pub fn refresh_mcp_on(&mut self, terminal: Option<&mut Terminal>) -> bool {
         let changed = self.mcp_tools.refresh_changed_tools();
         self.extended.tools_changed |= changed;
         self.extended.discover |= changed;
-        if let Some(report) = self.mcp_tools.take_report() { self.tell_user(&report, "warning"); }
+        if let Some(report) = self.mcp_tools.take_report() { self.tell_user_on(terminal, &report, "warning"); }
         changed
     }
 
     /// Connects the MCP servers that extensions registered while the session runs, and closes those that they took back.
-    fn follow_mcp_servers(&mut self, registered: Vec<(String, Value)>) {
+    fn follow_mcp_servers(&mut self, registered: Vec<crate::mcp_config::Entry>) {
         if !self.extensions.builtin("mcp") { return; }
-        let Ok(cwd) = std::env::current_dir() else { return; };
-        let registered = crate::mcp::registered_servers(registered, self.agent_dir, &cwd, self.trusted);
-        self.mcp_tools.follow_registered(registered, &cwd, self.agent_dir);
+        self.mcp_tools.follow_registered(registered);
         self.extended.tools_changed = true;
         self.extended.discover = true;
     }
 
-    pub fn tell_user(&mut self, message: &str, kind: &str) {
+    /// Runs `/mcp` with the arguments after it.
+    pub fn mcp_command(&mut self, terminal: Option<&mut Terminal>, args: &str) -> Result<(), String> {
+        self.with_reach(terminal, None, |_, host| host.request("mcp.command", &object([("args", text(args))]))).map(|_| ())
+    }
+
+    pub fn tell_user(&mut self, message: &str, kind: &str) { self.tell_user_on(None, message, kind); }
+
+    fn tell_user_on(&mut self, terminal: Option<&mut Terminal>, message: &str, kind: &str) {
         let notice = object([("message", text(message)), ("type", text(kind))]);
-        let _ = self.with_reach(None, None, |_, host| host.request("ui.notify", &notice));
+        let _ = self.with_reach(terminal, None, |_, host| host.request("ui.notify", &notice));
     }
 
     /// Gives servers with declared tools time to connect before the first prompt.
@@ -833,6 +846,8 @@ impl Host for Reach<'_, '_> {
             "scopedModels" => Value::Array(self.transport.extended.scoped.clone()),
             "thinkingLevel" => text(self.transport.level()),
             "trusted" => Value::Bool(self.transport.trusted),
+            // Whether someone can still end what runs.
+            "listens" => Value::Bool(self.terminal.is_some() || self.transport.rpc.as_ref().is_some_and(|rpc| !rpc.closed)),
             "abort" => {
                 if self.transport.extended.running {
                     self.transport.extended.requests.stop = true;
@@ -931,6 +946,10 @@ impl Host for Reach<'_, '_> {
                 Value::Null
             }
             "mcp.connects" => Value::Bool(self.transport.extensions.builtin("mcp")),
+            "mcp.command" => {
+                self.run_mcp_command(field(args, "args").unwrap_or(""))?;
+                Value::Null
+            }
             "mcp.servers" => {
                 self.transport.follow_mcp_servers(crate::extensions::named_servers(list(args, "servers")));
                 Value::Null

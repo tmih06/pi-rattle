@@ -693,6 +693,8 @@ pub struct RpcInput {
     deferred: VecDeque<Result<String, &'static str>>,
     state: Option<Value>,
     aborts: Vec<Option<Value>>,
+    /// Whether an extension can refuse another session, which it is asked only once the run is over.
+    guarded: bool,
     steer: VecDeque<Value>,
     follow_up: VecDeque<Value>,
     resources: PromptResources,
@@ -712,7 +714,7 @@ impl RpcInput {
                 }
             }
         });
-        Self { answers: Vec::new(), closed: false, starting: false, lines, deferred: VecDeque::new(), state: None, aborts: Vec::new(),
+        Self { answers: Vec::new(), closed: false, starting: false, lines, deferred: VecDeque::new(), state: None, aborts: Vec::new(), guarded: false,
             steer: VecDeque::new(), follow_up: VecDeque::new(), resources }
     }
 
@@ -830,6 +832,11 @@ impl RpcInput {
                     queue.push_back(crate::agent::user_message(prompt.as_str(), Some(&options)));
                     self.queue_changed(steer, follow_up)?;
                     rpc_response(id, command, Ok(Some(object([("disposition", text("queued"))]))))?;
+                }
+                // Another session ends the run of this one.
+                Some("new_session" | "switch_session" | "import_session" | "fork" | "clone") if !self.guarded => {
+                    self.deferred.push_back(line);
+                    return Ok((true, false));
                 }
                 _ => self.deferred.push_back(line),
             }
@@ -1289,7 +1296,11 @@ impl PrintTransport<'_> {
     pub fn listen_on(&mut self, mut screen: Option<&mut Terminal>, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>, retry: bool)
         -> Result<(bool, bool), &'static str> {
         if self.rpc.is_some() { self.wake_extensions(None, Some((steer, follow_up))); }
-        if let Some(rpc) = self.rpc.as_mut() { return rpc.poll(steer, follow_up, retry); }
+        let guarded = ["session_before_switch", "session_before_fork"].iter().any(|event| self.extensions.handles(event));
+        if let Some(rpc) = self.rpc.as_mut() {
+            rpc.guarded = guarded;
+            return rpc.poll(steer, follow_up, retry);
+        }
         if !self.interactive { return Ok((false, false)); }
         loop {
             let Some(screen) = screen.as_deref_mut() else { return Ok((Terminal::signal() != 0, false)); };
@@ -2096,6 +2107,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 terminal.set_arguments("thinking", models::available_thinking_levels(Some(&model), None).into_iter()
                     .map(|level| argument(level, String::from(level), String::new())).collect());
                 let deferred = action.is_some();
+                terminal.view.due = transport.next_due();
                 let action = if signed_in.is_some() { Some(Action::Command("/model")) } else {
                     match action { Some(action) => Some(action), None => terminal.input()? }
                 };
@@ -2104,7 +2116,10 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     Some(action @ (Action::Wake | Action::Shortcut(_))) => {
                         match action {
                             Action::Shortcut(key) => transport.press_shortcut(&key, Some(terminal), None),
-                            _ => transport.wake_extensions(Some(terminal), None),
+                            _ => {
+                                transport.refresh_mcp_on(Some(terminal));
+                                transport.wake_extensions(Some(terminal), None);
+                            }
                         }
                         transport.settle(journal)?;
                         continue;
@@ -2741,16 +2756,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 failed = false;
                 continue;
             }
-            if let Some(terminal) = terminal.as_mut().filter(|_| transport.extensions.builtin("mcp")) {
-                let mut words = prompt.split_whitespace();
-                if words.next() == Some("/mcp") && words.next() == Some("login") {
-                    let login_args: Vec<String> = words.map(String::from).collect();
-                    crate::mcp::login_interactive(agent_dir, &cwd, &login_args, trusted, &|| Terminal::signal() != 0,
-                        &mut |_, line| terminal.line(line.trim_end_matches('\n')).is_ok());
-                    continue;
-                }
-            }
-            if transport.refresh_mcp() {
+            if transport.refresh_mcp_on(terminal.as_mut()) {
                 sections = refresh_tools(&mut session, &mut transport)?;
             }
             if let Some(options) = asked_for("newSession").or((terminal.is_some() && prompt.trim() == "/new").then_some(&Value::Null)) {
@@ -2787,6 +2793,11 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             }
             if job.is_some() {
                 outcome = Some(Err(String::from("Not supported in this mode")));
+                continue;
+            }
+            if let Some(args) = crate::mcp_command::arguments(prompt).filter(|_| !by_extension && transport.extensions.builtin("mcp")) {
+                if let Err(error) = transport.mcp_command(terminal.as_mut(), args) { crate::write(2, &format!("Extension error: {}\n", error)); }
+                sections = refresh_tools(&mut session, &mut transport)?;
                 continue;
             }
             if !by_extension {
@@ -3374,8 +3385,9 @@ fn run_rpc<'b>(args: &'b Args<'b>, session: &mut Session, mut model: Value, tran
         } else {
             // Timers of extensions go on while nothing runs, and can send prompts.
             let mut woken = false;
-            while let Some(due) = transport.extensions.due() {
+            while let Some(due) = transport.next_due() {
                 if transport.extended.leaving || transport.rpc.as_mut().unwrap().wait(due) { break; }
+                transport.refresh_mcp();
                 transport.wake_extensions(None, None);
                 transport.settle(journal)?;
                 woken = transport.extended.leaving || !transport.extended.sent.is_empty();
@@ -3468,6 +3480,17 @@ fn run_rpc<'b>(args: &'b Args<'b>, session: &mut Session, mut model: Value, tran
                     Ok(options) => options,
                     Err(error) => { rpc_response(id, command, Err(error))?; continue; }
                 };
+                if let Some(args) = crate::mcp_command::arguments(prompt).filter(|_| !by_extension && transport.extensions.builtin("mcp")) {
+                    transport.share(journal)?;
+                    let result = transport.mcp_command(None, args);
+                    transport.settle(journal)?;
+                    sections = refresh_tools(session, transport)?;
+                    match result {
+                        Ok(()) => rpc_response(id, command, Ok(Some(object([("disposition", text("handled"))]))))?,
+                        Err(error) => rpc_response(id, command, Err(error.as_str()))?,
+                    }
+                    continue;
+                }
                 if !by_extension {
                     transport.share(journal)?;
                     let step = transport.with_reach(None, None, |extensions, host| extensions.command(prompt, host));
