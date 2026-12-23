@@ -1,0 +1,452 @@
+#![dialect(Rust)]
+
+// Pi's `/resume` and `--resume` picker: sessions as a tree of forks, with search, renaming and deletion.
+
+use crate::editor::Editor;
+use crate::fuzzy::fuzzy_match;
+use crate::json::{self, Value};
+use crate::pattern::Pattern;
+use crate::session_file::{self, Journal};
+use crate::terminal::{short_path, Press, Terminal};
+use crate::picker::{accent, hint, input_row, muted, text};
+use crate::tui::Component;
+use crate::width;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::string::{String, ToString};
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+const VISIBLE: usize = 10;
+/// A match in a better field beats any fuzzy score in a worse one.
+const TIER: i64 = 1_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sort { Threaded, Recent, Relevance }
+
+struct Session {
+    path: String,
+    id: String,
+    cwd: String,
+    name: Option<String>,
+    parent: Option<String>,
+    first: String,
+    messages: String,
+    lower: String,
+    count: String,
+    modified: u64,
+}
+
+struct Row {
+    session: usize,
+    prefix: String,
+}
+
+enum Query {
+    Tokens(Vec<(bool, String)>),
+    Regex(Pattern),
+    Invalid,
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> { json::get(value, key).and_then(json::text) }
+
+fn squeeze(text: &str) -> String { text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ") }
+
+fn canonical(path: &str) -> String {
+    fs::canonicalize(PathBuf::from(path)).ok().and_then(|path| path.to_str().map(String::from)).unwrap_or_else(|| String::from(path))
+}
+
+fn session(info: &Value) -> Session {
+    let get = |key: &str| String::from(field(info, key).unwrap_or(""));
+    let messages = get("allMessagesText");
+    Session {
+        path: get("path"), id: get("id"), cwd: get("cwd"),
+        name: field(info, "name").map(String::from),
+        parent: field(info, "parentSessionPath").map(canonical),
+        first: get("firstMessage"), lower: messages.to_lowercase(), messages,
+        count: json::get(info, "messageCount").map(json::stringify).unwrap_or_default(),
+        modified: field(info, "modified").and_then(session_file::parse_timestamp).unwrap_or(0),
+    }
+}
+
+fn age(modified: u64, now: u64) -> String {
+    let minutes = now.saturating_sub(modified) / 60_000;
+    let days = minutes / 1440;
+    match minutes {
+        0 => String::from("now"),
+        1..=59 => format!("{}m", minutes),
+        60..=1439 => format!("{}h", minutes / 60),
+        _ if days < 7 => format!("{}d", days),
+        _ if days < 30 => format!("{}w", days / 7),
+        _ if days < 365 => format!("{}mo", days / 30),
+        _ => format!("{}y", days / 365),
+    }
+}
+
+fn parse_query(query: &str) -> Query {
+    if let Some(source) = query.strip_prefix("re:") {
+        let source = source.trim();
+        if source.is_empty() { return Query::Invalid; }
+        return Pattern::checked(source).map_or(Query::Invalid, Query::Regex);
+    }
+    let words = || Query::Tokens(query.split_whitespace().map(|word| (false, String::from(word))).collect());
+    if query.matches('"').count() % 2 != 0 { return words(); }
+    let mut tokens = Vec::new();
+    for (index, part) in query.split('"').enumerate() {
+        if index % 2 == 1 {
+            let phrase = squeeze(part);
+            if !phrase.is_empty() { tokens.push((true, phrase)); }
+        } else {
+            tokens.extend(part.split_whitespace().map(|word| (false, String::from(word))));
+        }
+    }
+    Query::Tokens(tokens)
+}
+
+impl Session {
+    fn literal(&self, token: &str) -> Option<i64> {
+        let name = self.name.as_deref().unwrap_or("").to_lowercase();
+        if name.contains(token) { return Some(fuzzy_match(token, &name).unwrap_or(0)); }
+        (self.id.to_lowercase().contains(token) || self.lower.contains(token) || self.cwd.to_lowercase().contains(token))
+            .then_some(TIER)
+    }
+
+    fn phrase(&self, phrase: &str) -> Option<i64> {
+        let name = squeeze(self.name.as_deref().unwrap_or(""));
+        if name.contains(phrase) { return Some(fuzzy_match(phrase, &name).unwrap_or(0)); }
+        (self.id.to_lowercase().contains(phrase) || squeeze(&self.lower).contains(phrase) || squeeze(&self.cwd).contains(phrase))
+            .then_some(TIER)
+    }
+
+    /// How well this session matches, lower being better.
+    fn score(&self, query: &Query) -> Option<i64> {
+        match query {
+            Query::Invalid => None,
+            Query::Regex(pattern) => {
+                if self.name.as_deref().is_some_and(|name| pattern.matches(name)) { return Some(0); }
+                (pattern.matches(&self.id) || pattern.matches(&self.messages) || pattern.matches(&self.cwd)).then_some(TIER)
+            }
+            Query::Tokens(tokens) => {
+                let mut total = 0i64;
+                for (phrase, token) in tokens {
+                    let score = if *phrase { self.phrase(token) } else {
+                        self.literal(&token.to_lowercase()).or_else(|| {
+                            [self.name.as_deref().unwrap_or(""), &self.cwd].into_iter()
+                                .filter_map(|text| fuzzy_match(token, text)).min().map(|score| 2 * TIER + score)
+                        })
+                    };
+                    total += score?;
+                }
+                Some(total)
+            }
+        }
+    }
+}
+
+/// Forks under the session that they came from, each level by the latest activity below it.
+fn thread(sessions: &[Session], shown: &[usize]) -> Vec<Row> {
+    let paths: Vec<String> = shown.iter().map(|&index| canonical(&sessions[index].path)).collect();
+    let parents: Vec<Option<usize>> = shown.iter().enumerate().map(|(at, &index)| {
+        let parent = sessions[index].parent.as_ref()?;
+        paths.iter().position(|path| path == parent).filter(|&found| found != at)
+    }).collect();
+    let mut latest: Vec<u64> = shown.iter().map(|&index| sessions[index].modified).collect();
+    let mut roots = vec![true; shown.len()];
+    for at in 0..shown.len() {
+        let modified = sessions[shown[at]].modified;
+        let mut above = parents[at];
+        let mut steps = 0;
+        while let Some(parent) = above {
+            latest[parent] = latest[parent].max(modified);
+            above = parents[parent];
+            steps += 1;
+            // Parents that name each other have no root; show them flat.
+            if steps > shown.len() { break; }
+        }
+        roots[at] = parents[at].is_none() || steps > shown.len();
+    }
+    let order = |mut nodes: Vec<usize>| {
+        nodes.sort_by(|&left, &right| latest[right].cmp(&latest[left]));
+        nodes
+    };
+    let mut rows = Vec::new();
+    // (node, prefix of its children, its own branch)
+    let mut stack: Vec<(usize, String, &str)> = Vec::new();
+    for root in order((0..shown.len()).filter(|&at| roots[at]).collect()).into_iter().rev() {
+        stack.push((root, String::new(), ""));
+    }
+    while let Some((at, indent, branch)) = stack.pop() {
+        rows.push(Row { session: shown[at], prefix: format!("{}{}", indent, branch) });
+        let children = order((0..shown.len()).filter(|&child| !roots[child] && parents[child] == Some(at)).collect());
+        let below = format!("{}{}", indent, if branch == "├─ " { "│  " } else { "   " });
+        let count = children.len();
+        for (index, child) in children.into_iter().enumerate().rev() {
+            stack.push((child, below.clone(), if index + 1 == count { "└─ " } else { "├─ " }));
+        }
+    }
+    rows
+}
+
+struct Selector {
+    current: Vec<Session>,
+    all: Option<Vec<Session>>,
+    everywhere: bool,
+    sort: Sort,
+    named: bool,
+    show_path: bool,
+    can_rename: bool,
+    active: Option<String>,
+    home: Option<String>,
+    rows: Vec<Row>,
+    selected: usize,
+    query: Editor,
+    deleting: Option<String>,
+    renaming: Option<(String, Editor)>,
+    status: Option<(bool, String, Instant)>,
+}
+
+impl Selector {
+    fn sessions(&self) -> &[Session] {
+        if self.everywhere { self.all.as_deref().unwrap_or(&[]) } else { &self.current }
+    }
+
+    fn update(&mut self) {
+        let query = text(&self.query);
+        let query = query.trim();
+        let sessions = self.sessions();
+        let mut shown: Vec<usize> = (0..sessions.len()).filter(|&index| !self.named || sessions[index].name.is_some()).collect();
+        let rows = if self.sort == Sort::Threaded && query.is_empty() { thread(sessions, &shown) } else {
+            if !query.is_empty() {
+                let query = parse_query(query);
+                let mut scored: Vec<(i64, usize)> = shown.into_iter()
+                    .filter_map(|index| sessions[index].score(&query).map(|score| (score, index))).collect();
+                if self.sort != Sort::Recent {
+                    scored.sort_by(|left, right| left.0.cmp(&right.0)
+                        .then_with(|| sessions[right.1].modified.cmp(&sessions[left.1].modified)));
+                }
+                shown = scored.into_iter().map(|(_, index)| index).collect();
+            }
+            shown.into_iter().map(|session| Row { session, prefix: String::new() }).collect()
+        };
+        self.selected = self.selected.min(rows.len().saturating_sub(1));
+        self.rows = rows;
+    }
+
+    fn chosen(&self) -> Option<&Session> { self.rows.get(self.selected).map(|row| &self.sessions()[row.session]) }
+
+    fn header(&self, columns: usize, lines: &mut Vec<String>) {
+        let title = if self.everywhere { "Resume Session (All)" } else { "Resume Session (Current Folder)" };
+        let scope = if self.everywhere { format!("{}{}", muted("○ Current Folder | "), accent("◉ All")) }
+            else { format!("{}{}", accent("◉ Current Folder"), muted(" | ○ All")) };
+        let sort = match self.sort { Sort::Threaded => "Threaded", Sort::Recent => "Recent", Sort::Relevance => "Fuzzy" };
+        let right = format!("{}  {}{}  {}{}", scope, muted("Name: "), accent(if self.named { "Named" } else { "All" }),
+            muted("Sort: "), accent(sort));
+        let right = width::truncate(&right, columns, "", false);
+        let left = width::truncate(&format!("\x1b[1m{}\x1b[22m", title),
+            columns.saturating_sub(width::visible(&right) + 1), "", false);
+        let gap = columns.saturating_sub(width::visible(&left) + width::visible(&right));
+        lines.push(format!("{}{}{}", left, " ".repeat(gap), right));
+        let (first, second) = if self.deleting.is_some() {
+            (String::from("\x1b[31mDelete session? enter confirm · escape/ctrl+c cancel\x1b[39m"), String::new())
+        } else if let Some((error, message, _)) = &self.status {
+            (format!("\x1b[{}m{}\x1b[39m", if *error { 31 } else { 35 }, message), String::new())
+        } else {
+            let separator = muted(" · ");
+            let mut keys = vec![hint("ctrl+s", "sort"), hint("ctrl+n", "named"), hint("ctrl+d", "delete"),
+                hint("ctrl+p", if self.show_path { "path (on)" } else { "path (off)" })];
+            if self.can_rename { keys.push(hint("ctrl+r", "rename")); }
+            (format!("{}{}{}", hint("tab", "scope"), separator, muted("re:<pattern> regex · \"phrase\" exact")),
+                keys.join(&separator))
+        };
+        lines.push(width::truncate(&first, columns, "…", false));
+        lines.push(width::truncate(&second, columns, "…", false));
+    }
+
+    fn list(&self, columns: usize, lines: &mut Vec<String>) {
+        input_row(&self.query, columns, lines);
+        lines.push(String::new());
+        if self.rows.is_empty() {
+            let message = match (self.named, self.everywhere) {
+                (true, true) => "  No named sessions found. Press ctrl+n to show all.",
+                (true, false) => "  No named sessions in current folder. Press ctrl+n to show all, or tab to view all.",
+                (false, true) => "  No sessions found",
+                (false, false) => "  No sessions in current folder. Press tab to view all.",
+            };
+            lines.push(muted(&width::truncate(message, columns, "…", false)));
+            return;
+        }
+        let start = self.selected.saturating_sub(VISIBLE / 2).min(self.rows.len().saturating_sub(VISIBLE));
+        let end = (start + VISIBLE).min(self.rows.len());
+        let now = session_file::now();
+        for index in start..end {
+            let row = &self.rows[index];
+            let session = &self.sessions()[row.session];
+            let selected = index == self.selected;
+            let deleting = self.deleting.as_ref() == Some(&session.path);
+            let mut right = format!("{} {}", session.count, age(session.modified, now));
+            if self.everywhere && !session.cwd.is_empty() { right = format!("{} {}", short_path(&session.cwd, self.home.as_deref()), right); }
+            if self.show_path { right = format!("{} {}", short_path(&session.path, self.home.as_deref()), right); }
+            let label: String = session.name.as_deref().unwrap_or(&session.first).chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+            let right_width = width::visible(&right);
+            let space = columns.saturating_sub(4 + width::visible(&row.prefix) + right_width).max(10);
+            let label = width::truncate(label.trim(), space, "…", false);
+            let color = if deleting { Some(31) } else if self.active.as_ref() == Some(&canonical(&session.path)) { Some(35) }
+                else if session.name.is_some() { Some(33) } else { None };
+            let mut label = color.map_or_else(|| label.clone(), |color| format!("\x1b[{}m{}\x1b[39m", color, label));
+            if selected { label = format!("\x1b[1m{}\x1b[22m", label); }
+            let left = format!("{}{}{}", if selected { accent("› ") } else { String::from("  ") },
+                if row.prefix.is_empty() { String::new() } else { muted(&row.prefix) }, label);
+            let gap = columns.saturating_sub(width::visible(&left) + right_width).max(1);
+            let right = if deleting { format!("\x1b[31m{}\x1b[39m", right) } else { muted(&right) };
+            let line = width::truncate(&format!("{}{}{}", left, " ".repeat(gap), right), columns, "", false);
+            lines.push(if selected { format!("\x1b[7m{}\x1b[27m", line) } else { line });
+        }
+        if start > 0 || end < self.rows.len() { lines.push(muted(&format!("  ({}/{})", self.selected + 1, self.rows.len()))); }
+    }
+
+    fn delete(&mut self, path: &str) {
+        let kept = |session: &Session| session.path != path;
+        // `trash` keeps the file recoverable where it is installed.
+        let command = ["trash", "--", path];
+        let plain = ["trash", path];
+        let trashed = crate::process::run(if path.starts_with('-') { &command } else { &plain }, 10_000)
+            .is_ok_and(|(code, _, _)| code == 0);
+        let gone = trashed || !PathBuf::from(path).exists();
+        let removed = if gone { Ok(()) } else { fs::remove_file(PathBuf::from(path)).map_err(|error| error.to_string()) };
+        self.status = Some(match removed {
+            Ok(()) => {
+                self.current.retain(kept);
+                if let Some(all) = self.all.as_mut() { all.retain(kept); }
+                (false, String::from(if gone { "Session moved to trash" } else { "Session deleted" }), Instant::now() + Duration::from_secs(2))
+            }
+            Err(error) => (true, format!("Failed to delete: {}", error), Instant::now() + Duration::from_secs(3)),
+        });
+        self.update();
+    }
+}
+
+impl Component for Selector {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        lines.extend([String::new(), accent(&"─".repeat(columns)), String::new()]);
+        if let Some((_, name)) = &self.renaming {
+            lines.extend([String::from(" \x1b[1mRename Session\x1b[22m"), String::new()]);
+            input_row(name, columns, lines);
+            lines.extend([String::new(), muted(" enter to save · escape/ctrl+c to cancel")]);
+        } else {
+            self.header(columns, lines);
+            lines.push(String::new());
+            self.list(columns, lines);
+        }
+        lines.extend([String::new(), accent(&"─".repeat(columns))]);
+    }
+}
+
+/// Where the picker looks: a project's own directory, or a custom one that all projects share.
+pub struct Scope<'a> {
+    pub directory: &'a PathBuf,
+    pub root: &'a PathBuf,
+    pub cwd: &'a str,
+    pub custom: bool,
+}
+
+impl Scope<'_> {
+    fn current(&self) -> Vec<Session> {
+        session_file::list(self.directory, if self.custom { Some(self.cwd) } else { None }).iter().map(session).collect()
+    }
+
+    fn all(&self) -> Vec<Session> {
+        if self.custom { return session_file::list(self.directory, None).iter().map(session).collect(); }
+        match self.root.to_str().map(session_file::discover) {
+            Some(Value::Array(sessions)) => sessions.iter().map(session).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Lets the user pick a session and returns its path. `journal` is the open session, which can't be deleted.
+pub fn select(terminal: &mut Terminal, scope: &Scope<'_>, mut journal: Option<&mut Journal>) -> Result<Option<String>, &'static str> {
+    let active = journal.as_ref().and_then(|journal| journal.path().to_str()).filter(|path| !path.is_empty()).map(canonical);
+    let mut selector = Selector { current: scope.current(), all: None, everywhere: false, sort: Sort::Threaded, named: false,
+        show_path: false, can_rename: journal.is_some(), active, home: env::home_dir().and_then(|home| home.to_str().map(String::from)),
+        rows: Vec::new(), selected: 0, query: Editor::new(), deleting: None, renaming: None, status: None };
+    selector.update();
+    loop {
+        if selector.status.as_ref().is_some_and(|(_, _, until)| Instant::now() >= *until) { selector.status = None; }
+        let press = terminal.press(&selector)?;
+        if matches!(press, Press::Closed) { return Ok(None); }
+        if let Some((path, name)) = selector.renaming.as_mut() {
+            match press {
+                Press::Cancel => selector.renaming = None,
+                Press::Submit => {
+                    let next = session_file::sanitize_name(text(name).trim());
+                    if next.is_empty() { continue; }
+                    let renamed = match journal.as_mut().filter(|journal| journal.path().to_str() == Some(path.as_str())) {
+                        Some(journal) => journal.set_name(&next),
+                        None => Journal::open(path).and_then(|mut other| other.set_name(&next)),
+                    };
+                    selector.renaming = None;
+                    if let Err(error) = renamed {
+                        selector.status = Some((true, format!("Failed to rename: {}", error), Instant::now() + Duration::from_secs(3)));
+                    }
+                    selector.current = scope.current();
+                    selector.all = if selector.everywhere { Some(scope.all()) } else { None };
+                    selector.update();
+                }
+                press => press.edit(name),
+            }
+            continue;
+        }
+        if let Some(path) = selector.deleting.clone() {
+            match press {
+                Press::Submit => { selector.deleting = None; selector.delete(&path); }
+                Press::Cancel => selector.deleting = None,
+                _ => (),
+            }
+            continue;
+        }
+        let last = selector.rows.len().saturating_sub(1);
+        match press {
+            Press::Cancel => return Ok(None),
+            Press::Submit => if let Some(session) = selector.chosen() { return Ok(Some(session.path.clone())); },
+            Press::Up => selector.selected = selector.selected.saturating_sub(1),
+            Press::Down => selector.selected = (selector.selected + 1).min(last),
+            Press::Page(true) => selector.selected = selector.selected.saturating_sub(VISIBLE),
+            Press::Page(false) => selector.selected = (selector.selected + VISIBLE).min(last),
+            Press::Tab => {
+                selector.everywhere = !selector.everywhere;
+                if selector.everywhere && selector.all.is_none() { selector.all = Some(scope.all()); }
+                selector.selected = 0;
+                selector.update();
+            }
+            Press::Control(b's') => {
+                selector.sort = match selector.sort { Sort::Threaded => Sort::Recent, Sort::Recent => Sort::Relevance, Sort::Relevance => Sort::Threaded };
+                selector.update();
+            }
+            Press::Control(b'n') => { selector.named = !selector.named; selector.update(); }
+            Press::Control(b'p') => selector.show_path = !selector.show_path,
+            Press::Control(b'd') => {
+                let Some(path) = selector.chosen().map(|session| session.path.clone()) else { continue; };
+                if selector.active.as_ref() == Some(&canonical(&path)) {
+                    selector.status = Some((true, String::from("Cannot delete the currently active session"), Instant::now() + Duration::from_secs(3)));
+                } else { selector.deleting = Some(path); }
+            }
+            Press::Control(b'r') if selector.can_rename => {
+                let Some((path, name)) = selector.chosen().map(|session| (session.path.clone(), session.name.clone().unwrap_or_default())) else { continue; };
+                let mut editor = Editor::new();
+                for byte in name.bytes() { editor.insert(byte, false); }
+                selector.renaming = Some((path, editor));
+            }
+            press => {
+                let before = text(&selector.query);
+                press.edit(&mut selector.query);
+                let after = text(&selector.query);
+                if before != after {
+                    if !after.trim().is_empty() { selector.selected = 0; }
+                    selector.update();
+                }
+            }
+        }
+    }
+}

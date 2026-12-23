@@ -749,7 +749,7 @@ fn tool_path_argument<'a>(args: &'a Value, fallback: &str) -> Option<&'a str> {
     }
 }
 
-fn short_path(path: &str, home: Option<&str>) -> String {
+pub fn short_path(path: &str, home: Option<&str>) -> String {
     home.and_then(|home| path.strip_prefix(home)).filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
         .map_or_else(|| safe_text(path), |suffix| format!("~{}", safe_text(suffix)))
 }
@@ -1849,6 +1849,56 @@ impl Terminal {
         Ok(())
     }
 
+    /// Draws a selector in place of the prompt and waits for its next key.
+    pub fn press(&mut self, selector: &dyn Component) -> Result<Press, &'static str> {
+        loop {
+            self.render_controls(None, Some(selector))?;
+            if Self::signal() != 0 { return Ok(Press::Closed); }
+            let mut byte = 0;
+            match self.read_byte(&mut byte) {
+                0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); return Ok(Press::Cancel); }
+                0 => continue,
+                1 => (),
+                -2 => { self.lost = true; return Ok(Press::Closed); }
+                _ if Self::signal() != 0 => return Ok(Press::Closed),
+                _ => return Err("Could not read from terminal"),
+            }
+            if !self.escape.is_empty() || byte == 27 {
+                if !self.push_escape(byte) { continue; }
+                if self.escape.as_slice() == b"\x1b[Z" {
+                    self.escape.clear();
+                    return Ok(Press::BackTab);
+                }
+                let control = std::str::from_utf8(&self.escape).ok().and_then(|text| text.strip_prefix("\x1b[")?.strip_suffix("u")?
+                    .split_once(";5")?.0.parse::<u8>().ok()).filter(|code| (97..=122).contains(code));
+                if let Some(code) = control {
+                    self.escape.clear();
+                    return Ok(match code { b'c' => Press::Cancel, _ => Press::Control(code) });
+                }
+                match self.take_selector_sequence()? {
+                    Some(Sequence::Clear | Sequence::Cancel) => return Ok(Press::Cancel),
+                    Some(Sequence::Submit | Sequence::Text('\n')) => return Ok(Press::Submit),
+                    Some(Sequence::Tab) => return Ok(Press::Tab),
+                    Some(Sequence::Page(up, _)) => return Ok(Press::Page(up)),
+                    Some(Sequence::Edit(Key::Up)) => return Ok(Press::Up),
+                    Some(Sequence::Edit(Key::Down)) => return Ok(Press::Down),
+                    Some(Sequence::Edit(key)) => return Ok(Press::Edit(key)),
+                    Some(Sequence::Text(ch)) if !ch.is_control() => return Ok(Press::Text(ch)),
+                    _ => continue,
+                }
+            }
+            return Ok(match byte {
+                3 => Press::Cancel,
+                9 => Press::Tab,
+                10 | 13 => Press::Submit,
+                8 | 127 => Press::Edit(Key::Backspace),
+                1..=26 => Press::Control(byte + 96),
+                32..=126 | 128..=255 => Press::Byte(byte),
+                _ => match control_key(byte) { Some(key) => Press::Edit(key), None => continue },
+            });
+        }
+    }
+
     fn take_selector_sequence(&mut self) -> Result<Option<Sequence>, &'static str> {
         self.receive_terminal_reply()?;
         if let Some(size) = terminal_image::cell_size_response(&self.escape) {
@@ -1917,6 +1967,24 @@ impl Drop for Terminal {
             if self.render(None).is_ok() {
                 let _ = self.write(&self.tui.finish_inline());
             }
+        }
+    }
+}
+
+/// A key for a selector. `Closed` means that the terminal went away or a signal arrived.
+pub enum Press {
+    Up, Down, Page(bool), Submit, Cancel, Tab, BackTab, Control(u8), Edit(Key), Text(char), Byte(u8), Closed,
+}
+
+impl Press {
+    /// Applies an editing key to a selector's search text.
+    pub fn edit(self, query: &mut Editor) {
+        match self {
+            Press::Edit(key) => query.edit(key),
+            Press::Byte(byte) => query.insert(byte, false),
+            Press::Text(ch) => for &byte in ch.encode_utf8(&mut [0; 4]).as_bytes() { query.insert(byte, false); },
+            Press::Control(letter) => if let Some(key) = control_key(letter - 96) { query.edit(key); },
+            _ => (),
         }
     }
 }

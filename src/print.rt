@@ -19,10 +19,54 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut trusted: bool, interactive: bool,
+/// A session that the user opened from another one, which starts the interactive mode again.
+struct Switch {
+    path: String,
+    previous: Option<String>,
+    /// Runs the session here instead of in the directory that it names, which is gone.
+    here: bool,
+    notice: String,
+}
+
+pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value, trusted: bool, interactive: bool,
            resume_token: Option<String>) -> Result<u8, &'static str> {
+    let mut next = None;
+    let code = if args.has("--resume") {
+        if !interactive { return Err("Session selection is not supported in this mode"); }
+        let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+        let (directory, root, custom) = session_directories(args, agent_dir, &settings, &cwd)?;
+        let mut terminal = Terminal::start(false, 1, &settings, &read_keybindings(agent_dir))?;
+        let path = crate::session_selector::select(&mut terminal, &crate::session_selector::Scope {
+            directory: &directory, root: &root, cwd: cwd.to_str().ok_or("Invalid working directory")?, custom }, None);
+        drop(terminal);
+        if Terminal::signal() != 0 { return Ok(128 + Terminal::signal()); }
+        let Some(path) = path? else {
+            crate::write(1, "\x1b[2mNo session selected\x1b[22m\n");
+            return Ok(0);
+        };
+        let selected = args.reopen(&path);
+        run_session(&selected, agent_dir, settings, trusted, interactive, resume_token.clone(), None, &mut next)?
+    } else { run_session(args, agent_dir, settings, trusted, interactive, resume_token.clone(), None, &mut next)? };
+    let mut code = code;
+    while let Some(switch) = next.take() {
+        let path = switch.path.clone();
+        let mut reopened = args.reopen(&path);
+        reopened.flags.retain(|flag| flag.0 != "--name");
+        reopened.messages.clear();
+        reopened.files.clear();
+        let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+        let override_trust = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
+            .map(|flag| flag.0 == "--approve");
+        let loaded = config::load(agent_dir, &cwd, override_trust);
+        code = run_session(&reopened, agent_dir, Value::Object(loaded.values), loaded.trusted, interactive, resume_token.clone(),
+            Some(switch), &mut next)?;
+    }
+    Ok(code)
+}
+
+fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut trusted: bool, interactive: bool,
+               resume_token: Option<String>, opened: Option<Switch>, next: &mut Option<Switch>) -> Result<u8, &'static str> {
     let rpc = args.value("--mode") == Some("rpc");
-    if args.has("--resume") { return Err("Session selection is not supported in this mode"); }
     let mut stdin = Vec::new();
     if !rpc && !io::stdin().is_terminal() {
         io::stdin().read_to_end(&mut stdin).map_err(|_| "Could not read standard input")?;
@@ -58,7 +102,7 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
     if let Some((path, journal)) = saved.as_ref() {
         if let Some(project) = field(journal.header(), "cwd").filter(|project| !project.is_empty()) {
             let launch = env::current_dir().map_err(|_| "Could not read working directory")?;
-            if launch.as_path().to_str() != Some(project) {
+            if launch.as_path().to_str() != Some(project) && !opened.as_ref().is_some_and(|switch| switch.here) {
                 let target = launch.join(project);
                 if env::set_current_dir(&target).is_err() {
                     crate::write(2, format!("Stored session working directory does not exist: {}\nSession file: {}\nCurrent working directory: {}\n",
@@ -123,14 +167,15 @@ pub fn run(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut truste
         let terminal = Terminal::start(fullscreen, output_pad, &settings, &read_keybindings(agent_dir))?;
         let resume = resume_token.zip(resume_cwd).map(|(token, cwd)| (crate::program_resume::Reporter::new(token), cwd));
         let result = run_agent(args, agent_dir, params, &settings, &prompts, images, false,
-            saved.as_mut().map(|(_, journal)| journal), trusted, Some((terminal, rpc_model, resume)));
+            saved.as_mut().map(|(_, journal)| journal), trusted, Some((terminal, rpc_model, resume)), opened, next);
         let signal = Terminal::signal();
         return if signal != 0 { Ok(128 + signal) }
             else if matches!(&result, Err("Terminal lost")) { Ok(129) }
             else { result.map(|_| 0) };
     }
     let answer = if agent_api {
-        run_agent(args, agent_dir, params, &settings, &prompts, images, json_output, saved.as_mut().map(|(_, journal)| journal), trusted, None)?
+        run_agent(args, agent_dir, params, &settings, &prompts, images, json_output, saved.as_mut().map(|(_, journal)| journal), trusted, None,
+            None, next)?
     } else {
         if prompts.len() != 1 { return Err("Only one prompt is supported for this provider API"); }
         if !images.is_empty() { return Err("Image attachments are not supported for this provider API"); }
@@ -893,7 +938,8 @@ fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, tr
 
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompts: &[&str], images: Vec<Value>, json_output: bool,
              journal: Option<&mut Journal>, mut trusted: bool,
-             interactive: Option<(Terminal, Value, Option<(crate::program_resume::Reporter, PathBuf)>)>) -> Result<Value, &'static str> {
+             interactive: Option<(Terminal, Value, Option<(crate::program_resume::Reporter, PathBuf)>)>,
+             opened: Option<Switch>, next: &mut Option<Switch>) -> Result<Value, &'static str> {
     let (mut terminal, mut footer_model, mut resume) = match interactive {
         Some((terminal, model, resume)) => (Some(terminal), model, resume),
         None => (None, Value::Null, None),
@@ -916,7 +962,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         }
     };
     if json_output { write_json(journal.header())?; }
-    extension_session_event(&transport.extensions, journal, "session_start", "startup", None, json_output)?;
+    extension_session_event(&transport.extensions, journal, "session_start", if opened.is_some() { "resume" } else { "startup" },
+        opened.as_ref().and_then(|switch| switch.previous.as_deref()), json_output)?;
     let mut sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
     session.restore(journal.messages());
     let mut thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
@@ -948,6 +995,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 let times = if count == 1 { "time" } else { "times" };
                 terminal.status(format!("Session compacted {} {}", count, times), StatusKind::Replace)?;
             }
+            if let Some(switch) = &opened { terminal.status(switch.notice.clone(), StatusKind::Replace)?; }
         }
         loop {
             let settings = &current_settings;
@@ -1139,6 +1187,43 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     match exported {
                         Ok(path) => terminal.status(format!("Session exported to: {}", path), StatusKind::Replace)?,
                         Err(error) => terminal.status(format!("Failed to export session: {}", error), StatusKind::Error)?,
+                    }
+                    continue;
+                }
+                if command == "/resume" {
+                    let (directory, root, custom) = session_directories(args, agent_dir, settings, &cwd)?;
+                    let scope = crate::session_selector::Scope { directory: &directory, root: &root,
+                        cwd: cwd.to_str().ok_or("Invalid working directory")?, custom };
+                    let named = journal.name().map(String::from);
+                    let picked = crate::session_selector::select(terminal, &scope, Some(&mut *journal))?;
+                    if journal.name() != named.as_deref() { interactive_title(terminal, journal, &cwd)?; }
+                    if let Some(path) = picked {
+                        match open_from_session(terminal, &transport.extensions, journal, &directory, &cwd, &path, None) {
+                            Ok(Some(switch)) => { *next = Some(switch); break; }
+                            Ok(None) => terminal.status(String::from("Resume cancelled"), StatusKind::Replace)?,
+                            Err(error) => terminal.status(format!("Failed to resume session: {}", error), StatusKind::Error)?,
+                        }
+                    }
+                    continue;
+                }
+                if command == "/import" || command.starts_with("/import ") {
+                    let Some(input) = path_command_argument(command, "/import").filter(|path| !path.is_empty()) else {
+                        terminal.status(String::from("Usage: /import <path.jsonl>"), StatusKind::Error)?;
+                        continue;
+                    };
+                    let question = format!("Import session\nReplace current session with {}?", input);
+                    if crate::picker::choose(terminal, &question, &[String::from("Yes"), String::from("No")])? != Some(0) {
+                        terminal.status(String::from("Import cancelled"), StatusKind::Replace)?;
+                        continue;
+                    }
+                    let (directory, _, _) = session_directories(args, agent_dir, settings, &cwd)?;
+                    let source = if let (Some(relative), Some(home)) = (input.strip_prefix("~/"), env::home_dir()) { home.join(relative) }
+                        else { cwd.join(input) };
+                    let source = tools::normalize_absolute_find_root(source.to_str().ok_or("Invalid session path")?);
+                    match open_from_session(terminal, &transport.extensions, journal, &directory, &cwd, &source, Some(input)) {
+                        Ok(Some(switch)) => { *next = Some(switch); break; }
+                        Ok(None) => terminal.status(String::from("Import cancelled"), StatusKind::Replace)?,
+                        Err(error) => terminal.status(format!("Failed to import session: {}", error), StatusKind::Error)?,
                     }
                     continue;
                 }
@@ -1422,7 +1507,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     })();
     let terminal_lost = terminal.as_ref().is_some_and(|terminal| terminal.lost());
     if terminal_lost && Terminal::signal() == 0 { record_terminal_loss(agent_dir, journal, &cwd); }
-    let interactive_quit = terminal.is_some() && !terminal_lost && Terminal::signal() == 0 && state.is_ok();
+    let interactive_quit = terminal.is_some() && !terminal_lost && Terminal::signal() == 0 && state.is_ok() && next.is_none();
     if interactive_quit {
         if let Some(sequence) = resume.as_mut().and_then(|(resume, _)| resume.update(None)) {
             if let Some(terminal) = terminal.as_ref() { let _ = terminal.write(&sequence); }
@@ -1431,7 +1516,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     } else if terminal.is_some() {
         Terminal::bound_cleanup(terminal_lost);
     }
-    let shutdown = extension_session_event(&transport.extensions, journal, "session_shutdown", "quit", None, json_output);
+    let shutdown = extension_session_event(&transport.extensions, journal, "session_shutdown",
+        if next.is_some() { "resume" } else { "quit" }, next.as_ref().map(|switch| switch.path.as_str()), json_output);
     if terminal_lost { return Err("Terminal lost"); }
     let state: Value = state?;
     shutdown?;
@@ -1488,6 +1574,50 @@ fn render_interactive_message(terminal: &mut Terminal, message: Value, populate_
         }
         _ => Ok(()),
     }
+}
+
+/// Prepares to open another session, asking what to do if its directory is gone. `import` copies the file first.
+fn open_from_session(terminal: &mut Terminal, extensions: &Extensions, journal: &mut Journal, directory: &PathBuf, cwd: &PathBuf,
+                     path: &str, import: Option<&str>) -> Result<Option<Switch>, String> {
+    let source = PathBuf::from(path);
+    if !source.is_file() {
+        return Err(if import.is_some() { format!("File not found: {}", path) } else { String::from("Session file not found") });
+    }
+    let (mut target, raw) = Journal::read_existing_source(source.clone())?;
+    let project = String::from(field(target.header(), "cwd").unwrap_or(""));
+    let here = cwd.to_str().unwrap_or("");
+    let choice = if project.is_empty() || PathBuf::from(project.as_str()).exists() { None } else {
+        let options = [format!("Continue in {} (asks again next time)", here),
+            format!("Fork into {} (new session ID, original kept)", here), String::from("Cancel")];
+        match crate::picker::choose(terminal, &format!("Session cwd does not exist: {}", project), &options)? {
+            Some(choice @ 0..=1) => Some(choice),
+            _ => return Ok(None),
+        }
+    };
+    let mut notice = match (import, choice) {
+        (Some(input), _) => format!("Session imported from: {}", input),
+        (None, Some(_)) => format!("Resumed session in {}", here),
+        (None, None) => String::from("Resumed session"),
+    };
+    let mut fork = None;
+    let opened = if choice == Some(1) {
+        let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
+        let copy = Journal::clone_from(&source, directory, id.trim())?;
+        notice = format!("Forked into new session {} in {}", copy.id(), here);
+        fork = Some(copy.path().clone());
+        copy.path().clone()
+    } else if import.is_some() {
+        target.import_into(directory, &raw)?;
+        target.path().clone()
+    } else { source.clone() };
+    let opened = String::from(opened.to_str().ok_or("Invalid session path")?);
+    if extension_before_switch(extensions, journal, "resume", Some(&opened), false)? {
+        // An extension vetoed the switch, so leave no copy behind.
+        if fork.is_some() || (import.is_some() && opened != path) { let _ = fs::remove_file(&opened); }
+        return Ok(None);
+    }
+    let previous = journal.path().to_str().filter(|path| !path.is_empty()).map(String::from);
+    Ok(Some(Switch { path: opened, previous, here: choice == Some(0), notice }))
 }
 
 fn path_command_argument<'a>(text: &'a str, command: &str) -> Option<&'a str> {

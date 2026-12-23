@@ -148,6 +148,40 @@ impl Pattern {
         Self { alternatives: parser.alternatives() }
     }
 
+    /// Reads a pattern that a person typed, which may be malformed.
+    pub fn checked(source: &str) -> Result<Self, &'static str> {
+        let mut depth = 0usize;
+        let mut class = false;
+        let mut operand = false;
+        let mut chars = source.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' && chars.next().is_none() { return Err("\\ at end of pattern"); }
+            if class {
+                class = c != ']';
+                continue;
+            }
+            match c {
+                '[' => class = true,
+                '(' => {
+                    depth += 1;
+                    if chars.peek() == Some(&'?') {
+                        chars.next();
+                        if chars.peek() == Some(&'<') { chars.next(); }
+                        if !matches!(chars.next(), Some(':' | '=' | '!')) { return Err("Invalid group"); }
+                    }
+                }
+                ')' => depth = depth.checked_sub(1).ok_or("Unmatched ')'")?,
+                '*' | '+' if !operand => return Err("Nothing to repeat"),
+                '?' if !operand => return Err("Nothing to repeat"),
+                _ => (),
+            }
+            operand = !matches!(c, '(' | '|' | '^' | '*' | '+') || (matches!(c, '*' | '+') && chars.peek() == Some(&'?'));
+        }
+        if class { return Err("Unterminated character class"); }
+        if depth != 0 { return Err("Unterminated group"); }
+        Ok(Self::new(source))
+    }
+
     pub fn matches(&self, text: &str) -> bool {
         let text: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
         self.matches_folded(&text)

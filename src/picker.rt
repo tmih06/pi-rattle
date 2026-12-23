@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+
+// Selectors that need no more than a title and a list of options, and what the larger ones share.
+
+use crate::editor::Editor;
+use crate::terminal::{safe_text, Press, Terminal};
+use crate::tui::{Component, Input, Text};
+use std::string::String;
+use std::vec::Vec;
+
+pub fn muted(text: &str) -> String { format!("\x1b[2m{}\x1b[22m", text) }
+
+pub fn accent(text: &str) -> String { format!("\x1b[35m{}\x1b[39m", text) }
+
+pub fn hint(key: &str, text: &str) -> String { muted(&format!("{} {}", key, text)) }
+
+pub fn text(editor: &Editor) -> String { String::from(String::from_utf8_lossy(&editor.bytes).as_ref()) }
+
+pub fn input_row(editor: &Editor, columns: usize, lines: &mut Vec<String>) {
+    let value = text(editor);
+    let cursor = String::from_utf8_lossy(&editor.bytes[..editor.cursor]).len();
+    Input { prompt: "> ", value: &value, cursor, placeholder: "", placeholder_style: None }.render(columns, lines);
+}
+
+struct Options<'a> {
+    title: &'a str,
+    options: &'a [String],
+    selected: usize,
+}
+
+impl Component for Options<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        lines.extend([border.clone(), String::new()]);
+        for line in self.title.split('\n') {
+            Text::new(&format!("\x1b[35m\x1b[1m{}\x1b[22m\x1b[39m", safe_text(line)), 1, 0).render(columns, lines);
+        }
+        lines.push(String::new());
+        let start = self.selected.saturating_sub(5).min(self.options.len().saturating_sub(10));
+        let end = (start + 10).min(self.options.len());
+        for index in start..end {
+            let option = safe_text(&self.options[index]);
+            let row = if index == self.selected { accent(&format!("→ {}", option)) } else { format!("  {}", option) };
+            Text::new(&row, 1, 0).render(columns, lines);
+        }
+        if start > 0 || end < self.options.len() {
+            lines.push(muted(&format!("  ({}/{})", self.selected + 1, self.options.len())));
+        }
+        lines.push(String::new());
+        Text::new(&format!("{}  {}  {}", hint("↑↓", "navigate"), hint("enter", "select"), hint("escape/ctrl+c", "cancel")), 1, 0)
+            .render(columns, lines);
+        lines.extend([String::new(), border]);
+    }
+}
+
+/// Asks the user to pick one of a few options, or none.
+pub fn choose(terminal: &mut Terminal, title: &str, options: &[String]) -> Result<Option<usize>, &'static str> {
+    let mut selected = 0usize;
+    loop {
+        match terminal.press(&Options { title, options, selected })? {
+            Press::Up | Press::Byte(b'k') => selected = selected.saturating_sub(1),
+            Press::Down | Press::Byte(b'j') => selected = (selected + 1).min(options.len().saturating_sub(1)),
+            Press::Submit if !options.is_empty() => return Ok(Some(selected)),
+            Press::Cancel | Press::Closed => return Ok(None),
+            _ => (),
+        }
+    }
+}
