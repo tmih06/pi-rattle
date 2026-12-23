@@ -14,6 +14,7 @@ use std::io::{IsTerminal, Write};
 use std::os::linux::fs::MetadataExt;
 use std::path::PathBuf;
 use std::string::{String, ToString};
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 unsafe extern "C" {
@@ -65,6 +66,10 @@ pub struct System {
     /// Whether the standard output shows the interactive mode instead of carrying results.
     pub terminal: Cell<bool>,
     editors: RefCell<Vec<EditorPane>>,
+    /// When the next timer is due.
+    pub due: Cell<Option<Instant>>,
+    /// Whether extensions drew other things or got other shortcuts since the terminal last looked.
+    pub view_changed: Cell<bool>,
 }
 
 fn random(size: usize) -> Vec<u8> {
@@ -105,7 +110,7 @@ impl System {
         let configured = fs::read_to_string(agent_dir.join("keybindings.json")).ok()
             .and_then(|source| json::parse(source.trim_start_matches('\u{feff}')).ok()).unwrap_or(Value::Null);
         Self { agent_dir: String::from(cwd.join(agent_dir).to_str().unwrap_or("")), cwd: String::from(cwd.to_str().unwrap_or("")),
-            bindings: Keybindings::load(&configured), terminal: Cell::new(false), editors: RefCell::new(Vec::new()) }
+            bindings: Keybindings::load(&configured), terminal: Cell::new(false), editors: RefCell::new(Vec::new()), due: Cell::new(None), view_changed: Cell::new(true) }
     }
 
     fn path(&self, args: &Value, key: &str) -> String {
@@ -207,17 +212,26 @@ impl System {
                 let score = crate::fuzzy::fuzzy_match(given("query"), given("text"));
                 object([("matches", Value::Bool(score.is_some())), ("score", decimal(score.unwrap_or(0.0)))])
             }
+            "timers" => {
+                self.due.set(count(json::get(args, "ms")).map(|ms| Instant::now() + Duration::from_millis(ms)));
+                Value::Null
+            }
+            "view.changed" => {
+                self.view_changed.set(true);
+                Value::Null
+            }
             "editor.open" => {
                 let mut editors = self.editors.borrow_mut();
                 editors.push(EditorPane::new());
                 integer(editors.len() as u64 - 1)
             }
-            "editor.input" | "editor.text" | "editor.paste" | "editor.history" | "editor.render" => {
+            "editor.input" | "editor.text" | "editor.paste" | "editor.history" | "editor.render" | "editor.line" => {
                 let mut editors = self.editors.borrow_mut();
                 let Some(editor) = editors.get_mut(size("editor")) else { return Some(Ok(Value::Null)); };
                 let mut sent = None;
                 match method {
                     "editor.render" => return Some(Ok(lines(editor.render(size("width").max(1), size("padding"), size("rows"))))),
+                    "editor.line" => return Some(Ok(lines(editor.line(given("prompt"), size("width"))))),
                     "editor.input" => sent = editor.input(given("data").as_bytes(), &self.bindings, size("rows"), is_true(json::get(args, "sends"))),
                     "editor.text" => editor.set_text(given("text")),
                     "editor.paste" => editor.paste(given("text")),

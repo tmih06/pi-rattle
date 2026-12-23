@@ -9,6 +9,7 @@ use crate::model_selector::same_model;
 use crate::scoped_models::Change;
 use crate::extension_host::{Extended, Sent};
 use crate::extensions::{Extensions, Problem};
+use crate::wire::list;
 use crate::json::{self, Value};
 use crate::provider::Listener;
 use crate::reply::{Kind, Reply, Step};
@@ -681,6 +682,18 @@ impl RpcInput {
         self.deferred.pop_front().or_else(|| self.lines.recv().ok()).transpose()
     }
 
+    /// Waits for a line until `due`, and returns whether there is one or no more can come.
+    fn wait(&mut self, due: Instant) -> bool {
+        if !self.deferred.is_empty() { return true; }
+        match self.lines.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            Ok(line) => {
+                self.deferred.push_back(line);
+                true
+            }
+            Err(error) => matches!(error, mpsc::RecvTimeoutError::Disconnected),
+        }
+    }
+
     fn arrived(&mut self) -> Option<Result<String, &'static str>> {
         match self.lines.try_recv() {
             Ok(line) => Some(line),
@@ -1199,13 +1212,17 @@ impl PrintTransport<'_> {
 
     pub fn listen_on(&mut self, mut screen: Option<&mut Terminal>, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>, retry: bool)
         -> Result<(bool, bool), &'static str> {
+        if self.rpc.is_some() { self.wake_extensions(None, Some((steer, follow_up))); }
         if let Some(rpc) = self.rpc.as_mut() { return rpc.poll(steer, follow_up, retry); }
         if !self.interactive { return Ok((false, false)); }
         loop {
             let Some(screen) = screen.as_deref_mut() else { return Ok((Terminal::signal() != 0, false)); };
             let action = screen.poll()?;
             if Terminal::signal() != 0 || screen.lost() { return Ok((true, false)); }
-            let Some(action) = action else { return Ok((self.leaving, false)); };
+            let Some(action) = action else {
+                self.wake_extensions(Some(screen), Some((steer, follow_up)));
+                return Ok((self.leaving, false));
+            };
             let queued = |steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>| -> Vec<String> {
                 steer.drain(..).chain(follow_up.drain(..)).map(|message| crate::agent::message_text(&message)).collect()
             };
@@ -1218,6 +1235,8 @@ impl PrintTransport<'_> {
                     screen.show_queue(&Value::Null);
                     return Ok((true, false));
                 }
+                Action::Shortcut(key) => self.press_shortcut(&key, Some(screen), Some((steer, follow_up))),
+                Action::Wake => (),
                 Action::Dequeue => {
                     screen.restored(queued(steer, follow_up))?;
                     screen.show_queue(&Value::Null);
@@ -1360,7 +1379,7 @@ pub fn write_json(value: &Value) -> Result<(), &'static str> {
 fn open_agent<'b>(args: &'b Args<'b>, agent_dir: &'b PathBuf, params: Value, settings: &Value, json_output: bool, trusted: bool, extensions: Extensions)
     -> Result<(Session, Value, PrintTransport<'b>), &'static str> {
     let excluded = args.value("--exclude-tools").unwrap_or("");
-    let mcp_tools = if args.has("--no-mcp") { crate::mcp::DirectTools::default() } else {
+    let mcp_tools = if !extensions.builtin("mcp") { crate::mcp::DirectTools::default() } else {
         let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
         let allowed = if args.has("--no-tools") { Some("") } else { args.value("--tools") };
         crate::mcp::direct_tools(agent_dir, &cwd, trusted, allowed, excluded)
@@ -1428,10 +1447,11 @@ impl PrintTransport<'_> {
     pub fn select_tools(&mut self) -> Result<(), &'static str> {
         let args = self.args;
         let allowed = args.value("--tools");
-        let enabled = |name: &str| allows_tool(args, name);
+        let (codemode_on, search_on) = (self.extensions.builtin("codemode"), self.extensions.builtin("tool-search"));
         self.extended.tools_changed = false;
         let extensions = self.extensions.tools();
         let own = |name: &str| extensions.iter().any(|(key, _)| key == name);
+        let enabled = |name: &str| allows_tool(args, name) && (own(name) || match name { "codemode" => codemode_on, "tool_search" => search_on, _ => true });
         if let Some(chosen) = self.extended.chosen.as_mut() {
             for (name, tool) in &extensions {
                 let fresh = !self.extended.known.contains(name) && !matches!(json::get(tool, "defaultActive"), Some(Value::Bool(false)));
@@ -1765,7 +1785,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 }
             }
             know_models(terminal, &current_catalog(args, agent_dir, &transport.params)?, &scoped);
-            for message in journal.messages() {
+            for message in shown_messages(journal) {
                 render_interactive_message(terminal, message, true)?;
             }
             let count = journal.compaction_count();
@@ -1868,6 +1888,14 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 };
                 let command = match action {
                     Some(Action::Line(line) | Action::FollowUp(line)) => line,
+                    Some(action @ (Action::Wake | Action::Shortcut(_))) => {
+                        match action {
+                            Action::Shortcut(key) => transport.press_shortcut(&key, Some(terminal), None),
+                            _ => transport.wake_extensions(Some(terminal), None),
+                        }
+                        transport.settle(journal)?;
+                        continue;
+                    }
                     Some(Action::Command(command)) => String::from(command),
                     Some(Action::Interrupt) => {
                         if !terminal.escape_twice()? { continue; }
@@ -2076,7 +2104,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                             "cache-warming-mode" => terminal.status(format!("Cache warming: {}", change.value), StatusKind::Replace)?,
                             "notices" | "show-link-urls" => {
                                 terminal.clear_conversation();
-                                for message in journal.messages() { render_interactive_message(terminal, message, false)?; }
+                                for message in shown_messages(journal) { render_interactive_message(terminal, message, false)?; }
                             }
                             "tui-mode" => {
                                 terminal.set_fullscreen(change.value == "fullscreen")?;
@@ -2397,7 +2425,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         Ok(Some(draft)) => {
                             interactive_title(terminal, journal, &cwd)?;
                             terminal.new_session(false)?;
-                            for message in journal.messages() { render_interactive_message(terminal, message, false)?; }
+                            for message in shown_messages(journal) { render_interactive_message(terminal, message, false)?; }
                             terminal.status(String::from(if at { "Cloned to new session" } else { "Forked to new session" }), StatusKind::Replace)?;
                             if let Some(draft) = draft { terminal.set_draft(draft); }
                         }
@@ -2446,7 +2474,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         sections = refresh_tools(&mut session, &mut transport)?;
                         if let Some(terminal) = terminal.as_mut() {
                             terminal.clear_conversation();
-                            for message in journal.messages() { render_interactive_message(terminal, message, true)?; }
+                            for message in shown_messages(journal) { render_interactive_message(terminal, message, true)?; }
                             if let Some(draft) = draft.filter(|draft| !draft.is_empty() && !terminal.has_draft()) { terminal.set_draft(draft); }
                             terminal.status(String::from("Navigated to selected point"), StatusKind::Replace)?;
                         }
@@ -2469,7 +2497,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                             sections = refresh_tools(&mut session, &mut transport)?;
                             let terminal = terminal.as_mut().unwrap();
                             terminal.clear_conversation();
-                            for message in journal.messages() { render_interactive_message(terminal, message, true)?; }
+                            for message in shown_messages(journal) { render_interactive_message(terminal, message, true)?; }
                             if let Some(draft) = draft.filter(|draft| !draft.is_empty() && !terminal.has_draft()) { terminal.set_draft(draft); }
                             terminal.status(String::from("Navigated to selected point"), StatusKind::Replace)?;
                         }
@@ -2496,7 +2524,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 failed = false;
                 continue;
             }
-            if let Some(terminal) = terminal.as_mut().filter(|_| !args.has("--no-mcp")) {
+            if let Some(terminal) = terminal.as_mut().filter(|_| transport.extensions.builtin("mcp")) {
                 let mut words = prompt.split_whitespace();
                 if words.next() == Some("/mcp") && words.next() == Some("login") {
                     let login_args: Vec<String> = words.map(String::from).collect();
@@ -2637,7 +2665,21 @@ fn last_assistant_reply(messages: &[Value]) -> Option<String> {
     None
 }
 
+/// The messages of a session with the entries that extensions may draw between them.
+fn shown_messages(journal: &Journal) -> Vec<Value> {
+    if !journal.entries().iter().any(|entry| field(entry, "type") == Some("custom")) { return journal.messages(); }
+    let projection = journal.projection();
+    list(&projection, "entries").iter().flat_map(|shown| match json::get(shown, "sourceEntry") {
+        Some(entry) if field(entry, "type") == Some("custom") => vec![entry.clone()],
+        _ => list(shown, "messages").to_vec(),
+    }).collect()
+}
+
 pub fn render_interactive_message(terminal: &mut Terminal, message: Value, populate_history: bool) -> Result<(), &'static str> {
+    if field(&message, "type") == Some("custom") {
+        terminal.session_entry(message);
+        return Ok(());
+    }
     match field(&message, "role") {
         Some("compactionSummary") => terminal.summary(Some(footer_number::<u64>(&message, "tokensBefore").unwrap_or(0)),
             field(&message, "summary").unwrap_or("")),
@@ -2654,7 +2696,8 @@ pub fn render_interactive_message(terminal: &mut Terminal, message: Value, popul
                     .filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n"),
                 _ => String::new(),
             };
-            terminal.custom_message(field(&message, "customType").unwrap_or(""), body)
+            let kind = String::from(field(&message, "customType").unwrap_or(""));
+            terminal.custom_message(&kind, body, message)
         }
         Some("assistant") => terminal.assistant_message(&message),
         Some("toolResult") => terminal.tool_result(message),
@@ -3103,6 +3146,16 @@ fn run_rpc<'b>(args: &'b Args<'b>, session: &mut Session, mut model: Value, tran
             if !images.is_empty() { set_param(&mut request, "images", Value::Array(images)); }
             request
         } else {
+            // Timers of extensions go on while nothing runs, and can send prompts.
+            let mut woken = false;
+            while let Some(due) = transport.extensions.due() {
+                if transport.extended.leaving || transport.rpc.as_mut().unwrap().wait(due) { break; }
+                transport.wake_extensions(None, None);
+                transport.settle(journal)?;
+                woken = transport.extended.leaving || !transport.extended.sent.is_empty();
+                if woken { break; }
+            }
+            if woken { continue; }
             let line = if transport.extended.leaving { None } else { transport.rpc.as_mut().unwrap().next()? };
             let Some(line) = line else {
                 transport.tell_session(None, journal, "session_shutdown", "quit", None)?;
@@ -3644,6 +3697,8 @@ impl PrintTransport<'_> {
     /// Runs the extensions anew for another session, or loads them anew when `fresh`.
     fn reload_extensions(&mut self, cwd: &PathBuf, base: &PathBuf, fresh: bool, terminal: Option<&mut Terminal>) -> Result<(), &'static str> {
         let _ = self.call("invalidate", &Value::Null, None, None);
+        let mut terminal = terminal;
+        if let Some(terminal) = terminal.as_mut() { terminal.view.clear(); }
         let (extensions, providers, problems) = load_extensions(self.args, self.agent_dir, cwd, base, self.trusted, self.mode(), if fresh { None } else { Some(&self.extensions) })?;
         extensions.set_flags(&self.args.unknown);
         self.extensions = extensions;

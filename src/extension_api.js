@@ -69,7 +69,7 @@ function createApi(extension) {
             extension.commands.set(name, { name, sourceInfo: sourceOf(extension), ...options });
             if (state !== "loading") host("commands.changed");
         },
-        registerShortcut(shortcut, options) { active(); extension.shortcuts.set(shortcut, { shortcut, extensionPath: extension.path, ...options }); },
+        registerShortcut(shortcut, options) { active(); host("view.changed"); extension.shortcuts.set(shortcut, { shortcut, extensionPath: extension.path, ...options }); },
         registerFlag(name, options) {
             active();
             if (options.default !== undefined && typeof options.default !== options.type)
@@ -84,8 +84,8 @@ function createApi(extension) {
             if (!extension.flags.has(name)) return undefined;
             return flagValues.has(name) ? flagValues.get(name) : pendingFlags.get(name);
         },
-        registerMessageRenderer(type, renderer) { active(); extension.messageRenderers.set(type, renderer); },
-        registerEntryRenderer(type, renderer) { active(); extension.entryRenderers.set(type, renderer); },
+        registerMessageRenderer(type, renderer) { active(); host("view.changed"); extension.messageRenderers.set(type, renderer); },
+        registerEntryRenderer(type, renderer) { active(); host("view.changed"); extension.entryRenderers.set(type, renderer); },
         registerToolRenderer(resolver) { active(); extension.toolRenderers.push(resolver); },
         registerMarkdownTransformer(transformer, options) {
             active();
@@ -660,11 +660,35 @@ pi.tick = () => {
         if (timer.every) timer.at = now + timer.every; else timers.delete(timer.id);
         try { timer.fn(...timer.args); } catch (error) { report("<runtime>", "timer", error); }
     }
+    pi.announce();
 };
 
 function rendered(component, width) { return component ? draw(component, width) : undefined; }
 const RENDER_OPTIONS = { keyText: (action) => host("key.text", { action }), keyHint: (action, description) => `${theme.fg("dim", host("key.text", { action }))}${theme.fg("muted", ` ${description}`)}` };
 const toolStates = new Map();
+const CALL_LIMIT = 100;
+const BUILTIN_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+/** A tool call without a renderer: its name and arguments. */
+function callText(name, args, expanded) {
+    const header = theme.fg("toolTitle", theme.bold(name));
+    const entries = args == null ? [] : typeof args === "object" && !Array.isArray(args) ? Object.entries(args) : [["args", args]];
+    if (entries.length === 0) return header;
+    if (expanded) {
+        const lines = entries.map(([key, value]) => `  ${key}: ${(typeof value === "string" ? value : JSON.stringify(value, null, 2) ?? String(value)).replace(/\t/g, "   ").replace(/\r/g, "").split("\n").join("\n    ")}`);
+        return `${header}\n${theme.fg("muted", lines.join("\n"))}`;
+    }
+    const pairs = entries.map(([key, value]) => `${key}=${JSON.stringify(value) ?? String(value)}`).join(" ");
+    return `${header} ${theme.fg("muted", pairs.length > CALL_LIMIT ? `${pairs.slice(0, CALL_LIMIT - 3)}...` : pairs)}`;
+}
+function resultText({ content }, expanded) {
+    const output = content.map((block) => (block.type === "text" ? block.text : "")).filter((text) => text !== "").join("\n").replace(/\r/g, "").replace(/\u001b\[[\d;]*m/g, "");
+    if (!output) return undefined;
+    const lines = output.split("\n");
+    const shown = expanded ? lines : lines.slice(0, 10);
+    const text = shown.map((line) => theme.fg("toolOutput", line)).join("\n");
+    const rest = lines.length - shown.length;
+    return new Text(rest ? `${text}${theme.fg("muted", `\n... (${rest} more lines,`)} ${RENDER_OPTIONS.keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}` : text, 0, 0);
+}
 
 // ---- What the program calls
 
@@ -752,27 +776,56 @@ const methods = {
         callbacks.delete(id);
         if (error !== undefined) options?.onError?.(new Error(error)); else options?.onComplete?.(result);
     },
-    renderMessage({ message, expanded, width }) {
+    /** What extensions draw in the transcript. */
+    renderers: () => ({
+        tools: [...new Set(extensions.flatMap(({ tools }) => [...tools.values()].filter((tool) => !BUILTIN_TOOLS.includes(tool.name) || tool.renderCall || tool.renderResult).map(({ name }) => name)))],
+        messages: extensions.flatMap(({ messageRenderers }) => [...messageRenderers.keys()]), entries: extensions.flatMap(({ entryRenderers }) => [...entryRenderers.keys()]),
+    }),
+    renderMessage({ message, expanded, outputPad, width }) {
         for (const extension of extensions) {
             const renderer = extension.messageRenderers.get(message.customType);
-            if (renderer) return rendered(renderer(message, { expanded, ...RENDER_OPTIONS }, theme), width);
+            if (!renderer) continue;
+            try {
+                const component = renderer(message, { expanded, outputPad, ...RENDER_OPTIONS }, theme);
+                return component && ["", ...draw(component, width)];
+            } catch { return undefined; }
         }
     },
-    renderEntry({ entry, expanded, width }) {
+    renderEntry({ entry, expanded, outputPad, width }) {
         for (const extension of extensions) {
             const renderer = extension.entryRenderers.get(entry.customType);
-            if (renderer) return rendered(renderer(entry, { expanded, ...RENDER_OPTIONS }, theme), width);
+            if (!renderer) continue;
+            let component;
+            try { component = renderer(entry, { expanded, ...RENDER_OPTIONS }, theme); } catch (error) {
+                component = new Box(outputPad, 1, (text) => theme.bg("customMessageBg", text));
+                component.addChild(new Text(theme.fg("error", `[${entry.customType}] renderer failed: ${messageOf(error)}`), 0, 0));
+            }
+            return component && ["", ...draw(component, width)];
         }
     },
-    renderTool({ part, id, name, args, result, expanded, isPartial, width, ...rest }) {
+    renderTool({ id, name, args, result, expanded, isPartial, outputPad, width }) {
         const { tool } = findTool(name) ?? {};
-        const draws = part === "call" ? tool?.renderCall : tool?.renderResult;
-        if (!draws) return undefined;
+        if (!tool) return undefined;
         const kept = toolStates.get(id) ?? { state: {}, last: {} };
         toolStates.set(id, kept);
-        const context = { args, toolCallId: id, invalidate() { host("ui.render"); }, lastComponent: kept.last[part], state: kept.state, cwd, expanded, isPartial, ...rest, ...RENDER_OPTIONS };
-        kept.last[part] = part === "call" ? draws(args, theme, context) : draws(result, { expanded, isPartial }, theme, context);
-        return rendered(kept.last[part], width);
+        const isError = result?.isError ?? false;
+        const context = { args, toolCallId: id, invalidate() { host("ui.render", { id }); }, state: kept.state, cwd, expanded, isPartial, executionStarted: result !== undefined, argsComplete: result !== undefined,
+            showImages: true, isError, durationMs: isPartial ? undefined : result?.durationMs, outputPad, ...RENDER_OPTIONS };
+        const own = tool.renderShell === "self";
+        const fill = isPartial ? "toolPendingBg" : isError ? "toolErrorBg" : "toolSuccessBg";
+        const shell = own ? new Container() : new Box(outputPad, 1, (text) => theme.bg(fill, text));
+        const add = (part, render, fallback) => {
+            let component;
+            try {
+                if (render) component = kept.last[part] = render({ ...context, lastComponent: kept.last[part] });
+            } catch { kept.last[part] = component = undefined; }
+            component ??= fallback();
+            if (component) shell.addChild(component);
+        };
+        add("call", tool.renderCall && ((context) => tool.renderCall(args, theme, context)), () => new Text(callText(name, args, expanded), 0, 0));
+        if (result) add("result", tool.renderResult && ((context) => tool.renderResult({ content: result.content, details: result.details }, { expanded, isPartial }, theme, context)), () => resultText(result, expanded));
+        const lines = draw(shell, width);
+        return own && lines.length === 0 ? [] : ["", ...lines];
     },
     component({ slot, width }) { return rendered(components.get(slot)?.component, width); },
     due: () => pi.due(),
@@ -846,7 +899,7 @@ class Text {
         return [...empty, ...lines, ...empty];
     }
 }
-class TextLines { constructor(lines) { this.lines = lines; } invalidate() {} render(columns) { return this.lines.flatMap((line) => new Text(line, 1, 0).render(columns)); } }
+class TextLines { constructor(lines) { this.lines = lines.length > 10 ? [...lines.slice(0, 10), theme.fg("muted", "... (widget truncated)")] : lines; } invalidate() {} render(columns) { return this.lines.flatMap((line) => new Text(line, 1, 0).render(columns)); } }
 class TruncatedText {
     constructor(text, paddingX = 0, paddingY = 0) { Object.assign(this, { text, paddingX, paddingY }); }
     invalidate() {}
@@ -889,95 +942,151 @@ class Markdown {
     render(columns) { return host("text.markdown", { text: this.text, width: columns, paddingX: this.paddingX, paddingY: this.paddingY }); }
 }
 class DynamicBorder { constructor(color = (text) => theme.fg("border", text)) { this.color = color; } invalidate() {} render(columns) { return [this.color("─".repeat(Math.max(1, columns)))]; } }
+const visibleRange = (selected, shown, most) => {
+    const start = Math.max(0, Math.min(selected - Math.floor(most / 2), shown - most));
+    return [start, Math.min(start + most, shown)];
+};
+/** The item that a page key selects. */
+const selectPage = (data, selected, count, most) => {
+    const step = keybindings.matches(data, "tui.select.pageUp") ? -most : keybindings.matches(data, "tui.select.pageDown") ? most : undefined;
+    return step && Math.max(0, Math.min(count - 1, selected + step));
+};
 class SelectList {
     selected = 0;
-    query = "";
-    constructor(items, maxVisible, listTheme) { Object.assign(this, { items, shown: items, maxVisible, theme: listTheme }); }
-    setFilter(query) { this.query = query; this.shown = this.items.filter(({ value }) => value.toLowerCase().startsWith(query.toLowerCase())); this.selected = 0; }
+    constructor(items, maxVisible, listTheme, layout = {}) { Object.assign(this, { items, shown: items, maxVisible, theme: listTheme, layout }); }
+    setFilter(query) { this.shown = this.items.filter(({ value }) => value.toLowerCase().startsWith(query.toLowerCase())); this.selected = 0; }
     setSelectedIndex(index) { this.selected = Math.max(0, Math.min(index, this.shown.length - 1)); }
     getSelectedItem() { return this.shown[this.selected] ?? null; }
     invalidate() {}
+    #label(item, isSelected, maxWidth, columnWidth) {
+        const text = item.label || item.value;
+        return truncateToWidth(this.layout.truncatePrimary?.({ text, maxWidth, columnWidth, item, isSelected }) ?? text, maxWidth, "");
+    }
+    #column() {
+        const least = this.layout.minPrimaryColumnWidth ?? this.layout.maxPrimaryColumnWidth ?? 32;
+        const most = this.layout.maxPrimaryColumnWidth ?? this.layout.minPrimaryColumnWidth ?? 32;
+        const widest = Math.max(0, ...this.shown.map((item) => width(item.label || item.value) + 2));
+        return Math.max(1, Math.min(least, most), Math.min(widest, Math.max(least, most)));
+    }
     render(columns) {
         if (this.shown.length === 0) return [this.theme.noMatch("  No matching commands")];
-        const start = Math.max(0, Math.min(this.selected - Math.floor(this.maxVisible / 2), this.shown.length - this.maxVisible));
-        const lines = this.shown.slice(start, start + this.maxVisible).map((item, index) => {
+        const [start, end] = visibleRange(this.selected, this.shown.length, this.maxVisible);
+        const column = Math.max(1, Math.min(this.#column(), columns - 6));
+        const lines = this.shown.slice(start, end).map((item, index) => {
             const chosen = start + index === this.selected;
-            const name = item.label || item.value;
-            const note = item.description?.replace(/[\r\n]+/g, " ").trim();
-            const label = truncateToWidth(name, note && columns > 40 ? 30 : columns - 4, "");
-            const gap = " ".repeat(Math.max(1, 32 - width(label)));
-            const room = columns - 2 - width(label) - gap.length - 2;
-            const detail = note && columns > 40 && room > 10 ? gap + truncateToWidth(note, room, "") : "";
-            return chosen ? this.theme.selectedText(`→ ${label}${detail}`) : `  ${label}${detail && this.theme.description(detail)}`;
+            const note = columns > 40 && item.description?.replace(/[\r\n]+/g, " ").trim();
+            if (note) {
+                const label = this.#label(item, chosen, Math.max(1, column - 2), column);
+                const gap = " ".repeat(Math.max(1, column - width(label)));
+                const room = columns - width(label) - gap.length - 4;
+                if (room > 10) {
+                    const detail = truncateToWidth(note, room, "");
+                    return chosen ? this.theme.selectedText(`→ ${label}${gap}${detail}`) : `  ${label}${this.theme.description(gap + detail)}`;
+                }
+            }
+            const label = this.#label(item, chosen, columns - 4, columns - 4);
+            return chosen ? this.theme.selectedText(`→ ${label}`) : `  ${label}`;
         });
         if (this.shown.length > this.maxVisible) lines.push(this.theme.scrollInfo(truncateToWidth(`  (${this.selected + 1}/${this.shown.length})`, columns - 2, "")));
         return lines;
     }
     handleInput(data) {
         const count = this.shown.length;
-        const move = (step) => { if (count) { this.selected = (this.selected + step + count) % count; this.onSelectionChange?.(this.shown[this.selected]); } };
-        if (keybindings.matches(data, "tui.select.up")) move(-1);
-        else if (keybindings.matches(data, "tui.select.down")) move(1);
+        const page = selectPage(data, this.selected, count, this.maxVisible);
+        const move = (index) => { if (count) { this.selected = index; this.onSelectionChange?.(this.shown[index]); } };
+        if (keybindings.matches(data, "tui.select.up")) move((this.selected - 1 + count) % count);
+        else if (keybindings.matches(data, "tui.select.down")) move((this.selected + 1) % count);
+        else if (page !== undefined) { if (page !== this.selected) move(page); }
         else if (keybindings.matches(data, "tui.select.confirm")) { if (count) this.onSelect?.(this.shown[this.selected]); }
         else if (keybindings.matches(data, "tui.select.cancel")) this.onCancel?.();
     }
 }
 class SettingsList {
     selected = 0;
-    constructor(items, maxVisible, listTheme, onChange, onCancel) { Object.assign(this, { items, maxVisible, theme: listTheme, onChange, onCancel }); }
+    #submenu;
+    constructor(items, maxVisible, listTheme, onChange, onCancel, { enableSearch = false } = {}) {
+        Object.assign(this, { items, shown: items, maxVisible, theme: listTheme, onChange, onCancel });
+        if (enableSearch) this.search = new Input();
+    }
     updateValue(id, value) { const item = this.items.find((entry) => entry.id === id); if (item) item.currentValue = value; }
-    invalidate() {}
+    selectItem(id) { const index = this.shown.findIndex((item) => item.id === id); if (index !== -1) this.selected = index; }
+    invalidate() { this.#submenu?.invalidate?.(); }
     render(columns) {
-        if (this.items.length === 0) return [this.theme.hint("  No settings available")];
-        const start = Math.max(0, Math.min(this.selected - Math.floor(this.maxVisible / 2), this.items.length - this.maxVisible));
-        const label = Math.min(30, Math.max(...this.items.map((item) => width(item.label))));
-        const lines = this.items.slice(start, start + this.maxVisible).map((item, index) => {
+        if (this.#submenu) return this.#submenu.render(columns);
+        const lines = this.search ? [...this.search.render(columns), ""] : [];
+        const keys = `${[...keybindings.getKeys("tui.select.confirm"), "space"].join("/")} to change · ${keybindings.getKeys("tui.select.cancel").join("/")} to cancel`;
+        const hint = ["", truncateToWidth(this.theme.hint(this.search ? `  Type to search · ${keys}` : `  ${keys}`), columns)];
+        if (this.items.length === 0) return [...lines, this.theme.hint("  No settings available"), ...(this.search ? hint : [])];
+        if (this.shown.length === 0) return [...lines, truncateToWidth(this.theme.hint("  No matching settings"), columns), ...hint];
+        const [start, end] = visibleRange(this.selected, this.shown.length, this.maxVisible);
+        const label = Math.min(36, Math.max(...this.items.map((item) => width(item.label))));
+        lines.push(...this.shown.slice(start, end).map((item, index) => {
             const chosen = start + index === this.selected;
+            const cursor = chosen ? this.theme.cursor : "  ";
             const name = item.label + " ".repeat(Math.max(0, label - width(item.label)));
-            const room = columns - 2 - label - 2 - 2;
-            return (chosen ? this.theme.cursor : "  ") + this.theme.label(name, chosen) + "  " + this.theme.value(truncateToWidth(item.currentValue, room, ""), chosen);
-        });
-        if (this.items.length > this.maxVisible) lines.push(this.theme.hint(`  (${this.selected + 1}/${this.items.length})`));
-        const note = this.items[this.selected]?.description;
+            const value = truncateToWidth(item.currentValue, columns - width(cursor) - label - 4, "");
+            return truncateToWidth(`${cursor}${this.theme.label(name, chosen)}  ${this.theme.value(value, chosen)}`, columns);
+        }));
+        if (this.shown.length > this.maxVisible) lines.push(this.theme.hint(truncateToWidth(`  (${this.selected + 1}/${this.shown.length})`, columns - 2, "")));
+        const note = this.shown[this.selected]?.description;
         if (note) lines.push("", ...wrapTextWithAnsi(note, columns - 4).map((line) => this.theme.description(`  ${line}`)));
-        lines.push("", this.theme.hint("  Enter/Space to change · Esc to cancel"));
-        return lines;
+        return [...lines, ...hint];
     }
     handleInput(data) {
-        const count = this.items.length;
-        if (keybindings.matches(data, "tui.select.up")) this.selected = (this.selected - 1 + count) % count;
-        else if (keybindings.matches(data, "tui.select.down")) this.selected = (this.selected + 1) % count;
-        else if (keybindings.matches(data, "tui.select.confirm") || data === " ") {
-            const item = this.items[this.selected];
-            if (!item?.values?.length) return;
-            item.currentValue = item.values[(item.values.indexOf(item.currentValue) + 1) % item.values.length];
-            this.onChange(item.id, item.currentValue);
-        } else if (keybindings.matches(data, "tui.select.cancel")) this.onCancel();
+        if (this.#submenu) return this.#submenu.handleInput?.(data);
+        const count = this.shown.length;
+        const page = selectPage(data, this.selected, count, this.maxVisible);
+        if (keybindings.matches(data, "tui.select.up")) { if (count) this.selected = (this.selected - 1 + count) % count; }
+        else if (keybindings.matches(data, "tui.select.down")) { if (count) this.selected = (this.selected + 1) % count; }
+        else if (page !== undefined) { if (count) this.selected = page; }
+        else if (keybindings.matches(data, "tui.select.confirm") || data === " " && !this.search?.getValue()) this.#activate();
+        else if (keybindings.matches(data, "tui.select.cancel")) this.onCancel();
+        else if (this.search) {
+            const before = this.search.getValue();
+            this.search.handleInput(data);
+            const query = this.search.getValue();
+            if (query !== before) { this.shown = fuzzyFilter(this.items, query, (item) => item.label); this.selected = 0; }
+        }
+    }
+    #activate() {
+        const item = this.shown[this.selected];
+        const change = (value) => { item.currentValue = value; this.onChange(item.id, value); };
+        if (item?.submenu) {
+            const opened = this.selected;
+            this.#submenu = item.submenu(item.currentValue, (value, options) => {
+                if (value !== undefined) change(value);
+                this.#submenu = undefined;
+                this.selected = opened;
+                if (options?.navigateTo) { this.selectItem(options.navigateTo); this.#activate(); }
+            });
+        } else if (item?.values?.length) change(item.values[(item.values.indexOf(item.currentValue) + 1) % item.values.length]);
     }
 }
+/** One line of text, edited as the prompt is. */
 class Input {
-    value = "";
-    cursor = 0;
     focused = false;
-    getValue() { return this.value; }
-    setValue(value) { this.value = value; this.cursor = Math.min(this.cursor, value.length); }
+    #id = host("editor.open");
+    #state = { text: "", before: "" };
+    constructor({ prompt = "> ", placeholder = "", placeholderStyle = (text) => text } = {}) { Object.assign(this, { prompt, placeholder, placeholderStyle }); }
+    #tell(method, args) { this.#state = host(`editor.${method}`, { editor: this.#id, rows: 1, ...args }); }
+    getValue() { return this.#state.text; }
+    setValue(text) { this.#tell("text", { text }); }
     invalidate() {}
     render(columns) {
-        const at = this.value[this.cursor] ?? " ";
-        const cursor = this.focused ? `\u001b[7m${at}\u001b[27m` : at;
-        return [truncateToWidth(`> ${this.value.slice(0, this.cursor)}${cursor}${this.value.slice(this.cursor + 1)}`, columns, "", true)];
+        const room = columns - width(this.prompt);
+        if (room > 0 && !this.#state.text && this.placeholder) {
+            const [first, ...rest] = truncateToWidth(this.placeholder, room, "");
+            const shown = renderFakeCursor(this.placeholderStyle(first ?? " ")) + this.placeholderStyle(rest.join(""));
+            return [this.prompt + shown + " ".repeat(Math.max(0, room - width(shown)))];
+        }
+        return host("editor.line", { editor: this.#id, width: columns, prompt: this.prompt });
     }
     handleInput(data) {
-        const key = parseKey(data);
-        if (keybindings.matches(data, "tui.select.cancel")) this.onEscape?.();
-        else if (key === "enter") this.onSubmit?.(this.value);
-        else if (key === "backspace") { if (this.cursor) { this.value = this.value.slice(0, this.cursor - 1) + this.value.slice(this.cursor); this.cursor--; } }
-        else if (key === "delete") this.value = this.value.slice(0, this.cursor) + this.value.slice(this.cursor + 1);
-        else if (key === "left") this.cursor = Math.max(0, this.cursor - 1);
-        else if (key === "right") this.cursor = Math.min(this.value.length, this.cursor + 1);
-        else if (key === "home" || key === "ctrl+a") this.cursor = 0;
-        else if (key === "end" || key === "ctrl+e") this.cursor = this.value.length;
-        else { const text = decodePrintableKey(data) ?? (/^[^\u0000-\u001f\u007f]+$/.test(data) ? data : undefined); if (text) { this.value = this.value.slice(0, this.cursor) + text + this.value.slice(this.cursor); this.cursor += text.length; } }
+        const pasted = /^\u001b\[200~([^]*?)(?:\u001b\[201~)?$/.exec(data);
+        if (pasted) this.#tell("paste", { text: pasted[1].replace(/[\r\n]/g, "").replace(/\t/g, "    ") });
+        else if (keybindings.matches(data, "tui.select.cancel")) this.onEscape?.();
+        else if (keybindings.matches(data, "tui.input.submit") || data === "\n") this.onSubmit?.(this.getValue());
+        else if (!["up", "down", "pageUp", "pageDown", "tab", "alt+enter", "shift+enter"].includes(parseKey(data))) this.#tell("input", { data, sends: false });
     }
 }
 /** The editor of the prompt for an extension's own component, without suggestions. */
@@ -1021,6 +1130,8 @@ class Editor {
         return [plain(rows[0]), ...rows.slice(1, -1), plain(rows.at(-1))];
     }
 }
+const fuzzyMatch = (query, text) => host("text.fuzzy", { query, text });
+const fuzzyFilter = (items, query, get) => (query.trim() ? items.map((item) => ({ item, match: fuzzyMatch(query, get(item)) })).filter(({ match }) => match.matches).sort((left, right) => left.match.score - right.match.score).map(({ item }) => item) : items);
 const renderFakeCursor = (text) => `\u001b[7m${text}\u001b[27m`;
 const parseKey = (data) => host("key.parse", { data });
 const matchesKey = (data, key) => host("key.matches", { data, key });
@@ -1167,8 +1278,8 @@ const modelsModule = { clampThinkingLevel: (model, level) => host("models.clamp"
     modelsAreEqual: (left, right) => !!left && !!right && left.id === right.id && left.provider === right.provider };
 const tuiModule = { Text, Editor, renderFakeCursor, TruncatedText, Spacer, Container, Box, Markdown, SelectList, SettingsList, Input, Key, matchesKey, parseKey, isKeyRelease, isKeyRepeat: (data) => /^\u001b\[[\d;:]*:2[u~A-Z]$/.test(data), decodePrintableKey, decodeKittyPrintable: decodePrintableKey,
     visibleWidth: width, truncateToWidth, wrapTextWithAnsi, CURSOR_MARKER: "\u001b_pi:c\u0007", isFocusable: (component) => component !== null && "focused" in component,
-    getKeybindings: () => keybindings, fuzzyMatch: (query, text) => host("text.fuzzy", { query, text }), hyperlink: (text, url) => `\u001b]8;;${url}\u001b\\${text}\u001b]8;;\u001b\\`,
-    fuzzyFilter: (items, query, get) => (query.trim() ? items.map((item) => ({ item, match: host("text.fuzzy", { query, text: get(item) }) })).filter(({ match }) => match.matches).sort((left, right) => left.match.score - right.match.score).map(({ item }) => item) : items) };
+    getKeybindings: () => keybindings, fuzzyMatch, hyperlink: (text, url) => `\u001b]8;;${url}\u001b\\${text}\u001b]8;;\u001b\\`,
+    fuzzyFilter };
 // What Pi exports and this port does not have: importing it is fine, and using it says so.
 const absent = {
     "pi-coding-agent": "AgentSession AgentSessionRuntime ArminComponent AssistantMessageComponent BashExecutionComponent BranchSummaryMessageComponent CURRENT_SESSION_VERSION CompactionSummaryMessageComponent CredentialSynchronizationError CustomEditor CustomMessageComponent DEFAULT_COMPACTION_SETTINGS DefaultPackageManager DefaultResourceLoader ExtensionEditorComponent ExtensionInputComponent ExtensionRunner ExtensionSelectorComponent FooterComponent InteractiveMode LoginDialogComponent ModelRegistry ModelRuntime ModelSelectorComponent OAuthSelectorComponent ProjectTrustStore RpcClient SHELL_COMMAND_ENV_VAR SessionManager SessionSelectorComponent SettingsManager SettingsSelectorComponent ShowImagesSelectorComponent SkillInvocationMessageComponent Theme ThemeSelectorComponent ThinkingSelectorComponent ToolExecutionComponent TreeSelectorComponent UserMessageComponent UserMessageSelectorComponent VIRTUAL_MODEL_STATE_ENTRY buildContextEntries buildSessionContext buildSessionProjection calculateContextTokens collectEntriesForBranchSummary compact convertToPng createAgentSession createAgentSessionFromServices createAgentSessionRuntime createAgentSessionServices createCodemodeExtension createCodingTools createEventBus createExtensionRuntime createLocalPowerShellOperations createMcpExtension createPowerShellTool createPowerShellToolDefinition createReadOnlyTools createSyntheticSourceInfo createToolSearchExtension detectSupportedImageMimeTypeFromFile discoverAndLoadExtensions estimateTokens findCutPoint findTurnStartIndex formatDimensionNote formatSkillsForPrompt generateBranchSummary generateDiffString generateSummary generateSummaryWithUsage generateUnifiedPatch getLastAssistantUsage getLatestCompactionEntry getPowerShellConfig getShellConfig hasTrustRequiringProjectResources loadProjectContextFiles loadSkills loadSkillsFromDir main migrateSessionEntries parseArgs parseSessionEntries parseSkillBlock prepareBranchEntries readStoredCredential renderDiff resizeImage resolveCliModel resolveModelScopeWithDiagnostics runPrintMode runRpcMode sessionEntryToContextMessages shouldCompact truncateToVisualLines wrapRegisteredTool wrapRegisteredTools",

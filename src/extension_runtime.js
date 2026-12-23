@@ -25,10 +25,18 @@ function schedule(fn, delay, args, every) {
     const wait = Math.max(1, Number(delay) || 0);
     const timer = { id, fn, args, at: performance.now() + wait, every: every ? wait : 0, referenced: true };
     timers.set(id, timer);
+    if (announced === undefined || timer.at < announced) announce();
     const handle = { ref() { timer.referenced = true; return handle; }, unref() { timer.referenced = false; return handle; },
         hasRef: () => timer.referenced, refresh() { timer.at = performance.now() + wait; return handle; }, close() { timers.delete(id); },
         [Symbol.toPrimitive]: () => id };
     return handle;
+}
+/** Tells the program when it has to call for the next timer. */
+let announced;
+function announce() {
+    const next = Math.min(...[...timers.values()].map(({ at }) => at));
+    announced = next === Infinity ? undefined : next;
+    host("timers", { ms: announced && Math.max(0, Math.ceil(announced - performance.now())) });
 }
 const cancel = (handle) => { if (handle !== undefined && handle !== null) timers.delete(Number(handle)); };
 const setTimeout = (fn, delay, ...args) => schedule(fn, delay, args, false);
@@ -583,5 +591,5 @@ const modules = new Map(Object.entries({
     "timers/promises": { setTimeout: wait }, assert: Object.assign((value, message) => { if (!value) throw message instanceof Error ? message : new Error(message ?? "Assertion failed"); }, {}),
     module: { createRequire: () => (name) => modules.get(name.replace(/^node:/, "")) },
 }));
-const shared = globalThis.pi = { host, later, messageOf, modules, timers, structuredClone, abortSignal, AbortController, AbortSignal, encodeText, decodeText, toBase64, path, fs, setTimeout, cancel, inspect, runProgram };
+const shared = globalThis.pi = { host, announce, later, messageOf, modules, timers, structuredClone, abortSignal, AbortController, AbortSignal, encodeText, decodeText, toBase64, path, fs, setTimeout, cancel, inspect, runProgram };
 })();

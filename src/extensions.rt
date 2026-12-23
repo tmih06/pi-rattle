@@ -149,7 +149,19 @@ pub enum Step {
 }
 
 #[derive(Clone, Default)]
-pub struct Extensions { runtime: Option<Rc<Runtime>> }
+pub struct Extensions {
+    runtime: Option<Rc<Runtime>>,
+    /// The extensions of Pi itself that are turned off.
+    off: Vec<&'static str>,
+}
+
+/// The extensions that Pi itself has, which are part of this program.
+const BUILTIN: [&str; 3] = ["codemode", "tool-search", "mcp"];
+
+/// The settings that turn extensions on and off.
+fn switches(settings: &Value) -> Vec<Value> {
+    list(settings, "extensions").iter().filter(|rule| json::text(rule).is_some_and(|rule| rule.starts_with(['!', '+', '-']))).cloned().collect()
+}
 
 fn is_file(path: &PathBuf) -> bool { fs::metadata(path).is_ok_and(|stat| stat.is_file()) }
 
@@ -256,7 +268,13 @@ impl Extensions {
         -> Result<(Self, Vec<Problem>), &'static str> {
         let mut problems = Vec::new();
         let mut paths = Vec::new();
+        let mut on = Vec::new();
         for path in args.flags.iter().filter(|flag| flag.0 == "--extension").filter_map(|flag| flag.1) {
+            if let Some(name) = path.strip_prefix("builtin:") {
+                if name != "llama.cpp" && !BUILTIN.contains(&name) { problems.push(Problem { path: String::from(path), error: format!("Unknown built-in extension: {}", path) }); }
+                on.push(name);
+                continue;
+            }
             let path = expand(path, explicit_base);
             if is_directory(&path) {
                 if skill_resources::is_package(&path) { paths.extend(package_extensions(&path, &Value::Null)); } else { paths.push(path); }
@@ -271,8 +289,16 @@ impl Extensions {
         if !args.has("--no-extensions") {
             let (global, project) = crate::settings::resource_settings(agent_dir, cwd, trusted);
             let project_dir = cwd.join(".pi");
+            for name in BUILTIN {
+                let path = format!("builtin:{}", name);
+                let switched = |settings: &Value, base: &PathBuf, delta: bool| skill_resources::prompt_enabled(&path, base, &switches(settings), delta);
+                let mentioned = trusted && list(&project, "extensions").iter().filter_map(json::text)
+                    .any(|rule| rule.starts_with(['!', '+', '-']) && skill_resources::prompt_pattern(&rule[1..], &path, &path, !rule.starts_with('!')));
+                if if mentioned { switched(&project, &project_dir, true) } else { switched(&global, agent_dir, false) } { on.push(name); }
+            }
             for (settings, base) in [(&project, &project_dir), (&global, agent_dir)] {
                 if base.as_path() == project_dir.as_path() && !trusted { continue; }
+                let first = paths.len();
                 for path in list(settings, "extensions").iter().filter_map(json::text) {
                     let path = expand(path, base);
                     if path.exists() { resolve(path, &mut paths); }
@@ -282,6 +308,11 @@ impl Extensions {
                 origins.resize(paths.len(), origin("local"));
                 discover(&base.join("extensions"), &mut paths);
                 origins.resize(paths.len(), origin("auto"));
+                let rules = switches(settings);
+                let kept: Vec<bool> = paths[first..].iter().map(|path| path.to_str().is_some_and(|file| skill_resources::prompt_enabled(file, base, &rules, false))).collect();
+                for index in (first..paths.len()).rev() {
+                    if !kept[index - first] { paths.remove(index); origins.remove(index); }
+                }
             }
             for (settings, base, scope) in [(&project, &project_dir, "project"), (&global, agent_dir, "user")] {
                 if scope == "project" && !trusted { continue; }
@@ -297,16 +328,18 @@ impl Extensions {
                 }
             }
         }
-        if paths.is_empty() { return Ok((Self::default(), problems)); }
+        let off: Vec<&'static str> = BUILTIN.into_iter().filter(|name| !on.contains(name) || *name == "mcp" && args.has("--no-mcp")).collect();
+        if paths.is_empty() { return Ok((Self { runtime: None, off }, problems)); }
         let kept = previous.and_then(|previous| previous.runtime.as_ref()).filter(|runtime| runtime.cwd.as_path() == cwd.as_path());
         let runtime = match kept {
             Some(runtime) => {
                 runtime.changed.set(true);
+                runtime.system.view_changed.set(true);
                 Rc::clone(runtime)
             }
             None => Rc::new(Runtime::open(agent_dir, cwd)?),
         };
-        let extensions = Self { runtime: Some(Rc::clone(&runtime)) };
+        let extensions = Self { runtime: Some(Rc::clone(&runtime)), off };
         if kept.is_some() { let _ = extensions.call("renew", &Value::Null, &mut Nothing); }
         let mut loaded: Vec<PathBuf> = Vec::new();
         let mut stripper = None;
@@ -347,6 +380,15 @@ impl Extensions {
         }
         Ok((extensions, problems))
     }
+
+    /// When the next timer of an extension is due.
+    pub fn due(&self) -> Option<Instant> { self.runtime.as_ref().and_then(|runtime| runtime.system.due.get()) }
+
+    /// Whether the extensions draw other things or have other shortcuts than when this was last asked.
+    pub fn view_changed(&self) -> bool { self.runtime.as_ref().is_some_and(|runtime| runtime.system.view_changed.replace(false)) }
+
+    /// Whether an extension of Pi itself is on: "codemode", "tool-search" or "mcp".
+    pub fn builtin(&self, name: &str) -> bool { !self.off.contains(&name) }
 
     pub fn is_empty(&self) -> bool { self.runtime.is_none() }
 

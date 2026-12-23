@@ -1344,7 +1344,7 @@ try {
         stdio: { command: process.execPath, args: [stdioFixture], exposure: "direct",
             cwd: "mcp-cwd", env: { FIXTURE_KEY: "child-${FIXTURE_KEY}" } },
     } }));
-    const mcpArgs = ["--model", "mock-openai/demo", "--no-builtin-tools", "--no-session", "--no-extensions", "-p"];
+    const mcpArgs = ["--model", "mock-openai/demo", "--no-builtin-tools", "--no-session", "-p"];
     for (const transport of ["http", "stdio"]) {
         const start = requests.length;
         const startMcp = mcpRequests.length;

@@ -62,6 +62,8 @@ pub struct Extended {
     /// What `setStatus` shows in the footer.
     pub statuses: Vec<(String, String)>,
     pub scoped: Vec<Value>,
+    /// How many calls into the extensions are under way.
+    depth: usize,
 }
 
 impl Extended {
@@ -69,7 +71,7 @@ impl Extended {
         Ok(Self { view: Journal::in_memory("")?, added: Vec::new(), requests: Requests::default(), next_turn: Vec::new(), sent: VecDeque::new(),
             running: false, turn: 0, calls: Vec::new(), pending: Vec::new(), stopped: false, leaving: false, compactions: VecDeque::new(), events: VecDeque::new(), tools_changed: false,
             commands_changed: false, model_changed: false, level_changed: false, renamed: false, chosen: None, known: Vec::new(),
-            prompt: Value::Null, prompt_changed: false, statuses: Vec::new(), scoped: Vec::new() })
+            prompt: Value::Null, prompt_changed: false, statuses: Vec::new(), scoped: Vec::new(), depth: 0 })
     }
 
     /// Forgets what belonged to a session that was replaced.
@@ -161,11 +163,14 @@ impl<'b> PrintTransport<'b> {
         let result = {
             let terminal = match terminal { Some(terminal) => Some(terminal), None => screen.as_mut() };
             let queues = queues.unwrap_or((&mut waiting.0, &mut waiting.1));
+            self.extended.depth += 1;
             let mut reach = Reach { transport: self, terminal, queues, listening: false };
             let result = run(&extensions, &mut reach);
             while let Some(event) = reach.transport.extended.events.pop_front() {
                 if let Err(error) = extensions.event(&event, &mut reach) { reach.fail("<runtime>", field(&event, "type").unwrap_or(""), &error, None); }
             }
+            reach.draw(&extensions);
+            reach.transport.extended.depth -= 1;
             if reach.listening {
                 if let Some(terminal) = reach.terminal.as_mut() { terminal.end_run(); }
             }
@@ -175,6 +180,20 @@ impl<'b> PrintTransport<'b> {
         if own_queues { self.waiting = waiting; }
         if !self.extended.running { self.extended.stopped = false; }
         result
+    }
+
+    /// Runs the timers of extensions that are due, and draws what they show.
+    pub fn wake_extensions(&mut self, terminal: Option<&mut Terminal>, queues: Option<Queues<'_>>) {
+        if self.extended.depth > 0 { return; }
+        let due = self.extensions.due().is_some_and(|due| due <= Instant::now());
+        if !due && !terminal.as_ref().is_some_and(|terminal| terminal.wakes()) { return; }
+        let _ = self.with_reach(terminal, queues, |extensions, host| if due { extensions.call("tick", &Value::Null, host) } else { Ok(Value::Null) });
+    }
+
+    /// Runs what an extension does for a key.
+    pub fn press_shortcut(&mut self, key: &str, terminal: Option<&mut Terminal>, queues: Option<Queues<'_>>) {
+        if self.extended.depth > 0 { return; }
+        let _ = self.call("shortcut", &object([("key", text(key))]), terminal, queues);
     }
 
     /// Hands an event to the extensions if one listens.
@@ -354,6 +373,31 @@ fn user_content(content: Option<&Value>) -> (String, Vec<Value>) {
 }
 
 impl Reach<'_, '_> {
+    /// Brings what the extensions show up to date.
+    fn draw(&mut self, extensions: &Extensions) {
+        if self.transport.extended.depth > 1 { return; }
+        let Some(terminal) = self.terminal.as_mut() else { return; };
+        if extensions.view_changed() || self.transport.extended.tools_changed {
+            let renderers = extensions.call("renderers", &Value::Null, self).unwrap_or(Value::Null);
+            let shortcuts = match extensions.call("shortcuts", &Value::Null, self) { Ok(Value::Array(shortcuts)) => shortcuts, _ => Vec::new() };
+            if let Some(terminal) = self.terminal.as_mut() {
+                let shortcuts = shortcuts.iter().filter_map(|shortcut| field(shortcut, "shortcut")).map(crate::keys::normalize)
+                    .filter(|key| !terminal.reserves(key)).collect();
+                terminal.know_extensions(&renderers, shortcuts);
+            }
+        }
+        let requests = self.terminal.as_mut().map(|terminal| terminal.extension_requests()).unwrap_or_default();
+        for request in requests {
+            let rows = match extensions.call(request.method, &request.args, self) {
+                Ok(Value::Array(rows)) => Some(rows.iter().filter_map(json::text).map(|row| row.replace("\x1b_pi:c\x07", "")).collect()),
+                _ => None,
+            };
+            if let Some(terminal) = self.terminal.as_mut() { terminal.show_extension(&request, rows); }
+        }
+        let due = extensions.due();
+        if let Some(terminal) = self.terminal.as_mut() { terminal.view.due = due; }
+    }
+
     fn fail(&mut self, path: &str, event: &str, error: &str, stack: Option<&str>) {
         if self.transport.rpc.is_some() {
             let _ = write_json(&object([("type", text("extension_error")), ("extensionPath", text(path)), ("event", text(event)), ("error", text(error))]));
@@ -578,12 +622,14 @@ impl Reach<'_, '_> {
             "status" => {
                 let key = field(args, "key").unwrap_or("");
                 let statuses = &mut self.transport.extended.statuses;
-                statuses.retain(|(name, _)| name != key);
-                if let Some(status) = field(args, "text") {
-                    statuses.push((String::from(key), String::from(status)));
-                    statuses.sort();
+                match (field(args, "text"), statuses.iter_mut().find(|(name, _)| name == key)) {
+                    (Some(status), Some(known)) => known.1 = String::from(status),
+                    (Some(status), None) => statuses.push((String::from(key), String::from(status))),
+                    (None, _) => statuses.retain(|(name, _)| name != key),
                 }
-                terminal.set_statuses(statuses.iter().map(|(_, status)| status.as_str()).collect::<Vec<_>>().join(" "));
+                let mut sorted: Vec<&(String, String)> = statuses.iter().collect();
+                sorted.sort();
+                terminal.set_statuses(sorted.iter().map(|(_, status)| status.as_str()).collect::<Vec<_>>().join(" "));
             }
             "title" => terminal.write(&format!("\x1b]0;{}\x07", crate::terminal::safe_text(field(args, "title").unwrap_or(""))))?,
             "setEditor" => terminal.set_draft(String::from(field(args, "text").unwrap_or(""))),
@@ -592,6 +638,22 @@ impl Reach<'_, '_> {
                 terminal.set_draft(draft);
             }
             "editorText" => return Ok(Value::Text(terminal.draft())),
+            "component" => terminal.view.place(args),
+            "render" => terminal.view.want(field(args, "id")),
+            "working" => terminal.view.working(args),
+            "thinkingLabel" => {
+                terminal.view.thinking_label = field(args, "label").map(String::from);
+                terminal.redraw_transcript();
+            }
+            "expanded" => return Ok(Value::Bool(terminal.are_tools_expanded())),
+            "setExpanded" => terminal.expand_tools(is_true(json::get(args, "expanded"))),
+            "custom" if is_true(json::get(args, "closed")) => terminal.redraw_transcript(),
+            "custom" => {
+                let rows = list(args, "lines").iter().filter_map(json::text).map(|row| row.replace("\x1b_pi:c\x07", "")).collect();
+                let wait = Duration::from_millis(count(json::get(args, "wait")).unwrap_or(100).min(100));
+                let Some(keys) = terminal.custom(rows, wait)? else { return Ok(Value::Null); };
+                return Ok(object([("input", Value::Array(keys.into_iter().map(Value::Text).collect()))]));
+            }
             _ => (),
         }
         Ok(Value::Null)
@@ -681,8 +743,12 @@ impl Host for Reach<'_, '_> {
             }
             "sendMessage" => { self.send_message(args)?; Value::Null }
             "sendUserMessage" => { self.send_user_message(args)?; Value::Null }
-            "appendEntry" => self.append("custom", vec![entry("customType", part("customType")), entry("data", part("data"))]
-                .into_iter().filter(|(_, value)| !matches!(value, Value::Null)).collect())?,
+            "appendEntry" => {
+                let entry = self.append("custom", vec![entry("customType", part("customType")), entry("data", part("data"))]
+                .into_iter().filter(|(_, value)| !matches!(value, Value::Null)).collect())?;
+                if let Some(terminal) = self.terminal.as_mut() { terminal.session_entry(entry.clone()); }
+                entry
+            }
             "appendUsage" => {
                 let fields = ["kind", "provider", "model", "usage", "note"].into_iter()
                     .filter_map(|key| Some(entry(key, json::get(args, key)?.clone()))).collect();

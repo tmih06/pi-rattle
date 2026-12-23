@@ -154,7 +154,8 @@ def run(command, cwd, env, mode, exit_signal=None, login=False, script=None,
     termios.tcsetwinsize(slave, (rows, columns))
     original = termios.tcgetattr(slave)
     session_args = ["--no-session"] if session is None else ["--session", str(session)]
-    extensions = ["--no-extensions"] if shutdown_extension is None else ["--extension", str(shutdown_extension)]
+    # MCP servers are an extension of Pi too.
+    extensions = [] if login else ["--no-extensions"] if shutdown_extension is None else ["--extension", str(shutdown_extension)]
     child = subprocess.Popen([*command, "--model", "fixture/demo", *session_args, *extensions,
                               "--tui-mode", mode, *([] if login else ["--no-mcp"]),
                               *(["--tools", tools] if tools else [])],

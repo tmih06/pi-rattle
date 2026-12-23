@@ -106,9 +106,16 @@ class Screen:
         env.update(scenario.get("environment", {}))
         env.update(TERM="xterm-256color", NO_COLOR="1", PI_OFFLINE="1", PI_CODING_AGENT_DIR=str(agent), HOME=str(directory),
                    SHELL="/bin/bash", PI_PACKAGE_DIR=str(pi_root / "packages/coding-agent"))
+        extensions = []
+        for index, extension in enumerate(scenario.get("extensions", [])):
+            path = pi_root / "packages/coding-agent/examples/extensions" / extension
+            if "\n" in extension:
+                path = directory / f"own-{index}.ts"
+                path.write_text(extension)
+            extensions += ["--extension", str(path)]
         self.master, slave = pty.openpty()
         termios.tcsetwinsize(slave, (ROWS, 100))
-        self.child = subprocess.Popen([*command, *scenario.get("arguments", ["--model", "fixture/demo"]), "--no-extensions", "--no-mcp",
+        self.child = subprocess.Popen([*command, *scenario.get("arguments", ["--model", "fixture/demo"]), "--no-extensions", *extensions, "--no-mcp",
                                        "--no-session", "--tui-mode", scenario.get("mode", "regular")], stdin=slave, stdout=slave, stderr=slave, cwd=project, env=env, process_group=0)
         os.close(slave)
         self.output = bytearray()
@@ -151,11 +158,14 @@ class Screen:
         return rows
 
     def request(self):
-        try:
-            return self.server.requests.get(timeout=10)
-        except queue.Empty:
-            self.pump(0.1)
-            raise AssertionError(f"{self.name} made no request:\n" + "".join(self.rows())) from None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                return self.server.requests.get_nowait()
+            except queue.Empty:
+                # A program that writes much waits until that is read.
+                self.pump(0.05)
+        raise AssertionError(f"{self.name} made no request:\n" + "".join(self.rows()))
 
     def run(self, steps):
         frames = []
@@ -234,6 +244,75 @@ TALK = [*exchange("first prompt"), ("type", "run it\r"), ("request", ["first pro
         ("feed", bash_call("echo output"), delta("tool_calls"), END), ("request", ["first prompt", "run it"]), ANSWER, ("sleep", 0.6)]
 
 EDITING = [*exchange("hello"), *after_each("some text", "\x07", "more", "\x07", "\x03")]
+
+WIDGETS = """
+import { Text } from "@earendil-works/pi-tui";
+export default (pi) => {
+    let ticks = 0;
+    pi.registerShortcut("ctrl+f1", { description: "Notes a key", handler: (ctx) => { ctx.ui.notify("pressed"); } });
+    pi.on("session_start", (event, ctx) => {
+        ctx.ui.setStatus("b", "second"); ctx.ui.setStatus("a", ctx.ui.theme.fg("success", "first"));
+        ctx.ui.setWorkingMessage("Reading minds"); ctx.ui.setWorkingIndicator({ frames: ["*"] }); ctx.ui.setHiddenThinkingLabel("Pondering");
+    });
+    const command = (name, run) => pi.registerCommand(name, { handler: async (args, ctx) => run(ctx.ui, ctx) });
+    command("widgets", (ui) => { ui.setWidget("one", ["first line", ui.theme.fg("accent", "second line")]); ui.setWidget("two", (tui, theme) => new Text(theme.bold("drawn"), 3, 1)); });
+    command("more", (ui) => { ui.setWidget("below", Array.from({ length: 12 }, (_, index) => `row ${index}`), { placement: "belowEditor" }); ui.setWidget("one", ["changed"]); });
+    command("footer", (ui, ctx) => ui.setFooter((tui, theme, data) => ({ invalidate() {}, render: (width) => [theme.fg("dim", "-".repeat(width)), `${ctx.model.id} ${[...data.getExtensionStatuses().values()].join("|")}`, "third"] })));
+    command("header", (ui) => ui.setHeader(() => new Text("My header", 1, 1)));
+    command("tick", (ui) => {
+        let tui;
+        ui.setWidget("ticks", (given) => { tui = given; return { invalidate() {}, render: () => [`tick ${ticks}`] }; });
+        const timer = setInterval(() => { if (++ticks === 3) clearInterval(timer); tui.requestRender(); }, 100);
+    });
+    command("clear", (ui) => { for (const key of ["one", "two", "below", "ticks"]) ui.setWidget(key, undefined); ui.setFooter(undefined); ui.setHeader(undefined); });
+};
+"""
+RENDERERS = """
+import { Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+export default (pi) => {
+    const command = (name, run) => pi.registerCommand(name, { handler: async (args, ctx) => run(ctx) });
+    pi.registerMessageRenderer("fancy", (message, { expanded }, theme) => new Text(theme.fg("accent", `<<${message.content}>>`) + (expanded ? " in full" : ""), 1, 0));
+    pi.registerEntryRenderer("note", (entry, { expanded }, theme) => new Text(theme.fg("warning", `note ${entry.data.text}`), 1, 0));
+    pi.registerEntryRenderer("broken", () => { throw new Error("no way"); });
+    command("say", () => pi.sendMessage({ customType: "fancy", content: "hello", display: true }));
+    command("plain", () => pi.sendMessage({ customType: "simple", content: "some **bold** text", display: true }));
+    command("note", () => { pi.appendEntry("note", { text: "well" }); pi.appendEntry("unseen", {}); });
+    command("broken", () => pi.appendEntry("broken", {}));
+    const parameters = Type.Object({ word: Type.Optional(Type.String()), list: Type.Optional(Type.Array(Type.Number())) });
+    const execute = async (id, { word }) => ({ content: [{ type: "text", text: Array.from({ length: 14 }, (_, index) => `${word} ${index}`).join("\\n") }], details: { word } });
+    pi.registerTool({ name: "drawn", description: "d", parameters, execute, renderCall: (args, theme) => new Text(theme.bold("drawn ") + args.word, 0, 0),
+        renderResult: (result, { expanded }, theme) => new Text(expanded ? "all of it" : theme.fg("success", result.details.word), 0, 0) });
+    pi.registerTool({ name: "undrawn", description: "d", parameters, execute });
+    pi.registerTool({ name: "framed", description: "d", parameters, execute, renderShell: "self", renderCall: () => new Text("| own frame", 0, 0), renderResult: () => new Text("| own result", 0, 0) });
+    pi.registerTool({ name: "fails", description: "d", parameters, execute: async () => { throw new Error("It broke"); } });
+};
+"""
+CUSTOM = """
+import { DynamicBorder } from "@earendil-works/pi-coding-agent";
+import { Container, Editor, SelectList, Spacer, Text } from "@earendil-works/pi-tui";
+export default (pi) => {
+    const command = (name, run) => pi.registerCommand(name, { handler: async (args, ctx) => ctx.ui.notify(String(await run(ctx.ui, ctx))) });
+    const colors = (theme) => ({ selectedPrefix: (text) => theme.fg("accent", text), selectedText: (text) => theme.fg("accent", text), description: (text) => theme.fg("muted", text), scrollInfo: (text) => theme.fg("dim", text), noMatch: (text) => theme.fg("warning", text) });
+    command("pick", (ui) => ui.custom((tui, theme, keys, done) => {
+        const box = new Container();
+        const list = new SelectList(["one", "two", "three"].map((value) => ({ value, label: value, description: `number ${value}` })), 5, colors(theme));
+        list.onSelect = (item) => done(item.value); list.onCancel = () => done("nothing");
+        for (const child of [new DynamicBorder((text) => theme.fg("accent", text)), new Text(theme.bold("Pick one"), 1, 0), list, new Spacer(1), new DynamicBorder()]) box.addChild(child);
+        return { render: (width) => box.render(width), invalidate: () => box.invalidate(), handleInput: (data) => { list.handleInput(data); tui.requestRender(); } };
+    }));
+    command("write", (ui) => ui.custom((tui, theme, keys, done) => {
+        const editor = new Editor(tui, { borderColor: (text) => theme.fg("accent", text), selectList: colors(theme) });
+        editor.onSubmit = (text) => done(JSON.stringify(text));
+        return { render: (width) => ["Write:", ...editor.render(width)], invalidate() {}, handleInput: (data) => editor.handleInput(data) };
+    }));
+    command("count", (ui) => ui.custom((tui, theme, keys, done) => {
+        let count = 0;
+        const timer = setInterval(() => { if (++count === 3) clearInterval(timer); tui.requestRender(); }, 100);
+        return { render: () => [`count ${count}`], invalidate() {}, handleInput: (data) => { if (data === "q") done(count); }, dispose: () => clearInterval(timer) };
+    }));
+};
+"""
 
 SCENARIOS = {
     "reply as it arrives": {"steps": [
@@ -354,6 +433,38 @@ SCENARIOS = {
     "suspended": {"steps": [*exchange("hello"), ("type", "text"), ("sleep", 0.3), ("type", "\x1a"), ("stopped", True), ("sleep", 0.6), ("screen",), *after_each("more", "\x03")]},
     "suspended from the full screen": {"mode": "fullscreen", "steps": [
         *exchange("hello"), ("type", "text"), ("sleep", 0.3), ("type", "\x1a"), ("stopped", False), ("sleep", 0.6), ("screen",), *after_each("more", "\x03")]},
+    "what extensions show around the prompt": {"extensions": [WIDGETS], "steps": [
+        ("screen",), *after_each("/widgets\r", "/more\r", "/footer\r", "text", "\x1b[1;5P", "\x03", "/header\r"), ("type", "/tick\r"), ("sleep", 0.8), ("screen",), *after_each("/clear\r"),
+        ("type", "hello\r"), ("request", ["hello"]), ("wait", "Reading minds"), ("screen",), ("feed", delta(role="assistant", reasoning_content="deep thought")), ("sleep", 0.4), ("type", "\x14"), ("sleep", 0.4), ("screen",),
+        ANSWER, ("sleep", 0.6), ("screen",),
+    ]},
+    "what extensions draw in the transcript": {"extensions": [RENDERERS], "steps": [
+        *after_each("/say\r", "/plain\r", "/note\r", "/broken\r"),
+        ("type", "use them\r"), ("prompts",),
+        ("feed", *[delta(tool_calls=[{"index": index, "id": f"call-{index}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}])
+                   for index, (name, arguments) in enumerate([("drawn", {"word": "one"}), ("undrawn", {"word": "two", "list": [1, 2]}), ("framed", {"word": "three"}), ("fails", {}), ("read", {"path": "nothing.txt"})])], delta("tool_calls"), END),
+        ("prompts",), ANSWER, ("sleep", 0.6), ("screen",), *after_each("\x0f", "\x0f"),
+    ]},
+    "an extension's own screen": {"extensions": [CUSTOM], "steps": [
+        *after_each("draft", "\x03", "/pick\r", "\x1b[B", "\x1b[B", "\r", "/pick\r", "\x1b", "/write\r", "some text", "\x1b[D\x1b[D", "X", "\x1b[200~pasted\nlines\x1b[201~", "\r"), ("type", "/count\r"), ("sleep", 0.8), ("screen",), *after_each("q"),
+    ]},
+    # Pi's own examples, as people use them.
+    "example extensions around the prompt": {"extensions": ["widget-placement.ts", "status-line.ts", "custom-footer.ts", "custom-header.ts", "working-indicator.ts", "hidden-thinking-label.ts"], "steps": [
+        ("screen",), *after_each("/footer\r", "/working-indicator dot\r", "/thinking-label Musing\r", "/builtin-header\r"),
+        ("type", "\x14hello\r"), ("request", ["hello"]), ("feed", delta(role="assistant", reasoning_content="hm")), ("sleep", 0.5), ("screen",), ANSWER, ("sleep", 0.6), ("screen",), *after_each("/footer\r", "/working-indicator reset\r"),
+    ]},
+    "example extensions with screens": {"extensions": ["todo.ts", "tools.ts", "preset.ts", "plan-mode", "message-renderer.ts", "entry-renderer.ts"], "steps": [
+        *after_each("/tools\r", "\x1b[B", "\r", "\x1b", "/todos\r", "\x1b", "/status fine\r", "/status-card\r", "/plan\r", "\x1b\x10", "/preset\r"),
+    ]},
+    "example extensions that ask": {"extensions": ["question.ts", "questionnaire.ts"], "steps": [
+        ("type", "ask me\r"), ("request", ["ask me"]),
+        ("feed", delta(tool_calls=[{"index": 0, "id": "call-0", "type": "function", "function": {"name": "question", "arguments": json.dumps({"question": "Which one?", "options": [{"label": "First", "description": "the first"}, {"label": "Second"}]})}}]), delta("tool_calls"), END),
+        ("sleep", 0.6), ("screen",), *after_each("\x1b[B", "\x1b[B", "\r", "my own", "\r"), ("request", ["ask me"]),
+        ("feed", delta(tool_calls=[{"index": 0, "id": "call-1", "type": "function", "function": {"name": "questionnaire", "arguments": json.dumps({"questions": [
+            {"id": "a", "label": "Size", "prompt": "How big?", "options": [{"value": "s", "label": "Small"}, {"value": "l", "label": "Large"}]},
+            {"id": "b", "prompt": "What color?", "options": [{"value": "r", "label": "Red"}]}]})}}]), delta("tool_calls"), END),
+        ("sleep", 0.6), ("screen",), *after_each("\r", "\x1b[B", "\r", "blue", "\r", "\r"), ("request", ["ask me"]), ANSWER, ("sleep", 0.6), ("screen",),
+    ]},
     "leaving": {"steps": [
         ("type", "some text"), ("sleep", 0.2), ("type", "\x03"), ("sleep", 0.6), ("screen",),
         ("type", "\x03"), ("sleep", 0.1), ("type", "\x03"), ("exit",),
