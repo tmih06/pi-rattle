@@ -8,30 +8,23 @@
 #include "quickjs.h"
 #include "libunicode.h"
 
-typedef int (*thinking_fn)(const char *, size_t, const char *, size_t);
 typedef void (*receive_fn)(void *, const char *, size_t);
-typedef int (*cancel_fn)(void *);
 typedef void (*script_call_fn)(void *, const char *, size_t, const char *, size_t, receive_fn, void *);
 typedef void (*script_next_fn)(void *, receive_fn, void *);
+typedef void (*host_fn)(void *, const char *, size_t, const char *, size_t, receive_fn, void *);
+
+/* What a runtime may hold and how deep it may recurse. */
+enum { SCRIPT_MEMORY = 32 * 1024 * 1024, SCRIPT_STACK = 512 * 1024, EXTENSION_MEMORY = 512 * 1024 * 1024 };
+/* Milliseconds that an extension may compute without waiting for anything. */
+#define EXTENSION_RUN_LIMIT 30000
 
 typedef struct {
     JSRuntime *runtime;
     JSContext *ctx;
-    JSValue handlers;
-    JSValue actions;
-    JSValue tools;
-    JSValue commands;
-    JSValue session_requests;
-    uint32_t session_requests_len;
-    uint32_t handlers_len;
-    uint32_t actions_len;
     uint64_t deadline;
-    thinking_fn thinking;
-    JSValue bash_operations;
-    receive_fn bash_chunk;
-    cancel_fn bash_cancel;
-    void *bash_host;
-    uint32_t bash_generation;
+    JSValue api;
+    host_fn ask;
+    void *host;
 } Extension;
 
 #ifdef PI_WITH_EXTENSION_STRIPPER
@@ -54,511 +47,249 @@ static int interrupted(JSRuntime *runtime, void *opaque) {
     return now_ms() >= ((Extension *)opaque)->deadline;
 }
 
-static JSValue on(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+typedef struct { JSContext *ctx; JSValue value; } HostReply;
+
+static void host_reply(void *opaque, const char *bytes, size_t size) {
+    HostReply *reply = opaque;
+    reply->value = JS_ParseJSON(reply->ctx, bytes, size, "<host reply>");
+}
+
+/* Asks the program. Its answer is {"value"} or {"error", "code"}. The time it takes is not the extension's. */
+static JSValue ask_host(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
     (void)self;
     Extension *ext = JS_GetContextOpaque(ctx);
-    if (argc != 2 || !JS_IsString(argv[0]) || !JS_IsFunction(ctx, argv[1]))
-        return JS_ThrowTypeError(ctx, "expected event name and handler");
-    const char *name = JS_ToCString(ctx, argv[0]);
-    if (!name) return JS_EXCEPTION;
-    int supported = !strcmp(name, "session_start") || !strcmp(name, "session_shutdown") ||
-        !strcmp(name, "session_before_switch") || !strcmp(name, "session_before_fork") || !strcmp(name, "user_bash");
-    JS_FreeCString(ctx, name);
-    if (!supported) return JS_ThrowTypeError(ctx, "unsupported extension event");
-    JSValue handler = JS_NewArray(ctx);
-    if (JS_SetPropertyUint32(ctx, handler, 0, JS_DupValue(ctx, argv[0])) < 0 ||
-        JS_SetPropertyUint32(ctx, handler, 1, JS_DupValue(ctx, argv[1])) < 0) {
-        JS_FreeValue(ctx, handler);
-        return JS_EXCEPTION;
-    }
-    if (JS_SetPropertyUint32(ctx, ext->handlers, ext->handlers_len++, handler) < 0) return JS_EXCEPTION;
-    return JS_UNDEFINED;
+    if (argc != 2 || !ext->ask) return JS_ThrowTypeError(ctx, "the program cannot be asked now");
+    size_t name_size, args_size;
+    const char *name = JS_ToCStringLen(ctx, &name_size, argv[0]);
+    const char *args = JS_ToCStringLen(ctx, &args_size, argv[1]);
+    HostReply reply = {ctx, JS_UNDEFINED};
+    if (name && args) {
+        uint64_t started = now_ms();
+        uint64_t deadline = ext->deadline;
+        ext->ask(ext->host, name, name_size, args, args_size, host_reply, &reply);
+        ext->deadline = deadline == UINT64_MAX ? deadline : deadline + (now_ms() - started);
+    } else reply.value = JS_EXCEPTION;
+    if (name) JS_FreeCString(ctx, name);
+    if (args) JS_FreeCString(ctx, args);
+    return reply.value;
 }
 
-static JSValue append(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
-    (void)self;
-    Extension *ext = JS_GetContextOpaque(ctx);
-    if (JS_IsUndefined(ext->actions)) return JS_ThrowTypeError(ctx, "no active session event");
-    if (argc < 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(ctx, "expected custom entry type");
-    JSValue draft = JS_NewObject(ctx);
-    if (JS_SetPropertyStr(ctx, draft, "type", JS_NewString(ctx, "custom")) < 0 ||
-        JS_SetPropertyStr(ctx, draft, "customType", JS_DupValue(ctx, argv[0])) < 0 ||
-        (argc > 1 && JS_SetPropertyStr(ctx, draft, "data", JS_DupValue(ctx, argv[1])) < 0)) {
-        JS_FreeValue(ctx, draft);
-        return JS_EXCEPTION;
-    }
-    if (JS_SetPropertyUint32(ctx, ext->actions, ext->actions_len++, draft) < 0) return JS_EXCEPTION;
-    return JS_UNDEFINED;
-}
-
-static JSValue register_tool(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
-    (void)self;
-    if (argc < 1 || !JS_IsObject(argv[0])) return JS_ThrowTypeError(ctx, "expected tool definition");
-    Extension *ext = JS_GetContextOpaque(ctx);
-    JSValue name = JS_GetPropertyStr(ctx, argv[0], "name");
-    JSValue execute = JS_GetPropertyStr(ctx, argv[0], "execute");
-    JSAtom key = JS_IsString(name) && JS_IsFunction(ctx, execute) ? JS_ValueToAtom(ctx, name) : JS_ATOM_NULL;
-    JS_FreeValue(ctx, name);
-    JS_FreeValue(ctx, execute);
-    if (key == JS_ATOM_NULL) return JS_ThrowTypeError(ctx, "expected tool name and execute callback");
-    int status = JS_DefinePropertyValue(ctx, ext->tools, key, JS_DupValue(ctx, argv[0]), JS_PROP_C_W_E);
-    JS_FreeAtom(ctx, key);
-    return status < 0 ? JS_EXCEPTION : JS_UNDEFINED;
-}
-
-static JSValue register_command(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
-    (void)self;
-    if (argc != 2 || !JS_IsString(argv[0]) || !JS_IsObject(argv[1]))
-        return JS_ThrowTypeError(ctx, "expected command name and definition");
-    JSValue handler = JS_GetPropertyStr(ctx, argv[1], "handler");
-    if (!JS_IsFunction(ctx, handler)) {
-        JS_FreeValue(ctx, handler);
-        return JS_ThrowTypeError(ctx, "expected command handler");
-    }
-    JSAtom key = JS_ValueToAtom(ctx, argv[0]);
-    if (key == JS_ATOM_NULL) { JS_FreeValue(ctx, handler); return JS_EXCEPTION; }
-    Extension *ext = JS_GetContextOpaque(ctx);
-    int status = JS_DefinePropertyValue(ctx, ext->commands, key, handler, JS_PROP_C_W_E);
-    JS_FreeAtom(ctx, key);
-    return status < 0 ? JS_EXCEPTION : JS_UNDEFINED;
-}
-
-static JSValue new_session(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
-    (void)self;
-    Extension *ext = JS_GetContextOpaque(ctx);
-    if (JS_IsUndefined(ext->session_requests))
-        return JS_ThrowTypeError(ctx, "no active extension command");
-    JSValue request = JS_NewArray(ctx);
-    if (JS_IsException(request)) return request;
-    JSValue settle_functions[2];
-    JSValue promise = JS_NewPromiseCapability(ctx, settle_functions);
-    if (JS_IsException(promise)) { JS_FreeValue(ctx, request); return promise; }
-    int status = JS_SetPropertyUint32(ctx, request, 0, settle_functions[0]);
-    JS_FreeValue(ctx, settle_functions[1]);
-    if (status >= 0) status = JS_SetPropertyUint32(ctx, request, 1, argc ? JS_DupValue(ctx, argv[0]) : JS_NULL);
-    if (status >= 0) status = JS_SetPropertyUint32(ctx, ext->session_requests, ext->session_requests_len++, request);
-    else JS_FreeValue(ctx, request);
-    if (status < 0) { JS_FreeValue(ctx, promise); return JS_EXCEPTION; }
-    return promise;
-}
-
-static JSPromiseStateEnum drain(Extension *ext, JSValue result) {
-    JSContext *ctx = ext->ctx;
-    int ok = !JS_IsException(result);
-    while (ok && JS_IsJobPending(ext->runtime)) {
-        JSContext *job_ctx;
-        if (interrupted(ext->runtime, ext) || JS_ExecutePendingJob(ext->runtime, &job_ctx) < 0) ok = 0;
-    }
-    return ok ? JS_PromiseState(ctx, result) : JS_PROMISE_REJECTED;
-}
-
-static int settle(Extension *ext, JSValue result) {
-    JSPromiseStateEnum state = drain(ext, result);
-    JSContext *ctx = ext->ctx;
-    JS_FreeValue(ctx, result);
-    return state == JS_PROMISE_NOT_A_PROMISE || state == JS_PROMISE_FULFILLED;
-}
-
-static JSValue clamp_thinking(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
-    (void)self;
-    if (argc < 2 || !JS_IsObject(argv[0]) || !JS_IsString(argv[1]))
-        return JS_ThrowTypeError(ctx, "expected model and thinking level");
-    static const char *levels[] = {"off", "minimal", "low", "medium", "high", "xhigh", "max"};
-    Extension *ext = JS_GetContextOpaque(ctx);
-    JSValue encoded = JS_JSONStringify(ctx, argv[0], JS_UNDEFINED, JS_UNDEFINED);
-    if (JS_IsException(encoded)) return encoded;
-    size_t model_size, level_size;
-    const char *model = JS_ToCStringLen(ctx, &model_size, encoded);
-    const char *level = JS_ToCStringLen(ctx, &level_size, argv[1]);
-    int selected = model && level ? ext->thinking(model, model_size, level, level_size) : -1;
-    if (model) JS_FreeCString(ctx, model);
-    if (level) JS_FreeCString(ctx, level);
-    JS_FreeValue(ctx, encoded);
-    if (selected < 0 || selected >= (int)(sizeof(levels) / sizeof(levels[0])))
-        return JS_ThrowTypeError(ctx, "invalid model or thinking level");
-    return JS_NewString(ctx, levels[selected]);
-}
-
-static const char models_module[] = "@earendil-works/pi-ai/models";
-
-static char *normalize_module(JSContext *ctx, const char *base, const char *name, void *opaque) {
-    (void)base;
-    (void)opaque;
-    return js_strdup(ctx, !strcmp(name, "@mariozechner/pi-ai/models") ? models_module : name);
-}
-
-static int init_models_module(JSContext *ctx, JSModuleDef *module) {
-    return JS_SetModuleExport(ctx, module, "clampThinkingLevel", JS_NewCFunction(ctx, clamp_thinking, "clampThinkingLevel", 2));
-}
-
+/* The modules that extensions import come from the JavaScript side, as source text. */
 static JSModuleDef *load_module(JSContext *ctx, const char *name, void *opaque) {
-    (void)opaque;
-    if (strcmp(name, models_module)) {
-        JS_ThrowReferenceError(ctx, "cannot load extension module '%s'", name);
-        return NULL;
+    Extension *ext = opaque;
+    JSValue asked = JS_NewString(ctx, name);
+    JSValue method = JS_GetPropertyStr(ctx, ext->api, "moduleSource");
+    JSValue source = JS_Call(ctx, method, ext->api, 1, &asked);
+    JS_FreeValue(ctx, method);
+    JS_FreeValue(ctx, asked);
+    JSModuleDef *module = NULL;
+    if (JS_IsString(source)) {
+        size_t size;
+        const char *text = JS_ToCStringLen(ctx, &size, source);
+        JSValue compiled = text ? JS_Eval(ctx, text, size, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY) : JS_EXCEPTION;
+        if (text) JS_FreeCString(ctx, text);
+        if (!JS_IsException(compiled)) {
+            module = JS_VALUE_GET_PTR(compiled);
+            JS_FreeValue(ctx, compiled);
+        }
+    } else if (!JS_IsException(source)) {
+        JS_ThrowReferenceError(ctx, "Cannot find module '%s'", name);
     }
-    JSModuleDef *module = JS_NewCModule(ctx, name, init_models_module);
-    if (!module || JS_AddModuleExport(ctx, module, "clampThinkingLevel") < 0) return NULL;
+    JS_FreeValue(ctx, source);
     return module;
 }
 
-void pi_extension_free(Extension *ext) {
+/* The former names of Pi's packages lead to the same modules as the present ones. */
+static char *normalize_module(JSContext *ctx, const char *base, const char *name, void *opaque) {
+    (void)base;
+    (void)opaque;
+    static const char former[] = "@mariozechner/", present[] = "@earendil-works/";
+    if (strncmp(name, former, sizeof(former) - 1)) return js_strdup(ctx, name);
+    const char *rest = name + sizeof(former) - 1;
+    size_t size = strlen(rest) + 1;
+    char *full = js_malloc(ctx, sizeof(present) - 1 + size);
+    if (!full) return NULL;
+    memcpy(full, present, sizeof(present) - 1);
+    memcpy(full + sizeof(present) - 1, rest, size);
+    return full;
+}
+
+void pi_extension_close(Extension *ext) {
     if (!ext) return;
-    JS_FreeValue(ext->ctx, ext->handlers);
-    JS_FreeValue(ext->ctx, ext->actions);
-    JS_FreeValue(ext->ctx, ext->tools);
-    JS_FreeValue(ext->ctx, ext->commands);
-    JS_FreeValue(ext->ctx, ext->session_requests);
-    JS_FreeValue(ext->ctx, ext->bash_operations);
+    JS_FreeValue(ext->ctx, ext->api);
     JS_FreeContext(ext->ctx);
     JS_FreeRuntime(ext->runtime);
     free(ext);
 }
 
-Extension *pi_extension_load(const char *source, size_t len, thinking_fn thinking) {
+/* Hands the exception's message to `receive`. */
+static int receive_error(JSContext *ctx, JSValue error, receive_fn receive, void *output) {
+    JSValue message = JS_IsError(error) ? JS_GetPropertyStr(ctx, error, "message") : JS_ToString(ctx, error);
+    size_t size;
+    const char *text = JS_ToCStringLen(ctx, &size, message);
+    if (text) {
+        receive(output, text, size);
+        JS_FreeCString(ctx, text);
+    } else JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, message);
+    JS_FreeValue(ctx, error);
+    return 2;
+}
+
+/* Opens the runtime that all extensions share: `runtime` prepares its globals and `api` evaluates to the object with
+   `load`, `call` and `moduleSource`. */
+Extension *pi_extension_open(const char *runtime, size_t runtime_size, const char *api, size_t api_size, host_fn ask, void *host) {
     Extension *ext = calloc(1, sizeof(*ext));
     if (!ext) return NULL;
     ext->runtime = JS_NewRuntime();
     if (!ext->runtime) { free(ext); return NULL; }
-    JS_SetMemoryLimit(ext->runtime, 32 * 1024 * 1024);
-    JS_SetMaxStackSize(ext->runtime, 512 * 1024);
+    JS_SetMemoryLimit(ext->runtime, EXTENSION_MEMORY);
+    JS_SetMaxStackSize(ext->runtime, SCRIPT_STACK);
     JS_SetInterruptHandler(ext->runtime, interrupted, ext);
-    JS_SetModuleLoaderFunc(ext->runtime, normalize_module, load_module, NULL);
-    ext->thinking = thinking;
-    ext->ctx = JS_NewContext(ext->runtime);
-    if (!ext->ctx) { JS_FreeRuntime(ext->runtime); free(ext); return NULL; }
-    JSContext *ctx = ext->ctx;
+    JS_SetModuleLoaderFunc(ext->runtime, normalize_module, load_module, ext);
+    JSContext *ctx = ext->ctx = JS_NewContext(ext->runtime);
+    if (!ctx) { JS_FreeRuntime(ext->runtime); free(ext); return NULL; }
     JS_SetContextOpaque(ctx, ext);
-    ext->actions = JS_UNDEFINED;
-    ext->handlers = JS_NewArray(ctx);
-    ext->tools = JS_NewObjectProto(ctx, JS_NULL);
-    ext->commands = JS_NewObjectProto(ctx, JS_NULL);
-    ext->session_requests = JS_UNDEFINED;
-    ext->bash_operations = JS_UNDEFINED;
-    ext->deadline = now_ms() + 1000;
-    JSValue module = JS_Eval(ctx, source, len, "<extension>", JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
-    if (JS_IsException(module)) goto fail;
-    JSModuleDef *definition = JS_VALUE_GET_PTR(module);
-    if (!settle(ext, JS_EvalFunction(ctx, module))) goto fail;
-    JSValue ns = JS_GetModuleNamespace(ctx, definition);
-    if (JS_IsException(ns)) goto fail;
-    JSValue factory = JS_GetPropertyStr(ctx, ns, "default");
-    JS_FreeValue(ctx, ns);
-    JSValue api = JS_NewObject(ctx);
-    int ready = JS_IsFunction(ctx, factory) && !JS_IsException(ext->handlers) && !JS_IsException(ext->tools) && !JS_IsException(ext->commands) &&
-        JS_SetPropertyStr(ctx, api, "on", JS_NewCFunction(ctx, on, "on", 2)) >= 0 &&
-        JS_SetPropertyStr(ctx, api, "appendEntry", JS_NewCFunction(ctx, append, "appendEntry", 2)) >= 0 &&
-        JS_SetPropertyStr(ctx, api, "registerTool", JS_NewCFunction(ctx, register_tool, "registerTool", 1)) >= 0 &&
-        JS_SetPropertyStr(ctx, api, "registerCommand", JS_NewCFunction(ctx, register_command, "registerCommand", 2)) >= 0;
-    int loaded = ready && settle(ext, JS_Call(ctx, factory, JS_UNDEFINED, 1, &api));
-    JS_FreeValue(ctx, api);
-    JS_FreeValue(ctx, factory);
-    if (loaded) return ext;
-fail:
-    pi_extension_free(ext);
+    ext->api = JS_UNDEFINED;
+    ext->ask = ask;
+    ext->host = host;
+    ext->deadline = now_ms() + EXTENSION_RUN_LIMIT;
+    JSValue global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "native", JS_NewCFunction(ctx, ask_host, "native", 2));
+    JS_FreeValue(ctx, global);
+    JSValue prepared = JS_Eval(ctx, runtime, runtime_size, "<extension runtime>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(prepared)) ext->api = JS_Eval(ctx, api, api_size, "<extension api>", JS_EVAL_TYPE_GLOBAL);
+    JS_FreeValue(ctx, prepared);
+    ext->ask = NULL;
+    ext->host = NULL;
+    if (JS_IsObject(ext->api)) return ext;
+    JSValue error = JS_GetException(ctx);
+    const char *text = JS_ToCString(ctx, error);
+    if (text) { fprintf(stderr, "%s\n", text); JS_FreeCString(ctx, text); }
+    JS_FreeValue(ctx, error);
+    ext->api = JS_UNDEFINED;
+    pi_extension_close(ext);
     return NULL;
 }
 
-static int receive_json(JSContext *ctx, JSValue value, receive_fn receive, void *output);
-
-int pi_extension_event(Extension *ext, const char *payload, size_t len, receive_fn receive, void *output) {
+/* Runs the promise's jobs, and lets the program wait for timers, until it settles. */
+static JSPromiseStateEnum drain(Extension *ext, JSValueConst result) {
     JSContext *ctx = ext->ctx;
-    ext->deadline = now_ms() + 1000;
-    JSValue event = JS_ParseJSON(ctx, payload, len, "<event>");
-    JSValue type = JS_GetPropertyStr(ctx, event, "type");
-    const char *kind = JS_ToCString(ctx, type);
-    int cancellable = kind && (!strcmp(kind, "session_before_switch") || !strcmp(kind, "session_before_fork"));
-    int bash = kind && !strcmp(kind, "user_bash");
-    /* Session cleanup is never cut short; a lost terminal bounds it (pi_terminal_bound_exit). */
-    if (kind && !strcmp(kind, "session_shutdown")) ext->deadline = UINT64_MAX;
-    if (kind) JS_FreeCString(ctx, kind);
-    JSValue args[] = { event, JS_NewObject(ctx) };
-    ext->actions = JS_NewArray(ctx);
-    ext->actions_len = 0;
-    int ok = !JS_IsException(event) && !JS_IsException(ext->actions);
-    int cancelled = 0;
-    JSValue decision = JS_UNDEFINED;
-    JSValue error = JS_UNDEFINED;
-    const uint32_t count = ext->handlers_len;
-    for (uint32_t i = 0; ok && !cancelled && JS_IsUndefined(decision) && i < count; i++) {
-        JSValue handler = JS_GetPropertyUint32(ctx, ext->handlers, i);
-        JSValue name = JS_GetPropertyUint32(ctx, handler, 0);
-        if (JS_IsStrictEqual(ctx, name, type)) {
-            JSValue callback = JS_GetPropertyUint32(ctx, handler, 1);
-            JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 2, args);
-            JSPromiseStateEnum state = drain(ext, result);
-            ok = state == JS_PROMISE_NOT_A_PROMISE || state == JS_PROMISE_FULFILLED;
-            if (bash) {
-                if (ok) decision = state == JS_PROMISE_FULFILLED ? JS_PromiseResult(ctx, result) : JS_DupValue(ctx, result);
-                else if (JS_IsException(result)) error = JS_GetException(ctx);
-                else if (JS_PromiseState(ctx, result) == JS_PROMISE_REJECTED) error = JS_PromiseResult(ctx, result);
-            }
-            if (ok && cancellable) {
-                JSValue value = state == JS_PROMISE_FULFILLED ? JS_PromiseResult(ctx, result) : JS_DupValue(ctx, result);
-                if (JS_IsObject(value)) {
-                    JSValue cancel = JS_GetPropertyStr(ctx, value, "cancel");
-                    ok = !JS_IsException(cancel);
-                    cancelled = JS_IsStrictEqual(ctx, cancel, JS_TRUE);
-                    JS_FreeValue(ctx, cancel);
-                }
-                JS_FreeValue(ctx, value);
-            }
-            JS_FreeValue(ctx, result);
-            JS_FreeValue(ctx, callback);
+    JSPromiseStateEnum state;
+    while ((state = JS_PromiseState(ctx, result)) == JS_PROMISE_PENDING) {
+        if (JS_IsJobPending(ext->runtime)) {
+            JSContext *job;
+            if (JS_ExecutePendingJob(ext->runtime, &job) < 0) JS_FreeValue(ctx, JS_GetException(ctx));
+            continue;
         }
-        JS_FreeValue(ctx, handler);
-        JS_FreeValue(ctx, name);
+        /* False says that no timer is left that could settle it. */
+        JSValue call = JS_GetPropertyStr(ctx, ext->api, "wait");
+        JSValue waited = JS_Call(ctx, call, ext->api, 0, NULL);
+        int more = JS_ToBool(ctx, waited);
+        if (JS_IsException(waited)) JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, waited);
+        JS_FreeValue(ctx, call);
+        if (more <= 0) break;
+        if (ext->deadline != UINT64_MAX) ext->deadline = now_ms() + EXTENSION_RUN_LIMIT;
     }
-    if (bash) {
-        JS_FreeValue(ctx, ext->bash_operations);
-        ext->bash_operations = JS_UNDEFINED;
-        JSValue reply = JS_NewObject(ctx);
-        if (ok) {
-            if (JS_IsObject(decision)) {
-                JSValue operations = JS_GetPropertyStr(ctx, decision, "operations");
-                JSValue result = JS_GetPropertyStr(ctx, decision, "result");
-                JSValue exec = JS_IsObject(operations) ? JS_GetPropertyStr(ctx, operations, "exec") : JS_UNDEFINED;
-                if (JS_IsUndefined(result) && JS_IsFunction(ctx, exec)) {
-                    ext->bash_operations = JS_DupValue(ctx, operations);
-                    JS_SetPropertyStr(ctx, reply, "hasOperations", JS_TRUE);
-                } else {
-                    JS_SetPropertyStr(ctx, reply, "decision", JS_DupValue(ctx, decision));
-                }
-                JS_FreeValue(ctx, operations);
-                JS_FreeValue(ctx, result);
-                JS_FreeValue(ctx, exec);
-            } else {
-                JS_SetPropertyStr(ctx, reply, "decision", JS_DupValue(ctx, decision));
-            }
-            JS_SetPropertyStr(ctx, reply, "actions", JS_DupValue(ctx, ext->actions));
-        } else {
-            JSValue message = JS_IsObject(error) ? JS_GetPropertyStr(ctx, error, "message") : JS_DupValue(ctx, error);
-            JS_SetPropertyStr(ctx, reply, "error", JS_IsUndefined(message)
-                ? JS_NewString(ctx, "Extension event handler failed") : JS_ToString(ctx, message));
-            JS_FreeValue(ctx, message);
-        }
-        ok = receive_json(ctx, reply, receive, output) == 0;
-        JS_FreeValue(ctx, reply);
-    } else if (ok) {
-        JSValue encoded = JS_JSONStringify(ctx, ext->actions, JS_UNDEFINED, JS_UNDEFINED);
-        size_t size = 0;
-        const char *record = JS_ToCStringLen(ctx, &size, encoded);
-        ok = record && size <= 1024 * 1024;
-        if (ok) receive(output, record, size);
-        if (record) JS_FreeCString(ctx, record);
-        JS_FreeValue(ctx, encoded);
-    }
-    JS_FreeValue(ctx, args[0]);
-    JS_FreeValue(ctx, args[1]);
-    JS_FreeValue(ctx, type);
-    JS_FreeValue(ctx, decision);
-    JS_FreeValue(ctx, error);
-    JS_FreeValue(ctx, ext->actions);
-    ext->actions = JS_UNDEFINED;
-    if (!ok) JS_FreeValue(ctx, JS_GetException(ctx));
-    return ok ? cancelled : -1;
+    return state;
 }
 
-static int receive_json(JSContext *ctx, JSValue value, receive_fn receive, void *output) {
-    JSValue encoded = JS_JSONStringify(ctx, value, JS_UNDEFINED, JS_UNDEFINED);
-    size_t size = 0;
-    const char *record = JS_ToCStringLen(ctx, &size, encoded);
-    int ok = JS_IsString(encoded) && record && size <= 1024 * 1024;
-    if (ok) receive(output, record, size);
-    if (record) JS_FreeCString(ctx, record);
-    JS_FreeValue(ctx, encoded);
-    return ok ? 0 : -1;
-}
-
-static int bash_callback_active(JSContext *ctx, Extension *ext, JSValue generation) {
-    uint32_t id;
-    return ext->bash_host && JS_ToUint32(ctx, &id, generation) == 0 && id == ext->bash_generation;
-}
-
-static JSValue bash_on_data(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv,
-                            int magic, JSValue *data) {
-    (void)self;
-    (void)magic;
-    Extension *ext = JS_GetContextOpaque(ctx);
-    if (!bash_callback_active(ctx, ext, data[0])) return JS_UNDEFINED;
-    if (!argc) return JS_ThrowTypeError(ctx, "expected Bash output bytes");
-    size_t offset, size, length;
-    JSValue buffer = JS_GetTypedArrayBuffer(ctx, argv[0], &offset, &size, NULL);
-    if (JS_IsException(buffer)) return JS_EXCEPTION;
-    uint8_t *bytes = JS_GetArrayBuffer(ctx, &length, buffer);
-    if (bytes && offset <= length && size <= length - offset)
-        ext->bash_chunk(ext->bash_host, (const char *)bytes + offset, size);
-    JS_FreeValue(ctx, buffer);
-    return JS_UNDEFINED;
-}
-
-static JSValue bash_aborted(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv,
-                            int magic, JSValue *data) {
-    (void)self;
-    (void)argc;
-    (void)argv;
-    (void)magic;
-    Extension *ext = JS_GetContextOpaque(ctx);
-    return JS_NewBool(ctx, bash_callback_active(ctx, ext, data[0]) && ext->bash_cancel(ext->bash_host));
-}
-
-int pi_extension_bash(Extension *ext, const char *command, size_t command_size, const char *cwd,
-                      size_t cwd_size, receive_fn chunk, cancel_fn cancel, void *host,
-                      receive_fn receive, void *output) {
+/* Settles `result` and hands its value as JSON to `receive`. Returns 0, or 2 with the message of an error. */
+static int finish(Extension *ext, JSValue result, receive_fn receive, void *output) {
     JSContext *ctx = ext->ctx;
-    JSValue operations = ext->bash_operations;
-    ext->bash_operations = JS_UNDEFINED;
-    ext->deadline = now_ms() + 1000;
-    ext->bash_chunk = chunk;
-    ext->bash_cancel = cancel;
-    ext->bash_host = host;
-    JSValue generation = JS_NewUint32(ctx, ++ext->bash_generation);
-    JSValue options = JS_NewObject(ctx);
-    JSValue signal = JS_NewObject(ctx);
-    JSAtom aborted = JS_NewAtom(ctx, "aborted");
-    JS_DefinePropertyGetSet(ctx, signal, aborted, JS_NewCFunctionData(ctx, bash_aborted, 0, 0, 1, &generation),
-                           JS_UNDEFINED, JS_PROP_ENUMERABLE);
-    JS_FreeAtom(ctx, aborted);
-    JS_SetPropertyStr(ctx, options, "signal", signal);
-    JS_SetPropertyStr(ctx, options, "onData", JS_NewCFunctionData(ctx, bash_on_data, 1, 0, 1, &generation));
-    JS_FreeValue(ctx, generation);
-    JSValue args[] = {JS_NewStringLen(ctx, command, command_size), JS_NewStringLen(ctx, cwd, cwd_size), options};
-    JSValue fn = JS_GetPropertyStr(ctx, operations, "exec");
-    JSValue result = JS_Call(ctx, fn, operations, 3, args);
+    if (JS_IsException(result)) return receive_error(ctx, JS_GetException(ctx), receive, output);
     JSPromiseStateEnum state = drain(ext, result);
-    int status = -1;
-    if (state == JS_PROMISE_FULFILLED || state == JS_PROMISE_NOT_A_PROMISE) {
-        JSValue value = state == JS_PROMISE_FULFILLED ? JS_PromiseResult(ctx, result) : JS_DupValue(ctx, result);
-        status = receive_json(ctx, value, receive, output);
-        JS_FreeValue(ctx, value);
+    int status;
+    if (state == JS_PROMISE_REJECTED) status = receive_error(ctx, JS_PromiseResult(ctx, result), receive, output);
+    else if (state == JS_PROMISE_PENDING) {
+        static const char message[] = "The extension waits for something that never happens";
+        receive(output, message, sizeof(message) - 1);
+        status = 2;
     } else {
-        JSValue error = JS_IsException(result) ? JS_GetException(ctx)
-            : JS_PromiseState(ctx, result) == JS_PROMISE_REJECTED ? JS_PromiseResult(ctx, result) : JS_UNDEFINED;
-        if (!JS_IsUndefined(error)) {
-            JSValue reply = JS_NewObject(ctx);
-            JS_SetPropertyStr(ctx, reply, "error", JS_ToString(ctx, error));
-            status = receive_json(ctx, reply, receive, output);
-            JS_FreeValue(ctx, reply);
+        JSValue value = state == JS_PROMISE_FULFILLED ? JS_PromiseResult(ctx, result) : JS_DupValue(ctx, result);
+        JSValue encoded = JS_JSONStringify(ctx, value, JS_UNDEFINED, JS_UNDEFINED);
+        if (JS_IsException(encoded)) status = receive_error(ctx, JS_GetException(ctx), receive, output);
+        else {
+            size_t size = 0;
+            const char *text = JS_IsString(encoded) ? JS_ToCStringLen(ctx, &size, encoded) : NULL;
+            if (text) { receive(output, text, size); JS_FreeCString(ctx, text); }
+            else receive(output, "null", 4);
+            status = 0;
         }
-        JS_FreeValue(ctx, error);
+        JS_FreeValue(ctx, encoded);
+        JS_FreeValue(ctx, value);
     }
-    ext->bash_host = NULL;
-    JS_FreeValue(ctx, fn);
     JS_FreeValue(ctx, result);
-    JS_FreeValue(ctx, operations);
-    for (size_t i = 0; i < 3; i++) JS_FreeValue(ctx, args[i]);
-    if (status < 0) JS_FreeValue(ctx, JS_GetException(ctx));
     return status;
 }
 
-typedef int (*replace_session_fn)(void *, const char *, size_t);
+typedef struct { uint64_t deadline; host_fn ask; void *host; } Outer;
 
-int pi_extension_command(Extension *ext, const char *name, const char *arguments,
-                         replace_session_fn replace, void *host) {
-    JSContext *ctx = ext->ctx;
-    JSValue fn = JS_GetPropertyStr(ctx, ext->commands, name);
-    if (JS_IsUndefined(fn)) return 1;
-    ext->deadline = now_ms() + 1000;
-    uint64_t deadline = ext->deadline;
-    ext->session_requests = JS_NewArray(ctx);
-    ext->session_requests_len = 0;
-    JSValue args[] = { JS_NewString(ctx, arguments), JS_NewObject(ctx) };
-    int ok = !JS_IsException(ext->session_requests) && !JS_IsException(args[0]) &&
-        JS_SetPropertyStr(ctx, args[1], "newSession", JS_NewCFunction(ctx, new_session, "newSession", 1)) >= 0;
-    JSValue result = ok ? JS_Call(ctx, fn, JS_UNDEFINED, 2, args) : JS_EXCEPTION;
-    uint32_t processed = 0;
-    while (!JS_IsException(result)) {
-        if (interrupted(ext->runtime, ext)) break;
-        if (processed < ext->session_requests_len) {
-            JSValue request = JS_GetPropertyUint32(ctx, ext->session_requests, processed++);
-            JSValue resolve = JS_GetPropertyUint32(ctx, request, 0);
-            JSValue options = JS_GetPropertyUint32(ctx, request, 1);
-            JSValue encoded = JS_JSONStringify(ctx, options, JS_UNDEFINED, JS_UNDEFINED);
-            size_t length = 0;
-            const char *bytes = JS_ToCStringLen(ctx, &length, encoded);
-            int status = bytes && length <= 1024 * 1024 ? replace(host, bytes, length) : -1;
-            ext->deadline = deadline;
-            if (bytes) JS_FreeCString(ctx, bytes);
-            JS_FreeValue(ctx, encoded);
-            JS_FreeValue(ctx, options);
-            JS_FreeValue(ctx, request);
-            JSValue reply = JS_NewObject(ctx);
-            if (status >= 0 && JS_SetPropertyStr(ctx, reply, "cancelled", JS_NewBool(ctx, status)) >= 0) {
-                JSValue resolved = JS_Call(ctx, resolve, JS_UNDEFINED, 1, &reply);
-                if (JS_IsException(resolved)) status = -1;
-                JS_FreeValue(ctx, resolved);
-            } else status = -1;
-            JS_FreeValue(ctx, reply);
-            JS_FreeValue(ctx, resolve);
-            if (status < 0) break;
-        } else if (JS_IsJobPending(ext->runtime)) {
-            JSContext *job_ctx;
-            if (JS_ExecutePendingJob(ext->runtime, &job_ctx) < 0) break;
-        } else {
-            JSPromiseStateEnum state = JS_PromiseState(ctx, result);
-            ok = state == JS_PROMISE_FULFILLED || state == JS_PROMISE_NOT_A_PROMISE;
-            goto done;
-        }
-    }
-    ok = 0;
-done:
-    JS_FreeValue(ctx, result);
-    JS_FreeValue(ctx, args[0]);
-    JS_FreeValue(ctx, args[1]);
-    JS_FreeValue(ctx, fn);
-    JS_FreeValue(ctx, ext->session_requests);
-    ext->session_requests = JS_UNDEFINED;
-    if (!ok) JS_FreeValue(ctx, JS_GetException(ctx));
-    return ok ? 0 : -1;
+/* A call can come while another one waits for the program. */
+static Outer enter(Extension *ext, host_fn ask, void *host, int unlimited) {
+    Outer outer = {ext->deadline, ext->ask, ext->host};
+    ext->ask = ask;
+    ext->host = host;
+    ext->deadline = unlimited ? UINT64_MAX : now_ms() + EXTENSION_RUN_LIMIT;
+    JS_UpdateStackTop(ext->runtime);
+    return outer;
 }
 
-int pi_extension_tools(Extension *ext, receive_fn receive, void *output) {
-    ext->deadline = now_ms() + 1000;
-    return receive_json(ext->ctx, ext->tools, receive, output);
+static void leave(Extension *ext, Outer outer) {
+    ext->deadline = outer.deadline;
+    ext->ask = outer.ask;
+    ext->host = outer.host;
 }
 
-/* Runs the tool `name`, or without an `id` only its prepareArguments. Returns 1 when there is none and 2 with the
-   message of an error that it throws. */
-int pi_extension_tool(Extension *ext, const char *name, const char *id, const char *payload,
-                      size_t len, receive_fn receive, void *output) {
+int pi_extension_load(Extension *ext, const char *path, const char *source, size_t size, host_fn ask, void *host,
+                      receive_fn receive, void *output) {
     JSContext *ctx = ext->ctx;
-    ext->deadline = now_ms() + 1000;
-    JSValue tool = JS_GetPropertyStr(ctx, ext->tools, name);
-    if (JS_IsUndefined(tool)) return 1;
-    JSValue fn = JS_GetPropertyStr(ctx, tool, id ? "execute" : "prepareArguments");
-    if (!JS_IsFunction(ctx, fn)) {
-        JS_FreeValue(ctx, fn);
-        JS_FreeValue(ctx, tool);
-        return 1;
-    }
-    JSValue args[] = { id ? JS_NewString(ctx, id) : JS_UNDEFINED, JS_ParseJSON(ctx, payload, len, "<tool arguments>") };
-    JSValue result = id ? JS_Call(ctx, fn, tool, 2, args) : JS_Call(ctx, fn, tool, 1, args + 1);
-    JSPromiseStateEnum state = id ? drain(ext, result) : JS_PROMISE_NOT_A_PROMISE;
-    int status = -1;
-    int threw = JS_IsException(result) || (state == JS_PROMISE_REJECTED && JS_PromiseState(ctx, result) == state);
-    if (threw) {
-        JSValue error = JS_IsException(result) ? JS_GetException(ctx) : JS_PromiseResult(ctx, result);
-        JSValue message = JS_IsError(error) ? JS_GetPropertyStr(ctx, error, "message") : JS_ToString(ctx, error);
-        size_t size;
-        const char *text = JS_ToCStringLen(ctx, &size, message);
-        if (text) {
-            receive(output, text, size);
-            JS_FreeCString(ctx, text);
-            status = 2;
+    Outer outer = enter(ext, ask, host, 0);
+    int status;
+    JSValue module = JS_Eval(ctx, source, size, path, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    if (JS_IsException(module)) status = receive_error(ctx, JS_GetException(ctx), receive, output);
+    else {
+        JSModuleDef *definition = JS_VALUE_GET_PTR(module);
+        JSValue meta = JS_GetImportMeta(ctx, definition);
+        const char *slash = strrchr(path, '/');
+        char url[4200];
+        snprintf(url, sizeof(url), "file://%s", path);
+        JS_SetPropertyStr(ctx, meta, "url", JS_NewString(ctx, url));
+        JS_SetPropertyStr(ctx, meta, "filename", JS_NewString(ctx, path));
+        JS_SetPropertyStr(ctx, meta, "dirname", JS_NewStringLen(ctx, path, slash && slash != path ? (size_t)(slash - path) : 1));
+        JS_FreeValue(ctx, meta);
+        JSValue evaluated = JS_EvalFunction(ctx, module);
+        JSPromiseStateEnum state = JS_IsException(evaluated) ? JS_PROMISE_NOT_A_PROMISE : drain(ext, evaluated);
+        if (JS_IsException(evaluated)) status = receive_error(ctx, JS_GetException(ctx), receive, output);
+        else if (state == JS_PROMISE_REJECTED) status = receive_error(ctx, JS_PromiseResult(ctx, evaluated), receive, output);
+        else {
+            JSValue space = JS_GetModuleNamespace(ctx, definition);
+            JSValue args[] = {JS_NewString(ctx, path), JS_GetPropertyStr(ctx, space, "default")};
+            JSValue load = JS_GetPropertyStr(ctx, ext->api, "load");
+            status = finish(ext, JS_Call(ctx, load, ext->api, 2, args), receive, output) ? 3 : 0;
+            JS_FreeValue(ctx, load);
+            JS_FreeValue(ctx, args[0]);
+            JS_FreeValue(ctx, args[1]);
+            JS_FreeValue(ctx, space);
         }
-        JS_FreeValue(ctx, message);
-        JS_FreeValue(ctx, error);
-    } else if (state == JS_PROMISE_FULFILLED || state == JS_PROMISE_NOT_A_PROMISE) {
-        JSValue value = state == JS_PROMISE_FULFILLED ? JS_PromiseResult(ctx, result) : JS_DupValue(ctx, result);
-        status = receive_json(ctx, value, receive, output);
-        JS_FreeValue(ctx, value);
+        JS_FreeValue(ctx, evaluated);
     }
-    JS_FreeValue(ctx, result);
+    leave(ext, outer);
+    return status;
+}
+
+int pi_extension_call(Extension *ext, const char *method, const char *payload, size_t size, int unlimited, host_fn ask, void *host,
+                      receive_fn receive, void *output) {
+    JSContext *ctx = ext->ctx;
+    Outer outer = enter(ext, ask, host, unlimited);
+    JSValue args[] = {JS_NewString(ctx, method), JS_ParseJSON(ctx, payload, size, "<arguments>")};
+    JSValue call = JS_GetPropertyStr(ctx, ext->api, "call");
+    int status = finish(ext, JS_IsException(args[1]) ? JS_EXCEPTION : JS_Call(ctx, call, ext->api, 2, args), receive, output);
+    JS_FreeValue(ctx, call);
     JS_FreeValue(ctx, args[0]);
     JS_FreeValue(ctx, args[1]);
-    JS_FreeValue(ctx, fn);
-    JS_FreeValue(ctx, tool);
-    if (status < 0) JS_FreeValue(ctx, JS_GetException(ctx));
+    leave(ext, outer);
     return status;
 }
 
@@ -584,7 +315,7 @@ typedef struct {
     int exited;
 } ScriptStore;
 
-typedef struct { JSContext *ctx; JSValue value; } ScriptReply;
+typedef HostReply ScriptReply;
 
 /* Image references of models.generateImages() travel as call arguments. */
 #define SCRIPT_CALL_LIMIT (32 * 1024 * 1024)
@@ -984,8 +715,8 @@ int pi_script_run(const char *source, size_t size, const char *state, size_t sta
     Extension execution = {0};
     execution.runtime = JS_NewRuntime();
     if (!execution.runtime) return -1;
-    JS_SetMemoryLimit(execution.runtime, 32 * 1024 * 1024);
-    JS_SetMaxStackSize(execution.runtime, 512 * 1024);
+    JS_SetMemoryLimit(execution.runtime, SCRIPT_MEMORY);
+    JS_SetMaxStackSize(execution.runtime, SCRIPT_STACK);
     execution.deadline = now_ms() + (timeout ? timeout : SCRIPT_RUN_LIMIT);
     JS_SetInterruptHandler(execution.runtime, interrupted, &execution);
     JSContext *ctx = execution.ctx = JS_NewContext(execution.runtime);

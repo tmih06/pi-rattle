@@ -375,6 +375,8 @@ def compare(name):
                 results.append(screen.run(scenario["steps"]))
             finally:
                 screen.close()
+    # The time of day that a label shows can turn between the two runs.
+    results = [[[re.sub(r"\b\d\d:\d\d\b", "HH:MM", line) for line in shown] for shown in result] for result in results]
     return "".join("".join(difflib.unified_diff(left, right, fromfile=f"Pi ({name}, screen {index})",
                                                 tofile=f"Rattle ({name}, screen {index})"))
                    for index, (left, right) in enumerate(zip(*results, strict=True), 1))

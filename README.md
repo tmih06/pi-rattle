@@ -32,11 +32,11 @@ Native stored API-key resolution supports `!command` values and reports a failed
 
 Release RPC passes inline image attachments through prompts, steering, and follow-up queues. OpenAI Chat Completions image delivery is covered by the differential; image conversion and resizing are not implemented.
 
-Release agent-backed print and RPC modes embed QuickJS-ng for extension files that export a default factory. They discover loose files and package entry points in the agent and trusted project extension directories; `--no-extensions` still allows explicit `--extension` paths. esbuild strips types and bundles dependencies that do not need Node.js APIs. Supported extension APIs include `on("session_start", handler)`, `on("session_shutdown", handler)`, `appendEntry`, and `registerTool` with synchronous or asynchronous callbacks. Native tool selection applies the CLI allowlist and distinguishes `--no-builtin-tools` from `--no-tools`. The `@earendil-works/pi-ai/models` virtual module (also under `@mariozechner`) exposes native `clampThinkingLevel`. Configured package sources, Node.js and other Pi virtual modules, the rest of the extension API, and TUI extension loading are not implemented.
+Extensions run in QuickJS-ng in every mode. They are found as in Pi: loose files, directories with an entry point, configured packages, and `--extension`. The embedded esbuild strips types and bundles what they import from their own files. The port brings its own versions of the Node.js modules that extensions commonly use and of what Pi's packages export; a name that is missing says so when it is used. Handlers, tools, commands, flags, dialogs, provider requests, session changes and compaction behave as in Pi. `node tests/extension-parity.mjs [name]` runs the same extensions in both, Pi's own examples among them, and compares events, session entries, provider requests and files.
+
+Extensions cannot yet draw in the terminal interface: widgets, footers, headers, custom screens, their own tool and message renderers, and shortcuts have no effect there. Providers with their own stream function or sign-in, virtual models, MCP servers from extensions, theme changes, replacing the prompt's editor, and raw terminal input are refused or ignored. `fetch` supports GET and POST. Pi's bundled llama.cpp extension is not included.
 
 RPC `export_html` writes a static transcript and uses a fallback palette when the configured theme is missing. It supports hex colors from explicitly supplied themes and from themes discovered by name in the agent and trusted project directories. It does not reproduce Pi's interactive HTML viewer or implement TUI theme selection.
-
-RPC extensions can cancel new or resumed sessions and forks through `session_before_switch` and `session_before_fork`.
 
 ## Build
 

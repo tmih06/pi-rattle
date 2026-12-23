@@ -24,6 +24,8 @@ pub struct Catalog {
     credentials: Value,
     /// The provider that `--api-key` belongs to, and the key.
     inline: Option<(String, String)>,
+    /// The providers of extensions, by name.
+    pub added: Option<Value>,
     /// What is wrong with models.json, for each provider that could not be changed as it asks.
     pub errors: Vec<String>,
 }
@@ -71,23 +73,49 @@ impl SignIn<'_> {
     }
 }
 
+impl Auth {
+    /// The headers that prove who a request is from, besides the key.
+    pub fn header_values(&self) -> Option<Value> { (!self.headers.is_empty()).then(|| Value::Object(self.headers.clone())) }
+}
+
 impl Catalog {
-    pub fn load(agent_dir: &PathBuf) -> Result<Self, &'static str> {
+    /// The built-in models with the user's changes to them and those of extensions, `added` by their provider's name.
+    pub fn load(agent_dir: &PathBuf, added: Option<&Value>) -> Result<Self, &'static str> {
         let credentials = Value::Object(storage::read(&agent_dir.join("auth.json"), true)?);
         let file = agent_dir.join("models.json");
-        match storage::read(&file, true) {
-            Ok(config) => Ok(Self::new(&Value::Object(config), credentials)),
+        let mut catalog = match storage::read(&file, true) {
+            Ok(config) => Self::new(&Value::Object(config), credentials),
             Err(error) => {
                 let mut catalog = Self::new(&Value::Null, credentials);
                 catalog.errors.push(format!("Failed to parse models.json: {}\n\nFile: {}", error, file.as_path().to_str().unwrap_or("")));
-                Ok(catalog)
+                catalog
             }
+        };
+        if let Some(Value::Object(providers)) = added {
+            for (id, config) in providers { catalog.extend(id, config); }
+            catalog.added = added.cloned();
         }
+        Ok(catalog)
+    }
+
+    /// Adds an extension's provider. Its models replace those that the provider had.
+    fn extend(&mut self, id: &str, config: &Value) {
+        let index = self.providers.iter().position(|provider| provider.id == id);
+        let known = index.map(|index| self.providers.remove(index));
+        let mut models = Vec::new();
+        self.models.retain(|model| {
+            let own = field(model, "provider") == Some(id);
+            if own { models.push(model.clone()); }
+            !own
+        });
+        if json::get(config, "models").is_some() { models.clear(); }
+        let builtin = known.map_or(Value::Null, |provider| provider.builtin);
+        self.add(Provider { id: String::from(id), builtin, config: config.clone() }, models);
     }
 
     pub fn new(config: &Value, credentials: Value) -> Self {
         let configured = json::get(config, "providers");
-        let mut catalog = Self { providers: Vec::new(), models: Vec::new(), credentials, inline: None, errors: Vec::new() };
+        let mut catalog = Self { providers: Vec::new(), models: Vec::new(), credentials, inline: None, errors: Vec::new(), added: None };
         let mut lines = BUILTIN.lines();
         while let (Some(provider), Some(models)) = (lines.next(), lines.next()) {
             let builtin = json::parse(provider).unwrap_or(Value::Null);

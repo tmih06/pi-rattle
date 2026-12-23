@@ -35,7 +35,7 @@ export async function interactiveShutdown(mode: string): Promise<string | Shutdo
 
 export function shutdownOrder(transcript: string): string[] {
     const markers = [
-        ["dispose", "Extension error: Extension event handler failed"],
+        ["dispose", "session_shutdown ran"],
         ["stop", "\x1b[?1049l"],
     ] as const;
     return markers.map(([action, marker]) => ({ action, at: transcript.indexOf(marker) }))

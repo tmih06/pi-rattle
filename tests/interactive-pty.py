@@ -566,13 +566,13 @@ try:
         assert Provider.prompts[start:] == ["axyzb"], Provider.prompts[start:]
         print("Native terminal color replies: cancel bytes and a new escape preserved editor input")
         shutdown_extension = pathlib.Path(directory, "shutdown.js")
-        shutdown_extension.write_text('export default pi => pi.on("session_shutdown", () => { throw new Error("shutdown-order-marker"); });')
+        shutdown_extension.write_text('export default pi => pi.on("session_shutdown", () => { process.stdout.write("shutdown-order-marker"); });')
         shutdown_session = pathlib.Path(directory, "shutdown session.jsonl")
         shutdown_session.write_text(json.dumps({"type": "session", "version": 3, "id": "shutdown-fixture",
                                                 "cwd": directory, "timestamp": "2026-01-01T00:00:00.000Z"}) + "\n")
         quit_output = run([str(candidate)], directory, env, "fullscreen",
                           session=shutdown_session, shutdown_extension=shutdown_extension)
-        marker = b"Extension error: Extension event handler failed"
+        marker = b"shutdown-order-marker"
         assert quit_output.index(b"\x1b[?1049l") < quit_output.index(marker), quit_output
         assert b"To resume this session:" in quit_output and b"--session '" in quit_output, quit_output
         signal_output = run([str(candidate)], directory, env, "fullscreen", signal.SIGTERM,

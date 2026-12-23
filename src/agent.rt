@@ -12,7 +12,7 @@ use crate::tools;
 use std::collections::VecDeque;
 use std::io;
 use std::string::{String, ToString};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
 const OVERFLOW_RECOVERY_FAILED: &str = "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.";
@@ -57,7 +57,33 @@ pub fn update_prompt_preflights(count: &mut usize, entering: bool) {
     if entering { *count += 1; } else { *count = count.saturating_sub(1); }
 }
 
+/// What extensions asked for while the agent runs.
+#[derive(Default)]
+pub struct Requests {
+    pub steer: Vec<Value>,
+    pub follow_up: Vec<Value>,
+    /// Entries for the end of the turn, so that they do not stand between a call and its result.
+    pub passive: Vec<Value>,
+    pub stop: bool,
+}
+
 pub trait LiveTransport {
+    /// Whether an extension listens to an event.
+    fn handles(&self, event: &str) -> bool;
+    /// Hands an event to the extensions and returns what they decided together.
+    fn hook(&mut self, event: Value, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<Value, &'static str>;
+    fn take_requests(&mut self) -> Requests;
+    /// Messages of extensions for the start of the next run.
+    fn take_next_turn(&mut self) -> Vec<Value>;
+    /// Moves the entries that extensions added into `journal` and shows them what else it holds. Says whether there are
+    /// messages among them.
+    fn exchange(&mut self, journal: &mut Journal) -> Result<bool, &'static str>;
+    /// The sections of the system prompt if they changed since the last call.
+    fn changed_sections(&mut self) -> Option<Value>;
+    /// The model if an extension chose another one.
+    fn changed_model(&mut self) -> Option<Value>;
+    /// The names of the built-in tools that the model may call now.
+    fn builtin_tools(&self) -> Vec<Value>;
     fn execute_tool(&mut self, name: &str, id: &str, args: &Value) -> Option<Result<Value, String>>;
     /// The JSON Schema that calls of a tool have to pass.
     fn tool_parameters(&self, name: &str) -> Option<Value>;
@@ -591,7 +617,7 @@ impl Session {
             let id = json::get(model, "id").and_then(json::text)?;
             let name = json::get(model, "name").and_then(json::text).unwrap_or(id);
             let names: Vec<Value> = self.fixture_tools.iter().filter_map(|tool| json::get(tool, "name").cloned()).collect();
-            Some(crate::system_prompt::build(cwd, provider, id, name, &names, &[], None, None, None))
+            crate::system_prompt::sections(&crate::system_prompt::options(cwd, provider, id, name, &names, &[], Vec::new())).ok()
         });
         let mut inline_mcp = Vec::new();
         if transport.is_none() {
@@ -605,7 +631,9 @@ impl Session {
             }
         }
         let has_system = self.messages.iter().any(is_system);
-        if let Some(sections) = sections.as_ref().filter(|_| !has_system) {
+        if transport.is_some() {
+            // Extensions may still change the prompt, so its message comes after them.
+        } else if let Some(sections) = sections.as_ref().filter(|_| !has_system) {
             let mut system = object([("role", text("system")), ("content", text("")), ("sections", sections.clone()),
                 ("timestamp", timestamp.clone())]);
             if self.tool_loadout.is_none() && !self.fixture_tools.is_empty() {
@@ -614,7 +642,7 @@ impl Session {
                 }
             }
             current.push(system);
-        } else if has_system && (transport.is_some() || self.mcp_tools.has_connections()) {
+        } else if has_system && self.mcp_tools.has_connections() {
             let mut changed = Vec::new();
             for name in ["codemode", "mcp_servers"] {
                 let previous = self.messages.iter().rev().filter(|message| is_system(message))
@@ -629,7 +657,7 @@ impl Session {
                 current.push(object([("role", text("system")), ("content", text("")),
                     ("sections", Value::Object(changed)), ("timestamp", timestamp.clone())]));
             }
-        } else if transport.is_none() && self.messages.iter().all(|message| json::get(message, "role").and_then(json::text) == Some("custom")) {
+        } else if self.messages.iter().all(|message| json::get(message, "role").and_then(json::text) == Some("custom")) {
             current.push(object([("role", text("system")), ("content", text("")), ("timestamp", timestamp.clone())]));
         }
         if let Some(message) = custom.as_ref() {
@@ -678,18 +706,26 @@ impl Session {
                 }
             }
         }
-        if let callback @ Value::Number(_) = self.before_start_hook.clone() {
+        let callback = if control.live("before_agent_start") { text("before_agent_start") } else { self.before_start_hook.clone() };
+        if matches!(callback, Value::Number(_) | Value::Text(_)) {
             let event = if let Some(message) = custom {
                 object([("type", text("before_agent_start")), ("messageType", text("custom")), ("message", message)])
-            } else { object([("type", text("before_agent_start")), ("messageType", text("user")),
-                ("prompt", text(prompt)), ("images", args.get(1).and_then(|options| json::get(options, "images")).cloned().unwrap_or(Value::Null))])
+            } else { 
+                let mut event = object([("type", text("before_agent_start")), ("messageType", text("user")), ("prompt", text(prompt))]);
+                let images = args.get(1).and_then(|options| json::get(options, "images")).filter(|images| matches!(images, Value::Array(images) if !images.is_empty()) || control.transport.is_none()).cloned();
+                if let (Value::Object(fields), Some(images)) = (&mut event, images.or_else(|| control.transport.is_none().then_some(Value::Null))) {
+                    fields.push((String::from("images"), images));
+                }
+                event
             };
             control.starting = true;
             let result = control.extension_hook(callback, event)?;
             control.starting = false;
             current.append(&mut control.starting_messages);
             control.run_system_prompt = json::get(&result, "systemPrompt").and_then(json::text).map(String::from);
-            if let Some(sections @ Value::Object(_)) = json::get(&result, "sections") {
+            if let Some(changed @ Value::Object(_)) = json::get(&result, "sections").filter(|_| control.transport.is_some()) {
+                sections = Some(changed.clone());
+            } else if let Some(sections @ Value::Object(_)) = json::get(&result, "sections") {
                 let patch = object([("role", text("system")), ("content", text("")),
                     ("sections", sections.clone()), ("timestamp", timestamp.clone())]);
                 if current.first().is_some_and(|message| json::get(message, "role").and_then(json::text) == Some("system")) {
@@ -709,6 +745,14 @@ impl Session {
                         }
                         current.push(Value::Object(fields));
                     }
+                }
+            }
+        }
+        if control.transport.is_some() {
+            if let Some(sections) = control.changed_sections().or(sections) {
+                if let Some(patch) = section_patch(self.messages.iter(), &sections) {
+                    current.insert(0, object([("role", text("system")), ("content", text("")), ("sections", patch), ("timestamp", timestamp.clone())]));
+                    next_turn_position += 1;
                 }
             }
         }
@@ -732,6 +776,7 @@ impl Session {
         }
         let mut initial = current.split_off(next_turn_position);
         current.append(&mut self.next_turn_custom);
+        if let Some(transport) = control.transport.as_mut() { current.append(&mut transport.take_next_turn()); }
         current.append(&mut initial);
         let mut attempt = 0u64;
         let mut delay = self.retry.delay.min(self.retry.max_delay);
@@ -745,6 +790,7 @@ impl Session {
         let mut route_reason = if json::get(current.last().unwrap(), "role").and_then(json::text) == Some("custom")
             && args.get(1).and_then(|opts| json::get(opts, "customMessage")).is_some() { "continuation" } else { "user" };
         let mut last_model = model.clone();
+        let mut chosen = model.clone();
         if let Some(journal) = journal.as_deref_mut() {
             if journal.thinking_level().is_some_and(|level| crate::models::thinking_level(Some(model), None, level) != thinking) {
                 journal.append_thinking_level(thinking)?;
@@ -755,9 +801,16 @@ impl Session {
             current.extend(control.take_queued(true)?);
         }
         loop {
+            if let Some(next) = control.transport.as_mut().and_then(|transport| transport.changed_model()) { chosen = next; }
+            let model = &chosen;
+            if let Some(sections) = control.changed_sections() {
+                if let Some(patch) = section_patch(self.messages.iter().chain(current.iter()), &sections) {
+                    current.push(object([("role", text("system")), ("content", text("")), ("sections", patch), ("timestamp", timestamp.clone())]));
+                }
+            }
             control.emit(object([("type", text("turn_start"))]))?;
             if !control.aborted {
-                if let Some(callback @ Value::Number(_)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "turnStart")).cloned() {
+                if let Some(callback) = control.loadout_hook("turnStart") {
                     let millis = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis()).unwrap_or(0);
                     control.extension_hook(callback, object([("type", text("turn_start")), ("turnIndex", number(turn)),
                         ("timestamp", Value::Number(millis.to_string()))]))?;
@@ -829,6 +882,7 @@ impl Session {
                 journal.append(&additions[persisted_additions..])?;
                 previous = self.messages.len() + additions.len();
                 control.journal_delta(journal, leaf.as_deref())?;
+                control.exchange(journal)?;
             }
             let mut assistant = if control.aborted { aborted(Value::Object(Vec::new())) }
                 else if let Some(error) = routing_error {
@@ -857,17 +911,17 @@ impl Session {
             }
             let (tool_results, terminate) = if matches!(stop, "toolUse" | "length") && !control.aborted {
                 if let Some(journal) = journal.as_deref_mut() {
-                    let hooked = control.tool_loadout.as_ref().and_then(|value| json::get(value, "beforeTool"))
-                        .is_some_and(|hooks| matches!(hooks, Value::Array(hooks) if !hooks.is_empty()));
-                    if hooked || codemode_call(&assistant, &self.native_tools, control.tool_loadout.as_ref()) {
+                    if control.extended() || !control.tool_hooks("beforeTool").is_empty() || codemode_call(&assistant, &self.native_tools, control.tool_loadout.as_ref()) {
                         let leaf = journal.leaf_entry().and_then(|entry| json::get(entry, "id")).and_then(json::text).map(String::from);
                         let persisted_additions = previous.saturating_sub(self.messages.len());
                         journal.append(&self.messages[previous.min(self.messages.len())..])?;
                         journal.append(&additions[persisted_additions..])?;
                         previous = self.messages.len() + additions.len();
                         control.journal_delta(journal, leaf.as_deref())?;
+                        control.exchange(journal)?;
                     }
                 }
+                if let Some(transport) = control.transport.as_ref() { self.native_tools = transport.builtin_tools(); }
                 execute_tools(&assistant, stop == "length", &mut self.tool_serial, &self.sequential_tools, &self.native_tools,
                     journal.as_deref_mut(), &mut control)?
             } else { (Vec::new(), false) };
@@ -875,7 +929,7 @@ impl Session {
             for result in &tool_results { additions.push(result.clone()); }
             let mut continue_boundary = false;
             let mut persisted_assistant = None;
-            if let Some(callback @ Value::Number(_)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "turnEnd")).cloned() {
+            if let Some(callback) = control.loadout_hook("turnEnd") {
                 if let Some(journal) = journal.as_deref_mut() {
                     self.messages.append(&mut additions);
                     journal.append(&self.messages[previous..])?;
@@ -905,9 +959,15 @@ impl Session {
                             .find_map(|message| json::get(message, "role").and_then(json::text).filter(|role| *role != "system"))
                             .is_some_and(|role| role != "assistant"));
                     if requested && !continue_boundary {
-                        control.extension_hook(callback, object([("invalidContinuation", Value::Bool(true))]))?;
+                        control.extension_hook(callback, object([("type", text("turn_end")), ("invalidContinuation", Value::Bool(true))]))?;
                     }
                 }
+            } else if let Some(journal) = journal.as_deref_mut().filter(|_| control.extended()) {
+                self.messages.append(&mut additions);
+                journal.append(&self.messages[previous..])?;
+                previous = self.messages.len();
+                persisted_assistant = Some(journal.last_entry_ids(1 + tool_results.len())[0].clone());
+                control.exchange(journal)?;
             }
             control.emit(object([("type", text("turn_end")), ("message", assistant.clone()), ("toolResults", Value::Array(tool_results))]))?;
             Self::flush_passive_custom(&mut self.messages, &mut additions, &mut previous, journal.as_deref_mut(), &mut control)?;
@@ -1074,7 +1134,7 @@ impl Session {
                             }
                             if explicit {
                                 if let Some(callback) = boundary {
-                                    control.extension_hook(callback, object([("invalidContinuation", Value::Bool(true))]))?;
+                                    control.extension_hook(callback, object([("type", text("agent_before_settle")), ("invalidContinuation", Value::Bool(true))]))?;
                                 }
                             }
                         }
@@ -1111,8 +1171,10 @@ impl Session {
             self.messages.push(message);
         }
         self.messages.append(&mut control.pending_bash);
+        let model = &chosen;
         let journal_snapshot = if let Some(journal) = journal {
             journal.append(&self.messages[previous..])?;
+            control.exchange(journal)?;
             if self.compact_enabled && !control.aborted {
                 let window = setting(&last_model, "contextWindow", 0);
                 let (reserve, keep) = model_compaction_tokens(&self.compact_overrides, &last_model, reserve, keep);
@@ -1237,7 +1299,7 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, preparation: &Prepar
     control.emit(object([("type", text("compaction_start")), ("reason", text(reason))]))?;
     let (enabled, reserve, keep) = settings;
     let tokens = preparation.tokens;
-    let before = if control.compaction_cancelled() || json::get(control.compaction_hooks, "session_before_compact").is_none() {
+    let before = if control.compaction_cancelled() || !control.hooks_compaction("session_before_compact") {
         Ok(Value::Null)
     } else {
         let event = object([("type", text("session_before_compact")), ("reason", text(reason)),
@@ -1274,7 +1336,7 @@ fn compact_with_hooks(journal: &mut Journal, model: &Value, preparation: &Prepar
     let mut failed = None;
     match &completed {
         Ok(result) => {
-            if json::get(control.compaction_hooks, "session_compact").is_some() {
+            if control.hooks_compaction("session_compact") {
                 if let Some(entry) = journal.leaf_entry() {
                     let event = object([("type", text("session_compact")), ("reason", text(reason)),
                         ("willRetry", Value::Bool(will_retry)), ("compactionEntry", entry.clone()),
@@ -1479,6 +1541,22 @@ pub fn message_text(message: &Value) -> String {
     }
 }
 
+/// What has to be said about the system prompt so that it has these sections, or nothing if it has them. A section that is
+/// gone is null.
+fn section_patch<'a>(messages: impl Iterator<Item = &'a Value>, sections: &Value) -> Option<Value> {
+    let Value::Object(sections) = sections else { return None; };
+    let mut known: Vec<(String, Value)> = Vec::new();
+    for message in messages.filter(|message| is_system(message)) {
+        let Some(Value::Object(patch)) = json::get(message, "sections") else { continue; };
+        for (name, content) in patch { json::set_entry(&mut known, name.clone(), content.clone()); }
+    }
+    let content = |sections: &[(String, Value)], name: &str| sections.iter().find(|(key, _)| key == name).and_then(|(_, content)| json::text(content)).map(String::from);
+    let mut patch: Vec<(String, Value)> = sections.iter().filter(|(name, value)| content(&known, name).as_deref() != json::text(value)).cloned().collect();
+    patch.extend(known.iter().filter(|(name, value)| !matches!(value, Value::Null) && content(sections, name).is_none())
+        .map(|(name, _)| (name.clone(), Value::Null)));
+    (!patch.is_empty()).then(|| Value::Object(patch))
+}
+
 fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mut Control<'_>) -> Result<Value, &'static str> {
     let context_hooks = control.tool_loadout.as_ref().and_then(|loadout| json::get(loadout, "context")).cloned();
     let transformed = if let Some(Value::Object(hooks)) = context_hooks {
@@ -1512,6 +1590,15 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
         }
         if control.aborted { return Ok(aborted(Value::Null)); }
         Some(messages)
+    } else if control.live("context") || control.live("context_with_system") {
+        let mut messages: Vec<Value> = prior.iter().chain(current.iter()).cloned().collect();
+        prepare_request_system(&mut messages, control);
+        let reply = control.extension_hook(text("context"), object([("type", text("context")), ("messages", Value::Array(messages.clone()))]))?;
+        if control.aborted { return Ok(aborted(Value::Null)); }
+        if let Value::Object(fields) = reply {
+            if let Some((_, Value::Array(changed))) = fields.into_iter().find(|(key, _)| key == "messages") { messages = changed; }
+        }
+        Some(messages)
     } else { None };
     let (history, input) = match transformed.as_ref() {
         Some(messages) => (messages.as_slice(), &[][..]),
@@ -1535,6 +1622,7 @@ fn next_response(model: &Value, prior: &[Value], current: &[Value], control: &mu
         }),
         None => control.faux.next(),
     };
+    control.take_requests()?;
     let mut assistant = match result {
         Ok(message) => message,
         Err(error) => object([("role", text("assistant")), ("content", Value::Array(Vec::new())),
@@ -1639,7 +1727,7 @@ fn prepare_request_system(messages: &mut Vec<Value>, control: &Control<'_>) {
     let forced = control.run_system_prompt.as_ref();
     if loadout.is_none() && forced.is_none() { return; }
     let tools = loadout.and_then(|loadout| json::get(loadout, "modelTools").or_else(|| json::get(loadout, "tools")))
-        .cloned().unwrap_or(Value::Array(Vec::new()));
+        .cloned().unwrap_or_else(|| Value::Array(control.transport.as_ref().map(|transport| transport.declared_tools()).unwrap_or_default()));
     let persisted_tools = loadout.is_some_and(persists_declarations);
     let sections = messages.iter().any(|message| json::get(message, "role").and_then(json::text) == Some("system")
         && json::get(message, "sections").is_some());
@@ -1780,7 +1868,7 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
         if truncated {
             let error = format!("Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.", name);
             let local = Some(Ok(tool_error(error.as_str(), false)));
-            let (message, _) = finish_tool(name, id, args, &Value::Null, local, false, control)?;
+            let (message, _) = finish_tool(name, id, args, &Value::Null, local, None, control)?;
             messages.push(message);
             terminate = false;
             continue;
@@ -1802,11 +1890,11 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
             }
         }
         if blocked.is_none() && !control.aborted && (builtin || tool.is_some()) {
-            if let Some(Value::Array(callbacks)) = loadout.as_ref().and_then(|value| json::get(value, "beforeTool")) {
-              for callback in callbacks {
+            {
+              for callback in control.tool_hooks("beforeTool") {
                 let event = object([("type", text("tool_call")), ("toolName", text(name)),
                     ("toolCallId", text(id)), ("input", args.clone())]);
-                let reply = control.extension_hook(callback.clone(), event)?;
+                let reply = control.extension_hook(callback, event)?;
                 if let Some(input) = json::get(&reply, "input") { args = input.clone(); }
                 if control.aborted {
                     blocked = Some(tool_error("Operation aborted", false));
@@ -1833,8 +1921,9 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
             Some(tool_error(error.as_str(), false))
         } else { blocked };
         if sequential {
+            let begun = Instant::now();
             let (local, ran) = start_tool(block, name, id, &args, &callback, builtin, blocked, journal.as_deref_mut(), native, control)?;
-            let (message, stops) = finish_tool(name, id, args, &callback, local, ran, control)?;
+            let (message, stops) = finish_tool(name, id, args, &callback, local, Ran::since(begun, ran, false), control)?;
             messages.push(message);
             terminate = terminate && stops;
         } else {
@@ -1843,7 +1932,9 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
     }
     let mut started = Vec::new();
     for (block, name, id, args, callback, builtin, blocked) in pending {
+        let begun = Instant::now();
         let (local, ran) = start_tool(block, name, id, &args, &callback, builtin, blocked, journal.as_deref_mut(), native, control)?;
+        let ran = Ran::since(begun, ran, local.is_some());
         started.push((name, id, args, callback, local, ran));
     }
     for (name, id, args, callback, local, ran) in started {
@@ -1964,6 +2055,7 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
                 .unwrap_or_else(|| Err(format!("Tool {} not found", name))))
         })
     };
+    control.take_requests()?;
     if local.is_none() {
         let mut call = block.clone();
         if let Value::Object(fields) = &mut call {
@@ -2078,8 +2170,8 @@ fn call_nested_tool(name: &str, id: &str, args: &Value, native: &[Value], nested
         matches!(json::get(tool, "builtin"), Some(Value::Bool(true))));
     let builtin = registered.unwrap_or_else(|| native.iter().any(|item| json::text(item) == Some(name)));
     let mut args = control.tool_arguments(name, args, builtin)?;
-    if let Some(Value::Array(hooks)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "beforeTool")).cloned() {
-        for hook in hooks {
+    {
+        for hook in control.tool_hooks("beforeTool") {
             let event = object([("type", text("tool_call")), ("toolName", text(name)),
                 ("toolCallId", text(id)), ("input", args.clone())]);
             let reply = control.extension_hook(hook, event).map_err(String::from)?;
@@ -2201,11 +2293,23 @@ fn start_model_call(id: &str, request: &Value, session_id: Option<&str>, control
 
 fn tool_error(error: &str, terminate: bool) -> Value {
     object([("content", Value::Array(vec![object([("type", text("text")), ("text", text(error))])])),
-        ("details", Value::Object(Vec::new())), ("isError", Value::Bool(true)), ("terminate", Value::Bool(terminate))])
+        ("details", Value::Object(Vec::new())), ("isError", Value::Bool(true)), ("terminate", Value::Bool(terminate)), ("thrown", Value::Bool(true))])
+}
+
+/// When a tool that really ran began, and how long it took if it is done already.
+#[derive(Clone, Copy)]
+struct Ran { begun: Instant, took: Option<u64> }
+
+impl Ran {
+    fn since(begun: Instant, ran: bool, done: bool) -> Option<Self> {
+        ran.then(|| Self { begun, took: done.then(|| Self::rounded(begun)) })
+    }
+
+    fn rounded(begun: Instant) -> u64 { ((begun.elapsed().as_micros() + 500) / 1000) as u64 }
 }
 
 fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Option<Result<Value, String>>,
-        ran: bool, control: &mut Control<'_>) -> Result<(Value, bool), &'static str> {
+        ran: Option<Ran>, control: &mut Control<'_>) -> Result<(Value, bool), &'static str> {
         let reply = match local {
             Some(Ok(result)) => Some(object([("result", result)])),
             Some(Err(error)) => Some(object([("error", Value::Text(error))])),
@@ -2221,12 +2325,21 @@ fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Optio
                 (tool_error(error, false), true)
             }
         };
-        if ran {
+        let duration = ran.map(|ran| number(ran.took.unwrap_or_else(|| Ran::rounded(ran.begun))));
+        if let Value::Object(fields) = &mut result {
+            // An error that no tool returned as its result is only marked outside of it.
+            if fields.iter().any(|(key, _)| key == "thrown") {
+                fields.retain(|(key, value)| !matches!(key.as_str(), "thrown" | "isError") && !(key == "terminate" && matches!(value, Value::Bool(false))));
+            }
+        }
+        if ran.is_some() {
             apply_tool_result_hooks(name, id, &args, &mut result, &mut is_error, control)?;
         }
         let terminate = matches!(json::get(&result, "terminate"), Some(Value::Bool(true)));
-        control.emit(object([("type", text("tool_execution_end")), ("toolCallId", text(id)), ("toolName", text(name)),
-            ("isError", Value::Bool(is_error)), ("result", result.clone())]))?;
+        let mut end = vec![(String::from("type"), text("tool_execution_end")), (String::from("toolCallId"), text(id)), (String::from("toolName"), text(name)),
+            (String::from("result"), result.clone()), (String::from("isError"), Value::Bool(is_error))];
+        end.extend(duration.iter().map(|duration| (String::from("durationMs"), duration.clone())));
+        control.emit(Value::Object(end))?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|duration| duration.as_millis()).unwrap_or(0);
         let Value::Object(mut fields) = object([("role", text("toolResult")), ("toolCallId", text(id)),
             ("toolName", text(name)), ("isError", Value::Bool(is_error)), ("timestamp", Value::Number(now.to_string())),
@@ -2237,6 +2350,7 @@ fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Optio
         for key in ["details", "usage", "nestedCalls"] {
             if let Some(value) = json::get(&result, key) { fields.push((String::from(key), value.clone())); }
         }
+        fields.extend(duration.map(|duration| (String::from("durationMs"), duration)));
         let mut message = Value::Object(fields);
         control.open_message(&message)?;
         control.close_message(&mut message)?;
@@ -2246,8 +2360,8 @@ fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Optio
 fn apply_tool_result_hooks(name: &str, id: &str, args: &Value, result: &mut Value, is_error: &mut bool,
     control: &mut Control<'_>) -> Result<(), &'static str> {
         if !control.aborted {
-            if let Some(Value::Array(hooks)) = control.tool_loadout.as_ref().and_then(|value| json::get(value, "afterTool")).cloned() {
-              for hook in hooks {
+            {
+              for hook in control.tool_hooks("afterTool") {
                 let event = object([("type", text("tool_result")), ("toolName", text(name)),
                     ("toolCallId", text(id)), ("input", args.clone()), ("isError", Value::Bool(*is_error)), ("result", result.clone())]);
                 if let Value::Object(changes) = control.extension_hook(hook, event)? {
@@ -2394,6 +2508,9 @@ struct Control<'a> {
     aborted: bool,
     /// The current reply's message_start went out while the reply arrived.
     announced: bool,
+    /// The queued messages that the next turn starts with but that have not started yet, and whether they steer.
+    leaving: VecDeque<Value>,
+    leaving_steer: bool,
     retry_cancelled: bool,
     compaction_hooks: &'a Value,
     message_start_hook: &'a Value,
@@ -2424,13 +2541,55 @@ struct Control<'a> {
 impl<'a> Control<'a> {
  fn new(deferred: &'a mut VecDeque<Value>, faux: &'a mut Provider, steering_all: &'a mut bool, follow_up_all: &'a mut bool,
         compaction_hooks: &'a Value, message_start_hook: &'a Value, message_end_hook: &'a Value, tool_loadout: &'a mut Option<Value>) -> Self {
-    Self { deferred, faux, transport: None, mcp_tools: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, announced: false, retry_cancelled: false,
+    Self { deferred, faux, transport: None, mcp_tools: None, steering_all, follow_up_all, steer: VecDeque::new(), follow_up: VecDeque::new(), aborted: false, announced: false, leaving: VecDeque::new(), leaving_steer: false, retry_cancelled: false,
         compaction_hooks, message_start_hook, message_end_hook, tool_loadout, run_system_prompt: None, reasoning: None, summary_callback: None, summary_auth: None, summary_auth_callback: None, stream_fixture: None, compacting: false, compaction_only: false, compaction_aborted: false,
         keep_callback_on_abort: false, starting: false, starting_messages: Vec::new(), pending_bash: Vec::new(),
         passive_custom: Vec::new(), tool_replies: Vec::new(), awaited: Vec::new(), watch_loadout: false, routing_models: &[], prompt_preflights: None }
  }
 
+ /// Whether the extensions of a real session listen to an event.
+ fn live(&self, event: &str) -> bool { self.transport.as_ref().is_some_and(|transport| transport.handles(event)) }
+
+ /// Whether there are extensions that may look at the session at any time.
+ fn extended(&self) -> bool { self.live("") }
+
+ fn exchange(&mut self, journal: &mut Journal) -> Result<bool, &'static str> {
+    self.transport.as_mut().map_or(Ok(false), |transport| transport.exchange(journal))
+ }
+
+ fn changed_sections(&mut self) -> Option<Value> { self.transport.as_mut()?.changed_sections() }
+
+ /// Takes over what extensions asked for.
+ fn take_requests(&mut self) -> Result<(), &'static str> {
+    let Some(transport) = self.transport.as_mut() else { return Ok(()); };
+    let requests = transport.take_requests();
+    self.passive_custom.extend(requests.passive);
+    self.aborted |= requests.stop;
+    for (message, follow_up) in requests.steer.into_iter().map(|message| (message, false))
+        .chain(requests.follow_up.into_iter().map(|message| (message, true))) {
+        let shown = value_field(&message, "role") == Some("user");
+        if follow_up { self.follow_up.push_back(message); } else { self.steer.push_back(message); }
+        if shown { self.queue_update()?; }
+    }
+    Ok(())
+ }
+
+ fn hooks_compaction(&self, kind: &str) -> bool { self.live(kind) || json::get(self.compaction_hooks, kind).is_some() }
+
+ /// Who may change a tool's call or its result.
+ fn tool_hooks(&self, kind: &str) -> Vec<Value> {
+    if self.transport.is_some() {
+        let event = if kind == "beforeTool" { "tool_call" } else { "tool_result" };
+        return if self.live(event) { vec![text(event)] } else { Vec::new() };
+    }
+    match self.tool_loadout.as_ref().and_then(|loadout| json::get(loadout, kind)) { Some(Value::Array(hooks)) => hooks.clone(), _ => Vec::new() }
+ }
+
  fn loadout_hook(&self, kind: &str) -> Option<Value> {
+    if self.transport.is_some() {
+        let event = match kind { "turnEnd" => "turn_end", "beforeSettle" => "agent_before_settle", _ => return None };
+        return self.live(event).then(|| text(event));
+    }
     self.tool_loadout.as_ref().and_then(|loadout| json::get(loadout, kind))
         .filter(|callback| matches!(callback, Value::Number(_))).cloned()
  }
@@ -2456,6 +2615,7 @@ impl<'a> Control<'a> {
  }
 
  fn compaction_hook(&mut self, kind: &str, event: Value) -> Result<Value, &'static str> {
+    if self.live(kind) { return self.extension_hook(text(kind), event); }
     let Some(Value::Array(callbacks)) = json::get(self.compaction_hooks, kind).cloned() else { return Ok(Value::Null); };
     let mut result = Value::Null;
     for callback in callbacks {
@@ -2517,6 +2677,11 @@ impl<'a> Control<'a> {
  }
 
  fn extension_hook(&mut self, callback: Value, event: Value) -> Result<Value, &'static str> {
+    if let Some(transport) = self.transport.as_mut() {
+        let reply = transport.hook(event, &mut self.steer, &mut self.follow_up)?;
+        self.take_requests()?;
+        return Ok(reply);
+    }
     write_frame(object([("kind", text("callback")), ("callback", callback.clone()), ("args", Value::Array(vec![event]))]))?;
     match self.wait(Some(&callback))? {
         Some(reply) => json::get(&reply, "result").cloned().ok_or("simulation extension callback failed"),
@@ -2524,7 +2689,13 @@ impl<'a> Control<'a> {
     }
  }
 
- fn boundary_hook(&mut self, callback: Value, event: Value, journal: &Journal) -> Result<Value, &'static str> {
+ fn boundary_hook(&mut self, callback: Value, event: Value, journal: &mut Journal) -> Result<Value, &'static str> {
+    if self.transport.is_some() {
+        self.exchange(journal)?;
+        let reply = self.extension_hook(callback, event)?;
+        self.exchange(journal)?;
+        return Ok(reply);
+    }
     let pending = match json::get(&event, "pendingMessages") {
         Some(Value::Array(messages)) => messages.clone(),
         _ => Vec::new(),
@@ -2539,14 +2710,19 @@ impl<'a> Control<'a> {
 
  fn take_queued(&mut self, continue_tools: bool) -> Result<Vec<Value>, &'static str> {
     let mut messages = Vec::new();
-    let (queue, all) = if !self.steer.is_empty() { (&mut self.steer, *self.steering_all) }
+    let steer = !self.steer.is_empty();
+    let (queue, all) = if steer { (&mut self.steer, *self.steering_all) }
         else if !continue_tools { (&mut self.follow_up, *self.follow_up_all) }
         else { return Ok(messages); };
     while let Some(message) = queue.pop_front() {
         messages.push(message);
         if !all { break; }
     }
-    if !messages.is_empty() {
+    if self.transport.is_some() {
+        // Those who watch hear of it when each message starts.
+        self.leaving = messages.iter().filter(|message| value_field(message, "role") == Some("user")).cloned().collect();
+        self.leaving_steer = steer;
+    } else if !messages.is_empty() {
         self.queue_update()?;
     }
     Ok(messages)
@@ -2554,7 +2730,10 @@ impl<'a> Control<'a> {
 
  fn queue_update(&mut self) -> Result<(), &'static str> {
     if let Some(transport) = self.transport.as_mut() {
-        return transport.event(queue_event(&self.steer, &self.follow_up));
+        let mut queues = (self.steer.clone(), self.follow_up.clone());
+        let queue = if self.leaving_steer { &mut queues.0 } else { &mut queues.1 };
+        for message in self.leaving.iter().rev() { queue.push_front(message.clone()); }
+        return transport.event(queue_event(&queues.0, &queues.1));
     }
     write_frame(object([("kind", text("event")), ("event", object([("type", text("queue_update")),
         ("pendingMessageCount", Value::Number((self.steer.len() + self.follow_up.len()).to_string())),
@@ -2568,6 +2747,10 @@ impl<'a> Control<'a> {
 
  /// Extensions see a message start before the session's own subscribers do.
  fn open_message(&mut self, message: &Value) -> Result<(), &'static str> {
+    if !self.leaving.is_empty() && value_field(message, "role") == Some("user") {
+        self.leaving.pop_front();
+        self.queue_update()?;
+    }
     if !self.aborted {
         if let Value::Array(callbacks) = self.message_start_hook.clone() {
             for callback in callbacks {
@@ -2582,7 +2765,8 @@ impl<'a> Control<'a> {
  fn close_message(&mut self, message: &mut Value) -> Result<(), &'static str> {
     let mut replaced = false;
     if !self.aborted {
-        if let Value::Array(callbacks) = self.message_end_hook.clone() {
+        let callbacks = if self.live("message_end") { Value::Array(vec![text("message_end")]) } else { self.message_end_hook.clone() };
+        if let Value::Array(callbacks) = callbacks {
             for callback in callbacks {
                 let result = self.extension_hook(callback, object([("type", text("message_end")), ("message", message.clone())]))?;
                 if let Some(replacement @ Value::Object(_)) = json::get(&result, "message") {
@@ -2617,7 +2801,7 @@ impl<'a> Control<'a> {
         if retry {
             (self.aborted, self.retry_cancelled) = transport.wait_retry(delay, &mut self.steer, &mut self.follow_up)?;
         } else if delay > 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
-        return Ok(());
+        return self.take_requests();
     }
     write_frame(object([("kind", text("event")), ("event", event), ("ack", Value::Bool(true)), ("delay", number(delay))]))?;
     self.wait(None).map(|_| ())
@@ -2852,11 +3036,12 @@ impl<'a> Control<'a> {
                 let params = json::get(&reply, "params").unwrap_or(&Value::Null);
                 let name = json::get(params, "name").and_then(json::text).unwrap_or("");
                 let args = json::get(params, "arguments").unwrap_or(&Value::Null);
-                let result = match tools::run(name, args) {
+                let mut result = match tools::run(name, args) {
                     Some(Ok(result)) => result,
                     Some(Err(error)) => tool_error(error.as_str(), false),
                     None => tool_error("tool not found", false),
                 };
+                if let Value::Object(fields) = &mut result { fields.retain(|(key, _)| key != "thrown"); }
                 respond(id, Ok(result))?;
             }
             Some("session.abort" | "session.abortRetry") => {

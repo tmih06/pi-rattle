@@ -67,7 +67,7 @@ fn resolve(base: &PathBuf, spelling: &str) -> PathBuf {
     if path.as_path().is_absolute() { path } else { base.join(path) }
 }
 
-fn package_root(base: &PathBuf, source: &str) -> Option<PathBuf> {
+pub fn package_root(base: &PathBuf, source: &str) -> Option<PathBuf> {
     if let Some(specifier) = source.strip_prefix("npm:") {
         let name = specifier.get(1..)?.find('@').map_or(specifier, |index| &specifier[..index + 1]);
         let parts: Vec<&str> = name.split('/').collect();
@@ -80,7 +80,14 @@ fn package_root(base: &PathBuf, source: &str) -> Option<PathBuf> {
     } else { None }
 }
 
-fn manifest_paths(root: &PathBuf, manifest: &Value, resource: &str) -> Vec<PathBuf> {
+/// Whether a directory is a package: its manifest lists resources, or it has a directory for some.
+pub fn is_package(root: &PathBuf) -> bool {
+    let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+    let config = json::get(&manifest, "pi").unwrap_or(&Value::Null);
+    ["extensions", "skills", "prompts", "themes"].iter().any(|name| json::get(config, name).is_some() || root.join(name).exists())
+}
+
+pub fn manifest_paths(root: &PathBuf, manifest: &Value, resource: &str) -> Vec<PathBuf> {
     let config = json::get(manifest, "pi").unwrap_or(&Value::Null);
     if !["skills", "prompts", "extensions", "themes"].iter().any(|field| json::get(config, field).is_some()) {
         return vec![root.join(resource)];
@@ -179,7 +186,7 @@ fn prompt_component(pattern: &str, part: &str) -> bool {
     matches[chars.len()]
 }
 
-fn prompt_enabled(file: &str, root: &PathBuf, rules: &[Value], delta: bool) -> bool {
+pub fn prompt_enabled(file: &str, root: &PathBuf, rules: &[Value], delta: bool) -> bool {
     let path = PathBuf::from(file);
     let relative = path.as_path().strip_prefix(root).ok().and_then(|path| path.to_str())
         .map(String::from).unwrap_or_else(|| String::from(file));
@@ -236,6 +243,16 @@ pub fn discover_prompts(params: &Value, trusted: bool, global: &Value, project_s
     let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
     let mut loader = PromptLoader { prompts: Vec::new(), diagnostics: Vec::new(), loaded: Vec::new() };
     if !matches!(json::get(params, "noPromptTemplates"), Some(Value::Bool(true))) {
+        for source in array(params, "temporaryPackages").iter().filter_map(json::text) {
+            let root = resolve(&cwd, source);
+            let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+            for prompt in &package_prompts(&root, &manifest, &Value::Null) {
+                let Some(path) = field(prompt, "path") else { continue; };
+                loader.load(&PathBuf::from(path), &root, "temporary", source, "package", &[]);
+            }
+        }
+    }
+    if !matches!(json::get(params, "noPromptTemplates"), Some(Value::Bool(true))) {
         let project = cwd.join(".pi");
         let mut packages = Vec::new();
         for (base, scope, config) in [(&project, "project", project_settings), (&agent, "user", global)] {
@@ -266,6 +283,10 @@ pub fn discover_prompts(params: &Value, trusted: bool, global: &Value, project_s
         let base = if fs::metadata(&path).is_ok_and(|stat| stat.is_dir()) { path.clone() }
             else { path.as_path().parent().map(PathBuf::from).unwrap_or_else(|| cwd.clone()) };
         loader.scan(&path, &base, "temporary", "local", &[]);
+    }
+    for found in array(params, "extensionPromptPaths") {
+        let (Some(path), Some(source)) = (field(found, "path"), field(found, "source")) else { continue; };
+        loader.scan(&resolve(&cwd, path.trim()), &PathBuf::from(field(found, "baseDir").unwrap_or("")), "temporary", source, &[]);
     }
     Ok(object([("prompts", Value::Array(loader.prompts)), ("diagnostics", Value::Array(loader.diagnostics))]))
 }
@@ -351,11 +372,23 @@ pub fn discover(params: &Value, trusted: bool, user_settings: &Value, project_se
     let agent = PathBuf::from(field(params, "agentDir").ok_or("expected agent directory")?);
     let project = cwd.join(".pi");
     let mut loader = Loader { skills: Vec::new(), diagnostics: Vec::new(), loaded: Vec::new() };
+    for source in array(params, "temporaryPackages").iter().filter_map(json::text) {
+        let root = resolve(&cwd, source);
+        let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+        for path in manifest_paths(&root, &manifest, "skills") {
+            loader.scan(&path, true, ("temporary", source, "package", Some(&root)), &mut Vec::new());
+        }
+    }
     if !matches!(json::get(params, "noSkills"), Some(Value::Bool(true))) {
         loader.discover_default(&project, &agent, trusted, user_settings, project_settings);
     }
     for path in array(params, "skillPaths").iter().filter_map(json::text) {
         loader.scan(&resolve(&cwd, path.trim()), true, ("temporary", "local", "top-level", None), &mut Vec::new());
+    }
+    for found in array(params, "extensionSkillPaths") {
+        let (Some(path), Some(source)) = (field(found, "path"), field(found, "source")) else { continue; };
+        let base = field(found, "baseDir").map(PathBuf::from);
+        loader.scan(&resolve(&cwd, path.trim()), true, ("temporary", source, "top-level", base.as_ref()), &mut Vec::new());
     }
     Ok(object([("skills", Value::Array(loader.skills)), ("diagnostics", Value::Array(loader.diagnostics))]))
 }

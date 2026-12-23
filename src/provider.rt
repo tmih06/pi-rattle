@@ -180,6 +180,10 @@ pub fn request_body(model: &Value, messages: &[Value], options: &Value) -> Resul
 
 /// Follows a reply while it arrives.
 pub trait Listener {
+    /// Sees a request before it goes out and may change its headers and body.
+    fn request(&mut self, request: &mut Request) -> Result<(), String>;
+    /// The status and the headers of an answer arrived.
+    fn answered(&mut self, status: i32, headers: &[(String, String)]);
     /// The model has begun to answer.
     fn started(&mut self, reply: &Reply);
     fn step(&mut self, step: Step, reply: &Reply);
@@ -190,6 +194,8 @@ pub trait Listener {
 pub struct Silent;
 
 impl Listener for Silent {
+    fn request(&mut self, _: &mut Request) -> Result<(), String> { Ok(()) }
+    fn answered(&mut self, _: i32, _: &[(String, String)]) {}
     fn started(&mut self, _: &Reply) {}
     fn step(&mut self, _: Step, _: &Reply) {}
     fn keep_going(&mut self) -> bool { true }
@@ -215,7 +221,7 @@ fn send(request: &Request, reader: &mut Reader, model: &Value, reply: &mut Reply
     let listener = RefCell::new(listener);
     // Anthropic's first event names the reply, so it counts only from then on.
     let named = matches!(reader, Reader::Anthropic(_));
-    let result = http::stream(&request.url, &lines, &body, idle, &mut |event| {
+    let result = http::stream(&request.url, &lines, &body, idle, &mut |status, headers| listener.borrow_mut().answered(status, headers), &mut |event| {
         let mut listener = listener.borrow_mut();
         if !started && !named { listener.started(reply); }
         let result = reader.event(&event, model, reply);
@@ -291,10 +297,11 @@ pub fn complete(model: &Value, messages: &[Value], options: &Value, listener: &m
     let mut relaxed = Value::Null;
     loop {
         let current = if matches!(relaxed, Value::Null) { Options(options.0) } else { Options(&relaxed) };
-        let (request, mut reader) = match build(model, messages, &current, &mut reply) {
+        let (mut request, mut reader) = match build(model, messages, &current, &mut reply) {
             Ok(built) => built,
             Err(error) => return reply.message(model, failed(error)),
         };
+        if let Err(error) = listener.request(&mut request) { return reply.message(model, failed(error)); }
         let response = match send(&request, &mut reader, model, &mut reply, options.number("timeoutMs").unwrap_or(300000), listener) {
             Ok(()) => {
                 let result = reader.end(&mut reply);

@@ -484,7 +484,7 @@ impl Journal {
         self.write_entry(kind, fields, millis, id)
     }
 
-    fn next_id(&mut self) -> String {
+    pub fn next_id(&mut self) -> String {
         let id = loop {
             self.serial += 1;
             let id = format!("{:08x}", self.serial);
@@ -521,13 +521,33 @@ impl Journal {
                     for &key in keys {
                         if let Some(value) = json::get(draft, key) { fields.push((String::from(key), value.clone())); }
                     }
-                    if kind == "custom_message" { fields.push((String::from("createdAtMs"), number(millis))); }
                     self.append_entry(kind, fields, millis)?;
                 }
                 _ => return Err("unknown boundary draft type"),
             }
         }
         Ok(self.entries[start..].to_vec())
+    }
+
+    /// Takes over an entry of a copy of this session, at the end of what is here now.
+    pub fn adopt(&mut self, entry: &Value) -> Result<(), &'static str> {
+        let Value::Object(fields) = entry else { return Err("expected a session entry"); };
+        let fields = fields.iter().filter(|(key, _)| !matches!(key.as_str(), "type" | "id" | "parentId" | "timestamp")).cloned().collect();
+        let millis = field(entry, "timestamp").and_then(parse_timestamp).unwrap_or_else(now);
+        self.write_entry(field(entry, "type").unwrap_or(""), fields, millis, String::from(field(entry, "id").unwrap_or("")))
+    }
+
+    /// Makes a copy like the session that it was made of, which only grew since if `grown` says so.
+    pub fn follow(&mut self, journal: &Journal, grown: bool) -> Result<(), &'static str> {
+        if !grown || journal.id() != self.id() || journal.entries.len() < self.entries.len() {
+            *self = journal.copy();
+        } else {
+            for entry in &journal.entries[self.entries.len()..] { self.index(entry.clone())?; }
+            self.leaf = journal.leaf;
+            self.serial = journal.serial;
+        }
+        self.path = journal.path.clone();
+        Ok(())
     }
 
     pub fn last_entry_ids(&self, count: usize) -> Vec<Value> {
@@ -607,12 +627,8 @@ impl Journal {
     pub fn append_branch_summary(&mut self, from_id: Value, summary: &Value) -> Result<(), &'static str> {
         let content = json::get(summary, "summary").and_then(json::text).ok_or("expected branch summary")?;
         let millis = now();
-        let mut fields = vec![(String::from("summary"), text(content)),
-            (String::from("fromId"), from_id),
-            (String::from("createdAtMs"), number(millis))];
-        if !matches!(json::get(summary, "fromHook"), Some(Value::Bool(false))) {
-            fields.push((String::from("fromHook"), Value::Bool(true)));
-        }
+        let mut fields = vec![(String::from("summary"), text(content)), (String::from("fromId"), from_id)];
+        fields.push((String::from("fromHook"), Value::Bool(!matches!(json::get(summary, "fromHook"), Some(Value::Bool(false))))));
         for key in ["details", "usage"] {
             if let Some(value) = json::get(summary, key) { fields.push((String::from(key), value.clone())); }
         }
@@ -623,8 +639,7 @@ impl Journal {
         if id.is_empty() || self.by_id.contains_key(id) { return Err("invalid or duplicate session entry ID"); }
         let millis = now();
         let kind = field(draft, "customType").ok_or("expected custom entry type")?;
-        let mut fields = vec![(String::from("customType"), text(kind)),
-            (String::from("createdAtMs"), number(millis))];
+        let mut fields = vec![(String::from("customType"), text(kind))];
         for key in ["content", "display", "details"] {
             if let Some(value) = json::get(draft, key) { fields.push((String::from(key), value.clone())); }
         }
@@ -816,11 +831,7 @@ impl Journal {
     pub fn last_compaction_time(&self) -> u64 {
         let branch = self.branch_entries();
         branch.iter().rev().find(|entry| field(entry, "type") == Some("compaction"))
-            .and_then(|entry| match json::get(entry, "createdAtMs") {
-                Some(Value::Number(value)) => value.as_str().parse::<u64>().ok(),
-                // Pi's own session files only carry the ISO timestamp.
-                _ => field(entry, "timestamp").and_then(parse_timestamp),
-            }).unwrap_or(0)
+            .and_then(|entry| field(entry, "timestamp")).and_then(parse_timestamp).unwrap_or(0)
     }
 
     pub fn messages(&self) -> Vec<Value> {
@@ -865,13 +876,13 @@ impl Journal {
         Ok(preview.projection())
     }
 
-    pub fn context_usage(&self, model: Option<&Value>, registry: &crate::models::Registry) -> Value {
+    pub fn context_usage(&self, model: Option<&Value>, registry: Option<&crate::models::Registry>) -> Value {
         let messages = self.projected_messages();
         let assistant = |message: &Value| field(message, "role") == Some("assistant") &&
             !matches!(field(message, "stopReason"), Some("error" | "aborted"));
         let window = if model.and_then(|model| field(model, "api")) == Some("pi-virtual") {
             messages.iter().rev().filter(|(_, message)| assistant(message))
-                .find_map(|(_, message)| registry.get(field(message, "provider")?, field(message, "model")?))
+                .find_map(|(_, message)| registry?.get(field(message, "provider")?, field(message, "model")?))
                 .or(model)
         } else { model }.map(|model| numeric_field(model, "contextWindow")).unwrap_or(0);
         if window == 0 { return Value::Null; }
@@ -1052,8 +1063,7 @@ impl Journal {
             if let Value::Object(fields) = &mut system { json::set_entry(fields, String::from("timestamp"), number(millis)); }
             system
         });
-        let mut fields = vec![(String::from("summary"), text(summary)), (String::from("tokensBefore"), number(tokens_before)),
-            (String::from("createdAtMs"), number(millis))];
+        let mut fields = vec![(String::from("summary"), text(summary)), (String::from("tokensBefore"), number(tokens_before))];
         if let Some(first_kept) = first_kept { fields.push((String::from("firstKeptEntryId"), first_kept)); }
         if let Some(system) = system { fields.push((String::from("systemMessage"), system)); }
         if let Some(details) = details { fields.push((String::from("details"), details.clone())); }
@@ -1215,16 +1225,18 @@ fn context_edits<'a>(branch: &[&'a Value]) -> HashMap<&'a str, &'a Value> {
     edits
 }
 
+fn entry_time(entry: &Value) -> Value { number(field(entry, "timestamp").and_then(parse_timestamp).unwrap_or(0)) }
+
 fn visible_message(entry: &Value, edits: &HashMap<&str, &Value>) -> Option<Value> {
     if field(entry, "type") == Some("branch_summary") {
         return Some(object([("role", text("branchSummary")),
             ("summary", json::get(entry, "summary")?.clone()), ("fromId", json::get(entry, "fromId")?.clone()),
-            ("timestamp", json::get(entry, "createdAtMs").cloned().unwrap_or(number(0)))]));
+            ("timestamp", entry_time(entry))]));
     }
     let mut message = if field(entry, "type") == Some("custom_message") {
         let mut value = object([("role", text("custom")), ("customType", json::get(entry, "customType")?.clone()),
             ("content", json::get(entry, "content").cloned().unwrap_or(Value::Null)), ("display", json::get(entry, "display")?.clone()),
-            ("timestamp", json::get(entry, "createdAtMs").cloned().unwrap_or(number(0)))]);
+            ("timestamp", entry_time(entry))]);
         if let (Value::Object(fields), Some(details)) = (&mut value, json::get(entry, "details")) {
             fields.push((String::from("details"), details.clone()));
         }
@@ -1264,7 +1276,7 @@ pub fn branch_summary_messages<'a>(entries: &[&'a Value]) -> Vec<(&'a Value, Val
 fn compaction_message(entry: &Value) -> Value {
     object([("role", text("compactionSummary")), ("summary", json::get(entry, "summary").cloned().unwrap_or(text(""))),
         ("tokensBefore", json::get(entry, "tokensBefore").cloned().unwrap_or(number(0))),
-        ("timestamp", json::get(entry, "createdAtMs").cloned().unwrap_or(number(0)))])
+        ("timestamp", entry_time(entry))])
 }
 
 pub fn entry_messages(entry: &Value) -> Value {

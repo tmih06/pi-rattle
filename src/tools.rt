@@ -74,7 +74,7 @@ fn finite_timeout(args: &Value) -> Result<i32, String> {
 }
 
 /// The configured shell, and the command with the configured prefix.
-fn shell_command(command: &str, settings: &Value) -> Result<(String, String), String> {
+pub fn shell_command(command: &str, settings: &Value) -> Result<(String, String), String> {
     let path = crate::settings::shell_path(settings).map_err(String::from)?;
     let shell = match path.as_ref().map(|path| path.as_str()).filter(|path| !path.is_empty()) {
         Some(path) => {
@@ -124,7 +124,7 @@ pub fn bash(args: &Value, shell: Shell<'_>) -> Result<Value, String> {
                     dirty.set(false);
                     updated = Some(Instant::now());
                     let snapshot = collector.borrow_mut().snapshot();
-                    update(result(snapshot.content, snapshot.details));
+                    update(result(snapshot.content, Some(snapshot.details.unwrap_or(Value::Object(Vec::new())))));
                 }
             }
             should_cancel.as_deref_mut().is_some_and(|cancel| cancel())
@@ -135,7 +135,7 @@ pub fn bash(args: &Value, shell: Shell<'_>) -> Result<Value, String> {
     let mut collector = collector.into_inner();
     collector.finish();
     let exit = match completion {
-        process::Completion::Exited(code, ..) => return Ok(bash_result(code, collector, started)),
+        process::Completion::Exited(code, ..) => return Ok(bash_result(code, collector, started.elapsed().as_millis() as u64)),
         process::Completion::Cancelled(..) => return Err(with_status(collector.snapshot().text(""), "Command aborted")),
         process::Completion::TimedOut(_, exit) => exit,
     };
@@ -159,13 +159,19 @@ fn tenths(millis: u128) -> String {
     if tenths % 10 == 0 { (tenths / 10).to_string() } else { format!("{}.{}", tenths / 10, tenths % 10) }
 }
 
-pub fn bash_result(code: i32, mut output: Collector, started: Instant) -> Value {
+/// What a running command printed so far, as an update of the tool.
+pub fn bash_update(mut output: Collector) -> Value {
+    let snapshot = output.snapshot();
+    result(snapshot.content, Some(snapshot.details.unwrap_or(Value::Object(Vec::new()))))
+}
+
+pub fn bash_result(code: i32, mut output: Collector, millis: u64) -> Value {
     let snapshot = output.snapshot();
     let mut display = snapshot.text("(no output)");
     if code != 0 { display = with_status(display, &format!("Command exited with code {}", code)); }
     let mut structured = output.whole();
     structured.push((String::from("exit_code"), Value::Number(code.to_string())));
-    structured.push((String::from("wall_time_seconds"), Value::Number(tenths(started.elapsed().as_millis()))));
+    structured.push((String::from("wall_time_seconds"), Value::Number(tenths(millis as u128))));
     let Value::Object(mut fields) = result(display, snapshot.details) else { unreachable!(); };
     if code != 0 { fields.push((String::from("isError"), Value::Bool(true))); }
     fields.push((String::from("structuredContent"), Value::Object(structured)));

@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <openssl/evp.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -9,8 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -349,3 +352,131 @@ void pi_duplex_close(int32_t fd, int32_t child) {
 int32_t pi_path_access(const char *path, int32_t mode) {
     return access(path, mode) ? errno : 0;
 }
+
+typedef void (*pi_capture_chunk)(void *, const char *, size_t, int32_t);
+
+/* Splits `packed`, whose strings end in NUL, into a list that ends in NULL. */
+static char **unpack(const char *packed, size_t length) {
+    size_t count = 0;
+    for (size_t i = 0; i < length; i += strlen(packed + i) + 1) count++;
+    char **list = calloc(count + 1, sizeof(*list));
+    if (!list) return NULL;
+    count = 0;
+    for (size_t i = 0; i < length; i += strlen(packed + i) + 1) list[count++] = (char *)packed + i;
+    return list;
+}
+
+/* Runs a program for an extension, with `input` to read, or with this process's streams when `inherit` is set. Hands out
+   its output (0) and its errors (1) apart. `env` replaces the environment unless it is NULL. Returns the exit code, 256
+   and the signal that ended it, or an error number below 0. `*killed` says that the time or `cancel` ended it. */
+int32_t pi_process_capture(const char *packed, size_t length, const char *cwd, const char *env, size_t env_length,
+                           const char *input, size_t input_length, int64_t timeout_ms, int32_t inherit,
+                           pi_capture_chunk chunk, pi_process_cancel cancel, void *context, int32_t *killed) {
+    if (!length || packed[length - 1] || !packed[0]) return -EINVAL;
+    char **argv = unpack(packed, length);
+    char **variables = env ? unpack(env, env_length) : environ;
+    int in = -1, out[2] = {-1, -1}, err[2] = {-1, -1};
+    int error = argv && variables ? 0 : ENOMEM;
+    if (!error && !inherit) {
+        in = memfd_create("pi-input", MFD_CLOEXEC);
+        if (in < 0 || pipe2(out, O_CLOEXEC) || pipe2(err, O_CLOEXEC)) error = errno;
+        for (size_t at = 0; !error && at < input_length;) {
+            ssize_t count = write(in, input + at, input_length - at);
+            if (count > 0) at += (size_t)count;
+            else if (errno != EINTR) error = errno;
+        }
+        if (!error && lseek(in, 0, SEEK_SET) < 0) error = errno;
+    }
+    pid_t pid = -1;
+    if (!error) {
+        posix_spawn_file_actions_t actions;
+        posix_spawnattr_t attrs;
+        error = posix_spawn_file_actions_init(&actions);
+        int actions_ready = !error;
+        if (!error) error = posix_spawnattr_init(&attrs);
+        int attrs_ready = !error;
+        if (!error && !inherit) error = posix_spawn_file_actions_adddup2(&actions, in, STDIN_FILENO);
+        if (!error && !inherit) error = posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
+        if (!error && !inherit) error = posix_spawn_file_actions_adddup2(&actions, err[1], STDERR_FILENO);
+        if (!error && *cwd) error = posix_spawn_file_actions_addchdir_np(&actions, cwd);
+        if (!error && !inherit) error = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP);
+        if (!error && !inherit) error = posix_spawnattr_setpgroup(&attrs, 0);
+        if (!error) error = posix_spawnp(&pid, argv[0], &actions, &attrs, argv, variables);
+        if (attrs_ready) posix_spawnattr_destroy(&attrs);
+        if (actions_ready) posix_spawn_file_actions_destroy(&actions);
+    }
+    free(argv);
+    if (env) free(variables);
+    if (in >= 0) close(in);
+    if (out[1] >= 0) close(out[1]);
+    if (err[1] >= 0) close(err[1]);
+    if (error) {
+        if (out[0] >= 0) close(out[0]);
+        if (err[0] >= 0) close(err[0]);
+        return -error;
+    }
+    int64_t deadline = timeout_ms > 0 ? monotonic_ms() + timeout_ms : INT64_MAX;
+    int64_t idle_deadline = INT64_MAX;
+    int status = 0, finished = 0;
+    struct pollfd streams[2] = {{out[0], POLLIN, 0}, {err[0], POLLIN, 0}};
+    while (!finished || streams[0].fd >= 0 || streams[1].fd >= 0) {
+        int64_t now = monotonic_ms();
+        if (!finished && (now >= deadline || (cancel && cancel(context)))) {
+            /* It may clean up first, and what ignores that is killed. */
+            kill(inherit ? pid : -pid, *killed ? SIGKILL : SIGTERM);
+            deadline = *killed ? INT64_MAX : now + 5000;
+            cancel = NULL;
+            *killed = 1;
+        }
+        if (!finished && waitpid(pid, &status, WNOHANG) == pid) {
+            finished = 1;
+            idle_deadline = now + EXIT_STDIO_GRACE_MS;
+        }
+        if (now >= idle_deadline) break;
+        int ready = poll(streams, 2, finished ? (int)(idle_deadline - now) : 10);
+        for (int i = 0; ready > 0 && i < 2; i++) {
+            if (streams[i].fd < 0 || !streams[i].revents) continue;
+            char bytes[8192];
+            ssize_t size = read(streams[i].fd, bytes, sizeof(bytes));
+            if (size > 0) {
+                chunk(context, bytes, (size_t)size, i);
+                if (finished) idle_deadline = monotonic_ms() + EXIT_STDIO_GRACE_MS;
+            } else if (size == 0 || errno != EINTR) {
+                close(streams[i].fd);
+                streams[i].fd = -1;
+            }
+        }
+    }
+    for (int i = 0; i < 2; i++) if (streams[i].fd >= 0) close(streams[i].fd);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 256 + WTERMSIG(status);
+}
+
+int32_t pi_kill(int32_t pid, int32_t number) { return kill(pid, number) ? errno : 0; }
+
+int32_t pi_random(uint8_t *bytes, size_t size) {
+    while (size) {
+        ssize_t count = getrandom(bytes, size, 0);
+        if (count < 0 && errno != EINTR) return errno;
+        if (count > 0) { bytes += count; size -= (size_t)count; }
+    }
+    return 0;
+}
+
+/* The digest of `data`, whose size is returned, or 0 for an unknown algorithm. `digest` holds 64 bytes. */
+int32_t pi_hash(const char *algorithm, const uint8_t *data, size_t size, uint8_t *digest) {
+    const EVP_MD *kind = EVP_get_digestbyname(algorithm);
+    unsigned int length = 0;
+    return kind && EVP_MD_get_size(kind) <= 64 && EVP_Digest(data, size, digest, &length, kind, NULL) ? (int32_t)length : 0;
+}
+
+size_t pi_uname(int32_t field, char *text, size_t capacity) {
+    struct utsname names;
+    if (uname(&names)) return 0;
+    const char *value = field ? names.nodename : names.release;
+    size_t length = strlen(value);
+    if (length > capacity) return 0;
+    memcpy(text, value, length);
+    return length;
+}
+
+int32_t pi_chmod(const char *path, int32_t mode) { return chmod(path, (mode_t)mode) ? errno : 0; }

@@ -262,6 +262,9 @@ fn tool_source(source: &str, language: Option<&str>) -> Vec<String> {
     rows
 }
 
+/// The terminal's columns and rows.
+pub fn dimensions() -> (usize, usize) { terminal_dimensions(unsafe { pi_terminal_size() }) }
+
 fn terminal_dimensions(size: u32) -> (usize, usize) {
     let dimension = |reported: u32, variable: &str, fallback: usize| {
         if reported != 0 { return reported as usize; }
@@ -275,6 +278,8 @@ fn terminal_dimensions(size: u32) -> (usize, usize) {
 struct Footer {
     cwd: String,
     stats: String,
+    /// What extensions show below.
+    statuses: String,
     /// Shown before the model if there is room for both.
     provider: String,
     show_provider: bool,
@@ -353,6 +358,10 @@ impl Component for Footer {
             stats.push_str(&model);
         }
         lines.push(format!("\x1b[2m{}", stats));
+        if !self.statuses.is_empty() {
+            let statuses = self.statuses.replace(['\r', '\n', '\t'], " ").split(' ').filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+            lines.push(width::truncate(&statuses, width, "\x1b[2m...\x1b[22m", false));
+        }
     }
 }
 
@@ -1400,7 +1409,7 @@ impl Terminal {
 
     pub fn set_footer(&mut self, cwd: String, stats: String, provider: &str, model: String, thinking: &str) {
         self.accent = match thinking { "minimal" | "low" => "34", "medium" => "36", "high" => "35", "xhigh" => "95", "max" => "31", _ => "2" };
-        self.footer = Footer { cwd, stats, provider: String::from(provider), show_provider: self.footer.show_provider, model };
+        self.footer = Footer { cwd, stats, statuses: std::mem::take(&mut self.footer.statuses), provider: String::from(provider), show_provider: self.footer.show_provider, model };
     }
 
     /// Whether the footer says which provider the model belongs to.
@@ -2052,6 +2061,10 @@ impl Terminal {
 
     pub fn has_draft(&self) -> bool { !self.editor.bytes.trim_ascii().is_empty() }
 
+    pub fn draft(&self) -> String { String::from_utf8_lossy(&self.editor.bytes).into_owned() }
+
+    pub fn set_statuses(&mut self, statuses: String) { self.footer.statuses = statuses; }
+
     pub fn set_draft(&mut self, text: String) {
         self.autocomplete.forget();
         self.editor.bytes = text.into_bytes();
@@ -2446,13 +2459,14 @@ impl Terminal {
     }
 
     /// Asks for a text of several lines in a prompt of its own.
-    pub fn ask(&mut self, title: &str) -> Result<Option<String>, &'static str> {
+    pub fn ask(&mut self, title: &str, prefill: &str) -> Result<Option<String>, &'static str> {
         let hint = |action: &str, text: &str| format!("\x1b[2m{} {}\x1b[22m", self.bindings.display(action), text);
         let hint = [hint("tui.input.submit", "submit"), hint("tui.input.newLine", "newline"), hint("tui.select.cancel", "cancel"),
             hint("app.editor.external", "external editor")].join("  ");
         let mut editor = std::mem::replace(&mut self.editor, Editor::new());
         let mut autocomplete = std::mem::take(&mut self.autocomplete);
         let mut viewport = std::mem::take(&mut self.editor_viewport);
+        if !prefill.is_empty() { self.set_draft(String::from(prefill)); }
         self.question = Some(Question { title: String::from(title), hint, problem: String::new() });
         let answer = loop {
             match self.input() {
@@ -2619,6 +2633,62 @@ impl Press {
             Press::Control(letter) => if let Some(key) = control_key(letter - 96) { query.edit(key); },
             _ => (),
         }
+    }
+}
+
+/// An editor that an extension shows in a component of its own.
+pub struct EditorPane {
+    editor: Editor,
+    viewport: EditorViewport,
+    /// The width that the text had when it was last drawn, where the cursor moves by rows.
+    columns: usize,
+}
+
+impl EditorPane {
+    pub fn new() -> Self { Self { editor: Editor::new(), viewport: EditorViewport::default(), columns: 79 } }
+
+    pub fn text(&self) -> String { String::from_utf8_lossy(&self.editor.bytes).into_owned() }
+
+    /// The text before the cursor.
+    pub fn before(&self) -> String { String::from_utf8_lossy(&self.editor.bytes[..self.editor.cursor]).into_owned() }
+
+    pub fn set_text(&mut self, text: &str) { self.editor.set_value(text); }
+
+    pub fn paste(&mut self, text: &str) { self.editor.paste(text.as_bytes()); }
+
+    pub fn add_history(&mut self, text: &str) { self.editor.add_history(text); }
+
+    /// Handles a key or pasted text, and returns the text when it is sent.
+    pub fn input(&mut self, input: &[u8], bindings: &Keybindings, rows: usize, sends: bool) -> Option<String> {
+        if let Some(pasted) = input.strip_prefix(crate::terminal_input::PASTE_START) {
+            self.editor.paste(pasted.strip_suffix(b"\x1b[201~").unwrap_or(pasted));
+            return None;
+        }
+        let sequence = history_key(&Terminal::history_bindings(bindings), input).map(Sequence::Edit).or_else(|| match input {
+            [b'\r'] => Some(Sequence::Submit),
+            [b'\n'] | b"\x1b\r" => Some(Sequence::Text('\n')),
+            [byte @ (0..=31 | 127)] => control_key(*byte).map(Sequence::Edit),
+            _ => kitty_key(input).or_else(|| escape_key(input).map(Sequence::Edit)),
+        });
+        match sequence {
+            Some(Sequence::Submit) if sends && !self.editor.backslash_newline() => return Some(self.editor.take()),
+            Some(Sequence::Edit(key)) => self.editor.edit(key),
+            Some(Sequence::Page(up, _)) => self.editor.page(up, self.columns, (rows * 3 / 10).max(5)),
+            Some(Sequence::Text(ch)) => for &byte in ch.encode_utf8(&mut [0; 4]).as_bytes() { self.editor.insert(byte, false); },
+            Some(Sequence::Eof) => self.editor.edit(Key::Delete),
+            None if !input.first().is_some_and(|byte| *byte < 32) => for &byte in input { self.editor.insert(byte, false); },
+            _ => (),
+        }
+        None
+    }
+
+    /// The rows with a plain border above and below.
+    pub fn render(&mut self, width: usize, padding: usize, rows: usize) -> Vec<String> {
+        let padding = padding.min(width.saturating_sub(1) / 2);
+        self.columns = width.saturating_sub(padding * 2).saturating_sub(usize::from(padding == 0)).max(1);
+        let text = self.text();
+        EditorRows::layout(&text, self.editor.cursor, width, padding, (rows * 3 / 10).max(5), &mut self.viewport, "39",
+            &|hidden| editor_border(width, '↑', hidden)).0.0
     }
 }
 

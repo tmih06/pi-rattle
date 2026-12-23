@@ -20,9 +20,84 @@ unsafe extern "C" {
     fn pi_duplex_try_read(fd: i32, bytes: *mut u8, size: usize) -> i32;
     fn pi_duplex_close(fd: i32, child: i32);
     fn pi_path_access(path: *const u8, mode: i32) -> i32;
+    fn pi_process_capture(args: *const u8, length: usize, cwd: *const u8, env: *const u8, env_length: usize, input: *const u8, input_length: usize,
+        timeout_ms: i64, inherit: i32, receive: CaptureReceive, cancel: CaptureCancel, output: &mut Capturing<'_>, killed: &mut i32) -> i32;
     fn pi_process_run(args: *const u8, length: usize, cwd: *const u8, timeout_ms: i32, receive: Receive,
         cancel: Option<Cancel>, output: &mut Output<'_>, overrides: *const u8, env_length: usize,
         errors: *mut u8, errors_length: &mut usize, exit_code: &mut i32, exit_ms: &mut i64) -> i32;
+}
+
+type CaptureReceive = extern "C" fn(&mut Capturing<'_>, *const u8, usize, i32);
+type CaptureCancel = extern "C" fn(&mut Capturing<'_>) -> i32;
+
+/// How `capture` runs a program.
+#[derive(Default)]
+pub struct Capture<'a> {
+    pub cwd: &'a str,
+    /// All variables, as `KEY=value`, instead of those of this process.
+    pub env: Option<Vec<String>>,
+    pub input: &'a [u8],
+    /// None if 0.
+    pub timeout_ms: i64,
+    /// How much of the output and of the errors to keep.
+    pub limit: usize,
+    /// Leaves the terminal to the program.
+    pub inherit: bool,
+}
+
+#[derive(Default)]
+pub struct Captured {
+    pub output: Vec<u8>,
+    pub errors: Vec<u8>,
+    /// None if a signal ended the program.
+    pub code: Option<i32>,
+    pub killed: bool,
+    pub truncated: bool,
+}
+
+struct Capturing<'a> {
+    captured: Captured,
+    limit: usize,
+    should_stop: &'a mut dyn FnMut() -> bool,
+}
+
+extern "C" fn captured(capturing: &mut Capturing<'_>, bytes: *const u8, count: usize, stream: i32) {
+    let bytes = unsafe { slice::from_raw_parts(bytes, count) };
+    let captured = &mut capturing.captured;
+    let target = if stream == 0 { &mut captured.output } else { &mut captured.errors };
+    let take = count.min(capturing.limit - target.len());
+    target.extend_from_slice(&bytes[..take]);
+    captured.truncated |= take < count;
+}
+
+extern "C" fn capture_cancelled(capturing: &mut Capturing<'_>) -> i32 { i32::from((capturing.should_stop)()) }
+
+fn pack<'a>(items: impl Iterator<Item = &'a str>) -> Option<Vec<u8>> {
+    let mut packed = Vec::new();
+    for item in items {
+        if item.as_bytes().contains(&0) { return None; }
+        packed.extend_from_slice(item.as_bytes());
+        packed.push(0);
+    }
+    Some(packed)
+}
+
+/// Runs a program to its end with its output and its errors apart. The error is the system's number for why it could
+/// not start.
+pub fn capture(args: &[&str], options: Capture<'_>, should_stop: &mut dyn FnMut() -> bool) -> Result<Captured, i32> {
+    let packed = pack(args.iter().copied()).ok_or(EINVAL)?;
+    let cwd = pack(std::iter::once(options.cwd)).ok_or(EINVAL)?;
+    let env = match &options.env { Some(env) => Some(pack(env.iter().map(String::as_str)).ok_or(EINVAL)?), None => None };
+    // The list ends in a NUL of its own, so that an empty one is not mistaken for none.
+    let env = env.map(|mut env| { env.push(0); env });
+    let (variables, size) = env.as_ref().map_or((std::ptr::null(), 0), |env| (env.as_ptr(), env.len() - 1));
+    let limit = if options.limit == 0 { 16 * MAX_BYTES } else { options.limit };
+    let mut capturing = Capturing { captured: Captured::default(), limit, should_stop };
+    let mut killed = 0;
+    let status = unsafe { pi_process_capture(packed.as_ptr(), packed.len(), cwd.as_ptr(), variables, size, options.input.as_ptr(), options.input.len(),
+        options.timeout_ms, i32::from(options.inherit), captured, capture_cancelled, &mut capturing, &mut killed) };
+    if status < 0 { return Err(-status); }
+    Ok(Captured { code: (status < 256).then_some(status), killed: killed != 0, ..capturing.captured })
 }
 
 pub fn write_clipboard(args: &[&str], text: &str) -> bool {

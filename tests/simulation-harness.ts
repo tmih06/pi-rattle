@@ -1701,8 +1701,11 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
         void recorded.catch(() => {});
         return recorded;
     }
+    /** Before the first command there is nothing to ask, so that Pi's own code can read the flag without waiting. */
+    let bashStarted = false;
     async function executeBash(command: string, onChunk?: (chunk: string) => void,
         options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations }) {
+        bashStarted = true;
         function emitChunk(delta: string) {
             onChunk?.(delta);
             const event = { type: "bash_execution_update", id: options?.id, delta } as const;
@@ -1865,7 +1868,7 @@ export async function createHarness(options: HarnessOptions & { nativeCodemode?:
             const tokens = await native.request("session.abortCustomBash") as number[];
             for (const token of tokens) bashSignals.get(token)?.abort();
         },
-        get isBashRunning() { return native.request("session.isCustomBashRunning"); },
+        get isBashRunning() { return bashStarted && native.request("session.isCustomBashRunning"); },
         get hasPendingBashMessages() { return hasPendingBashMessages; },
         _runAutoCompaction(reason: "threshold" | "overflow", willRetry: boolean) {
             return compactSession(undefined, { reason, willRetry });

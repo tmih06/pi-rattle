@@ -35,8 +35,8 @@ def run(binary, shutdown):
         }}}))
         extension = root / "fixture.js"
         extension.write_text({
-            "signal": 'export default pi => pi.on("session_shutdown", () => { throw new Error("shutdown"); });',
-            "quit": 'export default pi => pi.on("session_shutdown", () => { throw new Error("shutdown"); });',
+            "signal": 'export default pi => pi.on("session_shutdown", () => { process.stdout.write("session_shutdown ran"); });',
+            "quit": 'export default pi => pi.on("session_shutdown", () => { process.stdout.write("session_shutdown ran"); });',
             "hung": 'export default pi => pi.on("session_shutdown", () => { while (true) {} });',
             "signal-lost": 'export default pi => pi.on("session_shutdown", () => { while (true) {} });',
             "twice": 'export default pi => pi.on("session_shutdown", () => { pi.appendEntry("shutdown", {});'

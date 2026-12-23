@@ -25,8 +25,8 @@ export function forkCases() {
         const rpc = await startRpc({
             async extension(root) {
                 const path = join(root, "lifecycle.js");
-                await writeFile(path, `export default pi => {
-                    let cancelled = false;
+                await writeFile(path, `let cancelled = false;
+                export default pi => {
                     for (const type of ["session_before_switch", "session_before_fork", "session_shutdown", "session_start"])
                         pi.on(type, async event => {
                             pi.appendEntry("lifecycle", event);

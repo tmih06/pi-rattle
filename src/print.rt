@@ -7,13 +7,14 @@ use crate::model_catalog::{self, Catalog};
 use crate::model_resolver;
 use crate::model_selector::same_model;
 use crate::scoped_models::Change;
-use crate::extensions::Extensions;
+use crate::extension_host::{Extended, Sent};
+use crate::extensions::{Extensions, Problem};
 use crate::json::{self, Value};
 use crate::provider::Listener;
 use crate::reply::{Kind, Reply, Step};
 use crate::session_file::{self, Journal, SessionMatch};
 use crate::terminal::{Action, group_tokens, safe_text, ProgramStatus, StatusKind, Terminal};
-use crate::{context_files, models, provider, settings as config, skill_resources, storage, tools};
+use crate::{context_files, models, provider, settings as config, skill_resources, storage, system_prompt, tools};
 use core::cell::RefCell;
 use std::{env, fs, io};
 use std::collections::VecDeque;
@@ -32,6 +33,10 @@ struct Switch {
     /// Runs the session here instead of in the directory that it names, which is gone.
     here: bool,
     notice: String,
+    /// The command of an extension that asked for it and goes on in the new session.
+    job: Option<Job>,
+    /// Those of the session before, whose modules go on in this one.
+    extensions: Extensions,
 }
 
 pub fn run(args: &Args<'_>, agent_dir: &PathBuf, settings: Value, trusted: bool, interactive: bool,
@@ -88,10 +93,9 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
             }
         }
         if let Some(prompt) = args.messages.first() { first.push_str(prompt); }
-        else if first.is_empty() && !interactive { return Ok(0); }
     }
     let mut prompts = Vec::new();
-    if !rpc && (!interactive || !first.is_empty()) {
+    if !rpc && !first.is_empty() {
         prompts.push(first.as_str());
         prompts.extend(args.messages.iter().skip(1).copied());
     }
@@ -129,9 +133,20 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
     let rpc_id = if let Some((_, journal)) = saved.as_ref() {
         Some(String::from(field(journal.header(), "id").ok_or("Invalid session ID")?))
     } else if rpc { Some(session_id(args)?) } else { None };
+    let json_output = args.value("--mode") == Some("json");
+    let mode = if rpc { "rpc" } else if interactive { "tui" } else if json_output { "json" } else { "print" };
+    let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+    let (extensions, providers, problems) = load_extensions(args, agent_dir, &cwd, &cwd, trusted, mode, opened.as_ref().map(|switch| &switch.extensions))?;
+    let mut errors: Vec<String> = problems.iter().map(|Problem { path, error }| format!("Failed to load extension \"{}\": {}", path, error)).collect();
+    errors.extend(extensions.set_flags(&args.unknown));
+    if !errors.is_empty() {
+        for error in &errors { crate::write(2, &format!("Error: {}\n", error)); }
+        if !problems.is_empty() { crate::write(2, "Hint: Start without extensions using \"pi -ne\".\n"); }
+        return Ok(1);
+    }
     let mut warnings = Vec::new();
     let choice = choose_model(args, agent_dir, &settings, saved.as_ref().map(|(_, journal)| journal),
-        prompt, rpc_id.as_deref().map(str::trim), interactive, &mut warnings);
+        prompt, rpc_id.as_deref().map(str::trim), interactive, Some(&providers), &mut warnings);
     if !interactive || choice.is_err() {
         for warning in warnings.drain(..) { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
     }
@@ -142,14 +157,13 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
     set_param(&mut params, "startupWarnings", Value::Array(warnings.into_iter().map(Value::Text).collect()));
     let thinking = initial_thinking(args, &settings, &rpc_model, saved.as_ref().map(|(_, journal)| journal), &params);
     set_param(&mut params, "thinkingLevel", text(thinking));
-    let json_output = args.value("--mode") == Some("json");
     if let Some((_, journal)) = saved.as_mut() {
         if journal.is_pending() {
             record_start(journal, &params)?;
         }
     }
     if rpc {
-        let (mut session, _, mut transport) = open_agent(args, agent_dir, params, &settings, true, trusted)?;
+        let (mut session, _, mut transport) = open_agent(args, agent_dir, params, &settings, true, trusted, extensions)?;
         let id = rpc_id.ok_or("Could not create RPC session ID")?;
         let (path, mut journal) = match saved {
             Some((path, mut journal)) => {
@@ -179,14 +193,14 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
         let terminal = Terminal::start(fullscreen, output_pad, &settings, &read_keybindings(agent_dir))?;
         let resume = resume_token.zip(resume_cwd).map(|(token, cwd)| (crate::program_resume::Reporter::new(token), cwd));
         let result = run_agent(args, agent_dir, params, &settings, &prompts, images, false,
-            saved.as_mut().map(|(_, journal)| journal), trusted, Some((terminal, rpc_model, resume)), opened, next);
+            saved.as_mut().map(|(_, journal)| journal), trusted, Some((terminal, rpc_model, resume)), opened, next, extensions);
         let signal = Terminal::signal();
         return if signal != 0 { Ok(128 + signal) }
             else if matches!(&result, Err("Terminal lost")) { Ok(129) }
             else { result.map(|_| 0) };
     }
     let answer = run_agent(args, agent_dir, params, &settings, &prompts, images, json_output,
-        saved.as_mut().map(|(_, journal)| journal), trusted, None, None, next)?;
+        saved.as_mut().map(|(_, journal)| journal), trusted, None, None, next, extensions)?;
     let answer = json::text(&answer).ok_or("Provider did not return text")?;
     if !json_output && !answer.is_empty() && (!crate::write(1, answer) || !crate::write(1, "\n")) { return Ok(1); }
     Ok(0)
@@ -220,8 +234,8 @@ fn model_patterns<'a>(args: &Args<'a>, settings: &'a Value) -> Vec<&'a str> {
 /// Chooses the model as Pi does: `--model`, the models to cycle through, the session's model, the saved default, then
 /// the first provider that has a key. Returns what its requests need and the model.
 fn choose_model(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal: Option<&Journal>, prompt: &str,
-                session_id: Option<&str>, interactive: bool, warnings: &mut Vec<String>) -> Result<(Value, Value), String> {
-    let mut catalog = Catalog::load(agent_dir)?;
+                session_id: Option<&str>, interactive: bool, providers: Option<&Value>, warnings: &mut Vec<String>) -> Result<(Value, Value), String> {
+    let mut catalog = Catalog::load(agent_dir, providers)?;
     if !catalog.errors.is_empty() { warnings.push(format!("models.json error: {}", catalog.errors.join("\n\n"))); }
     let patterns = model_patterns(args, settings);
     let (scoped, unclear) = if patterns.is_empty() { (Vec::new(), Vec::new()) } else { model_resolver::scope(&patterns, &catalog.available()) };
@@ -339,7 +353,7 @@ fn login_help() -> String {
 }
 
 /// What requests to `model` need besides the messages.
-fn model_params(catalog: &Catalog, model: &Value, prompt: &str, session_id: &str) -> Result<Value, String> {
+pub fn model_params(catalog: &Catalog, model: &Value, prompt: &str, session_id: &str) -> Result<Value, String> {
     let (provider, id) = (field(model, "provider").unwrap_or(""), field(model, "id").unwrap_or(""));
     if !model_catalog::supported(model) {
         return Err(format!("The {} API of {}/{} is not supported", field(model, "api").unwrap_or("model"), provider, id));
@@ -348,15 +362,16 @@ fn model_params(catalog: &Catalog, model: &Value, prompt: &str, session_id: &str
     let mut params = object([
         ("api", text(field(model, "api").unwrap_or(""))), ("model", text(id)), ("prompt", text(prompt)), ("apiKey", text(&auth.key)),
         ("provider", text(provider)), ("sessionId", text(session_id)), ("modelName", text(field(model, "name").unwrap_or(id))),
-        ("requested", catalog.requested(model, &auth)?),
+        ("requested", catalog.requested(model, &auth)?), ("plain", model.clone()),
     ]);
+    if let Some(providers) = &catalog.added { set_param(&mut params, "providers", providers.clone()); }
     if let Some(provider) = catalog.key_provider() { set_param(&mut params, "keyProvider", text(provider)); }
     Ok(params)
 }
 
 /// The models as they are now, with the key of `--api-key` for the provider that it was given for.
-fn current_catalog(args: &Args<'_>, agent_dir: &PathBuf, params: &Value) -> Result<Catalog, &'static str> {
-    let mut catalog = Catalog::load(agent_dir)?;
+pub fn current_catalog(args: &Args<'_>, agent_dir: &PathBuf, params: &Value) -> Result<Catalog, &'static str> {
+    let mut catalog = Catalog::load(agent_dir, json::get(params, "providers"))?;
     if let (Some(provider), Some(key)) = (field(params, "keyProvider"), args.value("--api-key")) { catalog.set_key(provider, key); }
     Ok(catalog)
 }
@@ -383,6 +398,17 @@ fn argument(value: &str, search: String, description: String) -> Argument {
 }
 
 /// Tells the terminal about the models and providers that can be chosen now.
+/// Offers the commands that can be typed.
+fn show_commands(terminal: &mut Terminal, transport: &PrintTransport<'_>, settings: &Value, cwd: &PathBuf) {
+    let mut commands = transport.resources.as_ref().map_or(Vec::new(), |resources| resources.interactive_commands(settings));
+    for command in transport.extensions.commands() {
+        let Some(name) = field(&command, "name") else { continue; };
+        if commands.iter().any(|known| known.value == name) { continue; }
+        commands.push(crate::select_list::Item { value: String::from(name), label: String::from(name), description: String::from(field(&command, "description").unwrap_or("")) });
+    }
+    terminal.set_commands(commands, &cwd.to_string_lossy());
+}
+
 fn know_models(terminal: &mut Terminal, catalog: &Catalog, scoped: &[Value]) {
     terminal.show_provider(several_providers(catalog, scoped));
     let models = if scoped.is_empty() { catalog.available() } else { scoped_models(scoped) };
@@ -430,8 +456,11 @@ fn add_to_scope(scoped: &mut Vec<Value>, model: &Value, settings: &mut Value, ag
 }
 
 /// Prints the models that can be used, for `--list-models`.
-pub fn list_models(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value) -> Result<u8, &'static str> {
-    let catalog = Catalog::load(agent_dir)?;
+pub fn list_models(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, trusted: bool) -> Result<u8, &'static str> {
+    let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+    let (_, providers, problems) = load_extensions(args, agent_dir, &cwd, &cwd, trusted, "print", None)?;
+    for Problem { path, error } in problems { crate::write(2, &format!("Warning: Failed to load extension \"{}\": {}\n", path, error)); }
+    let catalog = Catalog::load(agent_dir, Some(&providers))?;
     let warn = |warning: &str| { crate::write(2, format!("Warning: {}\n", warning).as_str()); };
     if !catalog.errors.is_empty() { warn(&format!("models.json error: {}", catalog.errors.join("\n\n"))); }
     let mut models = catalog.available();
@@ -571,34 +600,42 @@ fn open_saved_session(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value)
     Ok(Ok((path, journal)))
 }
 
-struct PrintTransport {
-    params: Value,
-    settings: Value,
+pub struct PrintTransport<'b> {
+    pub args: &'b Args<'b>,
+    pub agent_dir: &'b PathBuf,
+    pub trusted: bool,
+    pub params: Value,
+    pub settings: Value,
     tools: Vec<Value>,
-    mcp_tools: crate::mcp::DirectTools,
+    pub mcp_tools: crate::mcp::DirectTools,
     codemode_only: bool,
-    extensions: Extensions,
+    pub extensions: Extensions,
+    pub extended: Extended,
     extension_names: Vec<String>,
-    all_tools: Vec<Value>,
-    active_tools: Vec<Value>,
-    json_output: bool,
-    rpc: Option<RpcInput>,
+    builtin_tools: Vec<Value>,
+    pub all_tools: Vec<Value>,
+    pub active_tools: Vec<Value>,
+    pub json_output: bool,
+    pub rpc: Option<RpcInput>,
     interactive: bool,
     /// The terminal while the agent works.
-    screen: Option<Terminal>,
+    pub screen: Option<Terminal>,
     /// Prompts typed while nothing took them.
-    waiting: (VecDeque<Value>, VecDeque<Value>),
+    pub waiting: (VecDeque<Value>, VecDeque<Value>),
     /// What was asked for during a run and has to wait for its end.
     deferred: VecDeque<Action>,
     resources: Option<PromptResources>,
     /// The messages that the last compaction kept.
     kept: Vec<Value>,
+    /// The model that an extension chose during the run.
+    switched: Option<Value>,
+    /// Whether extensions added messages to the session while nothing ran.
+    spoken: bool,
     /// The session as far as the running agent got, for the footer, with the directory and the model to show there.
     ledger: Option<(Journal, String, Value)>,
     retrying: bool,
     compacting: bool,
     leaving: bool,
-    interactive_shell_times: Vec<(String, Instant)>,
     program_status: Option<Rc<RefCell<ProgramStatus>>>,
     status_session_name: String,
     status_error: Option<String>,
@@ -606,7 +643,12 @@ struct PrintTransport {
     manual_compaction: bool,
 }
 
-struct RpcInput {
+pub struct RpcInput {
+    /// What the client answered to extensions.
+    pub answers: Vec<Value>,
+    pub closed: bool,
+    /// Commands wait while extensions hear of the first session.
+    starting: bool,
     lines: Receiver<Result<String, &'static str>>,
     deferred: VecDeque<Result<String, &'static str>>,
     state: Option<Value>,
@@ -630,17 +672,28 @@ impl RpcInput {
                 }
             }
         });
-        Self { lines, deferred: VecDeque::new(), state: None, aborts: Vec::new(),
+        Self { answers: Vec::new(), closed: false, starting: false, lines, deferred: VecDeque::new(), state: None, aborts: Vec::new(),
             steer: VecDeque::new(), follow_up: VecDeque::new(), resources }
     }
 
     fn next(&mut self) -> Result<Option<String>, &'static str> {
+        self.answers.clear();
         self.deferred.pop_front().or_else(|| self.lines.recv().ok()).transpose()
+    }
+
+    fn arrived(&mut self) -> Option<Result<String, &'static str>> {
+        match self.lines.try_recv() {
+            Ok(line) => Some(line),
+            Err(error) => {
+                self.closed |= matches!(error, mpsc::TryRecvError::Disconnected);
+                None
+            }
+        }
     }
 
     fn poll_bash(&mut self) -> Result<bool, &'static str> {
         while self.deferred.len() < 64 {
-            let Ok(line) = self.lines.try_recv() else { break; };
+            let Some(line) = self.arrived() else { break; };
             let request = line.as_ref().ok().and_then(|line| json::parse_record(line.as_str()).ok());
             if let Some(request) = request {
                 let id = json::get(&request, "id");
@@ -668,9 +721,11 @@ impl RpcInput {
     fn poll(&mut self, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>, retry: bool)
         -> Result<(bool, bool), &'static str> {
         while self.deferred.len() < 64 {
-            let Ok(line) = self.lines.try_recv() else { break; };
+            let Some(line) = self.arrived() else { break; };
             let request = line.as_ref().ok().and_then(|line| json::parse_record(line.as_str()).ok());
             match request.as_ref().and_then(|request| field(request, "type")) {
+                Some("extension_ui_response") => self.answers.extend(request),
+                _ if self.starting => self.deferred.push_back(line),
                 Some("get_state") => {
                     let id = request.as_ref().and_then(|request| json::get(request, "id"));
                     rpc_response(id, "get_state", Ok(self.state.clone()))?;
@@ -765,21 +820,37 @@ fn clear_queues(steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) ->
     Value::Object(fields)
 }
 
-impl LiveTransport for PrintTransport {
+impl LiveTransport for PrintTransport<'_> {
+    fn handles(&self, event: &str) -> bool { if event.is_empty() { !self.extensions.is_empty() } else { self.extensions.handles(event) } }
+
+    fn hook(&mut self, event: Value, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>) -> Result<Value, &'static str> {
+        self.ask_extensions(event, steer, follow_up)
+    }
+
+    fn take_requests(&mut self) -> crate::agent::Requests { self.take_requests_now() }
+
+    fn take_next_turn(&mut self) -> Vec<Value> { self.take_next_turn_now() }
+
+    fn exchange(&mut self, journal: &mut Journal) -> Result<bool, &'static str> { self.share(journal) }
+
+    fn changed_sections(&mut self) -> Option<Value> { self.new_sections() }
+
+    fn changed_model(&mut self) -> Option<Value> { std::mem::take(&mut self.switched) }
+
+    fn builtin_tools(&self) -> Vec<Value> { self.builtin_tools.clone() }
+
     fn nested_mcp_namespaces(&self) -> Vec<Value> {
         self.mcp_tools.nested_namespaces()
     }
 
     fn nested_tool_catalog(&self) -> Vec<Value> {
         let mut catalog = self.mcp_tools.nested_catalog();
-        if let Ok(extensions) = self.extensions.tools() {
-            catalog.extend(extensions.into_iter().filter_map(|(name, tool)| {
-                if !self.extension_names.contains(&name) { return None; }
-                Some(object([("name", Value::Text(name)), ("description", text(field(&tool, "description").unwrap_or(""))),
-                    ("parameters", json::get(&tool, "parameters").cloned().unwrap_or(Value::Null)),
-                    ("outputSchema", json::get(&tool, "outputSchema").cloned().unwrap_or(Value::Null))]))
-            }));
-        }
+        catalog.extend(self.extensions.tools().into_iter().filter_map(|(name, tool)| {
+            if !self.extension_names.contains(&name) || matches!(field(&tool, "exposure"), Some("model-only" | "hidden")) { return None; }
+            Some(object([("name", Value::Text(name)), ("description", text(field(&tool, "description").unwrap_or(""))),
+                ("parameters", json::get(&tool, "parameters").cloned().unwrap_or(Value::Null)),
+                ("outputSchema", json::get(&tool, "outputSchema").cloned().unwrap_or(Value::Null))]))
+        }));
         catalog
     }
 
@@ -789,7 +860,7 @@ impl LiveTransport for PrintTransport {
 
     fn execute_tool(&mut self, name: &str, id: &str, args: &Value) -> Option<Result<Value, String>> {
         if self.extension_names.iter().any(|key| key.as_str() == name) {
-            return Some(self.extensions.call_tool(name, id, args));
+            return Some(self.with_reach(None, None, |extensions, host| extensions.call_tool(name, id, args, host)));
         }
         if name == "tool_search" && self.active_tools.iter().any(|tool| json::text(tool) == Some(name)) {
             let result = self.mcp_tools.search_and_load(args);
@@ -808,7 +879,7 @@ impl LiveTransport for PrintTransport {
     }
 
     fn tool_parameters(&self, name: &str) -> Option<Value> {
-        let extension = || self.extensions.tools().ok()?.into_iter().find(|(key, _)| key == name)
+        let extension = || self.extensions.tools().into_iter().find(|(key, _)| key == name)
             .and_then(|(_, tool)| json::get(&tool, "parameters").cloned());
         if self.extension_names.iter().any(|key| key.as_str() == name) { return extension(); }
         self.mcp_tools.parameters(name)
@@ -816,7 +887,7 @@ impl LiveTransport for PrintTransport {
 
     fn prepare_arguments(&mut self, name: &str, args: &Value) -> Result<Option<Value>, String> {
         if !self.extension_names.iter().any(|key| key.as_str() == name) { return Ok(None); }
-        self.extensions.prepare_arguments(name, args)
+        self.with_reach(None, None, |extensions, host| extensions.prepare_arguments(name, args, host))
     }
 
     fn take_pending(&mut self) -> (VecDeque<Value>, VecDeque<Value>) {
@@ -853,7 +924,7 @@ impl LiveTransport for PrintTransport {
         let transport = RefCell::new(self);
         let started = Instant::now();
         let shown = RefCell::new((object([("toolCallId", text(id)), ("content", Value::Array(Vec::new()))]), 0));
-        let show = |transport: &mut PrintTransport| {
+        let show = |transport: &mut PrintTransport<'_>| {
             let mut shown = shown.borrow_mut();
             let millis = started.elapsed().as_millis();
             shown.1 = millis / 1000;
@@ -862,9 +933,11 @@ impl LiveTransport for PrintTransport {
         };
         let mut on_update = |partial: Value| {
             let mut transport = transport.borrow_mut();
-            if transport.json_output {
-                let _ = write_json(&object([("type", text("tool_execution_update")), ("toolCallId", text(id)), ("toolName", text("bash")),
-                    ("args", args.clone()), ("partialResult", partial.clone())]));
+            if transport.json_output || transport.extensions.handles("tool_execution_update") {
+                let event = object([("type", text("tool_execution_update")), ("toolCallId", text(id)), ("toolName", text("bash")),
+                    ("args", transport.extended.asked(id, args)), ("partialResult", partial.clone())]);
+                transport.notify(&event, None, None);
+                if transport.json_output { let _ = write_json(&event); }
             }
             if transport.screen.is_none() { return; }
             for key in ["content", "details"] {
@@ -923,6 +996,7 @@ impl LiveTransport for PrintTransport {
     }
 
     fn event(&mut self, event: Value) -> Result<(), &'static str> {
+        if !self.extensions.is_empty() { self.forward(&event); }
         if let Some(status) = &self.program_status {
             match field(&event, "type") {
                 Some("turn_start" | "compaction_start") => status.borrow_mut().set_progress(true)?,
@@ -970,11 +1044,10 @@ impl LiveTransport for PrintTransport {
                 _ => (),
             }
         }
-        if self.interactive && field(&event, "type") == Some("tool_execution_start") &&
-            field(&event, "toolName") == Some("bash") {
-            if let Some(id) = field(&event, "toolCallId") {
-                self.interactive_shell_times.push((String::from(id), Instant::now()));
-            }
+        match (field(&event, "type"), field(&event, "toolCallId"), json::get(&event, "args")) {
+            (Some("tool_execution_start"), Some(id), Some(args)) => self.extended.calls.push((String::from(id), args.clone())),
+            (Some("tool_execution_end"), Some(id), _) => self.extended.calls.retain(|(call, _)| call != id),
+            _ => (),
         }
         if field(&event, "type") == Some("queue_update") {
             if let Some(rpc) = self.rpc.as_mut() {
@@ -998,7 +1071,7 @@ impl LiveTransport for PrintTransport {
     }
 }
 
-fn blocks_images(transport: &PrintTransport) -> bool {
+fn blocks_images(transport: &PrintTransport<'_>) -> bool {
     matches!(json::get(&transport.settings, "images").and_then(|images| json::get(images, "blockImages")), Some(Value::Bool(true)))
 }
 
@@ -1026,7 +1099,19 @@ fn without_images(message: &Value) -> Value {
 /// Commands that end what the agent is doing.
 const ENDING_COMMANDS: [&str; 5] = ["/new", "/quit", "/compact", "/clone", "/import"];
 
-impl PrintTransport {
+impl PrintTransport<'_> {
+    /// The model that the footer and the next run use from now on.
+    pub fn name_model(&mut self, model: &Value) {
+        if let Some((_, _, shown)) = self.ledger.as_mut() { *shown = model.clone(); }
+        if self.extended.running { self.switched = Some(model.clone()); }
+    }
+
+    /// The commands that are not built in and not of extensions.
+    pub fn command_list(&self) -> Value {
+        let resources = self.resources.as_ref().or(self.rpc.as_ref().map(|rpc| &rpc.resources));
+        resources.and_then(|resources| json::get(&resources.commands(), "commands").cloned()).unwrap_or(Value::Array(Vec::new()))
+    }
+
     fn set_session(&mut self, journal: &Journal) {
         set_param(&mut self.params, "sessionId", text(journal.id()));
         set_param(&mut self.params, "sessionFile", text(journal.path().to_str().unwrap_or("")));
@@ -1058,14 +1143,7 @@ impl PrintTransport {
             Some("message_end") => {
                 let Some(message) = json::get(event, "message").filter(|message| matches!(field(message, "role"), Some("assistant" | "toolResult")))
                     else { return Ok(()); };
-                let mut message = message.clone();
-                if let Some(id) = field(&message, "toolCallId") {
-                    if let Some(index) = self.interactive_shell_times.iter().position(|(key, _)| key == id) {
-                        let (_, start) = self.interactive_shell_times.swap_remove(index);
-                        set_param(&mut message, "durationMs", Value::Number(start.elapsed().as_millis().to_string()));
-                    }
-                }
-                render_interactive_message(screen, message, false)?;
+                render_interactive_message(screen, message.clone(), false)?;
             }
             Some("auto_retry_start") => screen.retrying(count("attempt"), count("maxAttempts"), count("delayMs")),
             Some("auto_retry_end") => {
@@ -1113,10 +1191,18 @@ impl PrintTransport {
     /// Takes in what the user sent while the agent works: whether to end the run, and whether to end only the wait
     /// before a retry.
     fn listen(&mut self, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>, retry: bool) -> Result<(bool, bool), &'static str> {
+        let mut screen = self.screen.take();
+        let result = self.listen_on(screen.as_mut(), steer, follow_up, retry);
+        self.screen = screen;
+        result
+    }
+
+    pub fn listen_on(&mut self, mut screen: Option<&mut Terminal>, steer: &mut VecDeque<Value>, follow_up: &mut VecDeque<Value>, retry: bool)
+        -> Result<(bool, bool), &'static str> {
         if let Some(rpc) = self.rpc.as_mut() { return rpc.poll(steer, follow_up, retry); }
         if !self.interactive { return Ok((false, false)); }
         loop {
-            let Some(screen) = self.screen.as_mut() else { return Ok((Terminal::signal() != 0, false)); };
+            let Some(screen) = screen.as_deref_mut() else { return Ok((Terminal::signal() != 0, false)); };
             let action = screen.poll()?;
             if Terminal::signal() != 0 || screen.lost() { return Ok((true, false)); }
             let Some(action) = action else { return Ok((self.leaving, false)); };
@@ -1166,8 +1252,8 @@ impl PrintTransport {
 }
 
 /// Reports a reply while it arrives and lets the user interrupt it.
-struct Follower<'a> {
-    transport: &'a mut PrintTransport,
+struct Follower<'a, 'b> {
+    transport: &'a mut PrintTransport<'b>,
     model: &'a Value,
     steer: &'a mut VecDeque<Value>,
     follow_up: &'a mut VecDeque<Value>,
@@ -1176,7 +1262,19 @@ struct Follower<'a> {
     failure: Option<&'static str>,
 }
 
-impl Listener for Follower<'_> {
+impl Listener for Follower<'_, '_> {
+    fn request(&mut self, request: &mut provider::Request) -> Result<(), String> {
+        let queues = (&mut *self.steer, &mut *self.follow_up);
+        self.transport.change_request(request, queues)
+    }
+
+    fn answered(&mut self, status: i32, headers: &[(String, String)]) {
+        if !self.transport.extensions.handles("after_provider_response") { return; }
+        let headers = headers.iter().map(|(name, value)| (name.clone(), text(value))).collect();
+        let event = object([("type", text("after_provider_response")), ("status", Value::Number(status.to_string())), ("headers", Value::Object(headers))]);
+        self.transport.notify(&event, None, Some((&mut *self.steer, &mut *self.follow_up)));
+    }
+
     fn started(&mut self, reply: &Reply) {
         if self.summary { return; }
         self.started = true;
@@ -1191,7 +1289,8 @@ impl Listener for Follower<'_> {
             set_param(&mut message, "content", Value::Array(reply.blocks.iter().map(|block| block.value(false)).collect()));
             screen.update_reply(message);
         }
-        if !self.transport.json_output { return; }
+        let watched = self.transport.extensions.handles("message_update");
+        if !self.transport.json_output && !watched { return; }
         let update = |name: &str, index: usize| {
             let kind = match reply.blocks[index].kind { Kind::Text => "text", Kind::Thinking => "thinking", Kind::Tool => "toolcall" };
             vec![(String::from("type"), Value::Text(format!("{}_{}", kind, name))),
@@ -1220,6 +1319,13 @@ impl Listener for Follower<'_> {
                 update
             }
         };
+        if watched {
+            let mut message = reply.head(self.model);
+            set_param(&mut message, "content", Value::Array(reply.blocks.iter().map(|block| block.value(false)).collect()));
+            let event = object([("type", text("message_update")), ("message", message), ("assistantMessageEvent", Value::Object(update.clone()))]);
+            self.transport.notify(&event, None, Some((&mut *self.steer, &mut *self.follow_up)));
+            if !self.transport.json_output { return; }
+        }
         let event = object([("type", text("message_update")), ("usage", reply.usage.value()), ("assistantMessageEvent", Value::Object(update))]);
         if let Err(error) = write_json(&event) { self.failure = Some(error); }
     }
@@ -1247,12 +1353,12 @@ fn program_status_error(message: Option<&str>) -> String {
     String::from(if line.is_empty() { "Error" } else { line })
 }
 
-fn write_json(value: &Value) -> Result<(), &'static str> {
+pub fn write_json(value: &Value) -> Result<(), &'static str> {
     if crate::write(1, json::stringify_record(value).as_str()) { Ok(()) } else { Err("Could not write JSON output") }
 }
 
-fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, json_output: bool, trusted: bool)
-    -> Result<(Session, Value, PrintTransport), &'static str> {
+fn open_agent<'b>(args: &'b Args<'b>, agent_dir: &'b PathBuf, params: Value, settings: &Value, json_output: bool, trusted: bool, extensions: Extensions)
+    -> Result<(Session, Value, PrintTransport<'b>), &'static str> {
     let excluded = args.value("--exclude-tools").unwrap_or("");
     let mcp_tools = if args.has("--no-mcp") { crate::mcp::DirectTools::default() } else {
         let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
@@ -1266,12 +1372,20 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     let mut session = Session::new();
     session.configure(&object([("settings", settings.clone())]));
     let codemode_only = json::get(settings, "codemode").and_then(|codemode| field(codemode, "mode")) == Some("only");
-    let transport = PrintTransport { params, settings: settings.clone(), tools: Vec::new(), mcp_tools, codemode_only, extensions: Extensions::default(),
+    let mut extended = Extended::new()?;
+    if let Some(Value::Array(scoped)) = json::get(&params, "scopedModels") { extended.scoped = scoped.clone(); }
+    let transport = PrintTransport { args, agent_dir, trusted, extended, builtin_tools: Vec::new(), switched: None, spoken: false, params, settings: settings.clone(), tools: Vec::new(), mcp_tools, codemode_only, extensions,
         extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false,
         screen: None, waiting: Default::default(), deferred: VecDeque::new(), resources: None, kept: Vec::new(), ledger: None,
-        retrying: false, compacting: false, leaving: false, interactive_shell_times: Vec::new(), manual_compaction: false,
+        retrying: false, compacting: false, leaving: false, manual_compaction: false,
         program_status: None, status_session_name: String::new(), status_error: None, status_running: false };
     Ok((session, model, transport))
+}
+
+/// What `--tools` and its kin say about a tool.
+fn allows_tool(args: &Args<'_>, name: &str) -> bool {
+    let matches = |patterns: &str| patterns.split(',').map(str::trim).any(|pattern| crate::mcp::tool_name_matches(name, pattern));
+    !args.has("--no-tools") && !matches(args.value("--exclude-tools").unwrap_or("")) && args.value("--tools").is_none_or(matches)
 }
 
 fn tool_definition(name: &str, description: &str, schema: Value, sampling: Option<&Value>) -> Value {
@@ -1307,83 +1421,136 @@ fn request_options(params: &Value, settings: &Value, summary: bool) -> Value {
     Value::Object(options)
 }
 
-fn refresh_tools(args: &Args<'_>, agent_dir: &PathBuf, session: &mut Session, transport: &mut PrintTransport)
-    -> Result<Value, &'static str> {
-    let allowed = args.value("--tools");
-    let excluded = args.value("--exclude-tools").unwrap_or("");
-    let enabled = |name: &str| !args.has("--no-tools") &&
-        !excluded.split(',').map(str::trim).any(|pattern| crate::mcp::tool_name_matches(name, pattern)) &&
-        allowed.is_none_or(|allowed| allowed.split(',').map(str::trim).any(|pattern| crate::mcp::tool_name_matches(name, pattern)));
-    let extensions = transport.extensions.tools()?;
-    let mut definitions = Vec::new();
-    let mut active = Vec::new();
-    let mut builtin = Vec::new();
-    let mut extension_names = Vec::new();
-    let names = allowed.unwrap_or(if args.has("--no-builtin-tools") { "" } else { "read,bash,edit,write" });
-    let mut names = String::from(names);
-    if !args.has("--no-tools") && allowed.is_none() {
-        if transport.mcp_tools.needs_codemode() && !transport.mcp_tools.disable_auto_codemode { names.push_str(",codemode"); }
-        if transport.mcp_tools.needs_tool_search() { names.push_str(",tool_search"); }
-    }
-    let builtins = ["read", "bash", "powershell", "edit", "write", "ls", "grep", "find", "codemode", "tool_search"];
-    let builtin_names = names.split(',').map(str::trim).flat_map(|pattern| {
-        builtins.into_iter().filter(move |name| crate::mcp::tool_name_matches(name, pattern))
-    });
-    for name in builtin_names {
-        if !enabled(name) || extensions.iter().any(|(key, _)| key.as_str() == name) ||
-            active.iter().any(|tool| json::text(tool) == Some(name)) { continue; }
-        if let Some((description, schema)) = tools::definition(name) {
-            active.push(text(name));
-            builtin.push(text(name));
-            let declared = tools::declaration(name);
-            let sampling = declared.as_ref().and_then(|tool| json::get(tool, "constrainedSampling"));
-            definitions.push(tool_definition(name, description.as_str(), schema, sampling));
-        }
-    }
-    let codemode = builtin.iter().any(|name| json::text(name) == Some("codemode"));
-    let inline = if codemode && transport.codemode_only { transport.mcp_tools.inline_direct_tools() } else { Vec::new() };
-    for (name, tool) in &extensions {
-        if !enabled(name.as_str()) { continue; }
-        let Some(schema) = json::get(tool, "parameters") else { continue; };
-        active.push(text(name.as_str()));
-        extension_names.push(name.clone());
-        let description = if codemode { crate::codemode::model_tool_description(tool) } else { None };
-        definitions.push(tool_definition(name.as_str(), description.as_deref().unwrap_or_else(||
-            field(tool, "description").unwrap_or("")), schema.clone(), json::get(tool, "constrainedSampling")));
-    }
-    let mut all_tools: Vec<Value> = builtins.into_iter()
-        .filter(|name| enabled(name) && !extensions.iter().any(|(key, _)| key.as_str() == *name)).map(text).collect();
-    all_tools.extend(extension_names.iter().map(|name| text(name.as_str())));
-    for tool in &transport.mcp_tools.definitions {
-        if all_tools.iter().any(|name| json::text(name) == Some(tool.name.as_str())) { continue; }
-        all_tools.push(text(tool.name.as_str()));
-        if tool.active {
-            active.push(text(tool.name.as_str()));
-            if !inline.contains(&tool.name) {
-                definitions.push(tool_definition(tool.name.as_str(), tool.model_description(codemode).as_str(), tool.schema.clone(), None));
+const BUILTIN_TOOLS: [&str; 10] = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls", "codemode", "tool_search"];
+
+impl PrintTransport<'_> {
+    /// Finds out which tools there are, which of them the model may call, and what the system prompt says about them.
+    pub fn select_tools(&mut self) -> Result<(), &'static str> {
+        let args = self.args;
+        let allowed = args.value("--tools");
+        let enabled = |name: &str| allows_tool(args, name);
+        self.extended.tools_changed = false;
+        let extensions = self.extensions.tools();
+        let own = |name: &str| extensions.iter().any(|(key, _)| key == name);
+        if let Some(chosen) = self.extended.chosen.as_mut() {
+            for (name, tool) in &extensions {
+                let fresh = !self.extended.known.contains(name) && !matches!(json::get(tool, "defaultActive"), Some(Value::Bool(false)));
+                if fresh && !chosen.contains(name) { chosen.push(name.clone()); }
             }
         }
+        self.extended.known = extensions.iter().map(|(name, _)| name.clone()).collect();
+        let chosen = self.extended.chosen.clone();
+        let picked = |name: &str, usual: bool| chosen.as_ref().map_or(usual, |chosen| chosen.iter().any(|key| key == name));
+        let mut definitions = Vec::new();
+        let mut active = Vec::new();
+        let mut builtin = Vec::new();
+        let mut extension_names = Vec::new();
+        let mut names = String::from(allowed.unwrap_or(if args.has("--no-builtin-tools") { "" } else { "read,bash,edit,write" }));
+        if !args.has("--no-tools") && allowed.is_none() {
+            if self.mcp_tools.needs_codemode() && !self.mcp_tools.disable_auto_codemode { names.push_str(",codemode"); }
+            if self.mcp_tools.needs_tool_search() { names.push_str(",tool_search"); }
+        }
+        if let Some(chosen) = &chosen { names = chosen.join(","); }
+        // An extension's tool takes the place of the built-in one with its name.
+        let mut order: Vec<&str> = Vec::new();
+        for pattern in names.split(',').map(str::trim) {
+            for name in BUILTIN_TOOLS {
+                if crate::mcp::tool_name_matches(name, pattern) && enabled(name) && !order.contains(&name) { order.push(name); }
+            }
+        }
+        let codemode = order.contains(&"codemode") && !own("codemode");
+        for (name, _) in &extensions {
+            if !order.contains(&name.as_str()) { order.push(name.as_str()); }
+        }
+        for name in order {
+            let Some((_, tool)) = extensions.iter().find(|(key, _)| key == name) else {
+                if let Some((description, schema)) = tools::definition(name) {
+                    active.push(text(name));
+                    builtin.push(text(name));
+                    let declared = tools::declaration(name);
+                    let sampling = declared.as_ref().and_then(|tool| json::get(tool, "constrainedSampling"));
+                    definitions.push(tool_definition(name, description.as_str(), schema, sampling));
+                }
+                continue;
+            };
+            if !enabled(name) { continue; }
+            let Some(schema) = json::get(tool, "parameters") else { continue; };
+            extension_names.push(String::from(name));
+            let declared = matches!(field(tool, "exposure"), None | Some("direct" | "model-only"));
+            let usual = allowed.is_some() || !matches!(json::get(tool, "defaultActive"), Some(Value::Bool(false)));
+            if !declared || !picked(name, usual) { continue; }
+            active.push(text(name));
+            let description = if codemode { crate::codemode::model_tool_description(tool) } else { None };
+            definitions.push(tool_definition(name, description.as_deref().unwrap_or_else(||
+                field(tool, "description").unwrap_or("")), schema.clone(), json::get(tool, "constrainedSampling")));
+        }
+        let inline = if codemode && self.codemode_only { self.mcp_tools.inline_direct_tools() } else { Vec::new() };
+        let mut all_tools: Vec<Value> = BUILTIN_TOOLS.into_iter().filter(|name| enabled(name)).map(text).collect();
+        all_tools.extend(extension_names.iter().filter(|name| !BUILTIN_TOOLS.contains(&name.as_str())).map(|name| text(name.as_str())));
+        for tool in &self.mcp_tools.definitions {
+            if all_tools.iter().any(|name| json::text(name) == Some(tool.name.as_str())) { continue; }
+            all_tools.push(text(tool.name.as_str()));
+            if picked(&tool.name, tool.active) {
+                active.push(text(tool.name.as_str()));
+                if !inline.contains(&tool.name) {
+                    definitions.push(tool_definition(tool.name.as_str(), tool.model_description(codemode).as_str(), tool.schema.clone(), None));
+                }
+            }
+        }
+        if let Some(chosen) = &chosen {
+            let place = |name: &Value| chosen.iter().position(|key| Some(key.as_str()) == json::text(name)).unwrap_or(usize::MAX);
+            active.sort_by_key(|name| place(name));
+            definitions.sort_by_key(|tool| place(json::get(tool, "name").unwrap_or(&Value::Null)));
+        }
+        self.all_tools = all_tools;
+        self.active_tools = active;
+        self.extension_names = extension_names;
+        self.builtin_tools = builtin;
+        self.tools = definitions;
+        let options = self.prompt_options(&extensions, self.mcp_tools.prompt_section(codemode, &inline));
+        self.set_prompt(options);
+        Ok(())
     }
-    let search = builtin.iter().any(|name| json::text(name) == Some("tool_search"));
-    if let Some(warning) = transport.mcp_tools.codemode_warning(codemode, search) {
+
+    /// The options of the system prompt.
+    fn prompt_options(&self, extensions: &[(String, Value)], section: Option<(&'static str, Value)>) -> Value {
+        let cwd = env::current_dir().unwrap_or_default();
+        let given = |flag: &str| -> Vec<String> {
+            self.args.flags.iter().filter(|(name, _)| *name == flag).filter_map(|(_, value)| value.map(system_prompt::from_input)).collect()
+        };
+        let mut rest = Vec::new();
+        let custom = given("--system-prompt").pop().or_else(|| system_prompt::file("SYSTEM.md", self.agent_dir, &cwd, self.trusted));
+        if let Some(custom) = custom { rest.push((String::from("customPrompt"), Value::Text(custom))); }
+        let mut added = given("--append-system-prompt");
+        if added.is_empty() { added.extend(system_prompt::file("APPEND_SYSTEM.md", self.agent_dir, &cwd, self.trusted)); }
+        rest.push((String::from("appendSystemPrompt"), Value::Text(added.join("\n\n"))));
+        if !self.args.has("--no-context-files") { rest.push((String::from("contextFiles"), context_files::snapshot(self.agent_dir, &cwd))); }
+        let resources = self.resources.as_ref().or(self.rpc.as_ref().map(|rpc| &rpc.resources));
+        if let Some(resources) = resources.filter(|resources| matches!(resources.skills, Value::Array(_))) {
+            rest.push((String::from("skills"), resources.skills.clone()));
+        }
+        if let Some((name, section)) = section {
+            let content = json::text(&section).unwrap_or("");
+            let content = content.strip_prefix(format!("<{}>\n", name).as_str()).and_then(|content| content.strip_suffix(format!("\n</{}>", name).as_str()));
+            if let Some(content) = content { rest.push((String::from("sections"), object([(name, text(content))]))); }
+        }
+        let part = |key: &str| field(&self.params, key).unwrap_or("");
+        system_prompt::options(cwd.to_str().unwrap_or(""), part("provider"), part("model"), part("modelName"), &self.active_tools, extensions, rest)
+    }
+}
+
+fn refresh_tools(session: &mut Session, transport: &mut PrintTransport<'_>) -> Result<Value, &'static str> {
+    transport.select_tools()?;
+    let has = |name: &str| transport.builtin_tools.iter().any(|tool| json::text(tool) == Some(name));
+    if let Some(warning) = transport.mcp_tools.codemode_warning(has("codemode"), has("tool_search")) {
         crate::write(2, format!("Warning: {}\n", warning).as_str());
     }
-    transport.all_tools = all_tools;
-    transport.active_tools = active;
-    transport.extension_names = extension_names;
-    transport.tools = definitions;
-    session.configure(&object([("initialActiveToolNames", Value::Array(builtin))]));
-    let mut sections = system_sections(args, agent_dir, &transport.params, &transport.active_tools, &extensions)?;
-    if let Some((name, section)) = transport.mcp_tools.prompt_section(codemode, &inline) {
-        if let Value::Object(fields) = &mut sections {
-            json::set_entry(fields, String::from(name), section);
-        }
-    }
-    Ok(sections)
+    session.configure(&object([("initialActiveToolNames", Value::Array(transport.builtin_tools.clone()))]));
+    transport.sections()
 }
 
 /// Runs the agent with the terminal in its hands.
-fn with_screen<T>(terminal: &mut Option<Terminal>, transport: &mut PrintTransport, run: impl FnOnce(&mut PrintTransport) -> T)
+fn with_screen<'b, T>(terminal: &mut Option<Terminal>, transport: &mut PrintTransport<'b>, run: impl FnOnce(&mut PrintTransport<'b>) -> T)
     -> Result<T, &'static str> {
     if let Some(terminal) = terminal.as_mut() { terminal.begin_run()?; }
     transport.screen = terminal.take();
@@ -1429,7 +1596,7 @@ fn choose_entry(terminal: &mut Terminal, journal: &mut Journal, settings: &Value
                 continue 'tree;
             };
             let instructions = if choice == 2 {
-                match terminal.ask("Custom summarization instructions")? {
+                match terminal.ask("Custom summarization instructions", "")? {
                     None if terminal.lost() || Terminal::signal() != 0 => return Ok(None),
                     None => continue,
                     instructions => instructions,
@@ -1442,7 +1609,7 @@ fn choose_entry(terminal: &mut Terminal, journal: &mut Journal, settings: &Value
 }
 
 /// Moves the session to another place in its tree.
-fn navigate(terminal: &mut Option<Terminal>, transport: &mut PrintTransport, session: &mut Session, journal: &mut Journal, model: &Value,
+fn navigate(terminal: &mut Option<Terminal>, transport: &mut PrintTransport<'_>, session: &mut Session, journal: &mut Journal, model: &Value,
             target: &Target) -> Result<Navigation, &'static str> {
     let part = |key: &str| json::get(&target.preparation, key).cloned().unwrap_or(Value::Null);
     if target.summarize && matches!(model, Value::Null) {
@@ -1451,13 +1618,16 @@ fn navigate(terminal: &mut Option<Terminal>, transport: &mut PrintTransport, ses
     let mut preparation = object([("targetId", text(&target.id)), ("oldLeafId", part("oldLeafId")), ("commonAncestorId", part("commonAncestorId")),
         ("entriesToSummarize", part("entriesToSummarize")), ("userWantsSummary", Value::Bool(target.summarize))]);
     if let Some(instructions) = &target.instructions { set_param(&mut preparation, "customInstructions", text(instructions)); }
-    if extension_event(&transport.extensions, journal, object([("type", text("session_before_tree")), ("preparation", preparation)]), true, false)? {
-        return Ok(Navigation::Cancelled);
-    }
+    let decided = transport.tell(terminal.as_mut(), journal, object([("type", text("session_before_tree")), ("preparation", preparation)]))?;
+    if matches!(json::get(&decided, "cancel"), Some(Value::Bool(true))) { return Ok(Navigation::Cancelled); }
+    let instructions = field(&decided, "customInstructions").map(String::from).or_else(|| target.instructions.clone());
+    let supplied = json::get(&decided, "summary").filter(|_| target.summarize).cloned();
+    let from_extension = supplied.is_some();
     let old_leaf = part("oldLeafId");
     let new_leaf = part("newLeafId");
     let abandoned = part("entriesToSummarize");
     let summary = match &abandoned {
+        _ if from_extension => supplied,
         Value::Array(entries) if target.summarize && !entries.is_empty() => {
             let entries: Vec<&Value> = entries.iter().collect();
             let summary = with_screen(terminal, transport, |transport| {
@@ -1466,7 +1636,7 @@ fn navigate(terminal: &mut Option<Terminal>, transport: &mut PrintTransport, ses
                     screen.line("")?;
                     screen.summarizing_branch();
                 }
-                session.live_branch_summary(&entries, model, target.instructions.as_deref(), transport)
+                session.live_branch_summary(&entries, model, instructions.as_deref(), transport)
             })?;
             match summary {
                 Ok(Some(summary)) => Some(summary),
@@ -1482,17 +1652,19 @@ fn navigate(terminal: &mut Option<Terminal>, transport: &mut PrintTransport, ses
     if let Some(summary) = &summary {
         journal.append_branch_summary(if matches!(from, Value::Null) { text("root") } else { from }, summary)?;
         set_param(&mut event, "summaryEntry", journal.leaf_entry().cloned().unwrap_or(Value::Null));
-        set_param(&mut event, "fromExtension", Value::Bool(false));
+        set_param(&mut event, "fromExtension", Value::Bool(from_extension));
     }
     set_param(&mut event, "newLeafId", journal.leaf_id());
     session.restore(journal.messages());
-    extension_event(&transport.extensions, journal, event, false, false)?;
+    transport.tell(terminal.as_mut(), journal, event)?;
     Ok(Navigation::Done(json::text(&part("editorText")).map(String::from)))
 }
 
 /// Runs a command that the user typed, showing its output as it comes.
-fn run_user_bash(terminal: &mut Terminal, extensions: &Extensions, deferred: &mut VecDeque<Action>, leaving: &mut bool, command: &str,
-                 excluded: bool, settings: &Value, cwd: &PathBuf, source: crate::extensions::UserBash) -> Result<Result<Value, String>, &'static str> {
+fn run_user_bash(terminal: &mut Terminal, transport: &mut PrintTransport<'_>, command: &str, excluded: bool, settings: &Value, cwd: &PathBuf,
+                 source: crate::extensions::UserBash) -> Result<Result<Value, String>, &'static str> {
+    let mut deferred = VecDeque::new();
+    let mut leaving = false;
     terminal.begin_run()?;
     terminal.start_bash(command, excluded)?;
     let mut failure = None;
@@ -1506,7 +1678,7 @@ fn run_user_bash(terminal: &mut Terminal, extensions: &Extensions, deferred: &mu
                 match screen.poll() {
                     Ok(None) => break,
                     Ok(Some(Action::Interrupt)) => cancelled = true,
-                    Ok(Some(Action::Exit)) => { *leaving = true; cancelled = true; }
+                    Ok(Some(Action::Exit)) => { leaving = true; cancelled = true; }
                     Ok(Some(Action::Line(line) | Action::FollowUp(line))) if line.trim().is_empty() => (),
                     Ok(Some(Action::Line(line) | Action::FollowUp(line))) if line.trim_start().starts_with('!') => {
                         screen.restore_draft(vec![line]);
@@ -1519,11 +1691,13 @@ fn run_user_bash(terminal: &mut Terminal, extensions: &Extensions, deferred: &mu
             cancelled || Terminal::signal() != 0 || screen.lost()
         };
         match source {
-            crate::extensions::UserBash::Operations(index) => extensions.run_bash_operations(index, command, cwd.to_str().unwrap_or(""),
-                &mut |chunk| on_chunk(chunk), &mut cancel),
+            crate::extensions::UserBash::Operations => transport.with_reach(None, None, |extensions, host| extensions.run_bash_operations(command,
+                cwd.to_str().unwrap_or(""), &mut |chunk| on_chunk(chunk), &mut cancel, host)),
             _ => tools::run_session_bash(command, settings, Some(&mut on_chunk), Some(&mut cancel)),
         }
     };
+    transport.deferred.append(&mut deferred);
+    transport.leaving |= leaving;
     terminal.finish_bash();
     terminal.end_run();
     failure.map_or(Ok(result), Err)
@@ -1532,19 +1706,18 @@ fn run_user_bash(terminal: &mut Terminal, extensions: &Extensions, deferred: &mu
 fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Value, prompts: &[&str], images: Vec<Value>, json_output: bool,
              journal: Option<&mut Journal>, mut trusted: bool,
              interactive: Option<(Terminal, Value, Option<(crate::program_resume::Reporter, PathBuf)>)>,
-             opened: Option<Switch>, next: &mut Option<Switch>) -> Result<Value, &'static str> {
+             opened: Option<Switch>, next: &mut Option<Switch>, extensions: Extensions) -> Result<Value, &'static str> {
     let (mut terminal, mut footer_model, mut resume) = match interactive {
         Some((terminal, model, resume)) => (Some(terminal), model, resume),
         None => (None, Value::Null, None),
     };
-    let (mut session, mut model, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted)?;
+    let (mut session, mut model, mut transport) = open_agent(args, agent_dir, params, settings, json_output, trusted, extensions)?;
     transport.interactive = terminal.is_some();
     if let Some(terminal) = &terminal {
         transport.program_status = Some(terminal.program_status.clone());
         terminal.program_status.borrow_mut().report("idle", "")?;
     }
     let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
-    transport.extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
     let mut memory;
     let journal = match journal {
         Some(journal) => journal,
@@ -1557,9 +1730,13 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     };
     transport.set_session(journal);
     if json_output { write_json(journal.header())?; }
-    extension_session_event(&transport.extensions, journal, "session_start", if opened.is_some() { "resume" } else { "startup" },
-        opened.as_ref().and_then(|switch| switch.previous.as_deref()), json_output)?;
-    let mut sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+    transport.resources = Some(PromptResources::discover(args, agent_dir, &cwd, trusted, None)?);
+    transport.select_tools()?;
+    if terminal.is_none() {
+        transport.tell_session(None, journal, "session_start", if opened.is_some() { "resume" } else { "startup" },
+            opened.as_ref().and_then(|switch| switch.previous.as_deref()))?;
+    }
+    let mut sections = refresh_tools(&mut session, &mut transport)?;
     session.restore(journal.messages());
     let mut thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
     let mut default_thinking = field(settings, "defaultThinkingLevel").map(String::from);
@@ -1576,9 +1753,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         let mut initial = prompts.iter();
         if let Some(terminal) = terminal.as_mut() {
             interactive_title(terminal, journal, &cwd)?;
-            let discovered = PromptResources::discover(args, agent_dir, &cwd, trusted)?;
-            terminal.set_commands(discovered.interactive_commands(&current_settings), &cwd.to_string_lossy());
-            transport.resources = Some(discovered);
+            show_commands(terminal, &transport, &current_settings, &cwd);
             let quiet = json::get(settings, "quietStartup");
             if args.has("--verbose") || !matches!(quiet, Some(Value::Bool(true))) {
                 let details = args.has("--verbose") || json::text(quiet.unwrap_or(&Value::Null)) != Some("header");
@@ -1600,11 +1775,45 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             }
             if let Some(switch) = &opened { terminal.status(switch.notice.clone(), StatusKind::Replace)?; }
             for warning in warnings.iter().filter_map(json::text) { terminal.status(String::from(warning), StatusKind::Warning)?; }
+            transport.tell_session(Some(terminal), journal, "session_start", if opened.is_some() { "resume" } else { "startup" },
+                opened.as_ref().and_then(|switch| switch.previous.as_deref()))?;
         }
+        let mut job = opened.and_then(|switch| switch.job);
+        let mut outcome = job.is_some().then(|| cancelled(false));
         // The model to use after signing in to the first provider, and what to say then.
         let mut signed_in: Option<(Value, String)> = None;
         loop {
+            if let Some(answer) = outcome.take() {
+                if let Some(waiting) = job.take() { job = waiting.answer(&mut transport, terminal.as_mut(), journal, answer)?; }
+            }
+            if std::mem::take(&mut transport.spoken) { session.restore(journal.messages()); }
+            if std::mem::take(&mut transport.extended.tools_changed) { sections = refresh_tools(&mut session, &mut transport)?; }
+            if std::mem::take(&mut transport.extended.model_changed) {
+                if let Some(chosen) = json::get(&transport.params, "plain") {
+                    model = json::get(&transport.params, "requested").cloned().unwrap_or(Value::Null);
+                    footer_model = chosen.clone();
+                }
+                sections = refresh_tools(&mut session, &mut transport)?;
+            }
+            transport.switched = None;
+            if std::mem::take(&mut transport.extended.level_changed) { thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off")); }
+            if let Some(terminal) = terminal.as_mut() {
+                if std::mem::take(&mut transport.extended.commands_changed) { show_commands(terminal, &transport, &current_settings, &cwd); }
+                if std::mem::take(&mut transport.extended.renamed) { interactive_title(terminal, journal, &cwd)?; }
+                if transport.extended.leaving { break; }
+            }
             let settings = &current_settings;
+            if let Some((id, instructions)) = transport.extended.compactions.pop_front() {
+                transport.manual_compaction = true;
+                transport.ledger = terminal.is_some().then(|| (journal.copy(), footer_cwd.clone(), footer_model.clone()));
+                let result = with_screen(&mut terminal, &mut transport, |transport| session.live_compact(journal, &model, instructions.as_deref(), transport))?;
+                transport.manual_compaction = false;
+                let reply = match result { Ok(result) => ("result", result), Err(error) => ("error", Value::Text(error)) };
+                transport.share(journal)?;
+                let _ = transport.call("settled", &object([("id", Value::Text(id)), reply]), terminal.as_mut(), None);
+                transport.settle(journal)?;
+                continue;
+            }
             if let (Some(terminal), Some((resume, launch_cwd))) = (terminal.as_ref(), resume.as_mut()) {
                 let next = if args.resume_flags.is_empty() || *launch_cwd == cwd {
                     interactive_resume_args(args, agent_dir, settings, journal, &cwd)?.map(|mut argv| {
@@ -1617,9 +1826,32 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             let owned;
             let mut cycled: Option<(Value, Option<String>)> = None;
             // Prompts that came too late for the last run, which a failure leaves for the next one.
-            let late = if failed { None } else { transport.waiting.0.pop_front().or_else(|| transport.waiting.1.pop_front()) };
+            let sent = if job.as_ref().is_some_and(|job| job.method != "waitForIdle") { None } else { transport.extended.sent.pop_front() };
+            let custom = sent.as_ref().and_then(|sent| sent.custom.clone());
+            let by_extension = sent.is_some();
+            let late = if by_extension { None } else if failed { None } else { transport.waiting.0.pop_front().or_else(|| transport.waiting.1.pop_front()) };
             let action = if transport.leaving { break } else { transport.deferred.pop_front() };
-            let prompt = if let Some(message) = late {
+            let asked = job.as_ref().filter(|_| !by_extension).map(|job| (job.method.clone(), job.args.clone()));
+            let asked_for = |method: &str| asked.as_ref().filter(|(name, _)| name == method).map(|(_, args)| args);
+            let prompt = if let Some((method, _)) = &asked {
+                if let Some(action) = action { transport.deferred.push_front(action); }
+                match method.as_str() {
+                    "newSession" => "/new",
+                    "reload" => "/reload",
+                    "fork" => "/fork",
+                    "navigateTree" => "/tree",
+                    "switchSession" => "/resume",
+                    _ => {
+                        outcome = Some(Ok(Value::Null));
+                        continue;
+                    }
+                }
+            } else if let Some(Sent { text, images: sent, .. }) = sent {
+                if let Some(action) = action { transport.deferred.push_front(action); }
+                images = sent;
+                owned = text;
+                owned.as_str()
+            } else if let Some(message) = late {
                 if let Some(action) = action { transport.deferred.push_front(action); }
                 owned = crate::agent::message_text(&message);
                 owned.as_str()
@@ -1689,15 +1921,15 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             } else { break; };
             if terminal.is_some() {
                 if Terminal::signal() != 0 || prompt.trim() == "/quit" { break; }
-                if prompt.trim().is_empty() { continue; }
+                if prompt.trim().is_empty() && !by_extension { continue; }
             }
-            if let Some(terminal) = terminal.as_mut() {
+            if let Some(terminal) = terminal.as_mut().filter(|_| !by_extension) {
                 let command = prompt.trim();
                 if command == "/reload" {
                     const RESOURCES: &str = "keybindings, extensions, skills, prompts, themes, and context files";
                     terminal.reload_progress(RESOURCES)?;
                     let reloaded = (|| -> Result<(), &'static str> {
-                        extension_session_event(&transport.extensions, journal, "session_shutdown", "reload", None, json_output)?;
+                        transport.tell_session(Some(terminal), journal, "session_shutdown", "reload", None)?;
                         let override_trust = args.flags.iter().rev()
                             .find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
                             .map(|flag| flag.0 == "--approve");
@@ -1705,10 +1937,10 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         trusted = loaded.trusted;
                         current_settings = Value::Object(loaded.values);
                         transport.settings = current_settings.clone();
-                        transport.extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
-                        let discovered = PromptResources::discover(args, agent_dir, &cwd, trusted)?;
-                        terminal.set_commands(discovered.interactive_commands(&current_settings), &cwd.to_string_lossy());
-                        transport.resources = Some(discovered);
+                        transport.trusted = trusted;
+                        transport.reload_extensions(&cwd, &cwd, true, Some(terminal))?;
+                        transport.resources = Some(PromptResources::discover(args, agent_dir, &cwd, trusted, None)?);
+                        show_commands(terminal, &transport, &current_settings, &cwd);
                         terminal.reload_settings(&current_settings, &read_keybindings(agent_dir));
                         default_thinking = field(&current_settings, "defaultThinkingLevel").map(String::from);
                         default_model = object([("provider", text(field(&current_settings, "defaultProvider").unwrap_or(""))),
@@ -1716,13 +1948,14 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         session.configure(&object([("settings", current_settings.clone())]));
                         transport.codemode_only = json::get(&current_settings, "codemode")
                             .and_then(|codemode| field(codemode, "mode")) == Some("only");
-                        extension_session_event(&transport.extensions, journal, "session_start", "reload", None, json_output)?;
-                        sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+                        transport.tell_session(Some(terminal), journal, "session_start", "reload", None)?;
+                        sections = refresh_tools(&mut session, &mut transport)?;
                         for warning in loaded.warnings {
                             terminal.status(warning, StatusKind::Warning)?;
                         }
                         Ok(())
                     })();
+                    outcome = Some(Ok(Value::Null));
                     match reloaded {
                         Ok(()) => terminal.status(format!("Reloaded {}", RESOURCES), StatusKind::Replace)?,
                         Err(error) => terminal.status(format!("Reload failed: {}", error), StatusKind::Error)?,
@@ -1736,18 +1969,19 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     if !shell_command.is_empty() {
                         let event = object([("type", text("user_bash")), ("command", text(shell_command)),
                             ("excludeFromContext", Value::Bool(excluded)), ("cwd", text(cwd.as_path().to_str().unwrap_or("")))]);
-                        let (actions, supplied) = match transport.extensions.user_bash(&event) {
+                        transport.share(journal)?;
+                        let supplied = transport.with_reach(Some(terminal), None, |extensions, host| extensions.user_bash(&event, host));
+                        transport.settle(journal)?;
+                        let supplied = match supplied {
                             Ok(result) => result,
                             Err(error) => {
                                 terminal.status(error, StatusKind::Error)?;
                                 continue;
                             }
                         };
-                        journal.append_boundary(&actions)?;
                         let result = match supplied {
                             crate::extensions::UserBash::Result(result) => Ok(result),
-                            source => run_user_bash(terminal, &transport.extensions, &mut transport.deferred, &mut transport.leaving,
-                                shell_command, excluded, settings, &cwd, source)?,
+                            source => run_user_bash(terminal, &mut transport, shell_command, excluded, settings, &cwd, source)?,
                         };
                         match result {
                             Ok(result) => {
@@ -1804,7 +2038,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         }
                         set_param(&mut params, "thinkingLevel", text(next_thinking));
                         transport.params = params;
-                        sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+                        sections = refresh_tools(&mut session, &mut transport)?;
                         terminal.status(if let Some(notice) = notice { notice } else if cycled {
                                 let suffix = if thinking == "off" { String::new() } else { format!(" (thinking: {})", thinking) };
                                 format!("Switched to {}{}", field(&selected, "name").unwrap_or(id), suffix)
@@ -1933,6 +2167,22 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     }
                     continue;
                 }
+                if let Some(args) = asked_for("switchSession") {
+                    let path = cwd.join(field(args, "sessionPath").unwrap_or(""));
+                    let (directory, _, _) = session_directories(transport.args, agent_dir, settings, &cwd)?;
+                    match open_from_session(terminal, &mut transport, journal, &directory, &cwd, path.to_str().unwrap_or(""), None) {
+                        Ok(Some(mut switch)) => {
+                            outcome = Some(cancelled(false));
+                            let _ = transport.call("invalidate", &Value::Null, None, None);
+                            switch.job = job.take();
+                            *next = Some(switch);
+                            break;
+                        }
+                        Ok(None) => outcome = Some(cancelled(true)),
+                        Err(error) => outcome = Some(Err(error)),
+                    }
+                    continue;
+                }
                 if command == "/resume" {
                     let (directory, root, custom) = session_directories(args, agent_dir, settings, &cwd)?;
                     let scope = crate::session_selector::Scope { directory: &directory, root: &root,
@@ -1941,7 +2191,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     let picked = crate::session_selector::select(terminal, &scope, Some(&mut *journal))?;
                     if journal.name() != named.as_deref() { interactive_title(terminal, journal, &cwd)?; }
                     if let Some(path) = picked {
-                        match open_from_session(terminal, &transport.extensions, journal, &directory, &cwd, &path, None) {
+                        match open_from_session(terminal, &mut transport, journal, &directory, &cwd, &path, None) {
                             Ok(Some(switch)) => { *next = Some(switch); break; }
                             Ok(None) => terminal.status(String::from("Resume cancelled"), StatusKind::Replace)?,
                             Err(error) => terminal.status(format!("Failed to resume session: {}", error), StatusKind::Error)?,
@@ -1963,7 +2213,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     let source = if let (Some(relative), Some(home)) = (input.strip_prefix("~/"), env::home_dir()) { home.join(relative) }
                         else { cwd.join(input) };
                     let source = tools::normalize_absolute_find_root(source.to_str().ok_or("Invalid session path")?);
-                    match open_from_session(terminal, &transport.extensions, journal, &directory, &cwd, &source, Some(input)) {
+                    match open_from_session(terminal, &mut transport, journal, &directory, &cwd, &source, Some(input)) {
                         Ok(Some(switch)) => { *next = Some(switch); break; }
                         Ok(None) => terminal.status(String::from("Import cancelled"), StatusKind::Replace)?,
                         Err(error) => terminal.status(format!("Failed to import session: {}", error), StatusKind::Error)?,
@@ -1975,7 +2225,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         let normalized = session_file::sanitize_name(name);
                         journal.set_name(&normalized)?;
                         let event = object([("type", text("session_info_changed")), ("name", text(&normalized))]);
-                        extension_event(&transport.extensions, journal, event, false, false)?;
+                        transport.tell(Some(terminal), journal, event)?;
                         interactive_title(terminal, journal, &cwd)?;
                         if normalized != name {
                             terminal.status(format!("Session name was normalized from {} to {}",
@@ -2094,8 +2344,11 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     continue;
                 }
                 if matches!(command, "/clone" | "/fork") {
-                    let at = command == "/clone";
-                    let target = if at {
+                    let wanted = asked_for("fork");
+                    let at = command == "/clone" || wanted.and_then(|args| field(args, "position")) == Some("at");
+                    let target = if let Some(args) = wanted {
+                        String::from(field(args, "entryId").unwrap_or(""))
+                    } else if at {
                         let Some(leaf) = journal.leaf_entry().and_then(|entry| field(entry, "id")) else {
                             terminal.status(String::from("Nothing to clone yet"), StatusKind::Replace)?;
                             continue;
@@ -2116,8 +2369,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         String::from(candidates[index].0)
                     };
                     let forked: Result<Option<Option<String>>, &'static str> = (|| {
-                        if extension_event(&transport.extensions, journal, object([("type", text("session_before_fork")),
-                            ("entryId", text(&target)), ("position", text(if at { "at" } else { "before" }))]), true, false)? {
+                        if transport.vetoed(Some(terminal), journal, object([("type", text("session_before_fork")),
+                            ("entryId", text(&target)), ("position", text(if at { "at" } else { "before" }))]))? {
                             return Ok(None);
                         }
                         let id = crate::session_file::new_id()?;
@@ -2127,14 +2380,19 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         } else { None };
                         let (next, draft) = journal.fork_for_rpc(Some(&target), at, directory.as_ref(), id.trim())?;
                         let target = next.path().as_path().to_str().filter(|path| !path.is_empty());
-                        extension_session_event(&transport.extensions, journal, "session_shutdown", "fork", target, false)?;
+                        transport.tell_session(Some(terminal), journal, "session_shutdown", "fork", target)?;
                         *journal = next;
                         transport.set_session(journal);
-                        extension_session_event(&transport.extensions, journal, "session_start", "fork", previous.as_deref(), false)?;
+                        transport.reload_extensions(&cwd, &cwd, false, Some(terminal))?;
+                        transport.select_tools()?;
+                        transport.tell_session(Some(terminal), journal, "session_start", "fork", previous.as_deref())?;
                         session.restore(journal.messages());
-                        sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+                        sections = refresh_tools(&mut session, &mut transport)?;
                         Ok(Some(draft))
                     })();
+                    if wanted.is_some() {
+                        outcome = Some(match &forked { Ok(forked) => cancelled(forked.is_none()), Err(error) => Err(String::from(*error)) });
+                    }
                     match forked {
                         Ok(Some(draft)) => {
                             interactive_title(terminal, journal, &cwd)?;
@@ -2175,6 +2433,30 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 }
             }
             let command = prompt.trim();
+            if let Some(args) = asked_for("navigateTree") {
+                let id = field(args, "targetId").unwrap_or("");
+                let Some(preparation) = journal.prepare_tree_navigation(id) else {
+                    outcome = Some(Err(format!("Entry {} not found", id)));
+                    continue;
+                };
+                let target = Target { id: String::from(id), preparation, summarize: matches!(json::get(args, "summarize"), Some(Value::Bool(true))),
+                    instructions: field(args, "customInstructions").map(String::from) };
+                outcome = Some(match navigate(&mut terminal, &mut transport, &mut session, journal, &model, &target)? {
+                    Navigation::Done(draft) => {
+                        sections = refresh_tools(&mut session, &mut transport)?;
+                        if let Some(terminal) = terminal.as_mut() {
+                            terminal.clear_conversation();
+                            for message in journal.messages() { render_interactive_message(terminal, message, true)?; }
+                            if let Some(draft) = draft.filter(|draft| !draft.is_empty() && !terminal.has_draft()) { terminal.set_draft(draft); }
+                            terminal.status(String::from("Navigated to selected point"), StatusKind::Replace)?;
+                        }
+                        cancelled(false)
+                    }
+                    Navigation::Stopped | Navigation::Cancelled => cancelled(true),
+                    Navigation::Failed(error) => Err(error),
+                });
+                continue;
+            }
             if terminal.is_some() && command == "/tree" {
                 if journal.entries().is_empty() {
                     terminal.as_mut().unwrap().status(String::from("No entries in session"), StatusKind::Replace)?;
@@ -2184,7 +2466,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 while let Some(target) = choose_entry(terminal.as_mut().unwrap(), journal, settings, chosen.take())? {
                     match navigate(&mut terminal, &mut transport, &mut session, journal, &model, &target)? {
                         Navigation::Done(draft) => {
-                            sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+                            sections = refresh_tools(&mut session, &mut transport)?;
                             let terminal = terminal.as_mut().unwrap();
                             terminal.clear_conversation();
                             for message in journal.messages() { render_interactive_message(terminal, message, true)?; }
@@ -2224,13 +2506,12 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 }
             }
             if transport.mcp_tools.refresh_changed_tools() {
-                sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+                sections = refresh_tools(&mut session, &mut transport)?;
             }
-            let builtin_new = terminal.is_some() && prompt.trim() == "/new";
-            let mut replaced = false;
-            let mut new_session = |options: &Value| {
-                if extension_before_switch(&transport.extensions, journal, "new", None, json_output)? {
-                    return Ok(true);
+            if let Some(options) = asked_for("newSession").or((terminal.is_some() && prompt.trim() == "/new").then_some(&Value::Null)) {
+                if transport.vetoed_switch(terminal.as_mut(), journal, "new", None)? {
+                    outcome = Some(cancelled(true));
+                    continue;
                 }
                 let id = crate::session_file::new_id()?;
                 let previous = journal.path().as_path().to_str().filter(|path| !path.is_empty()).map(String::from);
@@ -2238,41 +2519,64 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     let (directory, _, _) = session_directories(args, agent_dir, settings, &cwd)?;
                     Journal::pending(&directory, id.trim())?
                 } else { Journal::in_memory(id.trim())? };
-                if let Some(parent) = field(options, "parentSession").filter(|parent| !parent.is_empty()) {
-                    next.set_parent_session(parent);
-                }
+                if let Some(parent) = field(options, "parentSession").filter(|parent| !parent.is_empty()) { next.set_parent_session(parent); }
                 if let (Some(provider), Some(id)) = (field(&model, "provider"), field(&model, "id")) { next.append_model(provider, id)?; }
                 next.append_thinking_level(thinking.as_str())?;
-                let target = next.path().as_path().to_str().filter(|path| !path.is_empty());
-                extension_session_event(&transport.extensions, journal, "session_shutdown", "new", target, json_output)?;
+                let target = next.path().as_path().to_str().filter(|path| !path.is_empty()).map(String::from);
+                transport.tell_session(terminal.as_mut(), journal, "session_shutdown", "new", target.as_deref())?;
                 *journal = next;
                 state = Value::Null;
-                extension_session_event(&transport.extensions, journal, "session_start", "new", previous.as_deref(), json_output)?;
-                session.restore(journal.messages());
-                replaced = true;
-                Ok(false)
-            };
-            let handled = if builtin_new {
-                new_session(&Value::Null)?;
-                true
-            } else {
-                transport.extensions.command(prompt, &mut new_session)?
-            };
-            if replaced {
                 transport.set_session(journal);
+                transport.reload_extensions(&cwd, &cwd, false, terminal.as_mut())?;
+                transport.select_tools()?;
+                session.restore(journal.messages());
                 if let Some(terminal) = terminal.as_mut() {
                     interactive_title(terminal, journal, &cwd)?;
-                    terminal.new_session(builtin_new)?;
+                    terminal.new_session(job.is_none())?;
                 }
-            }
-            if handled {
-                sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+                transport.tell_session(terminal.as_mut(), journal, "session_start", "new", previous.as_deref())?;
+                sections = refresh_tools(&mut session, &mut transport)?;
+                outcome = Some(cancelled(false));
                 continue;
             }
-            let prompt = if prompt.starts_with('/') {
-                if transport.resources.is_none() { transport.resources = Some(PromptResources::discover(args, agent_dir, &cwd, trusted)?); }
-                transport.resources.as_ref().unwrap().expand(prompt)?
-            } else { String::from(prompt) };
+            if job.is_some() {
+                outcome = Some(Err(String::from("Not supported in this mode")));
+                continue;
+            }
+            if !by_extension {
+                transport.share(journal)?;
+                let step = transport.with_reach(terminal.as_mut(), None, |extensions, host| extensions.command(prompt, host));
+                transport.settle(journal)?;
+                match step {
+                    Ok(None) => (),
+                    Ok(Some(step)) => {
+                        job = Job::next(transport.extensions.clone(), step);
+                        continue;
+                    }
+                    Err(error) => {
+                        crate::write(2, &format!("Extension error: {}\n", error));
+                        continue;
+                    }
+                }
+            }
+            let mut prompt = String::from(prompt);
+            if custom.is_none() && transport.extensions.handles("input") {
+                let mut event = object([("type", text("input")), ("text", text(&prompt)), ("source", text(if by_extension { "extension" } else { "interactive" }))]);
+                if !images.is_empty() { set_param(&mut event, "images", Value::Array(images.clone())); }
+                let decided = transport.tell(terminal.as_mut(), journal, event)?;
+                match field(&decided, "action") {
+                    Some("handled") => { images.clear(); continue; }
+                    Some("transform") => {
+                        prompt = String::from(field(&decided, "text").unwrap_or(""));
+                        if let Some(Value::Array(changed)) = json::get(&decided, "images") { images = changed.clone(); }
+                    }
+                    _ => (),
+                }
+                if transport.spoken { session.restore(journal.messages()); }
+            }
+            let prompt = if prompt.starts_with('/') && !by_extension {
+                transport.resources.as_ref().unwrap().expand(&prompt)?
+            } else { prompt };
             if let Some(terminal) = terminal.as_mut() {
                 if matches!(model, Value::Null) {
                     terminal.status(format!("No API key found for the selected model.\n\n{}", login_help()), StatusKind::Error)?;
@@ -2281,10 +2585,13 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 transport.status_session_name = String::from(journal.name().unwrap_or(""));
                 transport.ledger = Some((journal.copy(), footer_cwd.clone(), footer_model.clone()));
             }
-            let options = object([("textBlock", Value::Bool(true)), ("systemSections", sections.clone()),
+            let mut options = object([("textBlock", Value::Bool(true)), ("systemSections", sections.clone()),
                 ("images", Value::Array(std::mem::take(&mut images)))]);
+            if let Some(custom) = custom { set_param(&mut options, "customMessage", custom); }
+            transport.share(journal)?;
             state = with_screen(&mut terminal, &mut transport, |transport| session.live_prompt(
                 &Value::Array(vec![Value::Text(prompt), options]), &model, thinking.as_str(), transport, Some(&mut *journal)))??;
+            transport.settle(journal)?;
             failed = session.messages().last().is_some_and(|message| field(message, "stopReason") == Some("error"));
         }
         Ok(state)
@@ -2300,8 +2607,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     } else if terminal.is_some() {
         Terminal::bound_cleanup(terminal_lost);
     }
-    let shutdown = extension_session_event(&transport.extensions, journal, "session_shutdown",
-        if next.is_some() { "resume" } else { "quit" }, next.as_ref().map(|switch| switch.path.as_str()), json_output);
+    let shutdown = transport.tell_session(terminal.as_mut(), journal, "session_shutdown",
+        if next.is_some() { "resume" } else { "quit" }, next.as_ref().map(|switch| switch.path.as_str()));
     if terminal_lost { return Err("Terminal lost"); }
     let state: Value = state?;
     shutdown?;
@@ -2330,7 +2637,7 @@ fn last_assistant_reply(messages: &[Value]) -> Option<String> {
     None
 }
 
-fn render_interactive_message(terminal: &mut Terminal, message: Value, populate_history: bool) -> Result<(), &'static str> {
+pub fn render_interactive_message(terminal: &mut Terminal, message: Value, populate_history: bool) -> Result<(), &'static str> {
     match field(&message, "role") {
         Some("compactionSummary") => terminal.summary(Some(footer_number::<u64>(&message, "tokensBefore").unwrap_or(0)),
             field(&message, "summary").unwrap_or("")),
@@ -2361,7 +2668,7 @@ fn render_interactive_message(terminal: &mut Terminal, message: Value, populate_
 }
 
 /// Prepares to open another session, asking what to do if its directory is gone. `import` copies the file first.
-fn open_from_session(terminal: &mut Terminal, extensions: &Extensions, journal: &mut Journal, directory: &PathBuf, cwd: &PathBuf,
+fn open_from_session(terminal: &mut Terminal, transport: &mut PrintTransport<'_>, journal: &mut Journal, directory: &PathBuf, cwd: &PathBuf,
                      path: &str, import: Option<&str>) -> Result<Option<Switch>, String> {
     let source = PathBuf::from(path);
     if !source.is_file() {
@@ -2395,13 +2702,13 @@ fn open_from_session(terminal: &mut Terminal, extensions: &Extensions, journal: 
         target.path().clone()
     } else { source.clone() };
     let opened = String::from(opened.to_str().ok_or("Invalid session path")?);
-    if extension_before_switch(extensions, journal, "resume", Some(&opened), false)? {
+    if transport.vetoed_switch(Some(terminal), journal, "resume", Some(&opened))? {
         // An extension vetoed the switch, so leave no copy behind.
         if fork.is_some() || (import.is_some() && opened != path) { let _ = fs::remove_file(&opened); }
         return Ok(None);
     }
     let previous = journal.path().to_str().filter(|path| !path.is_empty()).map(String::from);
-    Ok(Some(Switch { path: opened, previous, here: choice == Some(0), notice }))
+    Ok(Some(Switch { path: opened, previous, here: choice == Some(0), notice, job: None, extensions: transport.extensions.clone() }))
 }
 
 fn path_command_argument<'a>(text: &'a str, command: &str) -> Option<&'a str> {
@@ -2628,7 +2935,7 @@ fn interactive_resume_command(args: &Args<'_>, agent_dir: &PathBuf, settings: &V
     Ok(Some(quoted.join(" ")))
 }
 
-fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>, &str>) -> Result<(), &'static str> {
+pub fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>, &str>) -> Result<(), &'static str> {
     let mut fields = Vec::new();
     if let Some(id) = id { fields.push((String::from("id"), id.clone())); }
     fields.push((String::from("type"), text("response")));
@@ -2642,20 +2949,26 @@ fn rpc_response(id: Option<&Value>, command: &str, result: Result<Option<Value>,
     write_json(&Value::Object(fields))
 }
 
-struct PromptResources {
+pub struct PromptResources {
     prompts: Value,
     skills: Value,
 }
 
 impl PromptResources {
-fn discover(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, trusted: bool) -> Result<Self, &'static str> {
+fn discover(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, trusted: bool, extended: Option<&Value>) -> Result<Self, &'static str> {
+    let found = |name: &str| extended.and_then(|extended| json::get(extended, name)).cloned().unwrap_or(Value::Null);
     let paths = |name| Value::Array(args.flags.iter().filter(|flag| flag.0 == name)
         .filter_map(|flag| flag.1).map(text).collect());
     let params = object([("agentDir", text(agent_dir.as_path().to_str().ok_or("Invalid agent directory")?)),
         ("cwd", text(cwd.as_path().to_str().ok_or("Invalid working directory")?)),
         ("noPromptTemplates", Value::Bool(args.has("--no-prompt-templates"))),
         ("noSkills", Value::Bool(args.has("--no-skills"))),
-        ("promptPaths", paths("--prompt-template")), ("skillPaths", paths("--skill"))]);
+        ("promptPaths", paths("--prompt-template")), ("skillPaths", paths("--skill")),
+        ("extensionPromptPaths", found("promptPaths")), ("extensionSkillPaths", found("skillPaths"))]);
+    let mut params = params;
+    if let (Value::Object(fields), Ok(base)) = (&mut params, std::env::current_dir()) {
+        fields.push((String::from("temporaryPackages"), Value::Array(crate::extensions::named_packages(args, &base))));
+    }
     let (global, project) = config::resource_settings(agent_dir, cwd, trusted);
     let prompts = json::get(&skill_resources::discover_prompts(&params, trusted, &global, &project)?, "prompts")
         .cloned().unwrap_or(Value::Null);
@@ -2728,32 +3041,92 @@ fn interactive_commands(&self, settings: &Value) -> Vec<crate::select_list::Item
 }
 }
 
-fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: &mut PrintTransport,
-           initial_id: &str, agent_dir: &PathBuf, mut path: Option<String>, journal: &mut Journal,
+fn run_rpc<'b>(args: &'b Args<'b>, session: &mut Session, mut model: Value, transport: &mut PrintTransport<'b>,
+           initial_id: &str, agent_dir: &'b PathBuf, mut path: Option<String>, journal: &mut Journal,
            mut settings: Value, mut trusted: bool) -> Result<u8, &'static str> {
     let mut cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
     let mut active_id = String::from(initial_id);
     let extension_base = cwd.clone();
-    transport.extensions = Extensions::load(args, agent_dir, &cwd, &extension_base, trusted)?;
-    transport.rpc = Some(RpcInput::new(PromptResources::discover(args, agent_dir, &cwd, trusted)?));
-    extension_session_event(&transport.extensions, journal, "session_start", "startup", None, true)?;
-    let mut sections = refresh_tools(args, agent_dir, session, transport)?;
+    transport.rpc = Some(RpcInput::new(PromptResources::discover(args, agent_dir, &cwd, trusted, None)?));
+    transport.select_tools()?;
+    transport.set_session(journal);
+    if let Some(rpc) = transport.rpc.as_mut() { rpc.starting = true; }
+    transport.tell_session(None, journal, "session_start", "startup", None)?;
+    if let Some(rpc) = transport.rpc.as_mut() { rpc.starting = false; }
+    let mut sections = refresh_tools(session, transport)?;
     let mut scoped = take_list(&mut transport.params, "scopedModels");
     take_list(&mut transport.params, "startupWarnings");
+    let mut job: Option<Job> = None;
+    let mut outcome: Option<Result<Value, String>> = None;
+    // The prompt whose command still runs.
+    let mut commanded: Option<Value> = None;
     loop {
-        let Some(line) = transport.rpc.as_mut().unwrap().next()? else {
-            extension_session_event(&transport.extensions, journal, "session_shutdown", "quit", None, true)?;
-            return Ok(0);
-        };
-        if line.trim().is_empty() { continue; }
-        let Ok(request) = json::parse_record(line.as_str()) else {
-            rpc_response(None, "parse", Err("Failed to parse command"))?;
+        if let Some(answer) = outcome.take() {
+            if let Some(waiting) = job.take() { job = waiting.answer(transport, None, journal, answer)?; }
+        }
+        if job.is_none() {
+            if let Some(request) = commanded.take() {
+                rpc_response(json::get(&request, "id"), "prompt", Ok(Some(object([("disposition", text("handled"))]))))?;
+            }
+        }
+        if std::mem::take(&mut transport.spoken) { session.restore(journal.messages()); }
+        if std::mem::take(&mut transport.extended.model_changed) {
+            if let Some(chosen) = json::get(&transport.params, "plain") { model = chosen.clone(); }
+            transport.extended.tools_changed = true;
+        }
+        transport.switched = None;
+        if std::mem::take(&mut transport.extended.tools_changed) { sections = refresh_tools(session, transport)?; }
+        if let Some((id, instructions)) = transport.extended.compactions.pop_front() {
+            transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, &model, active_id.as_str(), path.as_deref(), journal, false, 0));
+            let result = session.live_compact(journal, &model, instructions.as_deref(), transport);
+            transport.rpc.as_mut().unwrap().state = None;
+            let reply = match result { Ok(result) => ("result", result), Err(error) => ("error", Value::Text(error)) };
+            transport.share(journal)?;
+            let _ = transport.call("settled", &object([("id", Value::Text(id)), reply]), None, None);
+            transport.settle(journal)?;
             continue;
+        }
+        // Whoever waits for the agent also waits for what it was sent before.
+        let sent_first = !transport.extended.sent.is_empty() && job.as_ref().is_none_or(|job| job.method == "waitForIdle");
+        let asked = job.as_ref().filter(|_| !sent_first).map(|job| (job.method.clone(), job.args.clone()));
+        let sent = if !sent_first { None } else { transport.extended.sent.pop_front() };
+        let by_extension = sent.is_some();
+        let custom = sent.as_ref().and_then(|sent| sent.custom.clone());
+        let request = if let Some((method, given)) = &asked {
+            let mut request = given.clone();
+            let kind = match method.as_str() { "newSession" => "new_session", "fork" => "fork", "switchSession" => "switch_session", other => other };
+            if !matches!(request, Value::Object(_)) { request = object([]); }
+            set_param(&mut request, "type", text(kind));
+            request
+        } else if let Some(Sent { text: prompt, images, .. }) = sent {
+            let mut request = object([("type", text("prompt")), ("message", Value::Text(prompt))]);
+            if !images.is_empty() { set_param(&mut request, "images", Value::Array(images)); }
+            request
+        } else {
+            let line = if transport.extended.leaving { None } else { transport.rpc.as_mut().unwrap().next()? };
+            let Some(line) = line else {
+                transport.tell_session(None, journal, "session_shutdown", "quit", None)?;
+                return Ok(0);
+            };
+            if line.trim().is_empty() { continue; }
+            let Ok(request) = json::parse_record(line.as_str()) else {
+                rpc_response(None, "parse", Err("Failed to parse command"))?;
+                continue;
+            };
+            request
         };
         let id = json::get(&request, "id");
         let command = field(&request, "type").unwrap_or("undefined");
+        // Answers the client, or the extension that asked.
+        let mut finish = |result: Result<Option<Value>, String>| -> Result<(), &'static str> {
+            if asked.is_some() {
+                outcome = Some(result.map(|result| result.unwrap_or(Value::Null)));
+                return Ok(());
+            }
+            match &result { Ok(result) => rpc_response(id, command, Ok(result.clone())), Err(error) => rpc_response(id, command, Err(error)) }
+        };
         if matches!(command, "get_tools" | "prompt") && transport.mcp_tools.refresh_changed_tools() {
-            sections = refresh_tools(args, agent_dir, session, transport)?;
+            sections = refresh_tools(session, transport)?;
         }
         let pending = {
             let rpc = transport.rpc.as_ref().unwrap();
@@ -2765,23 +3138,99 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                 ("active", Value::Array(transport.active_tools.clone())),
                 ("systemPrompt", text(&prompt_text(&sections))),
             ]))))?,
-            "get_commands" => rpc_response(id, command, Ok(Some(transport.rpc.as_ref().unwrap().resources.commands())))?,
+            "waitForIdle" => finish(Ok(None))?,
+            "reload" => {
+                transport.tell_session(None, journal, "session_shutdown", "reload", None)?;
+                let override_trust = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve")).map(|flag| flag.0 == "--approve");
+                let loaded = config::load(agent_dir, &cwd, override_trust);
+                trusted = loaded.trusted;
+                settings = Value::Object(loaded.values);
+                transport.trusted = trusted;
+                transport.settings = settings.clone();
+                transport.reload_extensions(&cwd, &extension_base, true, None)?;
+                transport.rpc.as_mut().unwrap().resources = PromptResources::discover(args, agent_dir, &cwd, trusted, None)?;
+                session.configure(&object([("settings", settings.clone())]));
+                transport.select_tools()?;
+                transport.tell_session(None, journal, "session_start", "reload", None)?;
+                sections = refresh_tools(session, transport)?;
+                finish(Ok(None))?;
+            }
+            "navigateTree" => {
+                let target = field(&request, "targetId").unwrap_or("");
+                let Some(preparation) = journal.prepare_tree_navigation(target) else {
+                    finish(Err(format!("Entry {} not found", target)))?;
+                    continue;
+                };
+                let target = Target { id: String::from(target), preparation, summarize: matches!(json::get(&request, "summarize"), Some(Value::Bool(true))),
+                    instructions: field(&request, "customInstructions").map(String::from) };
+                match navigate(&mut None, transport, session, journal, &model, &target)? {
+                    Navigation::Done(_) => {
+                        sections = refresh_tools(session, transport)?;
+                        finish(cancelled(false).map(Some))?;
+                    }
+                    Navigation::Stopped | Navigation::Cancelled => finish(cancelled(true).map(Some))?,
+                    Navigation::Failed(error) => finish(Err(error))?,
+                }
+            }
+            "get_commands" => {
+                let mut commands: Vec<Value> = transport.extensions.commands().iter().map(|command| {
+                    let part = |key: &str| json::get(command, key).cloned().unwrap_or(Value::Null);
+                    object([("name", part("name")), ("description", part("description")), ("source", text("extension")), ("sourceInfo", part("sourceInfo"))])
+                }).collect();
+                if let Value::Array(known) = transport.command_list() { commands.extend(known); }
+                rpc_response(id, command, Ok(Some(object([("commands", Value::Array(commands))]))))?;
+            }
             "prompt" => {
                 let Some(prompt) = field(&request, "message") else {
                     rpc_response(id, command, Err("Expected a prompt message"))?;
                     continue;
                 };
-                let options = match rpc_prompt_options(&request, Some(&sections)) {
+                let mut options = match rpc_prompt_options(&request, Some(&sections)) {
                     Ok(options) => options,
                     Err(error) => { rpc_response(id, command, Err(error))?; continue; }
                 };
-                let prompt = transport.rpc.as_ref().unwrap().resources.expand(prompt)?;
-                rpc_response(id, command, Ok(Some(object([("disposition", text("started"))]))))?;
+                if !by_extension {
+                    transport.share(journal)?;
+                    let step = transport.with_reach(None, None, |extensions, host| extensions.command(prompt, host));
+                    transport.settle(journal)?;
+                    match step {
+                        Ok(None) => (),
+                        Ok(Some(step)) => {
+                            job = Job::next(transport.extensions.clone(), step);
+                            commanded = Some(request.clone());
+                            continue;
+                        }
+                        Err(error) => { rpc_response(id, command, Err(error.as_str()))?; continue; }
+                    }
+                }
+                let mut prompt = String::from(prompt);
+                if custom.is_none() && transport.extensions.handles("input") {
+                    let mut event = object([("type", text("input")), ("text", text(&prompt)), ("source", text(if by_extension { "extension" } else { "rpc" }))]);
+                    if let Some(images) = json::get(&options, "images") { set_param(&mut event, "images", images.clone()); }
+                    let decided = transport.tell(None, journal, event)?;
+                    match field(&decided, "action") {
+                        Some("handled") => {
+                            if !by_extension { rpc_response(id, command, Ok(Some(object([("disposition", text("handled"))]))))?; }
+                            continue;
+                        }
+                        Some("transform") => {
+                            prompt = String::from(field(&decided, "text").unwrap_or(""));
+                            if let Some(images) = json::get(&decided, "images") { set_param(&mut options, "images", images.clone()); }
+                        }
+                        _ => (),
+                    }
+                    if std::mem::take(&mut transport.spoken) { session.restore(journal.messages()); }
+                }
+                if let Some(custom) = custom { set_param(&mut options, "customMessage", custom); }
+                let prompt = if by_extension { prompt } else { transport.rpc.as_ref().unwrap().resources.expand(&prompt)? };
+                if !by_extension { rpc_response(id, command, Ok(Some(object([("disposition", text("started"))]))))?; }
+                transport.share(journal)?;
                 transport.rpc.as_mut().unwrap().state = Some(rpc_state(session, &model, active_id.as_str(), path.as_deref(),
                     journal, true, pending));
                 session.live_prompt(&Value::Array(vec![Value::Text(prompt), options]), &model,
                     &String::from(journal.thinking_level().unwrap_or("off")), transport,
-                    Some(journal))?;
+                    Some(&mut *journal))?;
+                transport.settle(journal)?;
                 let input = transport.rpc.as_mut().unwrap();
                 input.state = None;
                 for abort in input.aborts.drain(..) { rpc_response(abort.as_ref(), "abort", Ok(None))?; }
@@ -2843,7 +3292,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                         field(&next_model, "id").ok_or("No model selected")?)?;
                     if thinking != previous.as_str() { journal.append_thinking_level(thinking)?; }
                     transport.params = params;
-                    sections = refresh_tools(args, agent_dir, session, transport)?;
+                    sections = refresh_tools(session, transport)?;
                     model = next_model;
                     if command == "set_model" { return Ok(Some(model.clone())); }
                     Ok(Some(object([("model", model.clone()), ("thinkingLevel", text(thinking)), ("isScoped", Value::Bool(!scoped.is_empty()))])))
@@ -2854,10 +3303,11 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                 }
             }
             "switch_session" | "import_session" => {
+                let mut ended = false;
                 let replacement = (|| {
                     let source_path = absolute_path(field(&request, "sessionPath").ok_or("Expected a session path")?, &cwd)?;
                     let source_name = source_path.as_path().to_str().ok_or("Invalid session path")?;
-                    if command == "switch_session" && extension_before_switch(&transport.extensions, journal, "resume", Some(source_name), true)? {
+                    if command == "switch_session" && transport.vetoed_switch(None, journal, "resume", Some(source_name))? {
                         return Ok(Some(object([("cancelled", Value::Bool(true))])));
                     }
                     let (mut next, imported) = if command == "import_session" {
@@ -2878,26 +3328,30 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                     let override_trust = args.flags.iter().rev().find(|flag| matches!(flag.0, "--approve" | "--no-approve"))
                         .map(|flag| flag.0 == "--approve");
                     let loaded = config::load(agent_dir, &target, override_trust);
-                    let resources = PromptResources::discover(args, agent_dir, &target, loaded.trusted)?;
-                    let next_extensions = if target != cwd {
-                        Some(Extensions::load(args, agent_dir, &target, &extension_base, loaded.trusted)?)
-                    } else { None };
-                    let next_settings = Value::Object(loaded.values);
-                    let mut warnings = Vec::new();
-                    let (mut params, next_model) = choose_model(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()), false, &mut warnings)?;
-                    for warning in warnings { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
-                    let next_scope = take_list(&mut params, "scopedModels");
-                    let thinking = initial_thinking(args, &next_settings, &next_model, Some(&next), &params);
+                    let resources = PromptResources::discover(args, agent_dir, &target, loaded.trusted, None)?;
                     let import_directory = if imported.is_some() {
                         Some(session_directories(args, agent_dir, &settings, &cwd)?.0)
                     } else { None };
+                    if let (Some(raw), Some(directory)) = (imported.as_deref(), import_directory.as_ref()) {
+                        next.import_into(directory, raw)?;
+                    }
+                    let target_path = String::from(next.path().as_path().to_str().ok_or("Invalid session path")?);
+                    transport.tell_session(None, journal, "session_shutdown", "resume", Some(target_path.as_str()))?;
+                    ended = true;
+                    let _ = transport.call("invalidate", &Value::Null, None, None);
+                    let (next_extensions, providers, problems) = load_extensions(args, agent_dir, &target, &extension_base, loaded.trusted, "rpc", Some(&transport.extensions))?;
+                    next_extensions.set_flags(&args.unknown);
+                    for Problem { path, error } in problems { crate::write(2, &format!("Error: Failed to load extension \"{}\": {}\n", path, error)); }
+                    let next_settings = Value::Object(loaded.values);
+                    let mut warnings = Vec::new();
+                    let (mut params, next_model) = choose_model(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()), false, Some(&providers), &mut warnings)?;
+                    for warning in warnings { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
+                    let next_scope = take_list(&mut params, "scopedModels");
+                    let thinking = initial_thinking(args, &next_settings, &next_model, Some(&next), &params);
                     set_param(&mut params, "thinkingLevel", text(thinking));
                     env::set_current_dir(&target).map_err(|_| "Could not change session working directory")?;
-                    let prepared: Result<(Session, Value, PrintTransport), &'static str> = (|| {
-                        let opened = open_agent(args, agent_dir, params, &next_settings, true, loaded.trusted)?;
-                        if let (Some(raw), Some(directory)) = (imported.as_deref(), import_directory.as_ref()) {
-                            next.import_into(directory, raw)?;
-                        }
+                    let prepared: Result<(Session, Value, PrintTransport<'b>), &'static str> = (|| {
+                        let opened = open_agent(args, agent_dir, params, &next_settings, true, loaded.trusted, next_extensions)?;
                         if next.model().is_none() {
                             next.append_model(field(&next_model, "provider").ok_or("No provider selected")?,
                                 field(&next_model, "id").ok_or("No model selected")?)?;
@@ -2912,7 +3366,6 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                             return Err(String::from(error));
                         }
                     };
-                    let target_path = String::from(next.path().as_path().to_str().ok_or("Invalid session path")?);
                     next_session.restore(next.messages());
                     next_transport.rpc = transport.rpc.take();
                     if let Some(input) = next_transport.rpc.as_mut() {
@@ -2921,8 +3374,6 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                         input.follow_up.clear();
                     }
                     for warning in &loaded.warnings { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
-                    extension_session_event(&transport.extensions, journal, "session_shutdown", "resume", Some(target_path.as_str()), true)?;
-                    next_transport.extensions = next_extensions.unwrap_or_else(|| std::mem::take(&mut transport.extensions));
                     let previous = path.take();
                     *session = next_session;
                     *transport = next_transport;
@@ -2934,14 +3385,18 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                     cwd = target;
                     active_id = next_id;
                     path = Some(target_path);
-                    extension_session_event(&transport.extensions, journal, "session_start", "resume", previous.as_deref(), true)?;
-                    sections = refresh_tools(args, agent_dir, session, transport)?;
+                    transport.set_session(journal);
+                    transport.select_tools()?;
+                    transport.tell_session(None, journal, "session_start", "resume", previous.as_deref())?;
+                    sections = refresh_tools(session, transport)?;
                     Ok(Some(object([("cancelled", Value::Bool(false))])))
                 })();
-                match replacement {
-                    Ok(result) => rpc_response(id, command, Ok(result))?,
-                    Err(message) => rpc_response(id, command, Err(message.as_str()))?,
+                if ended && replacement.is_err() {
+                    // The session before goes on, and so must its extensions.
+                    transport.reload_extensions(&cwd, &extension_base, false, None)?;
+                    sections = refresh_tools(session, transport)?;
                 }
+                finish(replacement)?;
             }
             "new_session" | "fork" | "clone" => {
                 let replacement = (|| {
@@ -2950,12 +3405,12 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                     } else { None };
                     let at = command == "clone" || field(&request, "position") == Some("at");
                     let cancelled = if command == "new_session" {
-                        extension_before_switch(&transport.extensions, journal, "new", None, true)?
+                        transport.vetoed_switch(None, journal, "new", None)?
                     } else {
                         let entry = target.or_else(|| journal.leaf_entry().and_then(|entry| field(entry, "id")))
                             .ok_or("Cannot clone session: no current entry selected")?;
-                        extension_event(&transport.extensions, journal, object([("type", text("session_before_fork")),
-                            ("entryId", text(entry)), ("position", text(if at { "at" } else { "before" }))]), true, true)?
+                        let event = object([("type", text("session_before_fork")), ("entryId", text(entry)), ("position", text(if at { "at" } else { "before" }))]);
+                        transport.vetoed(None, journal, event)?
                     };
                     if cancelled { return Ok(Some(object([("cancelled", Value::Bool(true))]))); }
                     let uuid = crate::session_file::new_id()?;
@@ -2986,7 +3441,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                         Some(String::from(next.path().as_path().to_str().ok_or("Invalid session path")?))
                     } else { None };
                     let reason = if command == "new_session" { "new" } else { "fork" };
-                    extension_session_event(&transport.extensions, journal, "session_shutdown", reason, next_path.as_deref(), true)?;
+                    transport.tell_session(None, journal, "session_shutdown", reason, next_path.as_deref())?;
                     let previous = path.take();
                     *journal = next;
                     active_id = String::from(new_id);
@@ -2995,14 +3450,17 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                     let rpc = transport.rpc.as_mut().unwrap();
                     rpc.steer.clear();
                     rpc.follow_up.clear();
-                    extension_session_event(&transport.extensions, journal, "session_start", reason, previous.as_deref(), true)?;
-                    sections = refresh_tools(args, agent_dir, session, transport)?;
+                    transport.set_session(journal);
+                    transport.reload_extensions(&cwd, &extension_base, false, None)?;
+                    transport.select_tools()?;
+                    transport.tell_session(None, journal, "session_start", reason, previous.as_deref())?;
+                    sections = refresh_tools(session, transport)?;
                     Ok(Some(match selected {
                         Some(selected) => object([("text", Value::Text(selected)), ("cancelled", Value::Bool(false))]),
                         None => object([("cancelled", Value::Bool(false))]),
                     }))
                 })();
-                rpc_response(id, command, replacement)?;
+                finish(replacement.map_err(|error: &'static str| String::from(error)))?;
             }
             "steer" | "follow_up" => {
                 let Some(prompt) = field(&request, "message") else {
@@ -3117,18 +3575,16 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                 let exclude = matches!(json::get(&request, "excludeFromContext"), Some(Value::Bool(true)));
                 let event = object([("type", text("user_bash")), ("command", text(shell_command)),
                     ("excludeFromContext", Value::Bool(exclude)), ("cwd", text(cwd.as_path().to_str().unwrap_or("")))]);
-                let (actions, supplied) = match transport.extensions.user_bash(&event) {
+                transport.share(journal)?;
+                let supplied = transport.with_reach(None, None, |extensions, host| extensions.user_bash(&event, host));
+                transport.settle(journal)?;
+                let supplied = match supplied {
                     Ok(result) => result,
                     Err(error) => {
-                        write_json(&object([("type", text("extension_error")), ("event", text("user_bash")),
-                            ("error", text(error.as_str()))]))?;
                         rpc_response(id, command, Err(error.as_str()))?;
                         continue;
                     }
                 };
-                for entry in journal.append_boundary(&actions)? {
-                    write_json(&object([("type", text("entry_appended")), ("entry", entry)]))?;
-                }
                 let mut output_error = None;
                 let mut on_chunk = |delta: &str| {
                     let mut event = vec![(String::from("type"), text("bash_execution_update"))];
@@ -3138,7 +3594,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                 };
                 let mut poll_error = None;
                 let state = rpc_state(session, &model, active_id.as_str(), path.as_deref(), journal, false, pending);
-                let rpc = transport.rpc.as_mut().unwrap();
+                let mut rpc = transport.rpc.take().unwrap();
                 rpc.state = Some(state);
                 let mut should_cancel = || match rpc.poll_bash() {
                     Ok(cancelled) => cancelled,
@@ -3148,10 +3604,11 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                     crate::extensions::UserBash::Result(result) => Ok(result),
                     crate::extensions::UserBash::Local =>
                         tools::run_session_bash(shell_command, &settings, Some(&mut on_chunk), Some(&mut should_cancel)),
-                    crate::extensions::UserBash::Operations(index) => transport.extensions.run_bash_operations(index,
-                        shell_command, cwd.as_path().to_str().unwrap_or(""), &mut on_chunk, &mut should_cancel),
+                    crate::extensions::UserBash::Operations => transport.with_reach(None, None, |extensions, host| extensions.run_bash_operations(
+                        shell_command, cwd.as_path().to_str().unwrap_or(""), &mut on_chunk, &mut should_cancel, host)),
                 };
                 rpc.state = None;
+                transport.rpc = Some(rpc);
                 if let Some(error) = output_error.or(poll_error) { return Err(error); }
                 match result {
                     Ok(result) => {
@@ -3173,37 +3630,111 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
     }
 }
 
-fn extension_session_event(extensions: &Extensions, journal: &mut Journal, kind: &str, reason: &str,
-                           related_path: Option<&str>, json_output: bool) -> Result<(), &'static str> {
-    let mut event = object([("type", text(kind)), ("reason", text(reason))]);
-    if let Some(path) = related_path {
-        let key = if kind == "session_start" { "previousSessionFile" } else { "targetSessionFile" };
-        set_param(&mut event, key, text(path));
-    }
-    extension_event(extensions, journal, event, false, json_output).map(|_| ())
+/// Loads the extensions, with the providers that they add and what is wrong with them.
+fn load_extensions(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, base: &PathBuf, trusted: bool, mode: &str, previous: Option<&Extensions>)
+    -> Result<(Extensions, Value, Vec<Problem>), &'static str> {
+    let (extensions, problems) = Extensions::load(args, agent_dir, cwd, base, trusted, previous)?;
+    let providers = extensions.bind(mode, cwd);
+    Ok((extensions, providers, problems))
 }
 
-fn extension_before_switch(extensions: &Extensions, journal: &mut Journal, reason: &str, target: Option<&str>, json_output: bool)
-    -> Result<bool, &'static str> {
-    let mut event = object([("type", text("session_before_switch")), ("reason", text(reason))]);
-    if let Some(path) = target { set_param(&mut event, "targetSessionFile", text(path)); }
-    extension_event(extensions, journal, event, true, json_output)
-}
+impl PrintTransport<'_> {
+    fn mode(&self) -> &'static str { if self.rpc.is_some() { "rpc" } else if self.interactive { "tui" } else if self.json_output { "json" } else { "print" } }
 
-fn extension_event(extensions: &Extensions, journal: &mut Journal, event: Value, cancellable: bool, json_output: bool)
-    -> Result<bool, &'static str> {
-    let (actions, cancelled) = match extensions.event(&event, cancellable) {
-        Ok(actions) => actions,
-        Err(message) => {
-            crate::write(2, format!("Extension error: {}\n", message).as_str());
-            return Ok(false);
+    /// Runs the extensions anew for another session, or loads them anew when `fresh`.
+    fn reload_extensions(&mut self, cwd: &PathBuf, base: &PathBuf, fresh: bool, terminal: Option<&mut Terminal>) -> Result<(), &'static str> {
+        let _ = self.call("invalidate", &Value::Null, None, None);
+        let (extensions, providers, problems) = load_extensions(self.args, self.agent_dir, cwd, base, self.trusted, self.mode(), if fresh { None } else { Some(&self.extensions) })?;
+        extensions.set_flags(&self.args.unknown);
+        self.extensions = extensions;
+        self.extended.renew();
+        set_param(&mut self.params, "providers", providers);
+        let problems: Vec<String> = problems.iter().map(|Problem { path, error }| format!("Failed to load extension \"{}\": {}", path, error)).collect();
+        match terminal {
+            Some(terminal) => for problem in problems { terminal.status(problem, StatusKind::Error)?; },
+            None => for problem in problems { crate::write(2, &format!("Error: {}\n", problem)); },
         }
-    };
-    for entry in journal.append_boundary(&actions)? {
-        if json_output { write_json(&object([("type", text("entry_appended")), ("entry", entry)]))?; }
+        Ok(())
     }
-    Ok(cancelled)
+
+    /// Hands an event to the extensions while nothing runs.
+    fn tell(&mut self, terminal: Option<&mut Terminal>, journal: &mut Journal, event: Value) -> Result<Value, &'static str> {
+        self.share(journal)?;
+        let reply = self.notify(&event, terminal, None);
+        self.settle(journal)?;
+        Ok(reply)
+    }
+
+    /// Takes over what extensions added to the session while nothing ran.
+    fn settle(&mut self, journal: &mut Journal) -> Result<(), &'static str> {
+        self.spoken |= self.share(journal)?;
+        Ok(())
+    }
+
+    fn tell_session(&mut self, mut terminal: Option<&mut Terminal>, journal: &mut Journal, kind: &str, reason: &str, related: Option<&str>)
+        -> Result<(), &'static str> {
+        let mut event = object([("type", text(kind)), ("reason", text(reason))]);
+        if let Some(path) = related {
+            let key = if kind == "session_start" { "previousSessionFile" } else { "targetSessionFile" };
+            set_param(&mut event, key, text(path));
+        }
+        self.tell(terminal.as_deref_mut(), journal, event)?;
+        if kind != "session_start" || !self.extensions.handles("resources_discover") { return Ok(()); }
+        let cwd = env::current_dir().map_err(|_| "Could not read working directory")?;
+        let event = object([("type", text("resources_discover")), ("cwd", text(cwd.to_str().unwrap_or(""))),
+            ("reason", text(if reason == "reload" { "reload" } else { "startup" }))]);
+        let found = self.tell(terminal, journal, event)?;
+        if !["skillPaths", "promptPaths"].iter().any(|key| matches!(json::get(&found, key), Some(Value::Array(paths)) if !paths.is_empty())) { return Ok(()); }
+        let resources = PromptResources::discover(self.args, self.agent_dir, &cwd, self.trusted, Some(&found))?;
+        match self.rpc.as_mut() {
+            Some(rpc) => rpc.resources = resources,
+            None => self.resources = Some(resources),
+        }
+        self.extended.commands_changed = true;
+        self.select_tools()
+    }
+
+    /// Whether an extension wants the user to stay in this session.
+    fn vetoed(&mut self, terminal: Option<&mut Terminal>, journal: &mut Journal, event: Value) -> Result<bool, &'static str> {
+        Ok(matches!(json::get(&self.tell(terminal, journal, event)?, "cancel"), Some(Value::Bool(true))))
+    }
+
+    fn vetoed_switch(&mut self, terminal: Option<&mut Terminal>, journal: &mut Journal, reason: &str, target: Option<&str>) -> Result<bool, &'static str> {
+        let mut event = object([("type", text("session_before_switch")), ("reason", text(reason))]);
+        if let Some(path) = target { set_param(&mut event, "targetSessionFile", text(path)); }
+        self.vetoed(terminal, journal, event)
+    }
 }
+
+/// A command of an extension that waits for the program.
+struct Job {
+    extensions: Extensions,
+    method: String,
+    args: Value,
+}
+
+impl Job {
+    /// Notes what a command wants next, or that it ended.
+    fn next(extensions: Extensions, step: crate::extensions::Step) -> Option<Job> {
+        match step {
+            crate::extensions::Step::Done => None,
+            crate::extensions::Step::Request(method, args) => Some(Job { extensions, method, args }),
+        }
+    }
+
+    fn answer(self, transport: &mut PrintTransport<'_>, terminal: Option<&mut Terminal>, journal: &mut Journal, answer: Result<Value, String>)
+        -> Result<Option<Job>, &'static str> {
+        transport.share(journal)?;
+        let step = transport.reach_with(self.extensions.clone(), terminal, None, |extensions, host| extensions.answer(answer, host));
+        transport.settle(journal)?;
+        Ok(match step {
+            Ok(step) => Job::next(self.extensions, step),
+            Err(_) => None,
+        })
+    }
+}
+
+fn cancelled(cancelled: bool) -> Result<Value, String> { Ok(object([("cancelled", Value::Bool(cancelled))])) }
 
 fn rpc_state(session: &Session, model: &Value, session_id: &str, path: Option<&str>,
              journal: &Journal, streaming: bool, pending: usize) -> Value {
@@ -3224,17 +3755,6 @@ fn rpc_state(session: &Session, model: &Value, session_id: &str, path: Option<&s
         ("pendingMessageCount", Value::Number(pending.to_string())),
     ]);
     Value::Object(state.into_iter().map(|(name, value)| (String::from(name), value)).collect())
-}
-
-fn system_sections(args: &Args<'_>, agent_dir: &PathBuf, params: &Value, active: &[Value], extensions: &[(String, Value)]) -> Result<Value, &'static str> {
-    let project = env::current_dir().map_err(|_| "Could not read working directory")?;
-    let cwd = project.as_path().to_str().ok_or("Invalid working directory")?;
-    let provider = field(params, "provider").unwrap_or("");
-    let id = field(params, "model").unwrap_or("");
-    let name = field(params, "modelName").unwrap_or(id);
-    let context = if args.has("--no-context-files") { None } else { context_files::section(agent_dir, &project) };
-    Ok(crate::system_prompt::build(cwd, provider, id, name, active, extensions, args.value("--system-prompt"),
-        args.value("--append-system-prompt"), context))
 }
 
 fn prompt_text(sections: &Value) -> String {

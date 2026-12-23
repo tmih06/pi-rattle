@@ -1,110 +1,169 @@
 #![dialect(Rust)]
 
+// Finds and loads extensions and calls them. All of them share one JavaScript runtime, whose side of the work is in
+// extension_runtime.js and extension_api.js.
+
 use crate::cli::Args;
+use crate::extension_system::{Failure, System};
 use crate::json::{self, Value};
-use crate::models;
 use crate::process;
+use crate::skill_resources;
 use crate::storage;
+use crate::wire::{field, is_true, list, object, text};
+use core::cell::{Cell, RefCell};
 use std::{fs, slice};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::string::String;
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 type Receive = extern "C" fn(&mut Vec<u8>, *const u8, usize);
-type Thinking = extern "C" fn(*const u8, usize, *const u8, usize) -> i32;
-type ReplaceSession = extern "C" fn(&mut CommandHost<'_>, *const u8, usize) -> i32;
-type BashChunk = extern "C" fn(&mut BashHost<'_>, *const u8, usize);
-type BashCancel = extern "C" fn(&mut BashHost<'_>) -> i32;
-
-pub enum UserBash {
-    Local,
-    Result(Value),
-    Operations(usize),
-}
-
-struct BashHost<'a> {
-    output: crate::tools::BashOutput,
-    on_chunk: &'a mut dyn FnMut(&str),
-    should_cancel: &'a mut dyn FnMut() -> bool,
-    cancelled: bool,
-}
-
-struct CommandHost<'a> {
-    replace: &'a mut dyn FnMut(&Value) -> Result<bool, &'static str>,
-    error: Option<&'static str>,
-}
+type Reply = extern "C" fn(usize, *const u8, usize);
+type Ask = extern "C" fn(&mut Call<'_>, *const u8, usize, *const u8, usize, Reply, usize);
 
 unsafe extern "C" {
     fn pi_extension_stripper_open() -> i32;
-    fn pi_extension_load(source: *const u8, length: usize, thinking: Thinking) -> usize;
-    fn pi_extension_free(handle: usize);
-    fn pi_extension_event(handle: usize, event: *const u8, length: usize, receive: Receive, output: &mut Vec<u8>) -> i32;
-    fn pi_extension_bash(handle: usize, command: *const u8, command_size: usize, cwd: *const u8,
-        cwd_size: usize, chunk: BashChunk, cancel: BashCancel, host: &mut BashHost<'_>,
+    fn pi_extension_open(runtime: *const u8, runtime_size: usize, api: *const u8, api_size: usize, ask: Ask, host: &mut Call<'_>) -> usize;
+    fn pi_extension_close(handle: usize);
+    fn pi_extension_load(handle: usize, path: *const u8, source: *const u8, size: usize, ask: Ask, host: &mut Call<'_>,
         receive: Receive, output: &mut Vec<u8>) -> i32;
-    fn pi_extension_tools(handle: usize, receive: Receive, output: &mut Vec<u8>) -> i32;
-    fn pi_extension_command(handle: usize, name: *const u8, args: *const u8, replace: ReplaceSession,
-        host: &mut CommandHost<'_>) -> i32;
-    fn pi_extension_tool(handle: usize, name: *const u8, id: *const u8, args: *const u8,
-        length: usize, receive: Receive, output: &mut Vec<u8>) -> i32;
+    fn pi_extension_call(handle: usize, method: *const u8, payload: *const u8, size: usize, unlimited: i32, ask: Ask, host: &mut Call<'_>,
+        receive: Receive, output: &mut Vec<u8>) -> i32;
 }
 
-struct Extension(usize);
+/// What extensions reach through their API while one of them runs.
+pub trait Host {
+    fn request(&mut self, method: &str, args: &Value) -> Result<Value, String>;
+    /// Whether the user stopped what the extension is part of. Asked again and again while it waits.
+    fn interrupted(&mut self) -> bool { false }
+}
 
-impl Drop for Extension {
-    fn drop(&mut self) { unsafe { pi_extension_free(self.0); } }
+/// Before a session exists there is nothing to reach.
+struct Nothing;
+
+impl Host for Nothing {
+    fn request(&mut self, _: &str, _: &Value) -> Result<Value, String> { Ok(Value::Null) }
+}
+
+struct Providers(Vec<(String, Value)>);
+
+impl Host for Providers {
+    fn request(&mut self, method: &str, args: &Value) -> Result<Value, String> {
+        if matches!(method, "provider.register" | "provider.unregister") { crate::extension_host::register(&mut self.0, method, args); }
+        Ok(Value::Null)
+    }
+}
+
+struct Call<'a> {
+    system: &'a System,
+    changed: &'a Cell<bool>,
+    host: &'a mut dyn Host,
 }
 
 extern "C" fn receive(output: &mut Vec<u8>, bytes: *const u8, count: usize) {
     output.extend_from_slice(unsafe { slice::from_raw_parts(bytes, count) });
 }
 
-extern "C" fn bash_chunk(host: &mut BashHost<'_>, bytes: *const u8, count: usize) {
-    let delta = host.output.push(unsafe { slice::from_raw_parts(bytes, count) });
-    if !delta.is_empty() { (host.on_chunk)(delta.as_str()); }
-    bash_cancel(host);
+extern "C" fn ask(call: &mut Call<'_>, method: *const u8, method_size: usize, args: *const u8, size: usize, reply: Reply, output: usize) {
+    let part = |bytes: *const u8, size: usize| String::from_utf8_lossy(unsafe { slice::from_raw_parts(bytes, size) }).into_owned();
+    let method = part(method, method_size);
+    let answer = match json::parse_record(&part(args, size)) {
+        Ok(args) => call.answer(&method, &args),
+        Err(_) => Err(Failure::new("Invalid extension request")),
+    };
+    let mut answer = json::stringify_record(&match answer {
+        Ok(value) => object([("value", value)]),
+        Err(Failure { message, code: Some(code) }) => object([("error", Value::Text(message)), ("code", Value::Text(code))]),
+        Err(Failure { message, code: None }) => object([("error", Value::Text(message))]),
+    });
+    // JavaScript's parser reads the byte behind the text.
+    answer.truncate(answer.trim_end_matches('\n').len());
+    answer.push('\0');
+    reply(output, answer.as_bytes().as_ptr(), answer.len() - 1);
 }
 
-extern "C" fn bash_cancel(host: &mut BashHost<'_>) -> i32 {
-    host.cancelled |= (host.should_cancel)();
-    if host.cancelled { 1 } else { 0 }
-}
-
-extern "C" fn replace_session(host: &mut CommandHost<'_>, bytes: *const u8, count: usize) -> i32 {
-    let result = std::str::from_utf8(unsafe { slice::from_raw_parts(bytes, count) })
-        .map_err(|_| "Invalid extension session options")
-        .and_then(|value| json::parse_record(value).map_err(|_| "Invalid extension session options"))
-        .and_then(|value| (host.replace)(&value));
-    match result {
-        Ok(cancelled) => if cancelled { 1 } else { 0 },
-        Err(error) => { host.error = Some(error); -1 }
+impl Call<'_> {
+    fn answer(&mut self, method: &str, args: &Value) -> Result<Value, Failure> {
+        if method == "handlers.changed" {
+            self.changed.set(true);
+            return Ok(Value::Null);
+        }
+        if method == "wait" {
+            let started = Instant::now();
+            let total = Duration::from_millis(crate::wire::count(json::get(args, "ms")).unwrap_or(0));
+            while let Some(rest) = total.checked_sub(started.elapsed()).filter(|rest| !rest.is_zero()) {
+                if self.host.interrupted() { return Ok(Value::Bool(false)); }
+                std::thread::sleep(rest.min(Duration::from_millis(10)));
+            }
+            return Ok(Value::Bool(true));
+        }
+        let host = &mut *self.host;
+        if let Some(answer) = self.system.request(method, args, &mut || host.interrupted()) { return answer; }
+        self.host.request(method, args).map_err(|message| Failure { message, code: None })
     }
 }
 
-extern "C" fn clamp_thinking(model: *const u8, size: usize, level: *const u8, level_size: usize) -> i32 {
-    let Ok(model) = std::str::from_utf8(unsafe { slice::from_raw_parts(model, size) }) else { return -1; };
-    let Ok(model @ Value::Object(_)) = json::parse(model) else { return -1; };
-    let Ok(level) = std::str::from_utf8(unsafe { slice::from_raw_parts(level, level_size) }) else { return -1; };
-    models::THINKING_LEVELS.iter().position(|item| *item == models::thinking_level(Some(&model), None, level))
-        .map_or(-1, |index| index as i32)
+struct Runtime {
+    handle: usize,
+    system: System,
+    /// The events that extensions listen to, and whether that changed since.
+    handled: RefCell<Vec<String>>,
+    changed: Cell<bool>,
+    cwd: PathBuf,
 }
 
-#[derive(Default)]
-pub struct Extensions(Vec<Extension>);
-
-fn extension_file(path: &PathBuf) -> bool {
-    fs::metadata(path).is_ok_and(|stat| stat.is_file())
+impl Drop for Runtime {
+    fn drop(&mut self) { unsafe { pi_extension_close(self.handle); } }
 }
+
+impl Runtime {
+    fn open(agent_dir: &PathBuf, cwd: &PathBuf) -> Result<Self, &'static str> {
+        const RUNTIME: &str = concat!(include_str!("extension_runtime.js"), "\0");
+        const API: &str = concat!(include_str!("extension_api.js"), "\0");
+        let system = System::new(agent_dir, cwd);
+        let changed = Cell::new(true);
+        let mut host = Call { system: &system, changed: &changed, host: &mut Nothing };
+        let handle = unsafe { pi_extension_open(RUNTIME.as_ptr(), RUNTIME.len() - 1, API.as_ptr(), API.len() - 1, ask, &mut host) };
+        if handle == 0 { return Err("Could not start the extension runtime"); }
+        Ok(Self { handle, system, handled: RefCell::new(Vec::new()), changed, cwd: cwd.clone() })
+    }
+}
+
+/// An extension that could not be loaded, and why.
+pub struct Problem {
+    pub path: String,
+    pub error: String,
+}
+
+pub enum UserBash {
+    Local,
+    Result(Value),
+    Operations,
+}
+
+/// How a command goes on: it ended, or it asks for something that only the program can do, such as another session.
+pub enum Step {
+    Done,
+    Request(String, Value),
+}
+
+#[derive(Clone, Default)]
+pub struct Extensions { runtime: Option<Rc<Runtime>> }
+
+fn is_file(path: &PathBuf) -> bool { fs::metadata(path).is_ok_and(|stat| stat.is_file()) }
+
+fn is_directory(path: &PathBuf) -> bool { fs::metadata(path).is_ok_and(|stat| stat.is_dir()) }
 
 fn package_entries(directory: &PathBuf) -> Vec<PathBuf> {
     let manifest = Value::Object(storage::read(&directory.join("package.json"), false).unwrap_or_default());
     if let Some(Value::Array(declared)) = json::get(&manifest, "pi").and_then(|pi| json::get(pi, "extensions")) {
-        let files: Vec<PathBuf> = declared.iter().filter_map(json::text).map(|path| directory.join(path))
-            .filter(extension_file).collect();
+        let files: Vec<PathBuf> = declared.iter().filter_map(json::text).map(|path| directory.join(path)).filter(is_file).collect();
         if !files.is_empty() { return files; }
     }
     for name in ["index.ts", "index.js"] {
         let path = directory.join(name);
-        if extension_file(&path) { return vec![path]; }
+        if is_file(&path) { return vec![path]; }
     }
     Vec::new()
 }
@@ -115,207 +174,349 @@ fn discover(directory: &PathBuf, paths: &mut Vec<PathBuf>) {
     names.sort();
     for name in names {
         let path = directory.join(name.as_str());
-        if fs::metadata(&path).is_ok_and(|stat| stat.is_dir()) {
+        if is_directory(&path) {
             paths.extend(package_entries(&path));
-        } else if (name.ends_with(".ts") || name.ends_with(".js")) && extension_file(&path) {
+        } else if (name.ends_with(".ts") || name.ends_with(".js")) && is_file(&path) {
             paths.push(path);
         }
     }
 }
 
+/// The file itself, the entries of the package in a directory, or all extensions in it.
+fn resolve(path: PathBuf, paths: &mut Vec<PathBuf>) {
+    if !is_directory(&path) { return paths.push(path); }
+    let entries = package_entries(&path);
+    if entries.is_empty() { discover(&path, paths); } else { paths.extend(entries); }
+}
+
+/// A path that was named, which may start in the home directory.
+fn expand(path: &str, base: &PathBuf) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => base.join(path),
+    }
+}
+
+/// The directories named on the command line that are packages, which can have skills and prompts too.
+pub fn named_packages(args: &Args<'_>, base: &PathBuf) -> Vec<Value> {
+    args.flags.iter().filter(|flag| flag.0 == "--extension").filter_map(|flag| flag.1).map(|path| expand(path, base))
+        .filter(|path| is_directory(path) && skill_resources::is_package(path)).filter_map(|path| path.to_str().map(text)).collect()
+}
+
+/// The extensions of a package: those that its manifest or its extensions directory has and that `package`, its entry
+/// in the settings, leaves on.
+fn package_extensions(root: &PathBuf, package: &Value) -> Vec<PathBuf> {
+    let manifest = Value::Object(storage::read(&root.join("package.json"), false).unwrap_or_default());
+    let mut paths = Vec::new();
+    for path in skill_resources::manifest_paths(root, &manifest, "extensions") {
+        if path.exists() { resolve(path, &mut paths); }
+    }
+    let own: Vec<Value> = json::get(&manifest, "pi").map_or(&[][..], |pi| list(pi, "extensions")).iter()
+        .filter(|rule| json::text(rule).is_some_and(|rule| rule.starts_with(['!', '+', '-']))).cloned().collect();
+    let rules = json::get(package, "extensions").map(|_| list(package, "extensions"));
+    let delta = matches!(json::get(package, "autoload"), Some(Value::Bool(false)));
+    paths.retain(|path| path.to_str().is_some_and(|file| skill_resources::prompt_enabled(file, root, &own, false) && match rules {
+        Some(rules) => !rules.is_empty() && skill_resources::prompt_enabled(file, root, rules, delta),
+        None => !delta,
+    }));
+    paths
+}
+
+/// Turns an extension into one JavaScript module: without types and with what it imports from its own files.
+fn bundle(path: &str, stripper: &mut Option<process::EmbeddedExecutable>) -> Result<String, String> {
+    let source = fs::read_to_string(path).map_err(|_| String::from("Could not read extension file"))?;
+    let typed = [".ts", ".mts", ".cts"].iter().any(|ending| path.ends_with(ending));
+    if !typed && !source.contains("import") && !source.contains("require") { return Ok(source); }
+    if stripper.is_none() {
+        *stripper = Some(process::EmbeddedExecutable::from_fd(unsafe { pi_extension_stripper_open() })?);
+    }
+    let args = [stripper.as_ref().unwrap().path(), path, "--bundle", "--platform=node", "--format=esm", "--log-level=error", "--color=false",
+        "--define:__dirname=import.meta.dirname", "--define:__filename=import.meta.filename", "--external:typebox", "--external:@sinclair/typebox", "--external:@earendil-works/*", "--external:@mariozechner/*"];
+    let output = process::capture(&args, process::Capture { limit: 16 * 1024 * 1024, timeout_ms: 30_000, ..Default::default() }, &mut || false)
+        .map_err(|_| String::from("Could not run esbuild to strip extension types"))?;
+    if output.code != Some(0) || output.truncated {
+        let errors = String::from_utf8_lossy(&output.errors).into_owned();
+        let error = errors.lines().find_map(|line| line.split_once("[ERROR] ")).map_or("Could not strip extension types", |(_, error)| error);
+        return Err(String::from(error));
+    }
+    String::from_utf8(output.output).map_err(|_| String::from("Extension is not UTF-8"))
+}
+
+fn call(runtime: &Runtime, host: &mut dyn Host, run: impl FnOnce(&mut Call<'_>, &mut Vec<u8>) -> i32) -> (i32, String) {
+    let mut output = Vec::new();
+    let mut call = Call { system: &runtime.system, changed: &runtime.changed, host };
+    let status = run(&mut call, &mut output);
+    (status, String::from_utf8_lossy(&output).into_owned())
+}
+
 impl Extensions {
-    pub fn command(&self, prompt: &str, replace: &mut dyn FnMut(&Value) -> Result<bool, &'static str>)
-        -> Result<bool, &'static str> {
-        let Some(command) = prompt.strip_prefix('/') else { return Ok(false); };
-        let (name, args) = command.split_once(' ').unwrap_or((command, ""));
-        if name.is_empty() || command.as_bytes().contains(&0) { return Ok(false); }
-        let name = format!("{}\0", name);
-        let args = format!("{}\0", args);
-        let mut host = CommandHost { replace, error: None };
-        for extension in self.0.iter().rev() {
-            let status = unsafe { pi_extension_command(extension.0, name.as_bytes().as_ptr(), args.as_bytes().as_ptr(),
-                replace_session, &mut host) };
-            if status == 0 { return Ok(true); }
-            if status < 0 { return Err(host.error.unwrap_or("Extension command handler failed")); }
-        }
-        Ok(false)
-    }
-
-    pub fn tools(&self) -> Result<Vec<(String, Value)>, &'static str> {
-        let mut tools = Vec::new();
-        for extension in &self.0 {
-            let mut output = Vec::new();
-            if unsafe { pi_extension_tools(extension.0, receive, &mut output) } != 0 {
-                return Err("Could not read extension tool definitions");
+    /// Loads the extensions of this project and user, those of `settings` and those that were named on the command line.
+    /// Those of a `previous` session in the same directory only run again and keep what their modules hold.
+    pub fn load(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, explicit_base: &PathBuf, trusted: bool, previous: Option<&Self>)
+        -> Result<(Self, Vec<Problem>), &'static str> {
+        let mut problems = Vec::new();
+        let mut paths = Vec::new();
+        for path in args.flags.iter().filter(|flag| flag.0 == "--extension").filter_map(|flag| flag.1) {
+            let path = expand(path, explicit_base);
+            if is_directory(&path) {
+                if skill_resources::is_package(&path) { paths.extend(package_extensions(&path, &Value::Null)); } else { paths.push(path); }
+            } else if path.exists() { paths.push(path); } else {
+                let path = String::from(path.to_str().unwrap_or(""));
+                problems.push(Problem { error: format!("Extension path does not exist: {}", path), path });
             }
-            let result = std::str::from_utf8(&output).map_err(|_| "Invalid extension output")?;
-            let Value::Object(entries) = json::parse_record(result).map_err(|_| "Invalid extension JSON")?
-                else { return Err("Expected extension tools"); };
-            for (name, definition) in entries { json::set_entry(&mut tools, name, definition); }
         }
-        Ok(tools)
+        // Where each path was found.
+        let mut origins = Vec::new();
+        origins.resize(paths.len(), object([("source", text("cli")), ("scope", text("temporary"))]));
+        if !args.has("--no-extensions") {
+            let (global, project) = crate::settings::resource_settings(agent_dir, cwd, trusted);
+            let project_dir = cwd.join(".pi");
+            for (settings, base) in [(&project, &project_dir), (&global, agent_dir)] {
+                if base.as_path() == project_dir.as_path() && !trusted { continue; }
+                for path in list(settings, "extensions").iter().filter_map(json::text) {
+                    let path = expand(path, base);
+                    if path.exists() { resolve(path, &mut paths); }
+                }
+                let origin = |source: &str| object([("source", text(source)), ("scope", text(if base.as_path() == project_dir.as_path() { "project" } else { "user" })),
+                    ("baseDir", text(base.to_str().unwrap_or("")))]);
+                origins.resize(paths.len(), origin("local"));
+                discover(&base.join("extensions"), &mut paths);
+                origins.resize(paths.len(), origin("auto"));
+            }
+            for (settings, base, scope) in [(&project, &project_dir, "project"), (&global, agent_dir, "user")] {
+                if scope == "project" && !trusted { continue; }
+                for package in list(settings, "packages") {
+                    let Some(source) = json::text(package).or_else(|| field(package, "source")) else { continue; };
+                    let Some(root) = skill_resources::package_root(base, source) else { continue; };
+                    if is_file(&root) { paths.push(root.clone()); } else if is_directory(&root) {
+                        if matches!(package, Value::Object(_)) || skill_resources::is_package(&root) { paths.extend(package_extensions(&root, package)); }
+                        else { paths.push(root.clone()); }
+                    }
+                    origins.resize(paths.len(), object([("source", text(source)), ("scope", text(scope)), ("origin", text("package")),
+                        ("baseDir", text(root.to_str().unwrap_or("")))]));
+                }
+            }
+        }
+        if paths.is_empty() { return Ok((Self::default(), problems)); }
+        let kept = previous.and_then(|previous| previous.runtime.as_ref()).filter(|runtime| runtime.cwd.as_path() == cwd.as_path());
+        let runtime = match kept {
+            Some(runtime) => {
+                runtime.changed.set(true);
+                Rc::clone(runtime)
+            }
+            None => Rc::new(Runtime::open(agent_dir, cwd)?),
+        };
+        let extensions = Self { runtime: Some(Rc::clone(&runtime)) };
+        if kept.is_some() { let _ = extensions.call("renew", &Value::Null, &mut Nothing); }
+        let mut loaded: Vec<PathBuf> = Vec::new();
+        let mut stripper = None;
+        for (path, mut origin) in paths.into_iter().zip(origins) {
+            let Ok(path) = fs::canonicalize(&path) else { continue; };
+            if loaded.iter().any(|previous| previous == &path) { continue; }
+            let Some(name) = path.as_path().to_str() else { continue; };
+            // A directory is known by its own name, whatever file it starts with.
+            let entries = if is_directory(&path) { package_entries(&path) } else { Vec::new() };
+            let entry = entries.first().and_then(|entry| entry.to_str()).unwrap_or(name);
+            if let Value::Object(fields) = &mut origin { fields.extend([(String::from("path"), text(name)), (String::from("entry"), text(entry))]); }
+            let _ = extensions.call("origin", &origin, &mut Nothing);
+            let again = if kept.is_some() { extensions.call("again", &text(name), &mut Nothing) } else { Ok(Value::Bool(false)) };
+            let result = match again {
+                Ok(Value::Bool(true)) => Ok(()),
+                Err(message) => Err(format!("\0{}", message)),
+                Ok(_) => bundle(entry, &mut stripper).and_then(|mut source| {
+                let size = source.len();
+                source.push('\0');
+                let file = format!("{}\0", entry);
+                let (status, message) = call(&runtime, &mut Nothing, |host, output| unsafe {
+                    pi_extension_load(runtime.handle, file.as_ptr(), source.as_ptr(), size, ask, host, receive, output)
+                });
+                match status { 0 => Ok(()), 2 => Err(message), _ => Err(format!("\0{}", message)) }
+                }),
+            };
+            if let Err(error) = result {
+                let error = match error.strip_prefix('\0') {
+                    Some(own) => String::from(own),
+                    None => format!("Failed to load extension: {}", error),
+                };
+                problems.push(Problem { path: String::from(name), error });
+            }
+            loaded.push(path);
+        }
+        for conflict in extensions.items("conflicts") {
+            problems.push(Problem { path: String::from(field(&conflict, "path").unwrap_or("")), error: String::from(field(&conflict, "message").unwrap_or("")) });
+        }
+        Ok((extensions, problems))
     }
 
-    pub fn call_tool(&self, name: &str, id: &str, args: &Value) -> Result<Value, String> {
-        let result = self.run_tool(name, Some(id), args)?.ok_or_else(|| String::from("Extension tool not found"))?;
-        if !matches!(json::get(&result, "content"), Some(Value::Array(_))) {
-            return Err(String::from("Expected extension tool content"));
+    pub fn is_empty(&self) -> bool { self.runtime.is_none() }
+
+    /// Calls the JavaScript side. An error is what the extension threw.
+    pub fn call(&self, method: &str, args: &Value, host: &mut dyn Host) -> Result<Value, String> {
+        let Some(runtime) = self.runtime.as_ref() else { return Ok(Value::Null); };
+        let name = format!("{}\0", method);
+        let mut payload = json::stringify_record(args);
+        payload.truncate(payload.trim_end_matches('\n').len());
+        let size = payload.len();
+        payload.push('\0');
+        let (status, output) = call(runtime, host, |host, output| unsafe {
+            pi_extension_call(runtime.handle, name.as_ptr(), payload.as_ptr(), size, 0, ask, host, receive, output)
+        });
+        if status != 0 { return Err(output); }
+        json::parse_record(&output).map_err(|_| String::from("Invalid extension output"))
+    }
+
+    /// Tells the extensions how they run, and returns the providers that they add.
+    pub fn bind(&self, mode: &str, cwd: &PathBuf) -> Value {
+        let mut providers = Providers(Vec::new());
+        if let Some(runtime) = self.runtime.as_ref() { runtime.system.terminal.set(mode == "tui"); }
+        let settings = object([("mode", text(mode)), ("hasUI", Value::Bool(matches!(mode, "tui" | "rpc"))), ("cwd", text(cwd.to_str().unwrap_or("")))]);
+        let _ = self.call("bind", &settings, &mut providers);
+        Value::Object(providers.0)
+    }
+
+    fn items(&self, method: &str) -> Vec<Value> {
+        match self.call(method, &Value::Null, &mut Nothing) { Ok(Value::Array(items)) => items, _ => Vec::new() }
+    }
+
+    /// Whether an extension listens to an event.
+    pub fn handles(&self, event: &str) -> bool {
+        let Some(runtime) = self.runtime.as_ref() else { return false; };
+        if runtime.changed.replace(false) {
+            let handled = self.items("handles").iter().filter_map(json::text).map(String::from).collect();
+            *runtime.handled.borrow_mut() = handled;
         }
-        Ok(result)
+        runtime.handled.borrow().iter().any(|name| name == event)
+    }
+
+    /// Hands an event to its handlers and returns what they decided together.
+    pub fn event(&self, event: &Value, host: &mut dyn Host) -> Result<Value, String> {
+        if !self.handles(field(event, "type").unwrap_or("")) { return Ok(Value::Null); }
+        self.call("event", event, host)
+    }
+
+    pub fn tools(&self) -> Vec<(String, Value)> {
+        match self.call("tools", &Value::Null, &mut Nothing) { Ok(Value::Object(tools)) => tools, _ => Vec::new() }
+    }
+
+    /// The commands with `name` and `description`, for the user or for other extensions.
+    pub fn commands(&self) -> Vec<Value> { self.items("commands") }
+
+    pub fn shortcuts(&self) -> Vec<Value> { self.items("shortcuts") }
+
+    pub fn flags(&self) -> Vec<Value> { self.items("flags") }
+
+    /// Hands the options that are not Pi's own to the extensions, and returns what is wrong with them.
+    pub fn set_flags(&self, given: &[(&str, Option<&str>)]) -> Vec<String> {
+        let flags = self.flags();
+        let mut problems = Vec::new();
+        let mut unknown = Vec::new();
+        for (name, value) in given {
+            let Some(flag) = flags.iter().find(|flag| field(flag, "name") == Some(*name)) else {
+                unknown.push(format!("--{}", name));
+                continue;
+            };
+            let value = match value {
+                _ if field(flag, "type") == Some("boolean") => Value::Bool(true),
+                Some(value) => text(value),
+                None => {
+                    problems.push(format!("Extension flag \"--{}\" requires a value", name));
+                    continue;
+                }
+            };
+            let _ = self.call("setFlag", &object([("name", text(name)), ("value", value)]), &mut Nothing);
+        }
+        if !unknown.is_empty() {
+            problems.push(format!("Unknown option{}: {}", if unknown.len() == 1 { "" } else { "s" }, unknown.join(", ")));
+        }
+        problems
+    }
+
+    pub fn call_tool(&self, name: &str, id: &str, args: &Value, host: &mut dyn Host) -> Result<Value, String> {
+        let reply = self.call("tool", &object([("name", text(name)), ("id", text(id)), ("args", args.clone())]), host)?;
+        let Some(Value::Object(mut result)) = json::get(&reply, "result").cloned() else { return Err(String::from("Extension tool not found")); };
+        if !result.iter().any(|(key, value)| key == "content" && matches!(value, Value::Array(_))) {
+            json::set_entry(&mut result, String::from("content"), Value::Array(Vec::new()));
+        }
+        Ok(Value::Object(result))
     }
 
     /// The arguments after the tool's own `prepareArguments`, if it has one.
-    pub fn prepare_arguments(&self, name: &str, args: &Value) -> Result<Option<Value>, String> { self.run_tool(name, None, args) }
-
-    fn run_tool(&self, name: &str, id: Option<&str>, args: &Value) -> Result<Option<Value>, String> {
-        if name.as_bytes().contains(&0) || id.is_some_and(|id| id.as_bytes().contains(&0)) { return Err(String::from("Invalid tool call")); }
-        let name = format!("{}\0", name);
-        let id = id.map(|id| format!("{}\0", id));
-        let id = id.as_ref().map_or(std::ptr::null(), |id| id.as_bytes().as_ptr());
-        let mut encoded = json::stringify_record(args);
-        let length = encoded.len();
-        encoded.push('\0');
-        for extension in self.0.iter().rev() {
-            let mut output = Vec::new();
-            let status = unsafe { pi_extension_tool(extension.0, name.as_bytes().as_ptr(), id,
-                encoded.as_bytes().as_ptr(), length, receive, &mut output) };
-            if status == 1 { continue; }
-            if status < 0 { return Err(String::from("Extension tool execution failed")); }
-            let result = String::from_utf8(output).map_err(|_| String::from("Invalid extension output"))?;
-            if status == 2 { return Err(result); }
-            return json::parse_record(result.as_str()).map(Some).map_err(|_| String::from("Invalid extension JSON"));
-        }
-        Ok(None)
+    pub fn prepare_arguments(&self, name: &str, args: &Value, host: &mut dyn Host) -> Result<Option<Value>, String> {
+        let reply = self.call("prepare", &object([("name", text(name)), ("args", args.clone())]), host)?;
+        Ok(json::get(&reply, "args").cloned())
     }
 
-    pub fn load(args: &Args<'_>, agent_dir: &PathBuf, cwd: &PathBuf, explicit_base: &PathBuf,
-        trusted: bool) -> Result<Self, &'static str> {
-        let mut extensions = Vec::new();
-        let mut paths = Vec::new();
-        let mut loaded = Vec::new();
-        let mut stripper = None;
-        for path in args.flags.iter().filter(|flag| flag.0 == "--extension").filter_map(|flag| flag.1) {
-            let path = explicit_base.join(path);
-            if fs::metadata(&path).is_ok_and(|stat| stat.is_dir()) {
-                let entries = package_entries(&path);
-                if entries.is_empty() { discover(&path, &mut paths); }
-                else { paths.extend(entries); }
-            } else { paths.push(path); }
-        }
-        if !args.has("--no-extensions") {
-            if trusted { discover(&cwd.join(".pi").join("extensions"), &mut paths); }
-            discover(&agent_dir.join("extensions"), &mut paths);
-        }
-        for path in paths {
-            let path = fs::canonicalize(&path).map_err(|_| "Could not resolve extension file")?;
-            if loaded.iter().any(|previous| previous == &path) { continue; }
-            let path_str = path.as_path().to_str().ok_or("Invalid extension file path")?;
-            let typed = matches!(path.as_path().extension().and_then(|ext| ext.to_str()), Some("ts" | "mts"));
-            let mut source = if typed {
-                if stripper.is_none() {
-                    stripper = Some(process::EmbeddedExecutable::from_fd(unsafe { pi_extension_stripper_open() })?);
-                }
-                let (code, output, truncated) = process::run(
-                    &[stripper.as_ref().unwrap().path(), path_str, "--bundle", "--platform=node",
-                        "--format=esm", "--log-level=silent", "--external:@earendil-works/pi-ai/models",
-                        "--external:@mariozechner/pi-ai/models"], 10_000)
-                    .map_err(|_| "Could not run esbuild to strip extension types")?;
-                if code != 0 || truncated { return Err("Could not strip extension types"); }
-                output
-            } else {
-                if fs::metadata(&path).map_err(|_| "Could not read extension file")?.len() > 1024 * 1024 {
-                    return Err("Extension source exceeds 1 MiB");
-                }
-                fs::read_to_string(&path).map_err(|_| "Could not read extension file")?
-            };
-            let length = source.len();
-            source.push('\0');
-            let handle = unsafe { pi_extension_load(source.as_bytes().as_ptr(), length, clamp_thinking) };
-            if handle == 0 { return Err("Could not load extension factory"); }
-            extensions.push(Extension(handle));
-            loaded.push(path);
-        }
-        Ok(Self(extensions))
+    /// Starts the command that `prompt` names, or returns None if there is none.
+    pub fn command(&self, prompt: &str, host: &mut dyn Host) -> Result<Option<Step>, String> {
+        let Some(command) = prompt.strip_prefix('/').filter(|_| !self.is_empty()) else { return Ok(None); };
+        let (name, args) = command.split_once(' ').unwrap_or((command, ""));
+        Ok(step(self.call("command", &object([("name", text(name)), ("args", text(args))]), host)?))
     }
 
-    pub fn user_bash(&self, event: &Value) -> Result<(Vec<Value>, UserBash), String> {
-        let mut encoded = json::stringify_record(event);
-        let length = encoded.len();
-        encoded.push('\0');
-        let mut actions = Vec::new();
-        for (index, extension) in self.0.iter().enumerate() {
-            let mut output = Vec::new();
-            let status = unsafe { pi_extension_event(extension.0, encoded.as_bytes().as_ptr(), length, receive, &mut output) };
-            let failed = || String::from("Extension event handler failed");
-            if status < 0 { return Err(failed()); }
-            let reply = std::str::from_utf8(&output).map_err(|_| failed())
-                .and_then(|output| json::parse_record(output).map_err(|_| failed()))?;
-            if let Some(error) = models::field(&reply, "error") { return Err(String::from(error)); }
-            if let Some(Value::Array(entries)) = json::get(&reply, "actions") { actions.extend(entries.iter().cloned()); }
-            if matches!(json::get(&reply, "hasOperations"), Some(Value::Bool(true))) {
-                return Ok((actions, UserBash::Operations(index)));
-            }
-            let Some(decision) = json::get(&reply, "decision") else { continue; };
-            if let (None, Some(result @ Value::Object(_))) = (json::get(decision, "operations"), json::get(decision, "result")) {
-                if models::field(result, "output").is_some() &&
-                    matches!(json::get(result, "exitCode"), None | Some(Value::Number(_))) &&
-                    matches!(json::get(result, "cancelled"), Some(Value::Bool(_))) &&
-                    matches!(json::get(result, "truncated"), Some(Value::Bool(_))) &&
-                    ["fullOutputPath", "fullOutputError"].into_iter().all(|key| matches!(json::get(result, key), None | Some(Value::Text(_)))) {
-                    return Ok((actions, UserBash::Result(result.clone())));
-                }
-            }
-            return Err(String::from("Invalid user_bash handler result: return undefined for local execution or exactly one valid { operations } or { result } object"));
-        }
-        Ok((actions, UserBash::Local))
+    /// Answers the command's request.
+    pub fn answer(&self, answer: Result<Value, String>, host: &mut dyn Host) -> Result<Step, String> {
+        let answer = match answer { Ok(value) => object([("value", value)]), Err(error) => object([("error", Value::Text(error))]) };
+        Ok(step(self.call("answer", &answer, host)?).unwrap_or(Step::Done))
     }
 
-    pub fn run_bash_operations(&self, index: usize, command: &str, cwd: &str, on_chunk: &mut dyn FnMut(&str),
-        should_cancel: &mut dyn FnMut() -> bool) -> Result<Value, String> {
-        let mut host = BashHost { output: crate::tools::BashOutput::default(), on_chunk, should_cancel, cancelled: false };
-        let mut result = Vec::new();
-        let status = unsafe { pi_extension_bash(self.0[index].0, command.as_bytes().as_ptr(), command.len(),
-            cwd.as_bytes().as_ptr(), cwd.len(), bash_chunk, bash_cancel, &mut host, receive, &mut result) };
-        bash_cancel(&mut host);
-        let code = if host.cancelled {
-            None
-        } else {
-            let failed = || String::from("Extension Bash operation failed");
-            if status < 0 { return Err(failed()); }
-            let result = std::str::from_utf8(&result).map_err(|_| failed())
-                .and_then(|result| json::parse_record(result).map_err(|_| failed()))?;
-            if let Some(error) = models::field(&result, "error") { return Err(String::from(error)); }
-            let invalid = || String::from("Expected an integer or null Bash exit code");
-            match json::get(&result, "exitCode") {
-                Some(Value::Number(code)) => Some(code.as_str().parse::<i32>().map_err(|_| invalid())?),
+    /// Who runs a command that the user typed after `!`.
+    pub fn user_bash(&self, event: &Value, host: &mut dyn Host) -> Result<UserBash, String> {
+        let reply = self.event(event, host)?;
+        if is_true(json::get(&reply, "operations")) { return Ok(UserBash::Operations); }
+        Ok(json::get(&reply, "result").map_or(UserBash::Local, |result| UserBash::Result(result.clone())))
+    }
+
+    /// Runs the command as the extension that answered `user_bash` wants it.
+    pub fn run_bash_operations(&self, command: &str, cwd: &str, on_chunk: &mut dyn FnMut(&str), should_cancel: &mut dyn FnMut() -> bool,
+                               host: &mut dyn Host) -> Result<Value, String> {
+        let mut host = BashHost { output: crate::tools::BashOutput::default(), on_chunk, should_cancel, cancelled: false, host };
+        let result = self.call("bash", &object([("command", text(command)), ("cwd", text(cwd))]), &mut host);
+        host.cancelled |= (host.should_cancel)();
+        let code = if host.cancelled { None } else {
+            match json::get(&result?, "exitCode") {
+                Some(Value::Number(code)) => Some(code.parse::<i32>().map_err(|_| String::from("Expected an integer or null Bash exit code"))?),
                 Some(Value::Null) => None,
-                _ => return Err(invalid()),
+                _ => return Err(String::from("Expected an integer or null Bash exit code")),
             }
         };
         let delta = host.output.finish();
-        if !delta.is_empty() { (host.on_chunk)(delta.as_str()); }
+        if !delta.is_empty() { (host.on_chunk)(&delta); }
         Ok(host.output.result(code, host.cancelled))
     }
+}
 
-    pub fn event(&self, event: &Value, cancellable: bool) -> Result<(Vec<Value>, bool), &'static str> {
-        if self.0.is_empty() { return Ok((Vec::new(), false)); }
-        let mut encoded = json::stringify_record(event);
-        let length = encoded.len();
-        encoded.push('\0');
-        let bytes = encoded.as_bytes();
-        let mut actions = Vec::new();
-        for extension in &self.0 {
-            let mut output = Vec::new();
-            let status = unsafe { pi_extension_event(extension.0, bytes.as_ptr(), length, receive, &mut output) };
-            if status < 0 {
-                return Err("Extension event handler failed");
+fn step(reply: Value) -> Option<Step> {
+    if matches!(reply, Value::Null) { return None; }
+    let Some(request) = json::get(&reply, "request") else { return Some(Step::Done); };
+    Some(Step::Request(String::from(field(request, "method").unwrap_or("")), json::get(request, "args").cloned().unwrap_or(Value::Null)))
+}
+
+/// Receives the output of a command that an extension runs for the user.
+struct BashHost<'a> {
+    output: crate::tools::BashOutput,
+    on_chunk: &'a mut dyn FnMut(&str),
+    should_cancel: &'a mut dyn FnMut() -> bool,
+    cancelled: bool,
+    host: &'a mut dyn Host,
+}
+
+impl Host for BashHost<'_> {
+    fn request(&mut self, method: &str, args: &Value) -> Result<Value, String> {
+        match method {
+            "bash.data" => {
+                let bytes = crate::base64::decode(field(args, "data").unwrap_or("")).ok_or("expected Bash output bytes")?;
+                let delta = self.output.push(&bytes);
+                if !delta.is_empty() { (self.on_chunk)(&delta); }
+                self.interrupted();
+                Ok(Value::Null)
             }
-            let result = std::str::from_utf8(&output).map_err(|_| "Invalid extension output")?;
-            let Value::Array(entries) = json::parse_record(result).map_err(|_| "Invalid extension JSON")?
-                else { return Err("Expected extension actions"); };
-            actions.extend(entries);
-            if cancellable && status > 0 { return Ok((actions, true)); }
+            "bash.cancelled" => Ok(Value::Bool(self.interrupted())),
+            _ => self.host.request(method, args),
         }
-        Ok((actions, false))
+    }
+
+    fn interrupted(&mut self) -> bool {
+        self.cancelled = self.cancelled || (self.should_cancel)();
+        self.cancelled
     }
 }
