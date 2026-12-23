@@ -269,6 +269,29 @@ pub fn find(args: &Value) -> Result<Value, String> {
     Ok(found(rows, limited, limit, &format!(". Use limit={} for more, or refine pattern", limit.saturating_mul(2))))
 }
 
+/// The files and directories, which end in a slash, below `root` that match an expression, up to 100. None when it was
+/// interrupted. Without fd there are none.
+pub fn walk(root: &str, pattern: &str, full_path: bool, shallow: bool, interrupted: &mut dyn FnMut() -> bool) -> Option<Vec<String>> {
+    let Ok(tool) = SearchTool::resolve("fd") else { return Some(Vec::new()); };
+    let mut argv = vec![tool.path(), "--base-directory", root, "--max-results", "100", "--type", "f", "--type", "d", "--follow",
+        "--hidden", "--exclude", ".git", "--exclude", ".git/*", "--exclude", ".git/**"];
+    if shallow { argv.extend_from_slice(&["--max-depth", "1"]); }
+    if full_path { argv.push("--full-path"); }
+    if !pattern.is_empty() { argv.extend_from_slice(&["--", pattern]); }
+    let mut output = Vec::new();
+    let ended = process::follow(&argv, "", &mut |bytes| output.extend_from_slice(bytes), interrupted);
+    match ended {
+        Ok((None, _)) => return None,
+        Ok((Some(0), _)) => (),
+        _ => return Some(Vec::new()),
+    }
+    let output = String::from_utf8_lossy(&output).into_owned();
+    Some(output.trim_matches(crate::unicode::is_space).split('\n').map(|line| line.strip_prefix("./").unwrap_or(line)).filter(|line| {
+        let path = line.trim_end_matches('/');
+        !line.is_empty() && path != ".git" && !path.starts_with(".git/") && !path.contains("/.git/")
+    }).map(String::from).collect())
+}
+
 /// The result of find for paths that an extension's own search returned.
 pub fn custom_find_result(root: &str, matches: &Value, limit: usize) -> Result<Value, &'static str> {
     let Value::Array(paths) = matches else { return Err("expected find results"); };

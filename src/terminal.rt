@@ -10,7 +10,7 @@ use crate::model_selector::ModelSelector;
 use crate::models::field;
 use crate::program_status;
 use crate::select_list::{Item, SelectList, Style};
-use crate::slash_completion;
+use crate::autocomplete::{Argument, Autocomplete, Confirmed};
 use crate::terminal_image::{self, ImageProtocol, TerminalCapabilities};
 use crate::tui::{editor_border, Box, Component, Container, EditorViewport, Input, Spacer, Text, TruncatedText, Tui};
 use crate::{width, wrap};
@@ -58,10 +58,7 @@ pub struct Terminal {
     markdown: markdown::Options,
     image_width: usize,
     cell_dimensions: (u32, u32),
-    slash_commands: Vec<Item>,
-    slash_menu: Option<SelectList<'static>>,
-    slash_cancelled: bool,
-    autocomplete_max_visible: usize,
+    autocomplete: Autocomplete,
     pub program_status: Rc<RefCell<ProgramStatus>>,
     bindings: Keybindings,
     printable_echo: crate::terminal_input::KittyPrintableEcho,
@@ -1312,7 +1309,7 @@ impl Terminal {
             keyboard_protocol: crate::terminal_input::KeyboardProtocol::start(),
             paste: None, expanded: false, lost: false,
             capabilities, show_images, markdown, image_width, cell_dimensions: (9, 18),
-            slash_commands: Vec::new(), slash_menu: None, slash_cancelled: false, autocomplete_max_visible,
+            autocomplete: Autocomplete::new(autocomplete_max_visible),
             bindings: keybindings.clone(), printable_echo: crate::terminal_input::KittyPrintableEcho::default(), redraw_pending: false,
             cleared: None, escaped: None, hide_thinking, live: false, activity: None, queued: Vec::new(), streaming: None, retries: 0,
             stale: false, drawn: Instant::now(), accent: "2", started: Instant::now(), settled: Settled::default(),
@@ -1420,7 +1417,7 @@ impl Terminal {
             |activity| activity.border(columns, hidden, &interrupt, accent));
         let editor = editor.map(|(text, offset)| {
             let (mut editor, (mut from_end, column)) = EditorRows::layout(text, offset, columns, rows, &mut self.editor_viewport, accent, &border);
-            if let Some(menu) = self.slash_menu.as_ref() {
+            if let Some(menu) = self.autocomplete.list() {
                 let previous = editor.0.len();
                 menu.render(columns, &mut editor.0);
                 for row in &mut editor.0[previous..] {
@@ -2002,7 +1999,7 @@ impl Terminal {
     }
 
     pub fn knows_command(&self, command: &str) -> bool {
-        command.strip_prefix('/').is_some_and(|name| name == "mcp" || self.slash_commands.iter().any(|item| item.value.as_str() == name))
+        command.strip_prefix('/').is_some_and(|name| name == "mcp" || self.autocomplete.knows(name))
     }
 
     /// Escape without a running agent: whether it was pressed twice at an empty prompt.
@@ -2054,8 +2051,7 @@ impl Terminal {
     }
 
     pub fn set_draft(&mut self, text: String) {
-        self.slash_menu = None;
-        self.slash_cancelled = false;
+        self.autocomplete.forget();
         self.editor.bytes = text.into_bytes();
         self.editor.cursor = self.editor.bytes.len();
     }
@@ -2074,15 +2070,18 @@ impl Terminal {
         self.render(Some((buffer.as_str(), cursor)))
     }
 
-    pub fn set_slash_commands(&mut self, commands: Vec<Item>) {
-        self.slash_commands = commands;
+    pub fn set_commands(&mut self, commands: Vec<Item>, cwd: &str) { self.autocomplete.set_commands(commands, cwd); }
+
+    /// What a command can be given, as suggestions.
+    pub fn set_arguments(&mut self, command: &'static str, arguments: Vec<Argument>) {
+        self.autocomplete.set_arguments(command, arguments);
     }
 
     pub fn reload_settings(&mut self, settings: &Value, keybindings: &Keybindings) {
         self.history_keys = Self::history_bindings(keybindings);
         self.bindings = keybindings.clone();
         self.hide_thinking = Self::hide_thinking(settings);
-        self.autocomplete_max_visible = Self::autocomplete_max_visible(settings);
+        self.autocomplete.set_most_visible(Self::autocomplete_max_visible(settings));
         self.markdown = Self::markdown_options(settings, self.capabilities.hyperlinks);
         self.output_pad = usize::from(!matches!(json::get(settings, "outputPad"), Some(Value::Number(value)) if value == "0"));
         self.show_images = !matches!(json::get(json::get(settings, "terminal").unwrap_or(&Value::Null),
@@ -2096,37 +2095,17 @@ impl Terminal {
         self.render_controls(None, Some(&text))
     }
 
-    fn refresh_slash_menu(&mut self) {
-        self.slash_menu = None;
-        if self.slash_cancelled { return; }
-        let Ok(before) = std::str::from_utf8(&self.editor.bytes[..self.editor.cursor]) else { return; };
-        if before.contains('\n') { return; }
-        let names: Vec<_> = self.slash_commands.iter().map(|item| item.value.as_str()).collect();
-        let Some(suggestions) = slash_completion::suggest(before, &names, |_, _| Vec::new()) else { return; };
-        let items: Vec<_> = suggestions.items.iter().filter_map(|name| {
-            let item = self.slash_commands.iter().find(|item| item.value.as_str() == *name)?;
-            Some(Item { value: item.value.clone(), label: item.label.clone(), description: item.description.clone() })
-        }).collect();
-        let query = suggestions.prefix.strip_prefix('/').unwrap_or(suggestions.prefix);
-        let selected = items.iter().position(|item| item.value.as_str() == query)
-            .or_else(|| items.iter().position(|item| item.value.starts_with(query)))
-            .unwrap_or(0);
-        let mut menu = SelectList::new(items, self.autocomplete_max_visible);
-        menu.bounds = (12, 32);
-        menu.paint = Some(&slash_menu_style);
-        menu.select(selected);
-        self.slash_menu = Some(menu);
+    /// Finds what the prompt should suggest, unless the next key is already there.
+    fn suggest(&mut self) {
+        self.autocomplete.settle(&mut self.editor, &mut || unsafe { pi_terminal_input_pending() } != 0);
     }
 
-    fn complete_slash(&mut self) -> bool {
-        let Some(menu) = self.slash_menu.take() else { return false; };
-        let Some(item) = menu.selected() else { return false; };
-        let Ok(line) = std::str::from_utf8(&self.editor.bytes) else { return false; };
-        let prefix = line[..self.editor.cursor].trim_start();
-        let Some((text, cursor)) = slash_completion::apply(line, self.editor.cursor, prefix, &item.value) else { return false; };
-        self.editor.replace_completion(text, cursor);
-        self.slash_cancelled = true;
-        true
+    /// Puts what was typed into the prompt.
+    fn insert_typed(&mut self, bytes: &[u8]) {
+        let before = self.editor.bytes.len();
+        for &byte in bytes { self.editor.insert(byte, false); }
+        // A key that names where to jump isn't text.
+        if self.editor.bytes.len() != before { self.autocomplete.typed(&self.editor); }
     }
 
     /// Waits for the next action at the prompt, or None once the terminal went away.
@@ -2154,6 +2133,7 @@ impl Terminal {
                 if crate::terminal_colors::color_reply_body(&self.escape).is_none() { self.escape.clear(); }
                 if escape { return self.interrupt(); }
                 if self.redraw_pending || self.size != unsafe { pi_terminal_size() } {
+                    self.suggest();
                     self.draw_editor()?;
                     self.redraw_pending = false;
                 }
@@ -2176,8 +2156,8 @@ impl Terminal {
             let (suppress, preceding) = self.printable_echo.observe(byte);
             if suppress { return Ok(None); }
             if !preceding.is_empty() {
-                for &byte in preceding { self.editor.insert(byte, false); }
-                self.refresh_slash_menu();
+                let preceding = preceding.to_vec();
+                self.insert_typed(&preceding);
                 self.redraw_pending = true;
             }
         }
@@ -2187,7 +2167,7 @@ impl Terminal {
                 match self.escape.as_slice() {
                     crate::terminal_input::PASTE_START => {
                         self.paste = Some(crate::terminal_input::BracketedPaste::default());
-                        self.slash_menu = None;
+                        self.autocomplete.cancel();
                     }
                     sequence => {
                         if let Some(size) = terminal_image::cell_size_response(sequence) {
@@ -2202,17 +2182,11 @@ impl Terminal {
                         let key = history_key(&self.history_keys, sequence).map(Sequence::Edit)
                             .or_else(|| kitty_key(sequence)).or_else(|| escape_key(sequence).map(Sequence::Edit));
                         match key {
-                            Some(Sequence::Edit(Key::Up)) if self.slash_menu.is_some() => {
-                                self.slash_menu.as_mut().unwrap().navigate("\x1b[A");
-                            }
-                            Some(Sequence::Edit(Key::Down)) if self.slash_menu.is_some() => {
-                                self.slash_menu.as_mut().unwrap().navigate("\x1b[B");
-                            }
-                            Some(Sequence::Page(up, _)) if self.slash_menu.is_some() => {
-                                self.slash_menu.as_mut().unwrap().navigate(if up { "\x1b[5~" } else { "\x1b[6~" });
-                            }
+                            Some(Sequence::Edit(Key::Up)) if self.autocomplete.is_open() => self.autocomplete.navigate("\x1b[A"),
+                            Some(Sequence::Edit(Key::Down)) if self.autocomplete.is_open() => self.autocomplete.navigate("\x1b[B"),
+                            Some(Sequence::Page(up, _)) if self.autocomplete.is_open() => self.autocomplete.navigate(if up { "\x1b[5~" } else { "\x1b[6~" }),
                             Some(Sequence::Cancel) => { self.escape.clear(); return self.interrupt(); }
-                            Some(Sequence::Tab) => self.tab_complete(),
+                            Some(Sequence::Tab) => self.autocomplete.tab(&mut self.editor),
                             Some(Sequence::Edit(key)) => self.edit_input(key),
                             Some(Sequence::Page(up, control)) if control || !self.fullscreen => {
                                 let (columns, rows) = terminal_dimensions(self.size);
@@ -2221,16 +2195,12 @@ impl Terminal {
                             Some(Sequence::Text(ch)) => {
                                 self.printable_echo.expect(sequence);
                                 let mut bytes = [0; 4];
-                                for &byte in ch.encode_utf8(&mut bytes).as_bytes() { self.editor.insert(byte, false); }
-                                self.refresh_slash_menu();
+                                self.insert_typed(ch.encode_utf8(&mut bytes).as_bytes());
                             }
-                            Some(Sequence::Submit) if !self.editor.backslash_newline() => {
-                                self.complete_slash();
-                                self.escape.clear(); return self.submit();
-                            }
+                            Some(Sequence::Submit) => if self.enter() { self.escape.clear(); return self.submit(); },
                             Some(Sequence::Clear) => if let Some(action) = self.clear() { self.escape.clear(); return Ok(Some(action)); },
                             Some(Sequence::Eof) if self.editor.bytes.is_empty() => return Ok(Some(Action::Exit)),
-                            Some(Sequence::Eof) => self.editor.edit(Key::Delete),
+                            Some(Sequence::Eof) => self.edit_input(Key::Delete),
                             Some(Sequence::Expand) => self.toggle_expansion(),
                             _ => (),
                         }
@@ -2250,21 +2220,18 @@ impl Terminal {
             return Ok(None);
         }
         match byte {
-            b'\n' => self.editor.insert(b'\n', false),
-            b'\r' if !self.editor.backslash_newline() => { self.complete_slash(); return self.submit(); }
-            b'\r' => (),
+            b'\n' => {
+                self.autocomplete.cancel();
+                self.editor.insert(b'\n', false);
+            }
+            b'\r' => if self.enter() { return self.submit(); },
             4 if self.editor.bytes.is_empty() => return Ok(Some(Action::Exit)),
             3 => if let Some(action) = self.clear() { return Ok(Some(action)); },
             15 => self.toggle_expansion(),
-            9 => self.tab_complete(),
-            32..=126 | 128..=255 => {
-                let empty = self.editor.bytes.is_empty();
-                self.editor.insert(byte, false);
-                if empty { self.slash_cancelled = false; }
-                self.refresh_slash_menu();
-            }
+            9 => self.autocomplete.tab(&mut self.editor),
+            32..=126 | 128..=255 => self.insert_typed(&[byte]),
             _ => {
-                if let Some(key) = control_key(byte) { self.editor.edit(key); self.refresh_slash_menu(); }
+                if let Some(key) = control_key(byte) { self.edit_input(key); }
                 else { return Ok(None); }
             }
         }
@@ -2273,8 +2240,8 @@ impl Terminal {
     }
 
     fn interrupt(&mut self) -> Result<Option<Action>, &'static str> {
-        if self.slash_menu.take().is_some() {
-            self.slash_cancelled = true;
+        if self.autocomplete.is_open() {
+            self.autocomplete.cancel();
             self.draw_editor()?;
             return Ok(None);
         }
@@ -2298,21 +2265,32 @@ impl Terminal {
     fn clear(&mut self) -> Option<Action> {
         if self.cleared.replace(Instant::now()).is_some_and(|time| time.elapsed().as_millis() < 500) { return Some(Action::Exit); }
         self.editor.clear();
-        self.slash_menu = None;
-        self.slash_cancelled = false;
+        self.autocomplete.forget();
         None
     }
 
     fn edit_input(&mut self, key: Key) {
-        let history = matches!(key, Key::HistoryPrevious | Key::HistoryNext);
         self.editor.edit(key);
-        if history { self.slash_menu = None; } else { self.refresh_slash_menu(); }
+        match key {
+            Key::HistoryPrevious | Key::HistoryNext => { self.autocomplete.cancel(); }
+            Key::Backspace | Key::Delete => self.autocomplete.erased(&self.editor),
+            Key::Left | Key::Right | Key::Up | Key::Down => self.autocomplete.moved(),
+            _ => (),
+        }
+    }
+
+    /// Whether Enter sends the prompt.
+    fn enter(&mut self) -> bool {
+        if matches!(self.autocomplete.confirm(&mut self.editor), Confirmed::Applied) { return false; }
+        !self.editor.backslash_newline()
     }
 
     fn draw_input_frame(&mut self) -> Result<(), &'static str> {
-        if self.slash_menu.is_some() && unsafe { pi_terminal_input_pending() } != 0 {
+        let suggests = self.autocomplete.is_open() || self.autocomplete.is_pending();
+        if suggests && unsafe { pi_terminal_input_pending() } != 0 {
             self.redraw_pending = true;
         } else {
+            self.suggest();
             self.draw_editor()?;
             self.redraw_pending = false;
         }
@@ -2409,8 +2387,7 @@ impl Terminal {
     pub fn lost(&self) -> bool { self.lost || unsafe { pi_terminal_disconnected() != 0 } }
 
     fn take_line(&mut self) -> String {
-        self.slash_menu = None;
-        self.slash_cancelled = false;
+        self.autocomplete.forget();
         let input = self.editor.take();
         self.editor_viewport = EditorViewport::default();
         self.add_history(input.as_str());
@@ -2421,18 +2398,6 @@ impl Terminal {
         let input = self.take_line();
         self.render(None)?;
         Ok(Some(Action::Line(input)))
-    }
-
-    fn tab_complete(&mut self) {
-        if self.slash_menu.is_some() { self.complete_slash(); }
-        else { self.slash_cancelled = false; self.refresh_slash_menu(); }
-    }
-}
-
-fn slash_menu_style(style: Style, text: &str) -> String {
-    match style {
-        Style::Selected => format!("\x1b[35m{}\x1b[39m", text),
-        _ => format!("\x1b[2m{}\x1b[22m", text),
     }
 }
 

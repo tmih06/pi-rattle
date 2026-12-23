@@ -93,6 +93,9 @@ class Screen:
         agent.mkdir(parents=True)
         project = directory / "project"
         project.mkdir()
+        for name in scenario.get("files", []):
+            (project / name).parent.mkdir(parents=True, exist_ok=True)
+            (project / name).write_text("text\n")
         models = [{"id": "demo", "reasoning": True}, {"id": "other", "name": "Other model"}]
         (agent / "models.json").write_text(json.dumps({"providers": {"fixture": {
             "baseUrl": f"http://127.0.0.1:{self.server.server_port}/v1", "api": "openai-completions", "apiKey": "key",
@@ -192,6 +195,15 @@ MODELS = [
     ("type", "/model gpt-6.2-sol\r"), ("wait", "Model: gpt"), ("screen",), ("type", "/model gpt\r"), ("wait", "Model Name"), ("screen",),
     ("type", "\t"), ("sleep", 0.3), ("screen",), ("type", "\x1b"), ("sleep", 0.3), ("screen",),
 ]
+FILES = ["src/main.ts", "src/lib/main.test.ts", "src/app/[slug]/page.ts", "docs/read me.md", "docs/日本語.md", "README.md", "Makefile", "!date",
+         ".hidden/main.txt", "node_modules/main/index.js", ".gitignore"]
+
+
+def after_each(*keys):
+    """Types one key after the other and looks at the screen after each."""
+    return [step for key in keys for step in (("type", key), ("sleep", 0.35), ("screen",))]
+
+
 SCENARIOS = {
     "reply as it arrives": {"steps": [
         ("type", "hello\r"), ("request", ["hello"]), ("wait", "Working"), ("screen",),
@@ -265,6 +277,16 @@ SCENARIOS = {
         ("screen",), ("type", "/scoped-models\r"), ("wait", "catalogs refreshed"), ("screen",), ("type", "\x1b[A"), ("sleep", 0.3), ("screen",),
         ("type", "\r"), ("sleep", 0.3), ("screen",), ("type", "\x1b"), ("sleep", 0.3), ("type", "\x10"), ("sleep", 0.3), ("screen",),
     ]},
+    "suggestions for commands": {**BUILTIN, "steps": after_each(
+        "/", "m", "\x1b[B", "\x1b", "o", "\t", "g", "pt", "\x1b[B", "\t", "\x03", "/thinking ", "h", "\r", "\r", "/login ", "open", "\x1b[D\x1b[D\x1b[D\x1b[D",
+        "\x1b[D", "\x03", "/zzz", "\x7f\x7f\x7f", "\x1f", "\x03", "/mod", "\x17", "\t", "\x03", " /res", "\t", "\x03")},
+    "suggestions for files": {"files": FILES, "steps": after_each(
+        "@", "main", "\x1b[B", "\t", "and @s", "\r", "lib", "\t", "\x7f", "\x7f", "\x03", "see (@src/", "app", "\r", "\r", "\x03",
+        "@\"docs/re", "\r", "x", "\x1f", "\x1f", "\x03", "@da", "\t", "\x03", "@zzzz", "\x7f", "\x1b", "\x1b", "\x03", "a@b", "\x03", "日本、@日", "\t", "\x03")},
+    "paths with Tab": {"files": FILES, "steps": after_each(
+        "\t", "\x1b[B\x1b[B", "\t", "\x03", "cat s", "\t", "\t", "\x1b", "ma", "\t", "\x03", "ls ./sr", "\t", "\x03", "ls ../project/M", "\t", "\x03",
+        "ls ~/pro", "\t", "\x03", "ls ~", "\t", "\x1b", "\x03", "ls \"docs/", "\t", "r", "\t", "\x03", "look at /et", "\t", "\x03", "ls src/lib/../", "\x03",
+        "first\x1b[13;2u/m", "\t", "\x03", "!cat READ", "\t", "\x03", "/etc", "\t", "\x03", "/export d", "\t", "\r", "\x03")},
     "leaving": {"steps": [
         ("type", "some text"), ("sleep", 0.2), ("type", "\x03"), ("sleep", 0.6), ("screen",),
         ("type", "\x03"), ("sleep", 0.1), ("type", "\x03"), ("exit",),

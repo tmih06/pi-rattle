@@ -6,6 +6,7 @@ use crate::credentials::{resolve_key, resolve_key_with_env, resolve_stored_key};
 use crate::json::{self, Value};
 use crate::models::field;
 use crate::storage;
+use crate::unicode::compare;
 use std::env;
 use std::path::PathBuf;
 use std::string::String;
@@ -39,6 +40,26 @@ pub struct Auth {
     pub key: String,
     headers: Fields,
     env: Option<Value>,
+}
+
+/// A provider that someone can sign in to.
+pub struct SignIn<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    /// The sign-in with an account, or null.
+    pub oauth: &'a Value,
+    /// What its key is called, if it takes one.
+    pub key: Option<&'a str>,
+}
+
+impl SignIn<'_> {
+    pub fn account(&self) -> Option<&'static str> {
+        match self.oauth {
+            Value::Null => None,
+            oauth if matches!(json::get(oauth, "subscription"), Some(Value::Bool(true))) => Some("subscription"),
+            _ => Some("account"),
+        }
+    }
 }
 
 impl Catalog {
@@ -104,6 +125,19 @@ impl Catalog {
 
     pub fn provider_name<'a>(&'a self, id: &'a str) -> &'a str {
         self.provider(id).and_then(|provider| field(&provider.config, "name").or_else(|| field(&provider.builtin, "name"))).unwrap_or(id)
+    }
+
+    /// Every provider, with Pi's partners first and then by name.
+    pub fn sign_ins(&self) -> Vec<SignIn<'_>> {
+        let mut providers: Vec<_> = self.providers.iter().map(|provider| SignIn {
+            id: provider.id.as_str(),
+            name: self.provider_name(&provider.id),
+            oauth: json::get(&provider.builtin, "oauth").unwrap_or(&Value::Null),
+            key: if matches!(provider.builtin, Value::Null) { Some("API key") } else { field(&provider.builtin, "keyName") },
+        }).collect();
+        let rank = |id: &str| ["radius", "openrouter"].iter().position(|partner| *partner == id).unwrap_or(2);
+        providers.sort_by(|a, b| rank(a.id).cmp(&rank(b.id)).then_with(|| compare(a.name, b.name)));
+        providers
     }
 
     /// The models that can be used now: their provider has a key and this program speaks their API.

@@ -2,6 +2,7 @@
 
 use crate::agent::{LiveTransport, Session};
 use crate::cli::Args;
+use crate::autocomplete::Argument;
 use crate::model_catalog::{self, Catalog};
 use crate::model_resolver;
 use crate::model_selector::same_model;
@@ -345,6 +346,38 @@ fn cycle_model(catalog: &Catalog, scoped: &[Value], current: &Value, forward: bo
         Some(index) => index.checked_sub(1).unwrap_or(last),
     };
     Some((choices[next].0.clone(), choices[next].1.map(String::from)))
+}
+
+fn argument(value: &str, search: String, description: String) -> Argument {
+    Argument { search, penalty: 0, value: String::from(value), label: String::from(value), description }
+}
+
+/// Tells the terminal about the models and providers that can be chosen now.
+fn know_models(terminal: &mut Terminal, catalog: &Catalog, scoped: &[Value]) {
+    terminal.show_provider(several_providers(catalog, scoped));
+    let models = if scoped.is_empty() { catalog.available() } else { scoped_models(scoped) };
+    terminal.set_arguments("model", models.into_iter().map(|model| {
+        let id = field(model, "id").unwrap_or("");
+        let provider = field(model, "provider").unwrap_or("");
+        let mut search = format!("{} {} {}/{} {} {}", id, provider, provider, id, provider, id);
+        for key in ["name", "label"] {
+            if let Some(name) = field(model, key).filter(|name| !name.is_empty()) { search.push_str(&format!(" {}", name)); }
+        }
+        let rank = match json::get(model, "rank") { Some(Value::Number(rank)) => rank.parse::<i64>().unwrap_or(0), _ => 0 };
+        let description = match field(model, "label").filter(|label| !label.is_empty()) {
+            Some(label) => format!("{} · {}", provider, label),
+            None => String::from(provider),
+        };
+        Argument { search, penalty: rank * 50, value: format!("{}/{}", provider, id), label: String::from(id), description }
+    }).collect());
+    terminal.set_arguments("login", catalog.sign_ins().into_iter().map(|provider| {
+        let ways: Vec<&str> = provider.account().into_iter().chain(provider.key.map(|_| "API key")).collect();
+        let kinds: Vec<String> = provider.account().map(|way| format!("oauth {}", way)).into_iter()
+            .chain(provider.key.map(|_| String::from("api_key API key"))).collect();
+        let shown = ways.join("/");
+        argument(provider.id, format!("{} {} {}", provider.id, provider.name, kinds.join(" ")),
+            if provider.name == provider.id { shown } else { format!("{} · {}", provider.name, shown) })
+    }).collect());
 }
 
 /// Whether the footer must say which provider the model belongs to.
@@ -1390,7 +1423,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         if let Some(terminal) = terminal.as_mut() {
             interactive_title(terminal, journal, &cwd)?;
             let discovered = PromptResources::discover(args, agent_dir, &cwd, trusted)?;
-            terminal.set_slash_commands(discovered.interactive_commands());
+            terminal.set_commands(discovered.interactive_commands(), &cwd.to_string_lossy());
             transport.resources = Some(discovered);
             let quiet = json::get(settings, "quietStartup");
             if args.has("--verbose") || !matches!(quiet, Some(Value::Bool(true))) {
@@ -1402,7 +1435,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     terminal.scope_notice(notice)?;
                 }
             }
-            terminal.show_provider(several_providers(&current_catalog(args, agent_dir, &transport.params)?, &scoped));
+            know_models(terminal, &current_catalog(args, agent_dir, &transport.params)?, &scoped);
             for message in journal.messages() {
                 render_interactive_message(terminal, message, true)?;
             }
@@ -1439,6 +1472,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             } else if let Some(terminal) = terminal.as_mut() {
                 interactive_footer(terminal, &footer_cwd, journal, &footer_model, thinking.as_str(), settings);
                 terminal.show_queue(&crate::agent::queue_event(&transport.waiting.0, &transport.waiting.1));
+                terminal.set_arguments("thinking", models::available_thinking_levels(Some(&model), None).into_iter()
+                    .map(|level| argument(level, String::from(level), String::new())).collect());
                 let deferred = action.is_some();
                 let action = match action { Some(action) => Some(action), None => terminal.input()? };
                 let command = match action {
@@ -1508,7 +1543,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         transport.settings = current_settings.clone();
                         transport.extensions = Extensions::load(args, agent_dir, &cwd, &cwd, trusted)?;
                         let discovered = PromptResources::discover(args, agent_dir, &cwd, trusted)?;
-                        terminal.set_slash_commands(discovered.interactive_commands());
+                        terminal.set_commands(discovered.interactive_commands(), &cwd.to_string_lossy());
                         transport.resources = Some(discovered);
                         terminal.reload_settings(&current_settings, &read_keybindings(agent_dir));
                         default_thinking = String::from(field(&current_settings, "defaultThinkingLevel").unwrap_or("medium"));
@@ -1595,7 +1630,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                             ])?;
                             default_model = selected.clone();
                             add_to_scope(&mut scoped, &selected, &mut current_settings, agent_dir, &cwd)?;
-                            terminal.show_provider(several_providers(&catalog, &scoped));
+                            know_models(terminal, &catalog, &scoped);
                         }
                         if next_thinking != thinking {
                             journal.append_thinking_level(next_thinking)?;
@@ -1635,7 +1670,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         match change {
                             Change::Session(enabled) => {
                                 scoped = crate::scoped_models::scope(enabled, &models);
-                                terminal.show_provider(several_providers(&catalog, &scoped));
+                                know_models(terminal, &catalog, &scoped);
                             }
                             Change::Save(enabled) => {
                                 let limited = enabled.filter(|ids| ids.len() != models.len()
@@ -1809,7 +1844,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                                         fields.retain(|(key, _)| key != "apiKey" && key != "headers");
                                     }
                                 }
-                                terminal.show_provider(several_providers(&current_catalog(args, agent_dir, &transport.params)?, &scoped));
+                                know_models(terminal, &current_catalog(args, agent_dir, &transport.params)?, &scoped);
                                 terminal.status(if oauth { format!("Logged out of {}", name) } else {
                                     format!("Removed stored API key for {}. Environment variables and models.json config are unchanged.", name)
                                 }, StatusKind::Replace)?;
