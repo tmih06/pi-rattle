@@ -2,7 +2,10 @@
 
 use crate::agent::{LiveTransport, Session};
 use crate::cli::Args;
-use crate::credentials::{resolve_key, resolve_key_with_env, resolve_stored_key};
+use crate::model_catalog::{self, Catalog};
+use crate::model_resolver;
+use crate::model_selector::same_model;
+use crate::scoped_models::Change;
 use crate::extensions::Extensions;
 use crate::json::{self, Value};
 use crate::provider::Listener;
@@ -125,13 +128,20 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
     let rpc_id = if let Some((_, journal)) = saved.as_ref() {
         Some(String::from(field(journal.header(), "id").ok_or("Invalid session ID")?))
     } else if rpc { Some(session_id(args)?) } else { None };
-    let (mut params, rpc_model) = model_parameters(args, agent_dir, &settings, saved.as_ref().map(|(_, journal)| journal),
-        prompt, rpc_id.as_deref().map(str::trim))?;
-    let thinking = initial_thinking(args, &settings, &rpc_model, saved.as_ref().map(|(_, journal)| journal));
+    let mut warnings = Vec::new();
+    let choice = choose_model(args, agent_dir, &settings, saved.as_ref().map(|(_, journal)| journal),
+        prompt, rpc_id.as_deref().map(str::trim), &mut warnings);
+    if !interactive || choice.is_err() {
+        for warning in warnings.drain(..) { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
+    }
+    let (mut params, rpc_model) = match choice {
+        Ok(choice) => choice,
+        Err(message) => return Ok(crate::error(message.as_str())),
+    };
+    set_param(&mut params, "startupWarnings", Value::Array(warnings.into_iter().map(Value::Text).collect()));
+    let thinking = initial_thinking(args, &settings, &rpc_model, saved.as_ref().map(|(_, journal)| journal), &params);
     set_param(&mut params, "thinkingLevel", text(thinking));
-    let api = field(&params, "api").ok_or("No API configured")?;
     let json_output = args.value("--mode") == Some("json");
-    if !provider::APIS.contains(&api) { return Err("This provider API is not supported"); }
     if let Some((_, journal)) = saved.as_mut() {
         if journal.is_pending() {
             journal.append_model(field(&params, "provider").ok_or("No provider selected")?,
@@ -162,6 +172,11 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
     if interactive {
         let fullscreen = args.value("--tui-mode").or_else(|| field(&settings, "tuiMode")) != Some("regular");
         let output_pad = usize::from(!matches!(json::get(&settings, "outputPad"), Some(Value::Number(value)) if value == "0"));
+        if !fullscreen {
+            if let Some(notice) = scope_notice(args, &settings, json::get(&params, "scopedModels"), &read_keybindings(agent_dir)) {
+                crate::write(1, format!("{}\n", notice).as_str());
+            }
+        }
         let terminal = Terminal::start(fullscreen, output_pad, &settings, &read_keybindings(agent_dir))?;
         let resume = resume_token.zip(resume_cwd).map(|(token, cwd)| (crate::program_resume::Reporter::new(token), cwd));
         let result = run_agent(args, agent_dir, params, &settings, &prompts, images, false,
@@ -183,8 +198,8 @@ fn model_thinking<'a>(settings: &'a Value, model: &Value) -> Option<&'a str> {
     field(json::get(settings, "modelThinkingLevels")?, key.as_str())
 }
 
-fn initial_thinking(args: &Args<'_>, settings: &Value, model: &Value, journal: Option<&Journal>) -> &'static str {
-    let requested = args.value("--thinking").or_else(|| journal.and_then(Journal::thinking_level))
+fn initial_thinking(args: &Args<'_>, settings: &Value, model: &Value, journal: Option<&Journal>, params: &Value) -> &'static str {
+    let requested = args.value("--thinking").or_else(|| field(params, "chosenThinking")).or_else(|| journal.and_then(Journal::thinking_level))
         .or_else(|| model_thinking(settings, model))
         .or_else(|| field(settings, "defaultThinkingLevel")).unwrap_or("medium");
     models::thinking_level(Some(model), None, requested)
@@ -194,145 +209,227 @@ fn set_param(params: &mut Value, name: &str, value: Value) {
     if let Value::Object(fields) = params { json::set_entry(fields, String::from(name), value); }
 }
 
-fn model_parameters(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal: Option<&Journal>,
-                    prompt: &str, session_id_hint: Option<&str>) -> Result<(Value, Value), &'static str> {
-    let saved_model = journal.and_then(Journal::model);
-    let models = Value::Object(storage::read(&agent_dir.join("models.json"), true)?);
-    let credentials = Value::Object(storage::read(&agent_dir.join("auth.json"), true)?);
-    let selected = args.value("--model").or_else(|| saved_model.map(|(_, id)| id))
-        .or_else(|| field(settings, "defaultModel"))
-        .ok_or("No model selected; use --model provider/model")?;
-    let qualified = selected.split_once('/').filter(|(name, _)| {
-        builtin(name, "").is_some() || configured(&models, name).is_some()
-    });
-    let name = args.value("--provider").or_else(|| qualified.map(|(name, _)| name))
-        .or_else(|| saved_model.map(|(provider, _)| provider))
-        .or_else(|| field(settings, "defaultProvider")).ok_or("No provider selected; use --provider")?;
-    let id = qualified.filter(|(prefix, _)| *prefix == name).map(|(_, id)| id).unwrap_or(selected);
-    provider_model_parameters(&models, &credentials, name, id, args.value("--api-key"), prompt,
-        session_id_hint.or_else(|| args.value("--session-id")))
+/// The names in `--models`, or else in the `enabledModels` setting.
+fn model_patterns<'a>(args: &Args<'a>, settings: &'a Value) -> Vec<&'a str> {
+    match (args.value("--models"), json::get(settings, "enabledModels")) {
+        (Some(names), _) => names.split(',').map(str::trim).filter(|name| !name.is_empty()).collect(),
+        (None, Some(Value::Array(names))) => names.iter().filter_map(json::text).collect(),
+        _ => Vec::new(),
+    }
 }
 
-fn provider_model_parameters(models: &Value, credentials: &Value, name: &str, id: &str,
-                             api_key: Option<&str>, prompt: &str, session_id_hint: Option<&str>)
-    -> Result<(Value, Value), &'static str> {
-    let spec = configured(models, name);
-    let model = spec.and_then(|spec| match json::get(spec, "models") {
-        Some(Value::Array(models)) => models.iter().find(|model| field(model, "id") == Some(id)),
+/// Chooses the model as Pi does: `--model`, the models to cycle through, the session's model, the saved default, then
+/// the first provider that has a key. Returns what its requests need and the model.
+fn choose_model(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal: Option<&Journal>, prompt: &str,
+                session_id: Option<&str>, warnings: &mut Vec<String>) -> Result<(Value, Value), String> {
+    let mut catalog = Catalog::load(agent_dir)?;
+    if !catalog.errors.is_empty() { warnings.push(format!("models.json error: {}", catalog.errors.join("\n\n"))); }
+    let patterns = model_patterns(args, settings);
+    let (scoped, unclear) = if patterns.is_empty() { (Vec::new(), Vec::new()) } else { model_resolver::scope(&patterns, &catalog.available()) };
+    warnings.extend(unclear.into_iter().map(|(warning, _)| warning));
+    let resumed = journal.is_some_and(|journal| !journal.messages().is_empty());
+    let mut thinking = None;
+    let mut chosen = None;
+    if let (Some(name), None) = (args.value("--provider"), args.value("--model")) {
+        return Err(format!("--provider requires --model (for example: --provider {} --model <pattern>)", name));
+    }
+    if let Some(name) = args.value("--model").filter(|name| !name.is_empty()) {
+        let found = model_resolver::command_line(args.value("--provider"), name, args.value("--thinking"),
+            args.value("--api-key").is_some(), &catalog)?;
+        warnings.extend(found.warning);
+        thinking = found.thinking;
+        chosen = Some(found.model);
+    }
+    let default = match (field(settings, "defaultProvider"), field(settings, "defaultModel")) {
+        (Some(provider), Some(id)) => catalog.model(provider, id).cloned(),
         _ => None,
-    });
-    let defaults = builtin(name, id);
-    if model.is_none() && defaults.is_none() { return Err("Model not found"); }
-    let api = model.and_then(|model| field(model, "api")).or_else(|| spec.and_then(|spec| field(spec, "api")))
-        .or_else(|| defaults.map(|(api, _, _)| api)).ok_or("No API configured for model")?;
-    let url = model.and_then(|model| field(model, "baseUrl")).or_else(|| spec.and_then(|spec| field(spec, "baseUrl")))
-        .or_else(|| defaults.map(|(_, url, _)| url)).ok_or("No base URL configured for model")?;
-    let credential = json::get(credentials, name).filter(|credential| field(credential, "type") == Some("api_key"));
-    let key = api_key.map(String::from).or_else(|| {
-        if let Some(credential) = credential {
-            return resolve_stored_key(field(credential, "key")?, json::get(credential, "env"));
-        }
-        defaults.and_then(|(_, _, variable)| env::var(variable).ok()).filter(|value| !value.is_empty())
-            .or_else(|| spec.and_then(|spec| field(spec, "apiKey")).and_then(resolve_key))
-    })
-        .filter(|value| !value.is_empty()).ok_or("No API key found for the selected provider")?;
-    let mut fields = [
-        ("api", api), ("model", id), ("prompt", prompt), ("apiKey", key.as_str()), ("provider", name),
-        ("sessionId", session_id_hint.unwrap_or("")),
-    ].into_iter().map(|(name, value)| (String::from(name), text(value))).collect::<Vec<_>>();
-    let header_env = if api_key.is_none() {
-        credential.and_then(|credential| json::get(credential, "env"))
-    } else { None };
-    let mut headers = Vec::new();
-    for (index, definition) in [spec, model].into_iter().enumerate() {
-        if let Some(Value::Object(configured)) = definition.and_then(|definition| json::get(definition, "headers")) {
-            for (name, value) in configured {
-                let value = json::text(value).and_then(|value| resolve_key_with_env(value, header_env))
-                    .ok_or("Could not resolve configured header")?;
-                headers.retain(|(existing, _): &(String, Value)| !existing.eq_ignore_ascii_case(name));
-                headers.push((name.clone(), Value::Text(value)));
-            }
-        }
-        if index == 0 && matches!(spec.and_then(|spec| json::get(spec, "authHeader")), Some(Value::Bool(true))) {
-            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
-            headers.push((String::from("Authorization"), Value::Text(format!("Bearer {}", key))));
+    };
+    if chosen.is_none() && !resumed {
+        let first = scoped.iter().find(|scoped| same_model(&scoped.model, default.as_ref())).or_else(|| scoped.first());
+        if let Some(scoped) = first {
+            thinking = scoped.thinking;
+            chosen = Some(scoped.model.clone());
         }
     }
-    fields.push((String::from("modelName"), text(model.and_then(|model| field(model, "name")).unwrap_or(id))));
-    let reasoning = model.and_then(|model| json::get(model, "reasoning")).cloned().unwrap_or(Value::Bool(false));
-    let mut rpc_model = object([
-        ("id", text(id)), ("name", text(model.and_then(|model| field(model, "name")).unwrap_or(id))),
-        ("provider", text(name)), ("baseUrl", text(url)),
-        ("input", model.and_then(|model| json::get(model, "input")).cloned().unwrap_or_else(|| Value::Array(vec![text("text")]))),
-        ("cost", model.and_then(|model| json::get(model, "cost")).cloned().unwrap_or_else(|| {
-            let zero = Value::Number(String::from("0"));
-            object([("input", zero.clone()), ("output", zero.clone()), ("cacheRead", zero.clone()), ("cacheWrite", zero)])
-        })),
-        ("api", text(api)),
-        ("reasoning", reasoning),
-        ("contextWindow", model.and_then(|model| json::get(model, "contextWindow")).cloned()
-            .unwrap_or_else(|| Value::Number(String::from("128000")))),
-        ("maxTokens", model.and_then(|model| json::get(model, "maxTokens")).cloned()
-            .unwrap_or_else(|| Value::Number(String::from("16384")))),
+    if let Some(key) = args.value("--api-key") {
+        let Some(provider) = chosen.as_ref().and_then(|model| field(model, "provider")) else {
+            return Err(String::from("--api-key requires a model to be specified via --model, --provider/--model, or --models"));
+        };
+        catalog.set_key(provider, key);
+    }
+    let mut lost = None;
+    if let (None, true, Some((provider, id))) = (&chosen, resumed, journal.and_then(Journal::model)) {
+        chosen = catalog.model(provider, id).filter(|_| catalog.has_key(provider)).cloned();
+        if chosen.is_none() { lost = Some(format!("Could not restore model {}/{}", provider, id)); }
+    }
+    let model = match chosen {
+        Some(model) => model,
+        None => {
+            let default = default.filter(|model| field(model, "provider").is_some_and(|provider| catalog.has_key(provider)));
+            default.or_else(|| catalog.first_choice(&catalog.available()).cloned())
+                .ok_or("No models available. Set an API key, such as OPENAI_API_KEY, or add a provider to models.json.")?
+        }
+    };
+    if let Some(lost) = lost { warnings.push(format!("{}. Using {}", lost, model_resolver::reference(&model))); }
+    let mut params = model_params(&catalog, &model, prompt, session_id.or_else(|| args.value("--session-id")).unwrap_or(""))?;
+    if let Some(thinking) = thinking { set_param(&mut params, "chosenThinking", text(thinking)); }
+    let scoped = scoped.into_iter().map(|scoped| scope_entry(scoped.model, scoped.thinking)).collect();
+    set_param(&mut params, "scopedModels", Value::Array(scoped));
+    Ok((params, model))
+}
+
+/// Says which models can be cycled through, if the start shows details.
+fn scope_notice(args: &Args<'_>, settings: &Value, scoped: Option<&Value>, bindings: &crate::keybindings::Keybindings) -> Option<String> {
+    let Some(Value::Array(scoped)) = scoped else { return None; };
+    let quiet = !matches!(json::get(settings, "quietStartup"), None | Some(Value::Bool(false)));
+    if scoped.is_empty() || (quiet && !args.has("--verbose")) { return None; }
+    let names: Vec<String> = scoped.iter().map(|entry| {
+        format!("{}{}", json::get(entry, "model").and_then(|model| field(model, "id")).unwrap_or(""),
+            field(entry, "thinkingLevel").map_or_else(String::new, |level| format!(":{}", level)))
+    }).collect();
+    let keys = bindings.label("app.model.cycleForward");
+    let hint = if keys.is_empty() { String::new() } else { format!(" ({} to cycle)", keys) };
+    Some(format!("\x1b[2mModel scope: {}{}\x1b[22m", names.join(", "), hint))
+}
+
+fn scope_entry(model: Value, thinking: Option<&str>) -> Value {
+    let mut entry = object([("model", model)]);
+    if let Some(level) = thinking { set_param(&mut entry, "thinkingLevel", text(level)); }
+    entry
+}
+
+fn scoped_models(scoped: &[Value]) -> Vec<&Value> { scoped.iter().filter_map(|entry| json::get(entry, "model")).collect() }
+
+/// Takes a list out of `params` that only the start of a session needs.
+fn take_list(params: &mut Value, name: &str) -> Vec<Value> {
+    let Value::Object(fields) = params else { return Vec::new(); };
+    let Some(index) = fields.iter().position(|(key, _)| key == name) else { return Vec::new(); };
+    match fields.remove(index).1 { Value::Array(list) => list, _ => Vec::new() }
+}
+
+/// What requests to `model` need besides the messages.
+fn model_params(catalog: &Catalog, model: &Value, prompt: &str, session_id: &str) -> Result<Value, String> {
+    let (provider, id) = (field(model, "provider").unwrap_or(""), field(model, "id").unwrap_or(""));
+    if !model_catalog::supported(model) {
+        return Err(format!("The {} API of {}/{} is not supported", field(model, "api").unwrap_or("model"), provider, id));
+    }
+    let auth = catalog.auth(provider)?.ok_or_else(|| format!("No API key found for {}", provider))?;
+    let mut params = object([
+        ("api", text(field(model, "api").unwrap_or(""))), ("model", text(id)), ("prompt", text(prompt)), ("apiKey", text(&auth.key)),
+        ("provider", text(provider)), ("sessionId", text(session_id)), ("modelName", text(field(model, "name").unwrap_or(id))),
+        ("requested", catalog.requested(model, &auth)?),
     ]);
-    for key in ["thinkingLevelMap", "samplingParams", "compat"] {
-        if let Some(value) = model.and_then(|model| json::get(model, key)) { set_param(&mut rpc_model, key, value.clone()); }
+    if let Some(provider) = catalog.key_provider() { set_param(&mut params, "keyProvider", text(provider)); }
+    Ok(params)
+}
+
+/// The models as they are now, with the key of `--api-key` for the provider that it was given for.
+fn current_catalog(args: &Args<'_>, agent_dir: &PathBuf, params: &Value) -> Result<Catalog, &'static str> {
+    let mut catalog = Catalog::load(agent_dir)?;
+    if let (Some(provider), Some(key)) = (field(params, "keyProvider"), args.value("--api-key")) { catalog.set_key(provider, key); }
+    Ok(catalog)
+}
+
+/// The next model to use and its thinking level if the scope names one. `scoped` limits the models if it is not empty.
+fn cycle_model(catalog: &Catalog, scoped: &[Value], current: &Value, forward: bool) -> Option<(Value, Option<String>)> {
+    let available = catalog.available();
+    let choices: Vec<(&Value, Option<&str>)> = if scoped.is_empty() { available.iter().map(|model| (*model, None)).collect() } else {
+        scoped.iter().filter_map(|entry| Some((json::get(entry, "model")?, field(entry, "thinkingLevel"))))
+            .filter(|(model, _)| available.iter().any(|known| same_model(known, Some(model)))).collect()
+    };
+    let last = choices.len().checked_sub(1)?;
+    let next = match choices.iter().position(|(model, _)| same_model(model, Some(current))) {
+        None => if forward { 0 } else { last },
+        Some(_) if last == 0 => return None,
+        Some(index) if forward => (index + 1) % choices.len(),
+        Some(index) => index.checked_sub(1).unwrap_or(last),
+    };
+    Some((choices[next].0.clone(), choices[next].1.map(String::from)))
+}
+
+/// Whether the footer must say which provider the model belongs to.
+fn several_providers(catalog: &Catalog, scoped: &[Value]) -> bool {
+    let models = if scoped.is_empty() { catalog.available() } else { scoped_models(scoped) };
+    models.iter().any(|model| field(model, "provider") != field(models[0], "provider"))
+}
+
+/// Adds a new default model to the models that are cycled through, here and in the settings.
+fn add_to_scope(scoped: &mut Vec<Value>, model: &Value, settings: &mut Value, agent_dir: &PathBuf, cwd: &PathBuf) -> Result<(), &'static str> {
+    if scoped.is_empty() || scoped_models(scoped).iter().any(|known| same_model(known, Some(model))) { return Ok(()); }
+    scoped.push(scope_entry(model.clone(), None));
+    let Some(Value::Array(names)) = json::get(settings, "enabledModels") else { return Ok(()); };
+    let reference = model_resolver::reference(model);
+    if names.is_empty() || names.iter().filter_map(json::text).any(|name| name.to_lowercase() == reference.to_lowercase()) { return Ok(()); }
+    let mut names = names.clone();
+    names.push(Value::Text(reference));
+    set_param(settings, "enabledModels", Value::Array(names.clone()));
+    config::update(agent_dir, cwd, config::Scope::Global, vec![config::Update::Field(String::from("enabledModels"), Value::Array(names))])
+}
+
+/// Prints the models that can be used, for `--list-models`.
+pub fn list_models(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value) -> Result<u8, &'static str> {
+    let catalog = Catalog::load(agent_dir)?;
+    let warn = |warning: &str| { crate::write(2, format!("Warning: {}\n", warning).as_str()); };
+    if !catalog.errors.is_empty() { warn(&format!("models.json error: {}", catalog.errors.join("\n\n"))); }
+    let mut models = catalog.available();
+    let patterns = model_patterns(args, settings);
+    if !patterns.is_empty() {
+        for (warning, _) in model_resolver::scope(&patterns, &models).1 { warn(&warning); }
     }
-    // The headers can hold secrets, so only the provider sees them.
-    let mut requested = rpc_model.clone();
-    if !headers.is_empty() { set_param(&mut requested, "headers", Value::Object(headers)); }
-    fields.push((String::from("requested"), requested));
-    Ok((Value::Object(fields), rpc_model))
+    if models.is_empty() {
+        return Ok(u8::from(!crate::write(1, "No models available. Set an API key, such as OPENAI_API_KEY, or add a provider to models.json.\n")));
+    }
+    if let Some(query) = args.value("--list-models").filter(|query| !query.is_empty()) {
+        let texts: Vec<String> = models.iter().map(|model| {
+            format!("{} {}{}", field(model, "provider").unwrap_or(""), field(model, "id").unwrap_or(""),
+                field(model, "label").map_or_else(String::new, |label| format!(" {}", label)))
+        }).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        models = crate::fuzzy::FuzzyQuery::new(query).filter(&texts, None).into_iter().map(|index| models[index]).collect();
+        if models.is_empty() { return Ok(u8::from(!crate::write(1, format!("No models matching \"{}\"\n", query).as_str()))); }
+    }
+    let rank = |model: &Value| footer_number::<f64>(model, "rank").unwrap_or(0.0);
+    models.sort_by(|left, right| {
+        let order = |key: &str| crate::unicode::compare(field(left, key).unwrap_or(""), field(right, key).unwrap_or(""));
+        order("provider").then_with(|| rank(left).total_cmp(&rank(right))).then_with(|| order("id"))
+    });
+    let yes = |value: bool| String::from(if value { "yes" } else { "no" });
+    let mut rows = vec![["provider", "model", "context", "max-out", "thinking", "images"].map(String::from)];
+    rows.extend(models.iter().map(|model| [
+        String::from(field(model, "provider").unwrap_or("")), String::from(field(model, "id").unwrap_or("")),
+        token_count(model, "contextWindow"), token_count(model, "maxTokens"),
+        yes(matches!(json::get(model, "reasoning"), Some(Value::Bool(true)))),
+        yes(matches!(json::get(model, "input"), Some(Value::Array(kinds)) if kinds.iter().any(|kind| json::text(kind) == Some("image")))),
+    ]));
+    let size = |text: &str| text.encode_utf16().count();
+    let widths: Vec<usize> = (0..6).map(|column| rows.iter().map(|row| size(&row[column])).max().unwrap_or(0)).collect();
+    let mut table = String::new();
+    for row in &rows {
+        for (column, cell) in row.iter().enumerate() {
+            if column > 0 { table.push_str("  "); }
+            table.push_str(cell);
+            for _ in size(cell)..widths[column] { table.push(' '); }
+        }
+        table.push('\n');
+    }
+    Ok(u8::from(!crate::write(1, &table)))
+}
+
+/// 200000 as `200K`, 1050000 as `1.1M`.
+fn token_count(model: &Value, name: &str) -> String {
+    let count = footer_number::<f64>(model, name).unwrap_or(0.0);
+    let (size, unit) = if count >= 1_000_000.0 { (1_000_000.0, "M") } else if count >= 1000.0 { (1000.0, "K") } else { return format!("{}", count); };
+    let value: f64 = count / size;
+    if value.fract() == 0.0 { return format!("{}{}", value, unit); }
+    // A quarter lies in the middle between two tenths, which JavaScript rounds up.
+    let quarter = (value * 4.0).fract() == 0.0 && (value * 2.0).fract() != 0.0;
+    format!("{:.1}{}", if quarter { value + 0.01 } else { value }, unit)
 }
 
 fn absolute_path(path: &str, cwd: &PathBuf) -> Result<PathBuf, &'static str> {
     if let Some(relative) = path.strip_prefix("~/") {
         Ok(env::home_dir().ok_or("Could not resolve session path")?.join(relative))
     } else { Ok(cwd.join(path)) }
-}
-
-fn rpc_models(agent_dir: &PathBuf, current: &Value, current_params: &Value, session_id: &str)
-    -> Result<Vec<(Value, Value)>, &'static str> {
-    let models = Value::Object(storage::read(&agent_dir.join("models.json"), true)?);
-    let credentials = Value::Object(storage::read(&agent_dir.join("auth.json"), true)?);
-    let mut available = Vec::new();
-    let current_provider = field(current, "provider");
-    let current_id = field(current, "id");
-    if let Some(Value::Object(providers)) = json::get(&models, "providers") {
-        for (name, spec) in providers {
-            let Some(Value::Array(definitions)) = json::get(spec, "models") else { continue; };
-            for definition in definitions {
-                if !matches!(field(definition, "type"), None | Some("chat")) { continue; }
-                let Some(id) = field(definition, "id") else { continue; };
-                if current_provider == Some(name.as_str()) && current_id == Some(id) {
-                    available.push((current_params.clone(), current.clone()));
-                } else if let Ok(parameters) = provider_model_parameters(
-                    &models, &credentials, name.as_str(), id, None, "", Some(session_id),
-                ) {
-                    available.push(parameters);
-                }
-            }
-        }
-    }
-    if !available.iter().any(|(_, model)| field(model, "provider") == current_provider && field(model, "id") == current_id) {
-        available.push((current_params.clone(), current.clone()));
-    }
-    Ok(available)
-}
-
-fn exact_interactive_model(available: &[(Value, Value)], query: &str) -> Option<usize> {
-    if query.is_empty() { return None; }
-    let query = query.to_lowercase();
-    if let Some((provider, id)) = query.split_once('/') {
-        if let Some(index) = available.iter().position(|(_, model)| {
-            field(model, "provider").is_some_and(|name| name.to_lowercase() == provider)
-                && field(model, "id").is_some_and(|name| name.to_lowercase() == id)
-        }) { return Some(index); }
-    }
-    let mut raw = available.iter().enumerate().filter(|(_, (_, model))|
-        field(model, "id").is_some_and(|id| id.to_lowercase() == query));
-    let (index, _) = raw.next()?;
-    raw.next().is_none().then_some(index)
 }
 
 fn session_directories(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, cwd: &PathBuf)
@@ -1283,6 +1380,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         ("id", text(field(settings, "defaultModel").unwrap_or("")))]);
     let footer_cwd = if terminal.is_some() { interactive_footer_cwd(&cwd, journal) } else { String::new() };
     let mut current_settings = settings.clone();
+    let mut scoped = take_list(&mut transport.params, "scopedModels");
+    let warnings = take_list(&mut transport.params, "startupWarnings");
     let state = (|| {
         let mut state = Value::Null;
         let mut failed = false;
@@ -1298,6 +1397,12 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 let details = args.has("--verbose") || json::text(quiet.unwrap_or(&Value::Null)) != Some("header");
                 terminal.header(details)?;
             }
+            if terminal.is_fullscreen() {
+                if let Some(notice) = scope_notice(args, settings, Some(&Value::Array(scoped.clone())), &read_keybindings(agent_dir)) {
+                    terminal.scope_notice(notice)?;
+                }
+            }
+            terminal.show_provider(several_providers(&current_catalog(args, agent_dir, &transport.params)?, &scoped));
             for message in journal.messages() {
                 render_interactive_message(terminal, message, true)?;
             }
@@ -1307,6 +1412,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 terminal.status(format!("Session compacted {} {}", count, times), StatusKind::Replace)?;
             }
             if let Some(switch) = &opened { terminal.status(switch.notice.clone(), StatusKind::Replace)?; }
+            for warning in warnings.iter().filter_map(json::text) { terminal.status(String::from(warning), StatusKind::Warning)?; }
         }
         loop {
             let settings = &current_settings;
@@ -1320,7 +1426,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 if let Some(sequence) = resume.update(next) { terminal.write(&sequence)?; }
             }
             let owned;
-            let mut cycled = false;
+            let mut cycled: Option<(Value, Option<String>)> = None;
             // Prompts that came too late for the last run, which a failure leaves for the next one.
             let late = if failed { None } else { transport.waiting.0.pop_front().or_else(|| transport.waiting.1.pop_front()) };
             let action = if transport.leaving { break } else { transport.deferred.pop_front() };
@@ -1368,16 +1474,14 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         continue;
                     }
                     Some(Action::CycleModel(forward)) => {
-                        let available = rpc_models(agent_dir, &footer_model, &transport.params, journal.id())?;
-                        if available.len() < 2 {
-                            terminal.status(String::from("Only one model available"), StatusKind::Replace)?;
+                        let catalog = current_catalog(args, agent_dir, &transport.params)?;
+                        cycled = cycle_model(&catalog, &scoped, &footer_model, forward);
+                        if cycled.is_none() {
+                            terminal.status(String::from(if scoped.is_empty() { "Only one model available" } else { "Only one model in scope" }),
+                                StatusKind::Replace)?;
                             continue;
                         }
-                        let index = available.iter().position(|(_, candidate)|
-                            crate::model_selector::same_model(candidate, Some(&footer_model))).unwrap_or(0);
-                        let index = if forward { index + 1 } else { index + available.len() - 1 } % available.len();
-                        cycled = true;
-                        format!("/model {}/{}", field(&available[index].1, "provider").unwrap_or(""), field(&available[index].1, "id").unwrap_or(""))
+                        String::from("/model")
                     }
                     Some(Action::Exit) | None => break,
                 };
@@ -1459,31 +1563,30 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 }
                 if command == "/model" || command.starts_with("/model ") {
                     let query = command.strip_prefix("/model ").unwrap_or("").trim();
-                    let available = rpc_models(agent_dir, &footer_model, &transport.params, journal.id())?;
-                    let selection = exact_interactive_model(&available, query).map(|index| (index, false));
-                    let selection = if selection.is_some() { selection } else {
-                        if !query.is_empty() {
+                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
+                    let available = catalog.available();
+                    let (by_cycling, level) = cycled.map_or((None, None), |(model, level)| (Some(model), level));
+                    let cycled = by_cycling.is_some();
+                    let known = if scoped.is_empty() { available.clone() } else { scoped_models(&scoped) };
+                    let exact = by_cycling.or_else(|| model_resolver::exact(query, &known).cloned());
+                    let selection = if let Some(model) = exact { Some((model, false)) } else {
+                        if !query.is_empty() && scoped.is_empty() {
                             terminal.status(String::from("Refreshing model catalogs…"), StatusKind::Replace)?;
                         }
                         let mut selector = crate::model_selector::ModelSelector::from_models(
-                            available.iter().map(|(_, model)| model.clone()).collect(),
-                            Some(&footer_model), Some(&default_model), Vec::new(),
-                            String::from("Model catalogs refreshed."));
-                        terminal.select_model(&mut selector, query)?.and_then(|(selected, persist)| {
-                            available.iter().position(|(_, candidate)|
-                                crate::model_selector::same_model(candidate, Some(&selected))).map(|index| (index, persist))
-                        })
+                            available.into_iter().cloned().collect(), Some(&footer_model), Some(&default_model),
+                            scoped_models(&scoped).into_iter().cloned().collect(), String::from("Model catalogs refreshed."));
+                        terminal.select_model(&mut selector, query)?
                     };
-                    if let Some((index, persist)) = selection {
-                        let (mut params, selected) = available.into_iter().nth(index).unwrap();
-                        if !field(&params, "api").is_some_and(|api| provider::APIS.contains(&api)) {
-                            terminal.status(String::from("Interactive mode is not supported for this provider API"), StatusKind::Error)?;
-                            continue;
-                        }
+                    if let Some((selected, persist)) = selection {
+                        let mut params = match model_params(&catalog, &selected, "", journal.id()) {
+                            Ok(params) => params,
+                            Err(error) => { terminal.status(error, StatusKind::Error)?; continue; }
+                        };
                         let provider = field(&selected, "provider").unwrap_or("");
                         let id = field(&selected, "id").unwrap_or("");
                         let next_thinking = models::thinking_level(Some(&selected), None,
-                            model_thinking(settings, &selected).unwrap_or(default_thinking.as_str()));
+                            level.as_deref().or_else(|| model_thinking(settings, &selected)).unwrap_or(default_thinking.as_str()));
                         journal.append_model(provider, id)?;
                         if persist {
                             config::update(agent_dir, &cwd, config::Scope::Global, vec![
@@ -1491,6 +1594,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                                 config::Update::Field(String::from("defaultModel"), text(id)),
                             ])?;
                             default_model = selected.clone();
+                            add_to_scope(&mut scoped, &selected, &mut current_settings, agent_dir, &cwd)?;
+                            terminal.show_provider(several_providers(&catalog, &scoped));
                         }
                         if next_thinking != thinking {
                             journal.append_thinking_level(next_thinking)?;
@@ -1506,6 +1611,50 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                             else { format!("Model: {}", id) }, StatusKind::Replace)?;
                         model = selected.clone();
                         footer_model = selected;
+                    }
+                    continue;
+                }
+                if command == "/scoped-models" {
+                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
+                    let models = catalog.available();
+                    let patterns: Vec<&str> = match json::get(&current_settings, "enabledModels") {
+                        Some(Value::Array(names)) => names.iter().filter_map(json::text).collect(),
+                        _ => Vec::new(),
+                    };
+                    let enabled = if !scoped.is_empty() { Some(scoped_models(&scoped).into_iter().map(model_resolver::reference).collect()) }
+                        else if patterns.is_empty() { None } else {
+                            let (found, warnings) = model_resolver::scope(&patterns, &models);
+                            let mut ids: Vec<String> = found.iter().map(|found| model_resolver::reference(&found.model)).collect();
+                            for pattern in warnings.into_iter().filter_map(|(_, pattern)| pattern) {
+                                if !ids.contains(&pattern) { ids.push(pattern); }
+                            }
+                            Some(ids)
+                        };
+                    let mut saved = None;
+                    crate::scoped_models::select(terminal, &models, enabled, &mut |terminal, change| {
+                        match change {
+                            Change::Session(enabled) => {
+                                scoped = crate::scoped_models::scope(enabled, &models);
+                                terminal.show_provider(several_providers(&catalog, &scoped));
+                            }
+                            Change::Save(enabled) => {
+                                let limited = enabled.filter(|ids| ids.len() != models.len()
+                                    || !ids.iter().all(|id| models.iter().any(|model| model_resolver::reference(model) == *id)));
+                                let name = String::from("enabledModels");
+                                let update = match limited {
+                                    Some(ids) => config::Update::Field(name, Value::Array(ids.iter().map(|id| text(id)).collect())),
+                                    None => config::Update::Remove(name),
+                                };
+                                config::update(agent_dir, &cwd, config::Scope::Global, vec![update])?;
+                                saved = Some(limited.map(|ids| Value::Array(ids.iter().map(|id| text(id)).collect())));
+                                terminal.status(String::from("Model selection saved to settings"), StatusKind::Replace)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    if let (Some(saved), Value::Object(fields)) = (saved, &mut current_settings) {
+                        fields.retain(|(name, _)| name != "enabledModels");
+                        if let Some(names) = saved { fields.push((String::from("enabledModels"), names)); }
                     }
                     continue;
                 }
@@ -1622,7 +1771,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                             continue;
                         }
                     };
-                    let catalog = Value::Object(storage::read(&agent_dir.join("models.json"), true)?);
+                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
                     let mut options: Vec<_> = stored.iter().filter_map(|(id, value)| {
                         let oauth = match field(value, "type") {
                             Some("oauth") => true,
@@ -1633,7 +1782,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                             "openai" => "OpenAI", "anthropic" => "Anthropic", "google" => "Google",
                             "openai-codex" => "OpenAI Codex", "opencode-go" => "OpenCode Go",
                             "radius" => "Radius", "openrouter" => "OpenRouter",
-                            id => configured(&catalog, id).and_then(|spec| field(spec, "name")).unwrap_or(id),
+                            id => catalog.provider_name(id),
                         };
                         let subscription = matches!(id.as_str(), "openai" | "openai-codex" | "anthropic" | "google-ai-ultra");
                         Some((id.as_str(), name, oauth, subscription))
@@ -1652,15 +1801,15 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         match removed {
                             Ok(()) => {
                                 if field(&model, "provider") == Some(id) && args.value("--api-key").is_none() {
-                                    let active = field(&model, "id").unwrap_or("");
-                                    if let Ok((mut params, _)) = provider_model_parameters(&catalog,
-                                        &Value::Null, id, active, None, "", Some(journal.id())) {
+                                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
+                                    if let Ok(mut params) = model_params(&catalog, &model, "", journal.id()) {
                                         set_param(&mut params, "thinkingLevel", text(&thinking));
                                         transport.params = params;
                                     } else if let Value::Object(fields) = &mut transport.params {
                                         fields.retain(|(key, _)| key != "apiKey" && key != "headers");
                                     }
                                 }
+                                terminal.show_provider(several_providers(&current_catalog(args, agent_dir, &transport.params)?, &scoped));
                                 terminal.status(if oauth { format!("Logged out of {}", name) } else {
                                     format!("Removed stored API key for {}. Environment variables and models.json config are unchanged.", name)
                                 }, StatusKind::Replace)?;
@@ -2082,7 +2231,7 @@ fn interactive_footer(terminal: &mut Terminal, cwd: &str, journal: &Journal, mod
         if thinking != "off" { name.push_str(thinking); }
     }
     let cwd = if let Some(name) = journal.name() { format!("{} • {}", cwd, name) } else { String::from(cwd) };
-    terminal.set_footer(cwd, parts.join(" "), name, thinking);
+    terminal.set_footer(cwd, parts.join(" "), field(model, "provider").unwrap_or(""), name, thinking);
 }
 
 fn read_keybindings(agent_dir: &PathBuf) -> crate::keybindings::Keybindings {
@@ -2299,6 +2448,8 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
     transport.rpc = Some(RpcInput::new(PromptResources::discover(args, agent_dir, &cwd, trusted)?));
     extension_session_event(&transport.extensions, journal, "session_start", "startup", None, true)?;
     let mut sections = refresh_tools(args, agent_dir, session, transport)?;
+    let mut scoped = take_list(&mut transport.params, "scopedModels");
+    take_list(&mut transport.params, "startupWarnings");
     loop {
         let Some(line) = transport.rpc.as_mut().unwrap().next()? else {
             extension_session_event(&transport.extensions, journal, "session_shutdown", "quit", None, true)?;
@@ -2381,28 +2532,21 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                 rpc_response(id, command, changed)?;
             }
             "get_available_models" | "set_model" | "cycle_model" => {
-                let changed = (|| {
-                    let available = rpc_models(agent_dir, &model, &transport.params, active_id.as_str())?;
+                let changed = (|| -> Result<Option<Value>, String> {
+                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
                     if command == "get_available_models" {
-                        return Ok(Some(object([("models", Value::Array(available.into_iter().map(|(_, model)| model).collect()))])));
+                        return Ok(Some(object([("models", Value::Array(catalog.available().into_iter().cloned().collect()))])));
                     }
-                    let index = if command == "set_model" {
-                        let provider = field(&request, "provider");
-                        let model_id = field(&request, "modelId");
-                        available.iter().position(|(_, candidate)| field(candidate, "provider") == provider
-                            && field(candidate, "id") == model_id).ok_or_else(|| format!("Model not found: {}/{}",
-                                provider.unwrap_or("undefined"), model_id.unwrap_or("undefined")))?
+                    let (next_model, level) = if command == "set_model" {
+                        let (provider, model_id) = (field(&request, "provider").unwrap_or("undefined"), field(&request, "modelId").unwrap_or("undefined"));
+                        (catalog.available().into_iter().find(|model| field(model, "provider") == Some(provider) && field(model, "id") == Some(model_id))
+                            .cloned().ok_or_else(|| format!("Model not found: {}/{}", provider, model_id))?, None)
                     } else {
-                        if available.len() < 2 { return Ok(Some(Value::Null)); }
-                        available.iter().position(|(_, candidate)| field(candidate, "provider") == field(&model, "provider")
-                            && field(candidate, "id") == field(&model, "id")).map_or(0, |index| (index + 1) % available.len())
+                        match cycle_model(&catalog, &scoped, &model, true) { Some(next) => next, None => return Ok(Some(Value::Null)) }
                     };
-                    let (mut params, next_model) = available.into_iter().nth(index).ok_or("Model not found")?;
-                    if !field(&params, "api").is_some_and(|api| provider::APIS.contains(&api)) {
-                        return Err(String::from("RPC is not supported for this provider API"));
-                    }
+                    let mut params = model_params(&catalog, &next_model, "", active_id.as_str())?;
                     let previous = String::from(journal.thinking_level().unwrap_or("off"));
-                    let thinking = models::thinking_level(Some(&next_model), None, model_thinking(&settings, &next_model)
+                    let thinking = models::thinking_level(Some(&next_model), None, level.as_deref().or_else(|| model_thinking(&settings, &next_model))
                         .or_else(|| field(&settings, "defaultThinkingLevel")).unwrap_or(previous.as_str()));
                     set_param(&mut params, "thinkingLevel", text(thinking));
                     journal.append_model(field(&next_model, "provider").ok_or("No provider selected")?,
@@ -2412,7 +2556,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                     sections = refresh_tools(args, agent_dir, session, transport)?;
                     model = next_model;
                     if command == "set_model" { return Ok(Some(model.clone())); }
-                    Ok(Some(object([("model", model.clone()), ("thinkingLevel", text(thinking)), ("isScoped", Value::Bool(false))])))
+                    Ok(Some(object([("model", model.clone()), ("thinkingLevel", text(thinking)), ("isScoped", Value::Bool(!scoped.is_empty()))])))
                 })();
                 match changed {
                     Ok(result) => rpc_response(id, command, Ok(result))?,
@@ -2449,9 +2593,11 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                         Some(Extensions::load(args, agent_dir, &target, &extension_base, loaded.trusted)?)
                     } else { None };
                     let next_settings = Value::Object(loaded.values);
-                    let (mut params, next_model) = model_parameters(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()))?;
-                    if !field(&params, "api").is_some_and(|api| provider::APIS.contains(&api)) { return Err(String::from("RPC is not supported for this provider API")); }
-                    let thinking = initial_thinking(args, &next_settings, &next_model, Some(&next));
+                    let mut warnings = Vec::new();
+                    let (mut params, next_model) = choose_model(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()), &mut warnings)?;
+                    for warning in warnings { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
+                    let next_scope = take_list(&mut params, "scopedModels");
+                    let thinking = initial_thinking(args, &next_settings, &next_model, Some(&next), &params);
                     let import_directory = if imported.is_some() {
                         Some(session_directories(args, agent_dir, &settings, &cwd)?.0)
                     } else { None };
@@ -2492,6 +2638,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                     *transport = next_transport;
                     *journal = next;
                     model = next_model;
+                    scoped = next_scope;
                     settings = next_settings;
                     trusted = loaded.trusted;
                     cwd = target;
@@ -2815,19 +2962,4 @@ fn text(value: &str) -> Value { Value::Text(String::from(value)) }
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     json::get(value, key).and_then(json::text)
-}
-
-fn configured<'a>(models: &'a Value, name: &str) -> Option<&'a Value> {
-    json::get(models, "providers").and_then(|providers| json::get(providers, name))
-}
-
-fn builtin(provider: &str, model: &str) -> Option<(&'static str, &'static str, &'static str)> {
-    match provider {
-        "openai" => Some(("openai-responses", "https://api.openai.com/v1", "OPENAI_API_KEY")),
-        "anthropic" => Some(("anthropic-messages", "https://api.anthropic.com", "ANTHROPIC_API_KEY")),
-        "google" => Some(("google-generative-ai", "https://generativelanguage.googleapis.com/v1beta", "GEMINI_API_KEY")),
-        "opencode-go" if model.is_empty() || model == "muse-ember-1.1" =>
-            Some(("openai-responses", "https://opencode.ai/inference/go/openai/v1", "OPENCODE_API_KEY")),
-        _ => None,
-    }
 }

@@ -1,0 +1,278 @@
+#![dialect(Rust)]
+
+//! Finds the model that a name, a part of a name or a pattern means.
+//!
+//! All candidates are collected before a provider is chosen. So the order of the catalog never decides between
+//! providers, and a name that fits several is reported.
+
+use crate::glob::Glob;
+use crate::json::{self, Value};
+use crate::model_catalog::Catalog;
+use crate::models::{THINKING_LEVELS, field};
+use crate::unicode::compare;
+use std::string::String;
+use std::vec::Vec;
+
+/// What a colon at the end of a name may introduce. It is only considered if the whole text names no model.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Suffix {
+    /// It is part of the name.
+    None,
+    /// A thinking level, or else a part of the name.
+    Strict,
+    /// A thinking level. Anything else is dropped with a warning.
+    Lenient,
+}
+
+#[derive(Clone, Copy)]
+struct Request { suffix: Suffix, fuzzy: bool }
+
+pub enum Found<'a> {
+    One { model: &'a Value, thinking: Option<&'static str>, warning: Option<String> },
+    Several { candidates: Vec<&'a Value>, usable: usize, thinking: Option<&'static str>, warning: Option<String> },
+    Nothing,
+}
+
+pub struct Scoped {
+    pub model: Value,
+    pub thinking: Option<&'static str>,
+}
+
+/// The model that the command line asks for.
+pub struct Chosen {
+    pub model: Value,
+    pub thinking: Option<&'static str>,
+    pub warning: Option<String>,
+}
+
+fn provider<'a>(model: &'a Value) -> &'a str { field(model, "provider").unwrap_or("") }
+
+fn id<'a>(model: &'a Value) -> &'a str { field(model, "id").unwrap_or("") }
+
+pub fn reference(model: &Value) -> String { format!("{}/{}", provider(model), id(model)) }
+
+fn level(text: &str) -> Option<&'static str> { THINKING_LEVELS.iter().find(|level| **level == text).copied() }
+
+fn split_thinking(text: &str) -> Option<(&str, &'static str)> {
+    let (base, suffix) = text.rsplit_once(':')?;
+    Some((base, level(suffix)?))
+}
+
+fn one_provider(models: &[&Value]) -> bool { models.iter().all(|model| provider(model) == provider(models[0])) }
+
+/// The provider that `text` starts with, as `provider/model`. Names of providers may hold slashes too, so the longest wins.
+fn split_provider<'a, 't>(text: &'t str, models: &[&'a Value]) -> Option<(&'a str, &'t str)> {
+    let mut best: Option<(&'a str, &'t str)> = None;
+    let mut last = "";
+    for &model in models {
+        let name = provider(model);
+        if name == last { continue; }
+        last = name;
+        let prefix = name.trim().to_lowercase();
+        if prefix.is_empty() || best.is_some_and(|(best, _)| best.len() >= name.len()) { continue; }
+        let slashes = prefix.matches('/').count();
+        let Some((slash, _)) = text.match_indices('/').nth(slashes) else { continue; };
+        if text[..slash].trim().to_lowercase() != prefix { continue; }
+        let rest = text[slash + 1..].trim();
+        if !rest.is_empty() { best = Some((name, rest)); }
+    }
+    best
+}
+
+fn containing<'a>(text: &str, models: &[&'a Value]) -> Vec<&'a Value> {
+    let text = text.to_lowercase();
+    models.iter().copied().filter(|model| id(model).to_lowercase().contains(&text)
+        || field(model, "name").is_some_and(|name| name.to_lowercase().contains(&text))).collect()
+}
+
+/// Whether `id` names the newest version instead of one with a date.
+fn is_alias(id: &str) -> bool {
+    id.ends_with("-latest") || !id.rsplit_once('-').is_some_and(|(_, date)| date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn best<'a>(models: &[&'a Value]) -> Option<&'a Value> {
+    let rank = |model: &Value| crate::wire::number(json::get(model, "rank")).unwrap_or(0.0);
+    let lowest = models.iter().map(|model| rank(model)).fold(f64::INFINITY, f64::min);
+    let ranked: Vec<&Value> = models.iter().copied().filter(|model| rank(model) == lowest).collect();
+    let aliases: Vec<&Value> = ranked.iter().copied().filter(|model| is_alias(id(model))).collect();
+    let mut chosen: Option<&Value> = None;
+    for model in if aliases.is_empty() { ranked } else { aliases } {
+        if chosen.is_none_or(|chosen| compare(id(model), id(chosen)).is_gt()) { chosen = Some(model); }
+    }
+    chosen
+}
+
+fn one<'a>(model: &'a Value) -> Found<'a> { Found::One { model, thinking: None, warning: None } }
+
+/// `provider/rest` is only a hint, because the whole text may also be a model of another provider. The provider that it
+/// names wins if it has a key. Otherwise the only other match that has one wins.
+fn by_name<'a>(text: &str, models: &[&'a Value], fuzzy: bool, usable: &dyn Fn(&str) -> bool) -> Option<Found<'a>> {
+    let lower = text.to_lowercase();
+    let raw: Vec<&Value> = models.iter().copied().filter(|model| id(model).to_lowercase() == lower).collect();
+    let named = split_provider(text, models).and_then(|(name, rest)| {
+        let own: Vec<&Value> = models.iter().copied().filter(|model| provider(model) == name).collect();
+        let rest_lower = rest.to_lowercase();
+        own.iter().copied().find(|model| id(model).to_lowercase() == rest_lower)
+            .or_else(|| raw.iter().copied().find(|model| provider(model) == name))
+            .or_else(|| if fuzzy { best(&containing(rest, &own)) } else { None })
+    });
+    let others: Vec<&Value> = raw.iter().copied()
+        .filter(|model| !named.is_some_and(|named| std::ptr::eq(named, *model))).collect();
+    let candidates: Vec<&Value> = named.into_iter().chain(others.iter().copied()).collect();
+    let first = *candidates.first()?;
+    if one_provider(&candidates) { return Some(one(first)); }
+    if let Some(named) = named.filter(|named| usable(provider(named))) { return Some(one(named)); }
+    let ready: Vec<&Value> = others.iter().copied().filter(|model| usable(provider(model))).collect();
+    if ready.len() == 1 { return Some(one(ready[0])); }
+    if let (true, Some(named)) = (ready.is_empty(), named) { return Some(one(named)); }
+    Some(Found::Several { candidates, usable: ready.len(), thinking: None, warning: None })
+}
+
+fn by_part<'a>(matches: Vec<&'a Value>, usable: &dyn Fn(&str) -> bool) -> Option<Found<'a>> {
+    if matches.is_empty() { return None; }
+    let ready: Vec<&Value> = if one_provider(&matches) { Vec::new() }
+        else { matches.iter().copied().filter(|model| usable(provider(model))).collect() };
+    let some_ready = !ready.is_empty();
+    let pool = if some_ready { ready } else { matches };
+    let chosen = best(&pool)?;
+    // Several providers can offer the same model.
+    let tied: Vec<&Value> = pool.iter().copied().filter(|model| id(model) == id(chosen)).collect();
+    if one_provider(&tied) { return Some(one(chosen)); }
+    let usable = if some_ready { tied.len() } else { 0 };
+    Some(Found::Several { candidates: tied, usable, thinking: None, warning: None })
+}
+
+fn search<'a>(text: &str, request: Request, models: &[&'a Value], usable: &dyn Fn(&str) -> bool) -> Found<'a> {
+    if let Some(found) = by_name(text, models, request.fuzzy, usable) { return found; }
+    if request.fuzzy {
+        if let Some(found) = by_part(containing(text, models), usable) { return found; }
+    }
+    if request.suffix == Suffix::None { return Found::Nothing; }
+    if let Some((base, level)) = split_thinking(text) {
+        return match search(base, request, models, usable) {
+            Found::One { model, warning, .. } => Found::One { model, thinking: warning.is_none().then_some(level), warning },
+            Found::Several { candidates, usable, warning, .. } =>
+                Found::Several { candidates, usable, thinking: warning.is_none().then_some(level), warning },
+            Found::Nothing => Found::Nothing,
+        };
+    }
+    if request.suffix == Suffix::Strict { return Found::Nothing; }
+    let Some((base, suffix)) = text.rsplit_once(':') else { return Found::Nothing; };
+    let warning = Some(format!("Invalid thinking level \"{}\" in pattern \"{}\". Using default instead.", suffix, text));
+    match search(base, request, models, usable) {
+        Found::One { model, .. } => Found::One { model, thinking: None, warning },
+        Found::Several { candidates, usable, .. } => Found::Several { candidates, usable, thinking: None, warning },
+        Found::Nothing => Found::Nothing,
+    }
+}
+
+/// The model whose id, or provider and id, is `text`.
+pub fn exact<'a>(text: &str, models: &[&'a Value]) -> Option<&'a Value> {
+    match exactly(text, models) { Found::One { model, .. } => Some(model), _ => None }
+}
+
+fn exactly<'a>(text: &str, models: &[&'a Value]) -> Found<'a> {
+    let text = text.trim();
+    if text.is_empty() { return Found::Nothing; }
+    search(text, Request { suffix: Suffix::None, fuzzy: false }, models, &|_: &str| true)
+}
+
+fn sorted(mut names: Vec<String>) -> String {
+    names.sort_by(|left, right| compare(left, right));
+    names.dedup();
+    names.join(", ")
+}
+
+/// The models that `--models` or the `enabledModels` setting name, and warnings.
+/// A warning comes with the pattern if nothing matches it.
+pub fn scope(patterns: &[&str], models: &[&Value]) -> (Vec<Scoped>, Vec<(String, Option<String>)>) {
+    let mut scoped: Vec<Scoped> = Vec::new();
+    let mut warnings = Vec::new();
+    for &pattern in patterns {
+        let mut several = false;
+        let (matches, thinking) = if pattern.contains(|ch: char| matches!(ch, '*' | '?' | '[')) {
+            let (base, thinking) = split_thinking(pattern).map_or((pattern, None), |(base, level)| (base, Some(level)));
+            (match exactly(base, models) {
+                Found::One { model, .. } => vec![model],
+                Found::Several { candidates, .. } => { several = true; candidates }
+                Found::Nothing => {
+                    let glob = Glob::new(base);
+                    models.iter().copied().filter(|model| glob.matches(&reference(model)) || glob.matches(id(model))).collect()
+                }
+            }, thinking)
+        } else {
+            let text = pattern.trim();
+            let found = if text.is_empty() { Found::Nothing }
+                else { search(text, Request { suffix: Suffix::Lenient, fuzzy: true }, models, &|_: &str| true) };
+            let (matches, thinking, warning) = match found {
+                Found::One { model, thinking, warning } => (vec![model], thinking, warning),
+                Found::Several { candidates, thinking, warning, .. } => { several = true; (candidates, thinking, warning) }
+                Found::Nothing => (Vec::new(), None, None),
+            };
+            if let Some(warning) = warning { warnings.push((warning, None)); }
+            (matches, thinking)
+        };
+        if several {
+            let providers = sorted(matches.iter().map(|model| String::from(provider(model))).collect());
+            warnings.push((format!("Pattern \"{}\" matches several providers: {}. Use provider/id to choose one.", pattern, providers), None));
+        }
+        if matches.is_empty() { warnings.push((format!("No models match pattern \"{}\"", pattern), Some(String::from(pattern)))); }
+        for model in matches {
+            if !scoped.iter().any(|known| crate::model_selector::same_model(&known.model, Some(model))) {
+                scoped.push(Scoped { model: model.clone(), thinking });
+            }
+        }
+    }
+    (scoped, warnings)
+}
+
+/// The model that `--provider` and `--model` name. `thinking` is what `--thinking` says, and `inline` whether there
+/// is an `--api-key`. That key goes to the provider that is chosen here, so other keys must not choose it.
+pub fn command_line(name: Option<&str>, text: &str, thinking: Option<&str>, inline: bool, catalog: &Catalog) -> Result<Chosen, String> {
+    let all: Vec<&Value> = catalog.models().iter().collect();
+    let known = match name {
+        Some(name) => {
+            let lower = name.to_lowercase();
+            Some(all.iter().map(|model| provider(model)).find(|known| known.to_lowercase() == lower)
+                .ok_or_else(|| format!("Unknown provider \"{}\". Use --list-models to see available providers/models.", name))?)
+        }
+        None => None,
+    };
+    let lower = known.map(str::to_lowercase);
+    let pool: Vec<&Value> = all.into_iter().filter(|model| lower.as_ref().is_none_or(|name| provider(model).to_lowercase() == *name)).collect();
+    let trimmed = text.trim();
+    let usable = |name: &str| !inline && catalog.has_key(name);
+    let found = if trimmed.is_empty() { Found::Nothing }
+        else { search(trimmed, Request { suffix: Suffix::Strict, fuzzy: true }, &pool, &usable) };
+    match found {
+        Found::One { model, thinking, warning } => return Ok(Chosen { model: model.clone(), thinking, warning }),
+        Found::Several { candidates, usable, .. } => {
+            let hint = if inline { "--api-key does not choose a provider." }
+                else if usable == 0 { "No matching provider is authenticated." }
+                else { "More than one matching provider is authenticated." };
+            return Err(format!("Model \"{}\" is ambiguous across providers: {}. {} Use --provider or provider/model.", text,
+                sorted(candidates.iter().map(|model| reference(model)).collect()), hint));
+        }
+        Found::Nothing => (),
+    }
+    let split = split_provider(trimmed, &pool);
+    let target = if trimmed.is_empty() { None } else if known.is_some() { pool.first().map(|model| provider(model)) } else { split.map(|(name, _)| name) };
+    let Some(target) = target else { return Err(format!("Model \"{}\" not found. Use --list-models to see available models.", text)); };
+    let typed = split.map_or(trimmed, |(_, rest)| rest);
+    // With --thinking, a thinking level at the end stays part of the id.
+    let (new_id, suffix) = match split_thinking(typed) {
+        Some((base, level)) if thinking.is_none() => (base, Some(level)),
+        _ => (typed, None),
+    };
+    let own: Vec<&Value> = pool.iter().copied().filter(|model| provider(model) == target).collect();
+    let default = catalog.default_id(target);
+    let mut model = own.iter().find(|model| Some(id(model)) == default).or_else(|| own.first()).copied().cloned().unwrap_or(Value::Null);
+    if let Value::Object(fields) = &mut model {
+        for name in ["id", "name"] { json::set_entry(fields, String::from(name), Value::Text(String::from(new_id))); }
+        if thinking.or(suffix).is_some_and(|level| level != "off") {
+            json::set_entry(fields, String::from("reasoning"), Value::Bool(true));
+        }
+    }
+    Ok(Chosen { model, thinking: suffix,
+        warning: Some(format!("Model \"{}\" not found for provider \"{}\". Using custom model id.", new_id, target)) })
+}

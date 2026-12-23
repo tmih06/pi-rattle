@@ -14,6 +14,7 @@ mod credentials;
 mod export_html;
 mod faux;
 mod fuzzy;
+mod glob;
 mod grapheme;
 mod grapheme_data;
 mod http;
@@ -25,6 +26,8 @@ mod latex;
 mod markdown;
 mod markdown_lexer;
 mod mcp;
+mod model_catalog;
+mod model_resolver;
 mod model_selector;
 mod models;
 mod pattern;
@@ -808,6 +811,7 @@ fn main() -> u8 {
                 custom_find(&params, &mut deferred).map_err(|message| ("TOOL", message))
             }
             "bash.custom" => custom_bash(&params).map_err(|message| ("TOOL", message)),
+            "models.resolve" => resolve_models(&params).map_err(|message| ("MODELS", message)),
             "markdown.render" => Ok(render_markdown(&params)),
             _ => Err(("UNSUPPORTED", method)),
         };
@@ -836,6 +840,48 @@ fn journal_model(journal: &session_file::Journal, registry: &models::Registry) -
 fn simulation_text(value: &str) -> Value { Value::Text(String::from(value)) }
 
 /// The rows of Markdown, or of a formula or source code in it.
+/// Answers for the built-in models, models.json and stored keys that `params` holds.
+fn resolve_models(params: &Value) -> Result<Value, &'static str> {
+    let text = |value: &str| Value::Text(String::from(value));
+    let optional = |value: Option<&str>| value.map_or(Value::Null, text);
+    let named = |fields: Vec<(&str, Value)>| Value::Object(fields.into_iter().map(|(name, value)| (String::from(name), value)).collect());
+    let empty = Value::Object(Vec::new());
+    let catalog = model_catalog::Catalog::new(json::get(params, "config").unwrap_or(&empty),
+        json::get(params, "credentials").cloned().unwrap_or(Value::Null));
+    if is_true(params, "all") {
+        return Ok(named(vec![("models", Value::Array(catalog.models().to_vec())),
+            ("errors", Value::Array(catalog.errors.iter().map(|error| text(error)).collect()))]));
+    }
+    // A test names the models that count, since not every provider of Pi can be used.
+    let everything: Vec<&Value> = catalog.models().iter().collect();
+    let available = catalog.available();
+    let Some(Value::Array(queries)) = json::get(params, "queries") else { return Err("expected queries"); };
+    let mut answers = Vec::new();
+    for query in queries {
+        answers.push(if let Some(reference) = field(query, "exact") {
+            model_resolver::exact(reference, &everything).map_or(Value::Null, |model| text(&model_resolver::reference(model)))
+        } else if let Some(Value::Array(patterns)) = json::get(query, "scope") {
+            let patterns: Vec<&str> = patterns.iter().filter_map(json::text).collect();
+            let (scoped, warnings) = model_resolver::scope(&patterns, &everything);
+            named(vec![
+                ("models", Value::Array(scoped.iter().map(|scoped| {
+                    Value::Array(vec![text(&model_resolver::reference(&scoped.model)), optional(scoped.thinking)])
+                }).collect())),
+                ("warnings", Value::Array(warnings.iter().map(|(warning, _)| text(warning)).collect())),
+            ])
+        } else if let Some(model) = field(query, "model") {
+            match model_resolver::command_line(field(query, "provider"), model, field(query, "thinking"), is_true(query, "inline"), &catalog) {
+                Ok(chosen) => named(vec![("model", chosen.model), ("thinking", optional(chosen.thinking)),
+                    ("warning", optional(chosen.warning.as_deref()))]),
+                Err(error) => named(vec![("error", text(&error))]),
+            }
+        } else if let Some(provider) = field(query, "auth") {
+            Value::Bool(catalog.has_key(provider))
+        } else { catalog.first_choice(&available).map_or(Value::Null, |model| text(&model_resolver::reference(model))) });
+    }
+    Ok(Value::Array(answers))
+}
+
 fn render_markdown(params: &Value) -> Value {
     let text = field(params, "text").unwrap_or("");
     let rows = |rows: Vec<String>| Value::Array(rows.into_iter().map(Value::Text).collect());

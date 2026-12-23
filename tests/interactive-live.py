@@ -42,7 +42,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.put([message_text(message) for message in request["messages"] if message["role"] == "user"])
-        chunk = self.server.chunks.get(timeout=30)
+        try:
+            chunk = self.server.chunks.get(timeout=30)
+        except queue.Empty:  # The scenario ended while this request was open.
+            return
         if isinstance(chunk, int):
             body = json.dumps({"error": {"message": "overloaded"}}).encode()
             self.send_response(chunk)
@@ -96,16 +99,17 @@ class Screen:
             "models": models}}}))
         (agent / "settings.json").write_text(json.dumps({"quietStartup": True, **scenario.get("settings", {})}))
         self.agent = agent
-        env = {key: value for key, value in os.environ.items() if not key.startswith("AWS_")}
+        env = {key: value for key, value in os.environ.items() if not key.startswith("AWS_") and not key.endswith("_API_KEY")}
+        env.update(scenario.get("environment", {}))
         env.update(TERM="xterm-256color", NO_COLOR="1", PI_OFFLINE="1", PI_CODING_AGENT_DIR=str(agent), HOME=str(directory),
                    SHELL="/bin/bash", PI_PACKAGE_DIR=str(pi_root / "packages/coding-agent"))
         self.master, slave = pty.openpty()
         termios.tcsetwinsize(slave, (ROWS, 100))
-        self.child = subprocess.Popen([*command, "--model", "fixture/demo", "--no-extensions", "--no-mcp", "--no-session",
-                                       "--tui-mode", "regular"], stdin=slave, stdout=slave, stderr=slave, cwd=project, env=env)
+        self.child = subprocess.Popen([*command, *scenario.get("arguments", ["--model", "fixture/demo"]), "--no-extensions", "--no-mcp",
+                                       "--no-session", "--tui-mode", scenario.get("mode", "regular")], stdin=slave, stdout=slave, stderr=slave, cwd=project, env=env)
         os.close(slave)
         self.output = bytearray()
-        self.wait("demo")
+        self.wait(scenario.get("ready", "demo"))
         # Pi takes prompts only once its startup is over, which shows nothing.
         self.pump(1.5)
 
@@ -180,6 +184,14 @@ class Screen:
 
 
 ANSWER = ("feed", delta(content="All done."), delta("stop"), END)
+# Two providers of Pi's own model list have a key, and so does the fixture.
+BUILTIN = {"arguments": ["--models", "xai/*,gpt-6.2*:high,demo,nothing"], "environment": {"XAI_API_KEY": "key", "OPENAI_API_KEY": "key"},
+           "settings": {"quietStartup": False}, "ready": "Model scope"}
+MODELS = [
+    ("screen",), ("type", "\x10"), ("wait", "Switched to"), ("screen",), ("type", "\x1b[112;6u"), ("sleep", 0.3), ("screen",),
+    ("type", "/model gpt-6.2-sol\r"), ("wait", "Model: gpt"), ("screen",), ("type", "/model gpt\r"), ("wait", "Model Name"), ("screen",),
+    ("type", "\t"), ("sleep", 0.3), ("screen",), ("type", "\x1b"), ("sleep", 0.3), ("screen",),
+]
 SCENARIOS = {
     "reply as it arrives": {"steps": [
         ("type", "hello\r"), ("request", ["hello"]), ("wait", "Working"), ("screen",),
@@ -240,6 +252,18 @@ SCENARIOS = {
     "thinking level and model keys": {"steps": [
         ("type", "\x1b[Z"), ("wait", "Thinking level"), ("screen",), ("type", "\x1b[Z"), ("sleep", 0.3), ("screen",),
         ("type", "\x10"), ("wait", "Switched to"), ("screen",), ("type", "\x1b[Z"), ("wait", "does not support"), ("screen",),
+    ]},
+    "models of several providers": {**BUILTIN, "steps": MODELS},
+    "models of several providers on the full screen": {**BUILTIN, "mode": "fullscreen", "steps": MODELS},
+    "choosing the models to cycle through": {**BUILTIN, "steps": [
+        ("type", "/scoped-models\r"), ("wait", "catalogs refreshed"), ("screen",),
+        *[step for key in ("\r", "\x1b[B", "\x1b[1;3B", "\x1b[1;3A", "\x1b[6~", "\r", "\x10", "\x10", "sol", "\x01", "\x18", "\x03", "\x13", "\x01", "\x18", "\r")
+          for step in (("type", key), ("sleep", 0.3), ("screen",))],
+        ("type", "\x1b"), ("sleep", 0.3), ("screen",), ("type", "\x10"), ("sleep", 0.3), ("screen",),
+    ]},
+    "saved models that are gone": {"settings": {"enabledModels": ["fixture/demo", "fixture/gone:high", "fixture/oth*"]}, "steps": [
+        ("screen",), ("type", "/scoped-models\r"), ("wait", "catalogs refreshed"), ("screen",), ("type", "\x1b[A"), ("sleep", 0.3), ("screen",),
+        ("type", "\r"), ("sleep", 0.3), ("screen",), ("type", "\x1b"), ("sleep", 0.3), ("type", "\x10"), ("sleep", 0.3), ("screen",),
     ]},
     "leaving": {"steps": [
         ("type", "some text"), ("sleep", 0.2), ("type", "\x03"), ("sleep", 0.6), ("screen",),

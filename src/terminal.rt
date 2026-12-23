@@ -182,6 +182,8 @@ enum TranscriptEntry {
     Status(String, StatusKind),
     NewSession,
     SessionInfo(String),
+    /// Part of the header, so the space comes after it.
+    ScopeNotice(String),
     MarkdownPanel(&'static str, String),
     User(String),
     Assistant(Value),
@@ -256,6 +258,9 @@ fn terminal_dimensions(size: u32) -> (usize, usize) {
 struct Footer {
     cwd: String,
     stats: String,
+    /// Shown before the model if there is room for both.
+    provider: String,
+    show_provider: bool,
     model: String,
 }
 
@@ -324,7 +329,8 @@ impl Component for Footer {
         lines.push(path);
         let mut stats = width::truncate(self.stats.as_str(), width, "...", false);
         let left = width::visible(stats.as_str());
-        let model = width::truncate(self.model.as_str(), width.saturating_sub(left + 2), "", false);
+        let full = self.show_provider.then(|| format!("({}) {}", self.provider, self.model)).filter(|full| left + 2 + width::visible(full) <= width);
+        let model = width::truncate(full.as_ref().unwrap_or(&self.model).as_str(), width.saturating_sub(left + 2), "", false);
         if !model.is_empty() {
             for _ in 0..width.saturating_sub(left + width::visible(&model)) { stats.push(' '); }
             stats.push_str(&model);
@@ -578,6 +584,11 @@ impl Component for Transcript<'_> {
                 TranscriptEntry::NewSession => {
                     lines.push(String::new());
                     Text::new("\x1b[35m✓ New session started\x1b[39m", 1, 1).render(width, lines);
+                    continue;
+                }
+                TranscriptEntry::ScopeNotice(text) => {
+                    Text::new(text, 1, 0).render(width, lines);
+                    lines.push(String::new());
                     continue;
                 }
                 TranscriptEntry::SessionInfo(text) => {
@@ -1363,10 +1374,15 @@ impl Terminal {
         self.status(String::from(error), StatusKind::Error)
     }
 
-    pub fn set_footer(&mut self, cwd: String, stats: String, model: String, thinking: &str) {
+    pub fn set_footer(&mut self, cwd: String, stats: String, provider: &str, model: String, thinking: &str) {
         self.accent = match thinking { "minimal" | "low" => "34", "medium" => "36", "high" => "35", "xhigh" => "95", "max" => "31", _ => "2" };
-        self.footer = Footer { cwd, stats, model };
+        self.footer = Footer { cwd, stats, provider: String::from(provider), show_provider: self.footer.show_provider, model };
     }
+
+    /// Whether the footer says which provider the model belongs to.
+    pub fn show_provider(&mut self, shown: bool) { self.footer.show_provider = shown; }
+
+    pub fn is_fullscreen(&self) -> bool { self.fullscreen }
 
     fn render(&mut self, editor: Option<(&str, usize)>) -> Result<(), &'static str> {
         if editor.is_none() && self.live { return self.draw_editor(); }
@@ -1461,6 +1477,11 @@ impl Terminal {
 
     pub fn header(&mut self, details: bool) -> Result<(), &'static str> {
         self.transcript.push(TranscriptEntry::Header(details));
+        self.render(None)
+    }
+
+    pub fn scope_notice(&mut self, text: String) -> Result<(), &'static str> {
+        self.transcript.push(TranscriptEntry::ScopeNotice(text));
         self.render(None)
     }
 
@@ -2316,6 +2337,11 @@ impl Terminal {
 
     /// Draws a selector in place of the prompt and waits for its next key.
     pub fn press(&mut self, selector: &dyn Component) -> Result<Press, &'static str> {
+        self.press_any(selector).map(|press| if matches!(press, Press::Clear) { Press::Cancel } else { press })
+    }
+
+    /// Waits for a key as `press` does, but tells Ctrl+C from Escape.
+    pub fn press_any(&mut self, selector: &dyn Component) -> Result<Press, &'static str> {
         loop {
             self.render_controls(None, Some(selector))?;
             if Self::signal() != 0 { return Ok(Press::Closed); }
@@ -2334,14 +2360,20 @@ impl Terminal {
                     self.escape.clear();
                     return Ok(Press::BackTab);
                 }
+                if matches!(self.escape.as_slice(), b"\x1b[1;3A" | b"\x1b[1;3B") {
+                    let up = self.escape.ends_with(b"A");
+                    self.escape.clear();
+                    return Ok(Press::Move(up));
+                }
                 let control = std::str::from_utf8(&self.escape).ok().and_then(|text| text.strip_prefix("\x1b[")?.strip_suffix("u")?
                     .split_once(";5")?.0.parse::<u8>().ok()).filter(|code| (97..=122).contains(code));
                 if let Some(code) = control {
                     self.escape.clear();
-                    return Ok(match code { b'c' => Press::Cancel, _ => Press::Control(code) });
+                    return Ok(match code { b'c' => Press::Clear, _ => Press::Control(code) });
                 }
                 match self.take_selector_sequence()? {
-                    Some(Sequence::Clear | Sequence::Cancel) => return Ok(Press::Cancel),
+                    Some(Sequence::Cancel) => return Ok(Press::Cancel),
+                    Some(Sequence::Clear) => return Ok(Press::Clear),
                     Some(Sequence::Submit | Sequence::Text('\n')) => return Ok(Press::Submit),
                     Some(Sequence::Tab) => return Ok(Press::Tab),
                     Some(Sequence::Page(up, _)) => return Ok(Press::Page(up)),
@@ -2353,7 +2385,7 @@ impl Terminal {
                 }
             }
             return Ok(match byte {
-                3 => Press::Cancel,
+                3 => Press::Clear,
                 9 => Press::Tab,
                 10 | 13 => Press::Submit,
                 8 | 127 => Press::Edit(Key::Backspace),
@@ -2443,7 +2475,7 @@ impl Drop for Terminal {
 
 /// A key for a selector. `Closed` means that the terminal went away or a signal arrived.
 pub enum Press {
-    Up, Down, Page(bool), Submit, Cancel, Tab, BackTab, Control(u8), Edit(Key), Text(char), Byte(u8), Closed,
+    Up, Down, Page(bool), Submit, Cancel, Clear, Tab, BackTab, Move(bool), Control(u8), Edit(Key), Text(char), Byte(u8), Closed,
 }
 
 impl Press {
