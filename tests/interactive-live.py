@@ -297,11 +297,13 @@ class Screen:
         env.update(scenario.get("environment", {}))
         env.update(TERM="xterm-256color", NO_COLOR="1", PI_OFFLINE="1", PI_CODING_AGENT_DIR=str(agent), HOME=str(directory),
                    SHELL="/bin/bash", PI_PACKAGE_DIR=str(pi_root / "packages/coding-agent"))
-        if "gh" in scenario:
+        if "programs" in scenario:
             programs = directory / "programs"
             programs.mkdir()
-            (programs / "gh").write_text("#!/bin/sh\n" + scenario["gh"])
-            (programs / "gh").chmod(0o755)
+            for name, script in scenario["programs"].items():
+                (programs / name).write_text("#!/bin/sh\n" + script)
+                (programs / name).chmod(0o755)
+            env["TMPDIR"] = str(directory)
             env["PATH"] = f"{programs}:{env['PATH']}"
         if "crashes" in scenario:
             (agent / "crashes.json").write_text(json.dumps(scenario["crashes"]))
@@ -371,7 +373,7 @@ class Screen:
             row = re.sub("[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]", "*", row)
             row = re.sub(r"\b\d+(\.\d+)?s\b", "Ns", row)
             row = re.sub(r"\b\d+ms\b", "Nms", row)
-            row = re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-(7)[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}\b", r"ID \1", row)
+            row = re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-([47])[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}\b", r"ID \1", row)
             row = re.sub(r'^("?)~/project', r"\1PROJECT", row)
             row = re.sub(r"127\.0\.0\.1:\d+", "HOST", row)
             # Each sign-in has its own address, which fills several rows.
@@ -765,12 +767,12 @@ SCENARIOS = {
         ("type", "/share\r"), ("prompts",), ("wait", "Share URL"), ("screen",)]},
     "sharing that Radius refuses": {"catalogs": {}, "gateway": {"config": (200, OFFERED), "artifact": (413, {"error": "too large"})},
         "accounts": {"radius": {"type": "api_key", "key": "secret"}}, "steps": [("release", 9), ("type", "/share\r"), ("prompts",), ("wait", "Failed"), ("screen",)]},
-    "sharing as a gist": {"saved": True, "gh": "case $1 in auth) ;; *) test -s \"$4\" && echo \"$1 $2 $3 ${4##*/}\" >&2; sleep 1; echo https://gist.github.com/someone/abc123;; esac\n", "steps": [
+    "sharing as a gist": {"saved": True, "programs": {"gh": "case $1 in auth) ;; *) test -s \"$4\" && echo \"$1 $2 $3 ${4##*/}\" >&2; sleep 1; echo https://gist.github.com/someone/abc123;; esac\n"}, "steps": [
         ("type", "/share\r"), ("wait", "Failed"), ("screen",), *exchange("hello"), ("type", "/share\r"), ("wait", "Creating gist"), ("screen",), ("wait", "Share URL"), ("screen",),
         ("type", "/share\r"), ("wait", "Creating gist"), ("type", "\x1b"), ("sleep", 0.3), ("screen",)]},
-    "sharing as a gist that fails": {"saved": True, "gh": "case $1 in auth) ;; *) echo 'HTTP 422: no space' >&2; exit 1;; esac\n", "steps": [
+    "sharing as a gist that fails": {"saved": True, "programs": {"gh": "case $1 in auth) ;; *) echo 'HTTP 422: no space' >&2; exit 1;; esac\n"}, "steps": [
         *exchange("hello"), ("type", "/share\r"), ("wait", "Failed"), ("screen",)]},
-    "sharing without an account": {"gh": "exit 1\n", "steps": [*exchange("hello"), ("type", "/share\r"), ("wait", "logged in"), ("screen",)]},
+    "sharing without an account": {"programs": {"gh": "exit 1\n"}, "steps": [*exchange("hello"), ("type", "/share\r"), ("wait", "logged in"), ("screen",)]},
     "a bug report as a file": {"saved": True, "settings": {"apiToken": "secret", "deviceId": "secret", "npmCommand": ["https://me:secret@example.com/a?api_key=1&b=c d"]}, "crashes": CRASHES, "steps": [
         ("screen",), *exchange("hello"), ("type", "again\r"), ("feed", 422), ("wait", "/bug"), ("screen",), ("type", "more\r"), ("feed", 422), ("sleep", 1), ("screen",),
         ("type", "/bug it broke\r"), ("wait", "Report a bug"), ("screen",), ("type", " badly\r"), ("wait", "Include the"), ("screen",), ("type", "\r"), ("wait", "Upload Report"), ("screen",),
@@ -836,6 +838,13 @@ SCENARIOS = {
         *after_each("\x1b[A", "\r", "\x1b[B\r"), ("prompts",), ("feed", delta(content="What **happened**.")), ("feed", delta("stop"), END),
         ("wait", "Navigated"), ("screen",), *after_each("\x0f", "\x03", "/tree\r"),
     ]},
+    "pasting an image": {"environment": {"WAYLAND_DISPLAY": "w", "DISPLAY": ""}, "programs": {"wl-paste": f"case $1 in --list-types) printf 'text/plain\\nimage/webp\\nimage/png;x=1\\n';; *) [ \"$2\" = 'image/png;x=1' ] && cat {root}/tests/images/palette.png;; esac\n"}, "steps": [
+        ("type", "!cksum "), ("type", "\x16"), ("sleep", 0.7), ("screen",), *after_each("\r"), ("type", "see \x16"), ("sleep", 0.7), ("screen",)]},
+    "pasting an image of another type": {"environment": {"DISPLAY": ":0", "WAYLAND_DISPLAY": ""}, "programs": {"xclip": f"case $4 in TARGETS) echo image/bmp;; *) cat {root}/tests/images/plain.bmp;; esac\n"}, "steps": [
+        ("type", "!head -c 26 \x16"), ("sleep", 1), ("type", " | cksum\r"), ("sleep", 0.6), ("screen",)]},
+    "pasting text": {"environment": {"DISPLAY": ":0", "WAYLAND_DISPLAY": ""}, "programs": {"xclip": "case $4 in TARGETS) echo STRING;; *) printf 'one\\ttab\\r\\ntwo';; esac\n"}, "steps": [
+        ("type", "some text\x1b[D\x1b[D\x16"), ("sleep", 0.7), ("screen",), *after_each("\x1f", "\x03"), *RUNNING, ("type", "\x16"), ("sleep", 0.7), ("screen",), *REST]},
+    "pasting nothing": {"environment": {"DISPLAY": ":0", "WAYLAND_DISPLAY": ""}, "programs": {"xclip": "exit 1\n", "xsel": "exit 1\n"}, "steps": [("type", "some\x16"), ("sleep", 0.7), ("screen",)]},
     "editing elsewhere": {"environment": {"VISUAL": "sed -i -e s/some/other/ -e $aend"}, "steps": EDITING},
     "editing elsewhere from the full screen": {"mode": "fullscreen", "environment": {"VISUAL": "sed -i -e s/some/other/ -e $aend"}, "steps": EDITING},
     "an editor that fails": {"settings": {"externalEditor": "false --wait"}, "steps": after_each("some", "\x07", " text")},

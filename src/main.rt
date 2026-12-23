@@ -1,12 +1,14 @@
 #![dialect(Rust)]
 
 mod agent;
+mod auth_cli;
 mod autocomplete;
 mod base64;
 mod bash_output;
 mod changelog;
 mod cli;
 mod cli_files;
+mod clipboard;
 mod codemode;
 mod codemode_discovery;
 mod codemode_models;
@@ -134,12 +136,14 @@ fn start() -> u8 {
         Ok(values) => values.skip(1).collect::<Vec<String>>(),
         Err(_) => return error("Command line is not valid UTF-8"),
     };
-    if values.first().is_some_and(|group| group == "mcp") {
+    if let Some((command, agent_dir)) = subcommand(&values) {
+        let agent_dir = settings::agent_directory(agent_dir);
+        if command[0] == "auth" { return auth_cli::run(&command[1..], &agent_dir); }
         let cwd = match env::current_dir() {
             Ok(cwd) => cwd,
             Err(_) => return error("The current working directory no longer exists. Change to an existing directory and try again."),
         };
-        return mcp_cli::run(&values[1..], &settings::agent_directory(None), &cwd);
+        return mcp_cli::run(&command[1..], &agent_dir, &cwd);
     }
     let args = match cli::Args::parse(&values) {
         Ok(args) => args,
@@ -202,6 +206,24 @@ fn start() -> u8 {
         Ok(code) => code,
         Err(message) => error(message),
     }
+}
+
+/// The command line of a program of its own within Pi, and what `--agent-dir` says. It can stand anywhere before `--`.
+fn subcommand(values: &[String]) -> Option<(Vec<String>, Option<&str>)> {
+    let mut agent_dir = None;
+    let mut rest = Vec::new();
+    let mut values = values.iter();
+    while let Some(value) = values.next() {
+        match value.as_str() {
+            "--agent-dir" => agent_dir = Some(values.next().filter(|path| !path.is_empty())?.as_str()),
+            "--" => {
+                rest.push(value.clone());
+                rest.extend(values.by_ref().cloned());
+            }
+            _ => rest.push(value.clone()),
+        }
+    }
+    rest.first().is_some_and(|name| matches!(name.as_str(), "auth" | "mcp")).then_some((rest, agent_dir))
 }
 
 fn write(fd: u32, text: &str) -> bool {

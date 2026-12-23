@@ -102,6 +102,42 @@ int32_t pi_terminal_start(int32_t alternate) {
     return -1;
 }
 
+/* Prompts of commands outside the interactive mode take keys one by one, without an echo. */
+static struct termios line_original;
+static int line_active;
+
+void pi_terminal_line_stop(void) {
+    if (!line_active) return;
+    line_active = 0;
+    tcsetattr(STDIN_FILENO, TCSADRAIN, &line_original);
+}
+
+int32_t pi_terminal_line_start(void) {
+    static int exit_registered;
+    if (line_active || tcgetattr(STDIN_FILENO, &line_original) < 0) return -1;
+    if (!exit_registered && atexit(pi_terminal_line_stop) != 0) return -1;
+    exit_registered = 1;
+    struct termios keys = line_original;
+    keys.c_lflag &= ~(tcflag_t)(ICANON | ECHO | ISIG | IEXTEN);
+    keys.c_iflag &= ~(tcflag_t)(ICRNL | IXON);
+    keys.c_cc[VMIN] = 0;
+    keys.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSADRAIN, &keys) < 0) return -1;
+    line_active = 1;
+    return 0;
+}
+
+/* Waits up to `timeout` milliseconds for keys. Returns how many bytes came, or -1 if none can come any more. */
+int32_t pi_terminal_line_read(uint8_t *bytes, size_t size, int32_t timeout) {
+    struct pollfd input = {STDIN_FILENO, POLLIN, 0};
+    int ready = poll(&input, 1, timeout);
+    if (ready == 0 || (ready < 0 && errno == EINTR)) return 0;
+    if (ready < 0) return -1;
+    ssize_t count = read(STDIN_FILENO, bytes, size);
+    if (count < 0 && (errno == EINTR || errno == EAGAIN)) return 0;
+    return count <= 0 ? -1 : (int32_t)count;
+}
+
 int32_t pi_terminal_alternate(int32_t alternate) {
     if (!active || fullscreen == (alternate != 0)) return 0;
     fullscreen = alternate != 0;

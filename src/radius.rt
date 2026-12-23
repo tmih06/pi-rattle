@@ -128,7 +128,7 @@ fn tokens(gateway: &str, form: &str, going: &mut dyn FnMut() -> bool) -> Result<
     Ok(Value::Object(credential))
 }
 
-fn expires_soon(credential: &Value) -> bool { now() + VALIDITY >= number(json::get(credential, "expires")).unwrap_or(0.0) }
+fn expires_within(credential: &Value, validity: f64) -> bool { now() + validity >= number(json::get(credential, "expires")).unwrap_or(0.0) }
 
 /// Whether the gateway gave these tokens itself. Those from before that was noted pass.
 fn is_own(credential: &Value, gateway: &str) -> bool { field(credential, "gateway").is_none_or(|issuer| issuer == origin(gateway)) }
@@ -159,8 +159,10 @@ pub fn settle() {
 }
 
 /// The token of an account for requests. One that is about to expire is renewed first, by one program at a time.
+/// It then lasts for `minimum` milliseconds if that is asked for.
 /// Without one, the user signed out meanwhile. No renewal begins once `going` returns false, but one that began goes on.
-pub fn access(agent_dir: &PathBuf, id: &str, gateway: &str, credential: &Value, going: &mut dyn FnMut() -> bool) -> Result<Option<String>, String> {
+pub fn access(agent_dir: &PathBuf, id: &str, gateway: &str, credential: &Value, minimum: Option<f64>, going: &mut dyn FnMut() -> bool) -> Result<Option<String>, String> {
+    let expires_soon = |credential: &Value| expires_within(credential, minimum.unwrap_or(0.0).max(VALIDITY));
     let derived = |credential: &Value| match field(credential, "access").filter(|_| is_own(credential, gateway)) {
         Some(access) => Ok(Some(String::from(access))),
         None => Err(format!("OAuth auth derivation failed for {}: {}", id, foreign(credential, gateway))),
@@ -195,6 +197,7 @@ pub fn access(agent_dir: &PathBuf, id: &str, gateway: &str, credential: &Value, 
     });
     match renewed {
         Ok(None) => Ok(None),
+        Ok(Some(credential)) if minimum.is_some() && expires_soon(&credential) => Err(format!("OAuth refresh returned a token that expires too soon for {}", id)),
         Ok(Some(credential)) => derived(&credential),
         Err(error) => Err(match refused {
             Some(refusal) => format!("OAuth refresh failed for {}: {}", id, refusal),

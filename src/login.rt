@@ -214,14 +214,8 @@ fn enter_key(terminal: &mut Terminal, agent_dir: &PathBuf, choice: &Choice) -> R
     let mut dialog = Dialog { title: format!("Login to {}", choice.name), rows: Vec::new(), answer: Editor::new() };
     let Some(key) = dialog.ask(terminal, &format!("Enter {}", choice.method))? else { return failed(terminal, CANCELLED); };
     let mut credential = vec![(String::from("type"), Value::Text(String::from("api_key"))), (String::from("key"), Value::Text(key))];
-    let more: &[(&str, &str)] = match choice.id.as_str() {
-        "cloudflare-workers-ai" => &[("CLOUDFLARE_ACCOUNT_ID", "Enter Cloudflare account ID")],
-        "cloudflare-ai-gateway" => &[("CLOUDFLARE_ACCOUNT_ID", "Enter Cloudflare account ID"),
-            ("CLOUDFLARE_GATEWAY_ID", "Enter Cloudflare AI Gateway ID")],
-        _ => &[],
-    };
     let mut values = Vec::new();
-    for (name, question) in more {
+    for (name, question) in account_fields(&choice.id) {
         let Some(value) = dialog.ask(terminal, question)? else { return failed(terminal, CANCELLED); };
         values.push((String::from(*name), Value::Text(value)));
     }
@@ -394,41 +388,73 @@ fn sign_in(terminal: &mut Terminal, agent_dir: &PathBuf, choice: &Choice, gatewa
     }
 }
 
+/// A change of the user's mcp.json that lets the MCP server of Radius use an account.
+pub struct ToolsPlan { pub file: PathBuf, pub server: String, config: Value }
+
+impl ToolsPlan {
+    /// The change for the account `id`, unless the server uses it already.
+    pub fn new(agent_dir: &PathBuf, cwd: &PathBuf, id: &str) -> Option<Self> {
+        let field = |value: &Value, name: &str| json::get(value, name).and_then(json::text).map(String::from);
+        let servers = mcp_config::load(agent_dir, cwd, false).servers;
+        let existing = servers.iter().find(|server| field(&server.config, "url").is_some_and(|url| url.trim_end_matches('/') == radius::MCP_URL));
+        if existing.is_some_and(|server| server.provider() == Some(id)) { return None; }
+        let mut server = existing.map_or_else(|| String::from("radius"), |server| server.name.clone());
+        if existing.is_none() {
+            let mut suffix = 1;
+            while servers.iter().any(|known| mcp_config::namespace(&known.name) == mcp_config::namespace(&server)) {
+                server = if suffix == 1 { String::from("radius-mcp") } else { format!("radius-mcp-{}", suffix) };
+                suffix += 1;
+            }
+        }
+        let mut config = match existing.map(|server| &server.config) {
+            Some(Value::Object(fields)) => fields.clone(),
+            _ => vec![(String::from("url"), Value::Text(String::from(radius::MCP_URL)))],
+        };
+        json::set_entry(&mut config, String::from("auth"), Value::Object(vec![(String::from("provider"), Value::Text(String::from(id)))]));
+        config.retain(|(key, _)| key != "oauth");
+        Some(Self { file: mcp_config::global_file(agent_dir), server, config: Value::Object(config) })
+    }
+
+    /// Returns whether the server was there before.
+    pub fn apply(&self) -> Result<bool, String> { mcp_config::add(&self.file, &self.server, &self.config).map_err(String::from) }
+}
+
 /// Offers to let the MCP server of Radius use the account `id`, unless one does. Returns whether mcp.json changed.
 pub fn offer_tools(terminal: &mut Terminal, agent_dir: &PathBuf, cwd: &PathBuf, id: &str, name: &str) -> Result<bool, &'static str> {
-    let field = |value: &Value, name: &str| json::get(value, name).and_then(json::text).map(String::from);
-    let servers = mcp_config::load(agent_dir, cwd, false).servers;
-    let existing = servers.iter().find(|server| field(&server.config, "url").is_some_and(|url| url.trim_end_matches('/') == radius::MCP_URL));
-    if existing.is_some_and(|server| server.provider() == Some(id)) { return Ok(false); }
-    let mut server = existing.map_or_else(|| String::from("radius"), |server| server.name.clone());
-    if existing.is_none() {
-        let mut suffix = 1;
-        while servers.iter().any(|known| mcp_config::namespace(&known.name) == mcp_config::namespace(&server)) {
-            server = if suffix == 1 { String::from("radius-mcp") } else { format!("radius-mcp-{}", suffix) };
-            suffix += 1;
-        }
-    }
-    let file = mcp_config::global_file(agent_dir);
-    let question = format!("Configure {} MCP in {}?", name, mcp_config::shown(&file));
-    if choose(terminal, &question, &[String::from("Yes"), String::from("No")])? != Some(0) { return Ok(false); }
-    let mut config = match existing.map(|server| &server.config) {
-        Some(Value::Object(fields)) => fields.clone(),
-        _ => vec![(String::from("url"), Value::Text(String::from(radius::MCP_URL)))],
-    };
-    json::set_entry(&mut config, String::from("auth"), Value::Object(vec![(String::from("provider"), Value::Text(String::from(id)))]));
-    config.retain(|(key, _)| key != "oauth");
-    match mcp_config::add(&file, &server, &Value::Object(config)) {
+    let Some(plan) = ToolsPlan::new(agent_dir, cwd, id) else { return Ok(false); };
+    let file = mcp_config::shown(&plan.file);
+    if choose(terminal, &format!("Configure {} MCP in {}?", name, file), &[String::from("Yes"), String::from("No")])? != Some(0) { return Ok(false); }
+    match plan.apply() {
         Ok(_) => Ok(true),
-        Err(error) => terminal.status(format!("Could not update {}: {}", mcp_config::shown(&file), error), StatusKind::Error).map(|()| false),
+        Err(error) => terminal.status(format!("Could not update {}: {}", file, error), StatusKind::Error).map(|()| false),
     }
 }
 
-fn save(agent_dir: &PathBuf, id: &str, credential: Value) -> Result<(), &'static str> {
+pub fn save(agent_dir: &PathBuf, id: &str, credential: Value) -> Result<(), &'static str> {
     storage::locked_with_attempts(agent_dir, "auth.json", true, storage::PATIENT, |path| {
         let mut stored = storage::read(path, true)?;
         json::set_entry(&mut stored, String::from(id), credential);
         storage::replace_private(path, &Value::Object(stored))
     })
+}
+
+/// Removes what `save` stored for a provider.
+pub fn forget(agent_dir: &PathBuf, id: &str) -> Result<(), &'static str> {
+    storage::locked_with_attempts(agent_dir, "auth.json", true, storage::PATIENT, |path| {
+        let mut stored = storage::read(path, true)?;
+        stored.retain(|(key, _)| key != id);
+        storage::replace_private(path, &Value::Object(stored))
+    })
+}
+
+/// What a provider needs besides its key.
+pub fn account_fields(id: &str) -> &'static [(&'static str, &'static str)] {
+    match id {
+        "cloudflare-workers-ai" => &[("CLOUDFLARE_ACCOUNT_ID", "Enter Cloudflare account ID")],
+        "cloudflare-ai-gateway" => &[("CLOUDFLARE_ACCOUNT_ID", "Enter Cloudflare account ID"),
+            ("CLOUDFLARE_GATEWAY_ID", "Enter Cloudflare AI Gateway ID")],
+        _ => &[],
+    }
 }
 
 /// Where the user is on the way to a key. Escape goes back one step, but ends the login once a key is asked for.

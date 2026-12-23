@@ -87,12 +87,20 @@ impl Catalog {
     /// The built-in models with the user's changes to them and those of extensions, `added` by their provider's name.
     pub fn load(agent_dir: &PathBuf, added: Option<&Value>) -> Result<Self, &'static str> {
         let credentials = Value::Object(storage::read(&agent_dir.join("auth.json"), true)?);
-        let store = crate::remote_catalog::read_store(agent_dir);
+        Self::load_with(agent_dir, credentials, &crate::remote_catalog::read_store(agent_dir), added)
+    }
+
+    /// The same, but without the lists that were loaded from the network.
+    pub fn load_offline(agent_dir: &PathBuf) -> Result<Self, &'static str> {
+        Self::load_with(agent_dir, Value::Object(storage::read(&agent_dir.join("auth.json"), true)?), &[], None)
+    }
+
+    fn load_with(agent_dir: &PathBuf, credentials: Value, store: &[(String, Value)], added: Option<&Value>) -> Result<Self, &'static str> {
         let file = agent_dir.join("models.json");
         let mut catalog = match storage::read(&file, true) {
-            Ok(config) => Self::with_store(&Value::Object(config), credentials, &store),
+            Ok(config) => Self::with_store(&Value::Object(config), credentials, store),
             Err(error) => {
-                let mut catalog = Self::with_store(&Value::Null, credentials, &store);
+                let mut catalog = Self::with_store(&Value::Null, credentials, store);
                 catalog.errors.push(format!("Failed to parse models.json: {}\n\nFile: {}", error, file.as_path().to_str().unwrap_or("")));
                 catalog
             }
@@ -322,25 +330,39 @@ impl Catalog {
     }
 
     /// The key of a request to `provider`: `--api-key`, the stored one, the one in models.json, then the environment.
-    pub fn auth(&self, provider: &str) -> Result<Option<Auth>, String> { self.identity(provider, Some(&mut || true)) }
+    pub fn auth(&self, provider: &str) -> Result<Option<Auth>, String> { self.identity(provider, None, Some(&mut || true)) }
 
     /// The same, but without a new token for an account once `going` returns false.
-    pub fn auth_while(&self, provider: &str, going: &mut dyn FnMut() -> bool) -> Result<Option<Auth>, String> { self.identity(provider, Some(going)) }
+    pub fn auth_while(&self, provider: &str, going: &mut dyn FnMut() -> bool) -> Result<Option<Auth>, String> { self.identity(provider, None, Some(going)) }
+
+    /// The same, with a token that lasts for `minimum` milliseconds.
+    pub fn lasting_auth(&self, provider: &str, minimum: f64, going: &mut dyn FnMut() -> bool) -> Result<Option<Auth>, String> {
+        self.identity(provider, Some(minimum), Some(going))
+    }
+
+    /// The stored token of an account, whether or not this program can renew it, and when it expires.
+    pub fn stored_token(&self, provider: &str) -> Option<(&str, f64)> {
+        let credential = json::get(&self.credentials, provider).filter(|credential| field(credential, "type") == Some("oauth"))?;
+        Some((field(credential, "access")?, crate::wire::number(json::get(credential, "expires")).unwrap_or(0.0)))
+    }
+
+    /// The ids of all providers.
+    pub fn provider_ids(&self) -> Vec<&str> { self.providers.iter().map(|provider| provider.id.as_str()).collect() }
 
     /// The same without a request for a new token of an account. Whether it is one says `is_account`.
-    pub fn stored_auth(&self, provider: &str) -> Result<Option<Auth>, String> { self.identity(provider, None) }
+    pub fn stored_auth(&self, provider: &str) -> Result<Option<Auth>, String> { self.identity(provider, None, None) }
 
     /// Whether requests to a provider use an account, whose token has to be renewed from time to time.
     pub fn is_account(&self, provider: &str) -> bool { self.key_provider() != Some(provider) && self.account(provider).is_some() }
 
-    fn identity(&self, provider: &str, renews: Option<&mut dyn FnMut() -> bool>) -> Result<Option<Auth>, String> {
+    fn identity(&self, provider: &str, minimum: Option<f64>, renews: Option<&mut dyn FnMut() -> bool>) -> Result<Option<Auth>, String> {
         let Some(provider) = self.provider(provider) else { return Ok(None); };
         let inline = self.inline.as_ref().filter(|(id, _)| *id == provider.id);
         let credential = self.credential(&provider.id).filter(|_| inline.is_none());
         let auth = if let Some((_, key)) = inline { self.auth_with(provider, key, None) }
             else if let (Some((account, gateway)), Some(agent_dir)) = (self.account(&provider.id), &self.agent_dir) {
                 let access = match renews {
-                    Some(going) => radius::access(agent_dir, &provider.id, &gateway, account, going)?,
+                    Some(going) => radius::access(agent_dir, &provider.id, &gateway, account, minimum, going)?,
                     None => field(account, "access").map(String::from),
                 };
                 access.and_then(|key| self.auth_with(provider, &key, None))

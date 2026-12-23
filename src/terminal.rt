@@ -116,6 +116,8 @@ pub struct Terminal {
     pending: Vec<TranscriptEntry>,
     /// How many of them began before the queue last changed, which stands below those.
     before_queue: usize,
+    /// What is being read from the clipboard for the prompt.
+    clipboard: VecDeque<std::sync::mpsc::Receiver<Result<Option<String>, String>>>,
     themes: ThemeSync,
     /// The version of the theme that is on the screen.
     theme_version: u64,
@@ -139,6 +141,8 @@ pub enum Action {
     /// Hands the terminal back to the shell.
     Suspend,
     ExternalEditor,
+    /// Inserts what the clipboard holds.
+    PasteClipboard,
     /// The shell continued the program.
     Resumed,
     Exit,
@@ -153,7 +157,7 @@ const APP_KEYS: &[(&str, fn() -> Action)] = &[
     ("app.interrupt", || Action::Interrupt), ("app.message.dequeue", || Action::Dequeue),
     ("app.thinking.cycle", || Action::CycleThinking), ("app.thinking.toggle", || Action::ToggleThinking),
     ("app.model.cycleForward", || Action::CycleModel(true)), ("app.model.cycleBackward", || Action::CycleModel(false)),
-    ("app.suspend", || Action::Suspend), ("app.editor.external", || Action::ExternalEditor),
+    ("app.clipboard.pasteImage", || Action::PasteClipboard), ("app.suspend", || Action::Suspend), ("app.editor.external", || Action::ExternalEditor),
     ("app.model.select", || Action::Command("/model")), ("app.message.copy", || Action::Command("/copy")),
     ("app.session.new", || Action::Command("/new")), ("app.session.tree", || Action::Command("/tree")), ("app.session.fork", || Action::Command("/fork")),
     ("app.session.resume", || Action::Command("/resume")),
@@ -1665,7 +1669,7 @@ impl Terminal {
             autocomplete: Autocomplete::new(autocomplete_max_visible), editor_padding, inline: None,
             bindings: keybindings.clone(), printable_echo: crate::terminal_input::KittyPrintableEcho::default(), redraw_pending: false,
             cleared: None, escaped: None, hide_thinking, live: false, activity: None, queued: Vec::new(), streaming: None, retries: 0,
-            stale: false, drawn: Instant::now(), accent: Token::ThinkingOff, started: Instant::now(), settled: Settled::default(), cache: RefCell::new(RowCache::default()), pending: Vec::new(), before_queue: 0,
+            stale: false, drawn: Instant::now(), accent: Token::ThinkingOff, started: Instant::now(), settled: Settled::default(), cache: RefCell::new(RowCache::default()), pending: Vec::new(), before_queue: 0, clipboard: VecDeque::new(),
             themes, theme_version: 0, theme_problem: None, held: VecDeque::new(),
             program_status: Rc::new(RefCell::new(ProgramStatus {
                 supported: status_override.as_deref() == Some("1"), pending: status_pending, latest: String::new(),
@@ -2516,6 +2520,8 @@ impl Terminal {
             if ended { break; }
         }
         self.notice_theme();
+        self.take_clipboard()?;
+        self.stale |= std::mem::take(&mut self.redraw_pending);
         let elapsed = self.drawn.elapsed().as_millis();
         if let Some(activity) = self.activity.as_mut() {
             let (count, interval) = self.view.indicator.as_ref().filter(|_| matches!(activity.kind, ActivityKind::Working))
@@ -2861,6 +2867,23 @@ impl Terminal {
         Ok(None)
     }
 
+    /// Inserts what came from the clipboard into the prompt.
+    fn take_clipboard(&mut self) -> Result<(), &'static str> {
+        if self.question.is_some() { return Ok(()); }
+        let Some(Ok(content)) = self.clipboard.front().map(|clipboard| clipboard.try_recv()) else { return Ok(()); };
+        self.clipboard.pop_front();
+        match content {
+            Ok(Some(text)) => {
+                self.autocomplete.cancel();
+                self.editor.paste(text.as_bytes());
+                self.redraw_pending = true;
+            }
+            Ok(None) => (),
+            Err(error) => self.status(format!("Failed to paste from clipboard: {}", error), StatusKind::Error)?,
+        }
+        Ok(())
+    }
+
     /// Handles what `read_byte` returned.
     fn receive(&mut self, count: i32, byte: u8) -> Result<Option<Action>, &'static str> {
         match count {
@@ -2869,6 +2892,7 @@ impl Terminal {
                 if crate::terminal_colors::color_reply_body(&self.escape).is_none() { self.escape.clear(); }
                 if escape { return self.interrupt(); }
                 self.notice_theme();
+                self.take_clipboard()?;
                 if self.redraw_pending || self.size != unsafe { pi_terminal_size() } {
                     self.suggest();
                     self.draw_editor()?;
@@ -3165,6 +3189,10 @@ impl Terminal {
         match action {
             Action::Suspend => self.suspend().map(|()| Some(Action::Resumed)),
             Action::ExternalEditor => self.edit_outside().map(|()| None),
+            Action::PasteClipboard => {
+                self.clipboard.push_back(crate::clipboard::read());
+                Ok(None)
+            }
             action => Ok(Some(action)),
         }
     }
