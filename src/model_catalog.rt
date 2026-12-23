@@ -15,12 +15,14 @@ use std::vec::Vec;
 
 type Fields = Vec<(String, Value)>;
 
-/// Two lines for each built-in provider: what it is, then its models.
+/// Three lines for each built-in provider: what it is, its chat models, and its image and decision models.
 const BUILTIN: &str = include_str!("model_catalog.jsonl");
 
 pub struct Catalog {
     providers: Vec<Provider>,
     models: Vec<Value>,
+    /// The models that draw or decide instead of chatting, which only scripts use.
+    media: Vec<Value>,
     credentials: Value,
     /// The provider that `--api-key` belongs to, and the key.
     inline: Option<(String, String)>,
@@ -110,40 +112,46 @@ impl Catalog {
         });
         if json::get(config, "models").is_some() { models.clear(); }
         let builtin = known.map_or(Value::Null, |provider| provider.builtin);
-        self.add(Provider { id: String::from(id), builtin, config: config.clone() }, models);
+        let mut media = Vec::new();
+        self.media.retain(|model| {
+            let own = field(model, "provider") == Some(id);
+            if own { media.push(model.clone()); }
+            !own
+        });
+        if json::get(config, "models").is_some() { media.clear(); }
+        self.add(Provider { id: String::from(id), builtin, config: config.clone() }, models, media);
     }
 
     pub fn new(config: &Value, credentials: Value) -> Self {
         let configured = json::get(config, "providers");
-        let mut catalog = Self { providers: Vec::new(), models: Vec::new(), credentials, inline: None, errors: Vec::new(), added: None };
+        let mut catalog = Self { providers: Vec::new(), models: Vec::new(), media: Vec::new(), credentials, inline: None, errors: Vec::new(), added: None };
         let mut lines = BUILTIN.lines();
-        while let (Some(provider), Some(models)) = (lines.next(), lines.next()) {
+        while let (Some(provider), Some(models), Some(media)) = (lines.next(), lines.next(), lines.next()) {
             let builtin = json::parse(provider).unwrap_or(Value::Null);
-            let models = match json::parse(models) { Ok(Value::Array(models)) => models, _ => Vec::new() };
+            let [models, media] = [models, media].map(|models| match json::parse(models) { Ok(Value::Array(models)) => models, _ => Vec::new() });
             let id = String::from(field(&builtin, "id").unwrap_or(""));
             let config = configured.and_then(|providers| json::get(providers, &id)).cloned().unwrap_or(Value::Null);
-            catalog.add(Provider { id, builtin, config }, models);
+            catalog.add(Provider { id, builtin, config }, models, media);
         }
         if let Some(Value::Object(providers)) = configured {
             for (id, config) in providers {
                 if catalog.provider(id).is_some() { continue; }
-                catalog.add(Provider { id: id.clone(), builtin: Value::Null, config: config.clone() }, Vec::new());
+                catalog.add(Provider { id: id.clone(), builtin: Value::Null, config: config.clone() }, Vec::new(), Vec::new());
             }
         }
         catalog
     }
 
-    fn add(&mut self, provider: Provider, models: Vec<Value>) {
-        if matches!(provider.config, Value::Null) { self.models.extend(models); }
-        else {
-            match compose(&provider.id, &models, &provider.config) {
-                Ok(models) => self.models.extend(models),
-                Err(message) => {
-                    self.errors.push(format!("Provider \"{}\": {}", provider.id, message));
-                    self.models.extend(models);
-                }
-            }
-        }
+    fn add(&mut self, provider: Provider, models: Vec<Value>, media: Vec<Value>) {
+        let composed = if matches!(provider.config, Value::Null) { Ok((models.clone(), media.clone())) } else {
+            compose(&provider.id, &models, &provider.config).and_then(|models| Ok((models, compose_media(&provider.id, &media, &provider.config)?)))
+        };
+        let (models, media) = composed.unwrap_or_else(|message| {
+            self.errors.push(format!("Provider \"{}\": {}", provider.id, message));
+            (models, media)
+        });
+        self.models.extend(models);
+        self.media.extend(media);
         self.providers.push(provider);
     }
 
@@ -155,6 +163,18 @@ impl Catalog {
     fn provider(&self, id: &str) -> Option<&Provider> { self.providers.iter().find(|provider| provider.id == id) }
 
     pub fn models(&self) -> &[Value] { &self.models }
+
+    /// All models as scripts see them, and those that can be used now.
+    pub fn scripted(&self) -> Value {
+        let usable = |model: &&Value| field(model, "api").is_some_and(|api| crate::provider_media::APIS.contains(&api))
+            && field(model, "provider") != Some("github-copilot");
+        let mut keyed: Vec<&str> = self.providers.iter().map(|provider| provider.id.as_str()).collect();
+        keyed.retain(|id| self.media.iter().any(|model| field(model, "provider") == Some(*id)) && self.has_key(id));
+        let mut available: Vec<Value> = self.available().into_iter().cloned().collect();
+        available.extend(self.media.iter().filter(usable).filter(|model| field(model, "provider").is_some_and(|id| keyed.contains(&id))).cloned());
+        Value::Object(vec![(String::from("models"), Value::Array(self.models.iter().chain(&self.media).cloned().collect())),
+            (String::from("available"), Value::Array(available))])
+    }
 
     pub fn model(&self, provider: &str, id: &str) -> Option<&Value> {
         self.models.iter().find(|model| field(model, "provider") == Some(provider) && field(model, "id") == Some(id))
@@ -305,10 +325,12 @@ impl Catalog {
         for (name, value) in &auth.headers { set_header(&mut headers, name, value.clone()); }
         let config = field(model, "provider").and_then(|id| self.provider(id)).map_or(&Value::Null, |provider| &provider.config);
         let id = field(model, "id").unwrap_or("");
-        if let Some(definition) = definitions(config).iter().rev().find(|definition| is_chat(definition) && field(definition, "id") == Some(id)) {
+        let kind = field(model, "type").unwrap_or("chat");
+        if let Some(definition) = definitions(config).iter().rev().find(|definition|
+            field(definition, "type").unwrap_or("chat") == kind && field(definition, "id") == Some(id)) {
             merge_headers(&mut headers, json::get(definition, "headers"), auth.env.as_ref())?;
         }
-        let changed = json::get(config, "modelOverrides").and_then(|overrides| json::get(overrides, id));
+        let changed = json::get(config, overrides_of(kind)).and_then(|overrides| json::get(overrides, id));
         merge_headers(&mut headers, changed.and_then(|changed| json::get(changed, "headers")), auth.env.as_ref())?;
         if !headers.is_empty() { json::set_entry(fields, String::from("headers"), Value::Object(headers)); }
         Ok(requested)
@@ -335,6 +357,11 @@ impl Catalog {
 pub fn compare_providers(a: (&str, &str), b: (&str, &str)) -> Ordering {
     let rank = |id: &str| ["radius", "openrouter"].iter().position(|partner| *partner == id).unwrap_or(2);
     rank(a.0).cmp(&rank(b.0)).then_with(|| compare(a.1, b.1))
+}
+
+/// Where models.json changes single models of a type.
+fn overrides_of(kind: &str) -> &'static str {
+    match kind { "image" => "imageModelOverrides", "classifier" => "classifierModelOverrides", _ => "modelOverrides" }
 }
 
 /// Whether requests to `model` can be made. GitHub Copilot needs headers of its own that are not built yet.
@@ -429,6 +456,63 @@ fn compose(provider: &str, builtin: &[Value], config: &Value) -> Result<Vec<Valu
     Ok(models)
 }
 
+/// The image and decision models of a provider as models.json changes them.
+fn compose_media(provider: &str, builtin: &[Value], config: &Value) -> Result<Vec<Value>, String> {
+    // Of the provider's compatibility settings, decision models read these two.
+    let known = |compat: Option<&Value>| match compat {
+        Some(Value::Object(fields)) => Some(fields.iter().filter(|(name, _)| matches!(name.as_str(), "imageInput" | "sendImageOptInHeader"))
+            .cloned().collect::<Vec<_>>()).filter(|fields| !fields.is_empty()).map(Value::Object),
+        _ => None,
+    };
+    let compat = known(json::get(config, "compat"));
+    let mut models: Vec<Value> = builtin.iter().map(|model| {
+        let mut model = model.clone();
+        let decides = field(&model, "type") == Some("classifier");
+        let merged = merged(json::get(&model, "compat"), compat.as_ref().filter(|_| decides), &[]);
+        if let Value::Object(fields) = &mut model {
+            set(fields, "baseUrl", json::get(config, "baseUrl").cloned());
+            set(fields, "compat", merged);
+        }
+        model
+    }).collect();
+    for definition in definitions(config).iter().filter(|definition| !is_chat(definition)) {
+        let (id, kind) = (field(definition, "id").unwrap_or(""), field(definition, "type").unwrap_or(""));
+        let index = models.iter().position(|model| field(model, "type") == Some(kind) && field(model, "id") == Some(id));
+        let replaced = |key: &str| index.and_then(|index| field(&models[index], key));
+        let api = field(definition, "api").or_else(|| replaced("api"))
+            .ok_or_else(|| format!("Provider {}, model {}: no \"api\" specified. Set it on the {} model.", provider, id, kind))?;
+        let url = field(definition, "baseUrl").or_else(|| field(config, "baseUrl")).or_else(|| replaced("baseUrl"))
+            .ok_or_else(|| format!("Provider {}, model {}: no \"baseUrl\" specified. Set it on the model or the provider.", provider, id))?;
+        let given = |name: &str| json::get(definition, name).cloned();
+        let mut fields = Vec::new();
+        set(&mut fields, "id", Some(text(id)));
+        set(&mut fields, "name", Some(text(field(definition, "name").unwrap_or(id))));
+        set(&mut fields, "provider", Some(text(provider)));
+        set(&mut fields, "baseUrl", Some(text(url)));
+        set(&mut fields, "input", Some(given("input").unwrap_or_else(|| Value::Array(vec![text("text")]))));
+        set(&mut fields, "inputLimits", given("inputLimits"));
+        set(&mut fields, "cost", Some(given("cost").unwrap_or_else(free)));
+        set(&mut fields, "type", Some(text(kind)));
+        set(&mut fields, "api", Some(text(api)));
+        if kind == "image" { set(&mut fields, "output", Some(given("output").unwrap_or_else(|| Value::Array(vec![text("image")])))); } else {
+            set(&mut fields, "contextWindow", given("contextWindow"));
+            set(&mut fields, "compat", merged(compat.as_ref(), json::get(definition, "compat"), &[]));
+        }
+        match index { Some(index) => models[index] = Value::Object(fields), None => models.push(Value::Object(fields)) }
+    }
+    for model in &mut models {
+        let overrides = json::get(config, overrides_of(field(model, "type").unwrap_or("")));
+        let Some(changes) = overrides.and_then(|overrides| json::get(overrides, field(model, "id")?)).cloned() else { continue; };
+        change(model, &changes);
+        if let Value::Object(fields) = model { set(fields, "output", json::get(&changes, "output").cloned()); }
+    }
+    Ok(models)
+}
+
+fn free() -> Value {
+    Value::Object(["input", "output", "cacheRead", "cacheWrite"].iter().map(|name| (String::from(*name), Value::Number(String::from("0")))).collect())
+}
+
 /// The model that an entry of `models` in models.json describes.
 fn defined(provider: &str, definition: &Value, config: &Value, models: &[Value]) -> Result<Value, String> {
     let id = field(definition, "id").unwrap_or("");
@@ -449,9 +533,7 @@ fn defined(provider: &str, definition: &Value, config: &Value, models: &[Value])
     set(&mut fields, "baseUrl", Some(text(url)));
     set(&mut fields, "input", Some(given("input").unwrap_or_else(|| Value::Array(vec![text("text")]))));
     set(&mut fields, "inputLimits", given("inputLimits"));
-    set(&mut fields, "cost", Some(given("cost").unwrap_or_else(|| {
-        Value::Object(["input", "output", "cacheRead", "cacheWrite"].iter().map(|name| (String::from(*name), number("0"))).collect())
-    })));
+    set(&mut fields, "cost", Some(given("cost").unwrap_or_else(free)));
     set(&mut fields, "api", Some(text(api)));
     set(&mut fields, "reasoning", Some(given("reasoning").unwrap_or(Value::Bool(false))));
     set(&mut fields, "thinkingLevelMap", given("thinkingLevelMap"));

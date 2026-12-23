@@ -59,13 +59,20 @@ pub struct Request {
 
 impl Request {
     pub fn new(model: &Value, path: &str) -> Self {
+        let mut request = Self::unattributed(model, path);
+        request.header("User-Agent", &user_agent("pi-coding-agent"));
+        for (name, value) in attribution(model) { request.header(name, value); }
+        request
+    }
+
+    /// A request that does not say which app it comes from, as those that scripts make.
+    pub fn unattributed(model: &Value, path: &str) -> Self {
         // Some addresses hold placeholders in braces, which a URL may not.
         let url = format!("{}{}", base_url(model), path).replace('{', "%7B").replace('}', "%7D").replace(' ', "%20");
         let mut request = Self { url, headers: Vec::new(), body: Vec::new() };
         request.header("Content-Type", "application/json");
         request.header("Accept", "application/json");
-        request.header("User-Agent", &user_agent());
-        for (name, value) in attribution(model) { request.header(name, value); }
+        request.header("User-Agent", &user_agent("pi-ai"));
         request
     }
 
@@ -77,7 +84,7 @@ impl Request {
     pub fn set(&mut self, key: &str, value: Value) { json::set_entry(&mut self.body, String::from(key), value); }
 
     /// Adds configured headers last, so they replace the defaults; null removes one.
-    fn configure(&mut self, configured: Option<&Value>) {
+    pub fn configure(&mut self, configured: Option<&Value>) {
         let Some(Value::Object(configured)) = configured else { return; };
         for (name, value) in configured {
             match json::text(value) {
@@ -87,7 +94,7 @@ impl Request {
         }
     }
 
-    fn header_lines(&self) -> Result<String, String> {
+    pub fn header_lines(&self) -> Result<String, String> {
         let mut lines = String::new();
         for (name, value) in &self.headers {
             let token = |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&byte);
@@ -104,8 +111,8 @@ impl Request {
     }
 }
 
-fn user_agent() -> String {
-    format!("pi/{} (linux; rattle; {}) pi-coding-agent", crate::cli::VERSION, if env::consts::ARCH == "aarch64" { "arm64" } else { "x64" })
+fn user_agent(client: &str) -> String {
+    format!("pi/{} (linux; rattle; {}) {}", crate::cli::VERSION, if env::consts::ARCH == "aarch64" { "arm64" } else { "x64" }, client)
 }
 
 pub fn base_url(model: &Value) -> &str { field(model, "baseUrl").unwrap_or("").trim_end_matches('/') }
@@ -116,7 +123,7 @@ fn host(model: &Value) -> &str {
     rest.split(|ch| matches!(ch, '/' | ':' | '?')).next().unwrap_or("")
 }
 
-fn is_opencode(model: &Value) -> bool {
+pub fn is_opencode(model: &Value) -> bool {
     matches!(field(model, "provider"), Some("opencode" | "opencode-go")) || host(model) == "opencode.ai"
 }
 
@@ -245,6 +252,14 @@ fn send(request: &Request, reader: &mut Reader, model: &Value, reply: &mut Reply
     }
 }
 
+/// What `fetch` says about a request that got no answer.
+pub fn fetch_error(code: i32, model: &Value) -> String {
+    let url = base_url(model);
+    let place = url.split_once("://").map_or(url, |(_, rest)| rest).split('/').next().unwrap_or("");
+    let error = connection_error(code, if code == 7 { place } else { host(model) });
+    error.strip_prefix("Connection error.").map_or(error.clone(), |cause| format!("fetch failed{}", cause))
+}
+
 fn connection_error(code: i32, host: &str) -> String {
     let cause = match code {
         6 => format!("getaddrinfo ENOTFOUND {}", host),
@@ -258,7 +273,7 @@ fn connection_error(code: i32, host: &str) -> String {
 }
 
 /// How long to wait before another attempt, or None when the failure should be reported.
-fn retry_delay(response: &http::Response, attempt: u32, limit: u64, error: &str) -> Result<Option<u64>, String> {
+pub fn retry_delay(response: &http::Response, attempt: u32, limit: u64, error: &str) -> Result<Option<u64>, String> {
     let header = |name: &str| response.headers.iter().find(|(key, _)| key.as_str() == name).map(|(_, value)| value.as_str());
     let retry = match header("x-should-retry") {
         Some("true") => true,

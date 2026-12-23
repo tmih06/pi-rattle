@@ -144,7 +144,7 @@ export async function testNativeMcpShutdown() {
                 return {};
             },
         });
-        expect((await rpc.send({ type: "get_tools" })).data?.active).toContain("mcp__issues__whoami");
+        await expect.poll(async () => (await rpc.send({ type: "get_tools" })).data?.active).toContain("mcp__issues__whoami");
         await writeFile(join(rpc.agent, "mcp-auth.json"), JSON.stringify({
             [authKey]: {
                 clientInformation: { client_id: "fixture-client" }, discovery,
@@ -176,8 +176,8 @@ export async function testNativeMcpLoginNextTurn() {
                 return {};
             },
         });
+        await expect.poll(() => server.log).toEqual(["401 none"]);
         expect((await rpc.send({ type: "get_tools" })).data?.active).not.toContain(tool);
-        expect(server.log).toEqual(["401 none"]);
         const login = await runNativeLogin(server, rpc.agent, "5", true);
         expect(login.exitCode, login.stderr).toBe(0);
         expect(login.output.at(-1)).toBe('Signed in to MCP server "issues" (1 tools).');

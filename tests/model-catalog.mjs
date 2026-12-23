@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Checks that src/model_catalog.jsonl is Pi's built-in model list; --write updates it.
-// Two lines for each provider, in Pi's order: what the provider is, then its chat models.
+// Three lines for each provider, in Pi's order: what the provider is, then its chat models and its image and decision models.
 import { readFileSync, writeFileSync } from "node:fs";
 
 const root = process.env.PI_ROOT;
@@ -51,6 +51,7 @@ for (const provider of providers) {
 		...(priority >= 0 && { default: defaultModelPerProvider[provider.id], priority }),
 	}));
 	lines.push(JSON.stringify(provider.getModels()));
+	lines.push(JSON.stringify(provider.getAllModels().filter(({ type }) => type && type !== "chat")));
 }
 const text = `${lines.join("\n")}\n`;
 if (process.argv.includes("--write")) writeFileSync(file, text);

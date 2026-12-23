@@ -882,11 +882,20 @@ struct AwaitingOAuth {
     tokens: String,
 }
 
+impl AwaitingOAuth {
+    fn new(server: &str, config: &Value, cwd: &PathBuf, agent: Option<&PathBuf>) -> Option<Self> {
+        let oauth = OAuth::configured(agent?, server, field(config, "url")?, "")?;
+        let state = oauth.load().ok()?;
+        let tokens = json::stringify(json::get(&state, "tokens").unwrap_or(&Value::Null));
+        Some(Self { server: String::from(server), config: config.clone(), cwd: cwd.clone(), oauth, tokens })
+    }
+}
+
 struct PendingConnection {
     server: String,
     config: Value,
-    cwd: PathBuf,
-    agent: Option<PathBuf>,
+    /// What to watch if the server asks for a sign-in, as it was before the connection began.
+    awaiting: Option<AwaitingOAuth>,
     direct: bool,
     codemode: bool,
     deferred: bool,
@@ -1239,6 +1248,7 @@ impl DirectTools {
             let (codemode, deferred) = indirect_exposures(&config);
             let cancellation = Arc::new(AtomicU32::new(0));
             let stop = cancellation.clone();
+            let awaiting = AwaitingOAuth::new(&server, &config, cwd, agent);
             let (signal, ready) = mpsc::sync_channel(1);
             let worker_config = config.clone();
             let worker_server = server.clone();
@@ -1255,32 +1265,24 @@ impl DirectTools {
                 let _ = signal.send(());
                 result
             });
-            direct.pending.push(PendingConnection { server, config, cwd: cwd.clone(), agent: agent.cloned(), direct: waits, codemode, deferred, ready,
+            direct.pending.push(PendingConnection { server, config, awaiting, direct: waits, codemode, deferred, ready,
                 finished: false, cancellation, worker: Some(worker) });
             continue;
         }
+        let awaiting = AwaitingOAuth::new(&server, &config, cwd, agent);
         let connection = (|| {
             let mut client = connect(&config, cwd, agent.map(|agent| (agent, server.as_str())), None)?;
             let definitions = list_tools(&mut client).map_err(String::from)?;
             Ok::<_, String>((client, definitions))
         })();
-        direct.settle_connection(server, config, cwd, agent, connection);
+        direct.settle_connection(server, config, awaiting, connection);
     }
     direct.update_resource_definitions();
     direct
   }
 
-    fn settle_connection(&mut self, server: String, config: Value, cwd: &PathBuf, agent: Option<&PathBuf>, connection: Discovery) {
-        if matches!(&connection, Err(error) if error == "MCP server requires sign-in") {
-            let awaiting = agent.and_then(|agent| {
-                let url = field(&config, "url")?;
-                let oauth = OAuth::configured(agent, server.as_str(), url, "")?;
-                let state = oauth.load().ok()?;
-                let tokens = json::stringify(json::get(&state, "tokens").unwrap_or(&Value::Null));
-                Some(AwaitingOAuth { server: server.clone(), config: config.clone(), cwd: cwd.clone(), oauth, tokens })
-            });
-            if let Some(awaiting) = awaiting { self.awaiting_oauth.push(awaiting); }
-        }
+    fn settle_connection(&mut self, server: String, config: Value, awaiting: Option<AwaitingOAuth>, connection: Discovery) {
+        if matches!(&connection, Err(error) if error == "MCP server requires sign-in") { self.awaiting_oauth.extend(awaiting); }
         self.register_connection(server, config, connection);
     }
 
@@ -1439,6 +1441,22 @@ impl DirectTools {
 
     pub fn refresh_changed_tools(&mut self) -> bool {
         let mut changed = false;
+        let mut index = 0;
+        while index < self.pending.len() {
+            let pending = &self.pending[index];
+            if !pending.finished && !pending.worker.as_ref().is_some_and(|worker| worker.is_finished()) &&
+                matches!(pending.ready.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                index += 1;
+                continue;
+            }
+            let mut pending = self.pending.remove(index);
+            let result = pending.worker.take().unwrap().join()
+                .unwrap_or_else(|_| Err(String::from("MCP discovery worker failed")));
+            let awaiting = pending.awaiting.take();
+            self.settle_connection(std::mem::take(&mut pending.server), std::mem::replace(&mut pending.config, Value::Null), awaiting, result);
+            self.update_resource_definitions();
+            changed = true;
+        }
         let mut waiting = Vec::new();
         for mut entry in std::mem::take(&mut self.awaiting_oauth) {
             let tokens = entry.oauth.load().ok().and_then(|state| {
@@ -1469,22 +1487,6 @@ impl DirectTools {
             changed = true;
         }
         self.awaiting_oauth = waiting;
-        let mut index = 0;
-        while index < self.pending.len() {
-            let pending = &self.pending[index];
-            if !pending.finished && !pending.worker.as_ref().is_some_and(|worker| worker.is_finished()) &&
-                matches!(pending.ready.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                index += 1;
-                continue;
-            }
-            let mut pending = self.pending.remove(index);
-            let result = pending.worker.take().unwrap().join()
-                .unwrap_or_else(|_| Err(String::from("MCP discovery worker failed")));
-            let (cwd, agent) = (pending.cwd.clone(), pending.agent.take());
-            self.settle_connection(std::mem::take(&mut pending.server), std::mem::replace(&mut pending.config, Value::Null), &cwd, agent.as_ref(), result);
-            self.update_resource_definitions();
-            changed = true;
-        }
         for index in 0..self.connections.len() {
             let client = &mut self.connections[index];
             if let Some(stream) = &client.notification_stream {

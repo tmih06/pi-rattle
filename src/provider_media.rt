@@ -1,0 +1,453 @@
+#![dialect(Rust)]
+//! Decision models and image models, which answer with one JSON body instead of a stream: System One (TypeSafe,
+//! OpenRouter, Cloudflare Workers AI and others), OpenAI Decisions, and OpenRouter's two ways to images.
+
+use crate::http;
+use crate::json::{self, Value};
+use crate::provider::{self, Request};
+use crate::reply::Usage;
+use crate::wire::{self, entry, field, list, number, object, text};
+use std::string::{String, ToString};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+use std::vec::Vec;
+
+/// The APIs of decision models and of image models.
+pub const APIS: [&str; 5] = ["typesafe-system-one", "cloudflare-workers-ai-system-one", "openai-decisions", "openrouter-images", "openrouter-chat-images"];
+
+const DECISIONS: &str = "OpenAI Decisions";
+const DECISION_IMAGES: usize = 128;
+const ERROR_BODY: usize = 4000;
+
+/// A request that failed, with the status and the body if there was an answer.
+struct Failure { message: String, answer: Option<(i32, String)>, stopped: bool }
+
+impl Failure {
+    fn new(message: String) -> Self { Self { message, answer: None, stopped: false } }
+
+    /// The failure in words, after what the service is called if `prefix` names it.
+    fn text(&self, prefix: Option<&str>) -> String {
+        let Some((status, body)) = &self.answer else { return self.message.clone(); };
+        let body = body.trim();
+        let length = wire::units(body);
+        let clipped = if length <= ERROR_BODY { String::from(body) } else {
+            format!("{}... [truncated {} chars]", wire::clip(body, ERROR_BODY), length - ERROR_BODY)
+        };
+        let told = body.is_empty() || self.message.contains(clipped.as_str());
+        match prefix {
+            Some(prefix) => format!("{} ({}): {}", prefix, status, if told { &self.message } else { &clipped }),
+            None if told => self.message.clone(),
+            None => format!("{}: {}", status, clipped),
+        }
+    }
+}
+
+impl From<String> for Failure { fn from(message: String) -> Self { Self::new(message) } }
+
+fn unexpected(label: &str) -> String { format!("{} returned an unexpected response", label) }
+
+/// Runs a checked `models.classify()` or `models.generateImages()` call. `model` is the catalog's with what its provider
+/// needs, and the result says itself what went wrong. A `cancelled` that is not 0 ends it.
+pub fn run(method: &str, model: &Value, key: &str, session: &str, context: &Value, options: &Value, cancelled: &AtomicU32) -> Value {
+    let images = method != "models.classify";
+    let mut result = vec![entry("api", copy(model, "api")), entry("provider", copy(model, "provider")), entry("model", copy(model, "id")),
+        if images { entry("output", Value::Array(Vec::new())) } else { entry("answers", object([])) },
+        entry("stopReason", text("stop")), entry("timestamp", Value::Number(now().to_string()))];
+    let call = Call { model, key, session, cancelled };
+    let api = field(model, "api").unwrap_or("");
+    let outcome = match api {
+        "openrouter-images" => images_reply(&call, context, options, &mut result),
+        "openrouter-chat-images" => chat_images_reply(&call, context, options, &mut result),
+        "openai-decisions" => decisions(&call, context, &mut result),
+        "typesafe-system-one" | "cloudflare-workers-ai-system-one" => system_one(&call, context, &mut result),
+        _ => Err(Failure::new(format!("No API provider registered for api: {}", api))),
+    };
+    if let Err(failure) = outcome {
+        let label = match api {
+            "typesafe-system-one" => Some("System One API error"),
+            "cloudflare-workers-ai-system-one" => Some("Cloudflare Workers AI error"),
+            "openai-decisions" => Some("OpenAI Decisions error"),
+            _ => None,
+        };
+        let message = if api == "openai-decisions" && failure.answer.as_ref().is_some_and(|(status, _)| *status == 504) {
+            format!("{} error (504): the request timed out at the gateway. Very large inputs (above roughly 600K tokens) currently exceed its time limit.", DECISIONS)
+        } else { failure.text(label) };
+        json::set_entry(&mut result, String::from("stopReason"), text(if failure.stopped { "aborted" } else { "error" }));
+        json::set_entry(&mut result, String::from("errorMessage"), Value::Text(message));
+    }
+    Value::Object(result)
+}
+
+fn now() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed| elapsed.as_millis()).unwrap_or(0)
+}
+
+fn copy(value: &Value, key: &str) -> Value { json::get(value, key).cloned().unwrap_or(Value::Null) }
+
+fn is_record(value: &Value) -> bool { matches!(value, Value::Object(_)) }
+
+struct Call<'a> { model: &'a Value, key: &'a str, session: &'a str, cancelled: &'a AtomicU32 }
+
+impl Call<'_> {
+    fn stopped(&self) -> bool { self.cancelled.load(Ordering::Relaxed) != 0 }
+
+    /// Posts `body` and reads the answer. `label` names the service, `defaults` are headers that configured ones replace,
+    /// and a status in `final_statuses` is not tried again.
+    fn post(&self, label: &str, path: &str, body: Vec<(String, Value)>, defaults: &[(&str, &str)], retries: u32, final_statuses: &[i32])
+        -> Result<Value, Failure> {
+        if self.key.is_empty() { return Err(Failure::new(format!("No API key for provider: {}", field(self.model, "provider").unwrap_or("")))); }
+        let mut request = Request::unattributed(self.model, path);
+        request.header("Authorization", &format!("Bearer {}", self.key));
+        for (name, value) in defaults { request.header(name, value); }
+        if provider::is_opencode(self.model) && !self.session.is_empty() { request.header("x-opencode-session", self.session); }
+        request.configure(json::get(self.model, "headers"));
+        let headers = request.header_lines()?;
+        let body = json::stringify(&Value::Object(body));
+        let aborted = || Failure { message: String::from("Request aborted"), answer: None, stopped: true };
+        let mut attempt = 0;
+        loop {
+            if self.stopped() { return Err(aborted()); }
+            let answer = http::cancellable_exchange(&request.url, &headers, &body, &mut |_| true, &mut || !self.stopped());
+            if self.stopped() { return Err(aborted()); }
+            let response = answer.map_err(|code| Failure::new(provider::fetch_error(code, self.model)))?;
+            let content = String::from_utf8_lossy(&response.body).to_string();
+            if (200..300).contains(&response.status) {
+                return json::parse(&content).map_err(|_| Failure::new(crate::json_errors::describe(&content)
+                    .unwrap_or_else(|| String::from("Unexpected end of JSON input"))));
+            }
+            let message = format!("{} returned {}", label, response.status);
+            let delay = if attempt >= retries { None } else {
+                provider::retry_delay(&response, attempt, 60000, &message)?.filter(|_| !final_statuses.contains(&response.status))
+            };
+            let Some(delay) = delay else { return Err(Failure { message, answer: Some((response.status, content)), stopped: false }); };
+            attempt += 1;
+            let begun = std::time::Instant::now();
+            while begun.elapsed() < Duration::from_millis(delay) {
+                if self.stopped() { return Err(aborted()); }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn wanted_number(label: &str, value: Option<&Value>, what: &str) -> Result<Value, String> {
+    match value {
+        Some(value @ Value::Number(_)) => Ok(value.clone()),
+        _ => Err(format!("{} returned an invalid {}", label, what)),
+    }
+}
+
+fn tokens(value: Option<&Value>) -> u64 { number(value).filter(|count| *count > 0.0).map_or(0, |count| count as u64) }
+
+/// The usage of a decision, whose input tokens include the cached ones.
+fn decision_usage(reported: Option<&Value>, model: &Value) -> Option<Usage> {
+    let reported = reported.filter(|usage| is_record(usage) && (json::get(usage, "input_tokens").is_some() || json::get(usage, "output_tokens").is_some()))?;
+    let input = tokens(json::get(reported, "input_tokens"));
+    let details = json::get(reported, "input_tokens_details").unwrap_or(&Value::Null);
+    let cache_read = tokens(json::get(details, "cached_tokens")).min(input);
+    let cache_write = tokens(json::get(details, "cache_write_tokens")).min(input - cache_read);
+    let mut usage = Usage { input: input - cache_read - cache_write, output: tokens(json::get(reported, "output_tokens")),
+        cache_read, cache_write, ..Usage::default() };
+    usage.sum();
+    usage.price(model);
+    Some(usage)
+}
+
+fn questions(context: &Value) -> &[(String, Value)] {
+    match json::get(context, "questions") { Some(Value::Object(questions)) => questions, _ => &[] }
+}
+
+fn data_url(image: &Value) -> String {
+    format!("data:{};base64,{}", field(image, "mimeType").unwrap_or(""), field(image, "data").unwrap_or(""))
+}
+
+fn url_part(image: &Value) -> Value {
+    object([("type", text("image_url")), ("image_url", object([("url", Value::Text(data_url(image)))]))])
+}
+
+/// Asks a service that speaks TypeSafe's System One protocol. Questions with a yes or no are called `noul` there.
+fn system_one(call: &Call<'_>, context: &Value, result: &mut Vec<(String, Value)>) -> Result<(), Failure> {
+    let cloudflare = field(call.model, "api") == Some("cloudflare-workers-ai-system-one");
+    let label = if cloudflare { "Cloudflare Workers AI" } else { "System One API" };
+    let asked = questions(context).iter().map(|(id, question)| {
+        let mut question = question.clone();
+        if let Value::Object(fields) = &mut question {
+            if fields.iter().any(|(key, value)| key == "type" && json::text(value) == Some("bool")) {
+                json::set_entry(fields, String::from("type"), text("noul"));
+            }
+        }
+        (id.clone(), question)
+    }).collect();
+    let mut request = vec![entry("state", copy(context, "state")), entry("questions", Value::Object(asked))];
+    let images = list(context, "images");
+    let mut defaults: Vec<(&str, &str)> = Vec::new();
+    if !images.is_empty() {
+        let id = field(call.model, "id").unwrap_or("");
+        if !wire::accepts_images(call.model) { return Err(Failure::new(format!("{} does not support image input for {}", label, id))); }
+        let openrouter = !cloudflare && wire::is_openrouter(call.model);
+        let form = wire::compat(call.model, "imageInput").and_then(json::text).unwrap_or(
+            if cloudflare && id.starts_with("@cf/cloudflare/clef") { "images" } else if openrouter { "state-image-urls" } else { "assets" });
+        add_images(label, call.model, form, images, &mut request)?;
+        if wire::flag(call.model, "sendImageOptInHeader", !cloudflare && !openrouter) { defaults.push(("TypeSafe-Danger-Zone-Images", "true")); }
+    }
+    let mut body = vec![entry("model", copy(call.model, "id"))];
+    if cloudflare { body.push(entry("input", Value::Object(request))); } else { body.append(&mut request); }
+    let answer = call.post(label, if cloudflare { "/run" } else { "/systemone" }, body, &defaults, 2, &[])?;
+    let output = if cloudflare { cloudflare_output(label, &answer)? } else { &answer };
+    if !is_record(output) { return Err(Failure::new(unexpected(label))); }
+    if let Some(id) = field(output, "id").filter(|id| !id.is_empty()) { result.push(entry("responseId", text(id))); }
+    let reported = json::get(output, "usage");
+    if let Some(mut usage) = decision_usage(reported, call.model) {
+        if let Some(reported) = reported.filter(|_| wire::is_openrouter(call.model)) { usage.billed(reported); }
+        result.push(entry("usage", usage.value()));
+    }
+    let answers = json::get(output, "answers").filter(|answers| is_record(answers)).ok_or_else(|| unexpected(label))?;
+    let mut read = Vec::new();
+    for (id, question) in questions(context) {
+        let answer = json::get(answers, id).filter(|answer| is_record(answer)).ok_or_else(|| format!("{} did not return an answer for {}", label, id))?;
+        let kind = field(question, "type").unwrap_or("");
+        read.push((id.clone(), one_answer(label, id, kind, "noul", answer, &|value| {
+            let Some(Value::Object(labels)) = value else { return Err(format!("{} returned invalid probabilities for {}", label, id)); };
+            labels.iter().map(|(key, value)| Ok((key.clone(), wanted_number(label, Some(value), &format!("probability for {}.{}", id, key))?))).collect()
+        })?));
+    }
+    json::set_entry(result, String::from("answers"), Value::Object(read));
+    Ok(())
+}
+
+type Probabilities<'a> = &'a dyn Fn(Option<&Value>) -> Result<Vec<(String, Value)>, String>;
+
+/// Reads one answer. `yes_no` is what the service calls the type of an answer to a question with a yes or no.
+fn one_answer(label: &str, id: &str, kind: &str, yes_no: &str, answer: &Value, probabilities: Probabilities<'_>) -> Result<Value, String> {
+    let given = field(answer, "type");
+    let get = |key: &str, what: &str| wanted_number(label, json::get(answer, key), &format!("{} for {}", what, id));
+    match kind {
+        "choice" => {
+            let choice = field(answer, "choice").filter(|_| given == Some("choice")).ok_or_else(|| format!("{} did not return a choice answer for {}", label, id))?;
+            Ok(object([("type", text("choice")), ("choice", text(choice)),
+                ("probabilities", Value::Object(probabilities(json::get(answer, "probabilities"))?)), ("confidence", get("confidence", "confidence")?)]))
+        }
+        "score" => {
+            if given != Some("score") { return Err(format!("{} did not return a score answer for {}", label, id)); }
+            Ok(object([("type", text("score")), ("score", get("score", "score")?), ("confidence", get("confidence", "confidence")?)]))
+        }
+        _ => {
+            if given != Some(yes_no) { return Err(format!("{} did not return a {} answer for {}", label, if yes_no == "noul" { "bool" } else { yes_no }, id)); }
+            Ok(object([("type", text("bool")), ("probability", get(if yes_no == "noul" { "noul" } else { "probability" }, "probability")?)]))
+        }
+    }
+}
+
+fn add_images(label: &str, model: &Value, form: &str, images: &[Value], request: &mut Vec<(String, Value)>) -> Result<(), String> {
+    let id = field(model, "id").unwrap_or("");
+    let most = json::get(model, "inputLimits").and_then(|limits| json::get(limits, "images"))
+        .and_then(|limits| wire::count(json::get(limits, "maxPerRequest")));
+    if let Some(most) = most.filter(|most| images.len() as u64 > *most) {
+        return Err(format!("{} accepts at most {} images for {}, got {}", label, most, id, images.len()));
+    }
+    let kind = |image: &Value| String::from(field(image, "mimeType").unwrap_or(""));
+    if form == "images" {
+        if let Some(image) = images.iter().find(|image| !matches!(kind(image).as_str(), "image/png" | "image/jpeg" | "image/webp")) {
+            return Err(format!("{} accepts PNG, JPEG, and WebP images for {}, got {}", label, id, kind(image)));
+        }
+        request.push(entry("images", Value::Array(images.iter().map(|image| Value::Text(data_url(image))).collect())));
+        return Ok(());
+    }
+    let mut state: Vec<Value> = Vec::new();
+    if form == "state-image-urls" { state.extend(images.iter().map(url_part)); } else {
+        let mut assets = Vec::new();
+        for (index, image) in images.iter().enumerate() {
+            let format = match field(image, "mimeType") {
+                Some("image/png") => "png",
+                Some("image/jpeg") => "jpeg",
+                _ => return Err(format!("{} accepts PNG and JPEG images for {}, got {}", label, id, kind(image))),
+            };
+            let name = format!("<image-{}>", index + 1);
+            state.push(Value::Text(name.clone()));
+            assets.push((name, object([("type", text("image")), ("format", text(format)), ("data_base64", copy(image, "data"))])));
+        }
+        request.push(entry("assets", Value::Object(assets)));
+    }
+    if let Some((_, value)) = request.iter_mut().find(|(key, _)| key == "state") {
+        state.push(value.clone());
+        *value = Value::Array(state);
+    }
+    Ok(())
+}
+
+/// Takes the model's output from Cloudflare's envelope, and from the record of a run at another company.
+fn cloudflare_output<'a>(label: &str, body: &'a Value) -> Result<&'a Value, String> {
+    if !is_record(body) { return Err(unexpected(label)); }
+    if matches!(json::get(body, "success"), Some(Value::Bool(false))) {
+        let messages: Vec<&str> = list(body, "errors").iter().filter_map(|error| field(error, "message")).collect();
+        return Err(if messages.is_empty() { format!("{} request failed", label) } else { format!("{} error: {}", label, messages.join("; ")) });
+    }
+    let result = json::get(body, "result").filter(|result| is_record(result)).ok_or_else(|| unexpected(label))?;
+    if json::get(result, "answers").is_some() { return Ok(result); }
+    if field(result, "state") != Some("Completed") {
+        let state = match json::get(result, "state") { None => String::from("undefined"), Some(Value::Text(state)) => state.clone(), Some(state) => json::stringify(state) };
+        return Err(format!("{} run did not complete (state: {})", label, state));
+    }
+    json::get(result, "result").filter(|result| is_record(result)).ok_or_else(|| unexpected(label))
+}
+
+/// Asks OpenAI's Decisions API. The state goes out as JSON text, and what yes and no mean as a part of the instructions.
+fn decisions(call: &Call<'_>, context: &Value, result: &mut Vec<(String, Value)>) -> Result<(), Failure> {
+    let asked = questions(context).iter().map(|(id, question)| {
+        let mut instructions = String::from(field(question, "instructions").unwrap_or(""));
+        let criteria = json::get(question, "criteria").unwrap_or(&Value::Null);
+        let (kind, extra) = match field(question, "type") {
+            Some("choice") => ("choice", Some(entry("choices", Value::Array(match criteria { Value::Object(labels) => labels.iter().map(|(label, meaning)| {
+                let mut choice = vec![entry("value", text(label))];
+                if json::text(meaning).is_some_and(|meaning| !meaning.is_empty()) { choice.push(entry("description", meaning.clone())); }
+                Value::Object(choice)
+            }).collect(), _ => Vec::new() })))),
+            Some("score") => ("score", Some(entry("levels", Value::Array(match criteria {
+                Value::Array(levels) => levels.iter().map(|label| object([("label", label.clone())])).collect(), _ => Vec::new() })))),
+            _ => {
+                let meanings: Vec<String> = [("true", "True"), ("false", "False")].into_iter().filter_map(|(key, name)|
+                    field(criteria, key).filter(|meaning| !meaning.is_empty()).map(|meaning| format!("{} means: {}", name, meaning))).collect();
+                if !meanings.is_empty() { instructions = format!("{}\n\n{}", instructions, meanings.join("\n")); }
+                ("predicate", None)
+            }
+        };
+        let mut wired = vec![entry("type", text(kind)), entry("name", text(id)), entry("instructions", Value::Text(instructions))];
+        wired.extend(extra);
+        Value::Object(wired)
+    }).collect();
+    let state = Value::Text(json::stringify(&copy(context, "state")));
+    let images = list(context, "images");
+    if images.len() > DECISION_IMAGES { return Err(Failure::new(format!("{} accepts at most {} images, got {}", DECISIONS, DECISION_IMAGES, images.len()))); }
+    let input = if images.is_empty() { state } else {
+        let mut content = vec![object([("type", text("input_text")), ("text", state)])];
+        content.extend(images.iter().map(|image| object([("type", text("input_image")), ("image_url", Value::Text(data_url(image)))])));
+        Value::Array(vec![object([("role", text("user")), ("content", Value::Array(content))])])
+    };
+    let body = vec![entry("model", copy(call.model, "id")), entry("input", input), entry("questions", Value::Array(asked))];
+    // A gateway gives up on large inputs with status 504, and would do so again.
+    let answer = call.post(DECISIONS, "/decisions", body, &[], 2, &[504])?;
+    if !is_record(&answer) { return Err(Failure::new(unexpected(DECISIONS))); }
+    if let Some(usage) = decision_usage(json::get(&answer, "usage"), call.model) { result.push(entry("usage", usage.value())); }
+    let Some(Value::Array(answers)) = json::get(&answer, "answers") else { return Err(Failure::new(unexpected(DECISIONS))); };
+    let mut read = Vec::new();
+    for (id, question) in questions(context) {
+        let answer = answers.iter().rev().find(|answer| field(answer, "name") == Some(id.as_str()))
+            .ok_or_else(|| format!("{} did not return an answer for {}", DECISIONS, id))?;
+        if field(answer, "type") == Some("refusal") { return Err(Failure::new(format!("{} refused to answer {}", DECISIONS, id))); }
+        let kind = field(question, "type").unwrap_or("");
+        read.push((id.clone(), one_answer(DECISIONS, id, kind, "predicate", answer, &|value| {
+            let invalid = || format!("{} returned invalid probabilities for {}", DECISIONS, id);
+            let Some(Value::Array(labels)) = value else { return Err(invalid()); };
+            labels.iter().map(|label| {
+                let name = field(label, "value").ok_or_else(invalid)?;
+                Ok((String::from(name), wanted_number(DECISIONS, json::get(label, "probability"), &format!("probability for {}.{}", id, name))?))
+            }).collect()
+        })?));
+    }
+    json::set_entry(result, String::from("answers"), Value::Object(read));
+    Ok(())
+}
+
+/// The usage of an image request. The image endpoint may report its cost alone, which `direct` allows.
+fn image_usage(reported: Option<&Value>, model: &Value, direct: bool) -> Option<Value> {
+    let reported = reported.filter(|usage| is_record(usage))?;
+    let details = json::get(reported, "prompt_tokens_details").unwrap_or(&Value::Null);
+    let cache_write = tokens(json::get(details, "cache_write_tokens"));
+    let cache_read = tokens(json::get(details, "cached_tokens")).saturating_sub(cache_write);
+    let completion = json::get(reported, "completion_tokens_details").unwrap_or(&Value::Null);
+    let image_output = number(json::get(completion, "image_tokens")).filter(|count| *count >= 0.0).map(|count| count as u64);
+    let mut usage = Usage { input: tokens(json::get(reported, "prompt_tokens")).saturating_sub(cache_read + cache_write),
+        output: tokens(json::get(reported, "completion_tokens")), cache_read, cache_write,
+        reasoning: Some(tokens(json::get(completion, "reasoning_tokens"))), image_output, ..Usage::default() };
+    usage.sum();
+    usage.total = usage.total.max(tokens(json::get(reported, "total_tokens")));
+    usage.price(model);
+    if matches!(json::get(reported, "is_byok"), Some(Value::Bool(_))) { usage.billed(reported); }
+    else if let Some(cost) = number(json::get(reported, "cost")).filter(|cost| direct && *cost >= 0.0) {
+        usage.cost[4] = cost;
+        usage.from_provider = Some(true);
+    }
+    let Value::Object(mut fields) = usage.value() else { return None; };
+    fields.sort_by_key(|(name, _)| matches!(name.as_str(), "totalTokens" | "cost"));
+    Some(Value::Object(fields))
+}
+
+fn reported_error(error: Option<&Value>) -> Option<String> {
+    let error = error.filter(|error| is_record(error))?;
+    if let Some(message) = field(error, "message").map(str::trim).filter(|message| !message.is_empty()) { return Some(String::from(message)); }
+    let code = match json::get(error, "code")? { Value::Text(code) => String::from(code.trim()), code @ Value::Number(_) => json::stringify(code), _ => return None };
+    (!code.is_empty()).then(|| format!("Provider error ({})", code))
+}
+
+fn inline_image(url: &str) -> Option<Value> {
+    let (kind, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    (!kind.is_empty() && !kind.contains(';') && !data.is_empty() && !data.contains('\n')).then(|| image(kind, data))
+}
+
+fn image(kind: &str, data: &str) -> Value { object([("type", text("image")), ("mimeType", text(kind)), ("data", text(data))]) }
+
+fn is_text(block: &Value) -> bool { field(block, "type") == Some("text") }
+
+/// Asks OpenRouter's image endpoint. Images cost money each, so failures are not tried again.
+fn images_reply(call: &Call<'_>, context: &Value, options: &Value, result: &mut Vec<(String, Value)>) -> Result<(), Failure> {
+    let input = list(context, "input");
+    let prompt = input.iter().filter(|block| is_text(block)).map(|block| field(block, "text").unwrap_or("")).collect::<Vec<_>>().join("\n\n");
+    if prompt.trim().is_empty() { return Err(Failure::new(String::from("Image generation request requires a text prompt"))); }
+    let mut body = vec![entry("model", copy(call.model, "id")), entry("prompt", text(prompt.trim())), entry("response_format", text("b64_json"))];
+    if let Some(ratio) = json::get(options, "aspectRatio") { body.push(entry("aspect_ratio", ratio.clone())); }
+    if let Some(size) = json::get(options, "size") { body.push(entry("resolution", size.clone())); }
+    let references: Vec<Value> = input.iter().filter(|block| !is_text(block)).map(url_part).collect();
+    if !references.is_empty() { body.push(entry("input_references", Value::Array(references))); }
+    let answer = call.post("OpenRouter Images", "/images", body, &[], 0, &[])?;
+    if !is_record(&answer) { return Err(Failure::new(String::from("Provider returned an unexpected response"))); }
+    if let Some(usage) = image_usage(json::get(&answer, "usage"), call.model, true) { result.push(entry("usage", usage)); }
+    if let Some(error) = reported_error(json::get(&answer, "error")) { return Err(Failure::new(error)); }
+    let data = list(&answer, "data");
+    if data.is_empty() { return Err(Failure::new(String::from("Provider returned no images"))); }
+    let mut images = Vec::new();
+    for item in data {
+        let Some(content) = field(item, "b64_json").filter(|content| !content.is_empty()) else { continue; };
+        if let Some(inline) = inline_image(content) { images.push(inline); continue; }
+        let kind = field(item, "media_type").unwrap_or("").trim();
+        if kind.is_empty() { return Err(Failure::new(String::from("Provider returned an image without a media type"))); }
+        images.push(image(kind, content));
+    }
+    if images.is_empty() { return Err(Failure::new(String::from("Provider returned no inline image data"))); }
+    json::set_entry(result, String::from("output"), Value::Array(images));
+    Ok(())
+}
+
+/// Asks a chat model of OpenRouter that draws.
+fn chat_images_reply(call: &Call<'_>, context: &Value, options: &Value, result: &mut Vec<(String, Value)>) -> Result<(), Failure> {
+    let content = list(context, "input").iter().map(|block| if is_text(block) { object([("type", text("text")), ("text", copy(block, "text"))]) }
+        else { url_part(block) }).collect();
+    let writes = list(call.model, "output").iter().any(|kind| json::text(kind) == Some("text"));
+    let mut body = vec![entry("model", copy(call.model, "id")),
+        entry("messages", Value::Array(vec![object([("role", text("user")), ("content", Value::Array(content))])])), entry("stream", Value::Bool(false)),
+        entry("modalities", Value::Array(if writes { vec![text("image"), text("text")] } else { vec![text("image")] }))];
+    let config: Vec<(String, Value)> = [("aspectRatio", "aspect_ratio"), ("size", "image_size")].into_iter()
+        .filter_map(|(option, name)| Some(entry(name, json::get(options, option)?.clone()))).collect();
+    if !config.is_empty() { body.push(entry("image_config", Value::Object(config))); }
+    let answer = call.post("OpenRouter Images", "/chat/completions", body, &[], 0, &[])?;
+    if !is_record(&answer) { return Err(Failure::new(String::from("Provider returned an unexpected response"))); }
+    if let Some(id) = field(&answer, "id").filter(|id| !id.is_empty()) { result.push(entry("responseId", text(id))); }
+    if let Some(usage) = image_usage(json::get(&answer, "usage"), call.model, false) { result.push(entry("usage", usage)); }
+    let error = reported_error(json::get(&answer, "error"));
+    let Some(choice) = list(&answer, "choices").first().filter(|choice| is_record(choice)) else {
+        return Err(Failure::new(error.unwrap_or_else(|| String::from("Provider returned no choices"))));
+    };
+    if let Some(error) = reported_error(json::get(choice, "error")).or(error) { return Err(Failure::new(error)); }
+    if let Some(reason) = field(choice, "finish_reason").filter(|reason| !matches!(*reason, "" | "stop" | "end")) {
+        let native = field(choice, "native_finish_reason").filter(|native| !native.is_empty() && *native != reason);
+        return Err(Failure::new(format!("Provider finish_reason: {}{}", reason, native.map(|native| format!(" (native_finish_reason: {})", native)).unwrap_or_default())));
+    }
+    let message = json::get(choice, "message").unwrap_or(&Value::Null);
+    let mut output = Vec::new();
+    if let Some(content) = field(message, "content").filter(|content| !content.is_empty()) { output.push(object([("type", text("text")), ("text", text(content))])); }
+    for item in list(message, "images") {
+        let url = json::get(item, "image_url").and_then(|url| json::text(url).or_else(|| field(url, "url")));
+        output.extend(url.and_then(inline_image));
+    }
+    json::set_entry(result, String::from("output"), Value::Array(output));
+    Ok(())
+}

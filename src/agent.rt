@@ -12,6 +12,8 @@ use crate::tools;
 use std::collections::VecDeque;
 use std::io;
 use std::string::{String, ToString};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
@@ -100,6 +102,10 @@ pub trait LiveTransport {
     fn compacted(&mut self, journal: &Journal);
     fn nested_tool_catalog(&self) -> Vec<Value>;
     fn nested_mcp_namespaces(&self) -> Vec<Value>;
+    /// The models that scripts may list, and those that they can run.
+    fn script_models(&self) -> Option<Value>;
+    /// `model` with what requests to it need, and its key.
+    fn script_model(&self, model: &Value) -> Result<(Value, String), String>;
     fn wait_for_namespace(&mut self, name: &str);
     /// Waits for the server of a tool that is not there yet. Returns the tool's own name.
     fn resolve_pending_tool(&mut self, name: &str) -> Result<Option<String>, String>;
@@ -156,7 +162,7 @@ impl Session {
         if matches!(json::get(params, "nativeCodemode"), Some(Value::Bool(true))) &&
             self.native_tools.iter().any(|name| json::text(name) == Some("codemode")) {
             let Some((_, parameters)) = tools::definition("codemode") else { return Err("expected codemode definition"); };
-            let description = crate::codemode::description(true);
+            let description = crate::codemode::description();
             let mut params = params.clone();
             if let Value::Object(fields) = &mut params {
                 for (key, value) in fields {
@@ -1997,17 +2003,19 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
             else if let Some(transport) = control.transport.as_ref() { transport.nested_mcp_namespaces() }
             else { control.mcp_tools.as_ref().map(|tools| tools.nested_namespaces()).unwrap_or_default() };
         let mut nested = NestedCalls::default();
+        let cancelled = nested.cancelled.clone();
         let session_id = journal.as_ref().map(|journal| String::from(journal.id()));
-        let (mut result, entries) = match crate::codemode::run_tool(args, journal.as_deref_mut(), &catalog, &namespaces, id, &mut |name, nested_id, args| {
+        let ran = crate::codemode::run_tool(args, journal.as_deref_mut(), &catalog, &namespaces, id, &mut |name, nested_id, args| {
             if name.as_str() == "#models" {
                 return Ok(Answer::Value(match control.stream_fixture.as_mut() {
                     Some(fixture) => fixture(&object([("modelCatalog", Value::Bool(true))]), control.deferred).map_err(String::from)?,
-                    None => Value::Null,
+                    None => control.transport.as_ref().and_then(|transport| transport.script_models()).unwrap_or(Value::Null),
                 }));
             }
             if name.as_str() == "#model" {
-                let answer = start_model_call(nested_id, args, session_id.as_deref(), control)?;
-                if matches!(answer, Answer::Started) { nested.started.push(text(nested_id)); }
+                let running = nested.models.len();
+                let answer = start_model_call(nested_id, args, session_id.as_deref(), &mut nested, control)?;
+                if matches!(answer, Answer::Started) && nested.models.len() == running { nested.started.push(text(nested_id)); }
                 return Ok(answer);
             }
             if name.as_str() == "#next" {
@@ -2040,7 +2048,10 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
                 return Ok(Answer::Started);
             }
             call_nested_tool(name.as_str(), nested_id, args, native, &mut nested, control)
-        }) {
+        });
+        // What the script did not wait for ends with it.
+        cancelled.store(1, Ordering::Relaxed);
+        let (mut result, entries) = match ran {
             Ok(result) => result,
             Err(error) => return Ok((Some(Err(String::from(error))), true)),
         };
@@ -2097,6 +2108,9 @@ struct NestedCalls {
     tools: Vec<(String, Value)>,
     /// Calls of tools whose namespace is still connecting: call id, name, and arguments.
     waiting: Vec<(String, String, Value)>,
+    /// Requests to image and decision models by call id, and what ends them all when it is not 0.
+    models: Vec<(String, std::thread::JoinHandle<Value>)>,
+    cancelled: Arc<AtomicU32>,
     usage: Option<Value>,
 }
 
@@ -2242,6 +2256,18 @@ fn next_nested_call(nested: &mut NestedCalls, native: &[Value], control: &mut Co
                 Err(error) => return Ok(Answer::Ended(id, Err(error))),
             }
         }
+        if let Some(index) = nested.models.iter().position(|(_, call)| call.is_finished()) {
+            let (id, call) = nested.models.remove(index);
+            return Ok(Answer::Ended(id, call.join().map_err(|_| String::from("The model call failed"))));
+        }
+        if !nested.models.is_empty() {
+            if let Some(transport) = control.transport.as_mut() {
+                let (aborted, stopped) = transport.wait_retry(5, &mut control.steer, &mut control.follow_up).map_err(String::from)?;
+                control.aborted |= aborted || stopped;
+                if control.aborted { return Err(String::from("Operation aborted")); }
+                continue;
+            }
+        }
         control.watch_loadout = !nested.waiting.is_empty();
         let reply = control.wait_any(&nested.started);
         control.watch_loadout = false;
@@ -2281,7 +2307,8 @@ fn end_nested_tool(name: &str, id: &str, args: &Value, mut result: Value, resolv
 }
 
 /// Starts a script's checked `models.*` call with the provider's credentials. Failures are results, as from the provider.
-fn start_model_call(id: &str, request: &Value, session_id: Option<&str>, control: &mut Control<'_>) -> Result<Answer, String> {
+fn start_model_call(id: &str, request: &Value, session_id: Option<&str>, nested: &mut NestedCalls, control: &mut Control<'_>)
+    -> Result<Answer, String> {
     let model = json::get(request, "model").unwrap_or(&Value::Null);
     let method = value_field(request, "method").unwrap_or("");
     let failed = |error: String| {
@@ -2297,6 +2324,16 @@ fn start_model_call(id: &str, request: &Value, session_id: Option<&str>, control
     if method == "models.classify" && images && !accepts {
         return Ok(failed(format!("Model {}/{} does not accept image input", value_field(model, "provider").unwrap_or(""),
             value_field(model, "id").unwrap_or(""))));
+    }
+    if let Some(transport) = control.transport.as_ref() {
+        let (model, key) = match transport.script_model(model) { Ok(prepared) => prepared, Err(error) => return Ok(failed(error)) };
+        let part = |key: &str| json::get(request, key).cloned().unwrap_or(Value::Null);
+        let (method, context, options) = (String::from(method), part("context"), part("options"));
+        let (session, cancelled) = (String::from(session_id.unwrap_or("")), nested.cancelled.clone());
+        nested.models.push((String::from(id), std::thread::spawn(move || {
+            crate::provider_media::run(&method, &model, &key, &session, &context, &options, &cancelled)
+        })));
+        return Ok(Answer::Started);
     }
     let mut request = request.clone();
     if let (Value::Object(fields), Some(session_id)) = (&mut request, session_id) {
