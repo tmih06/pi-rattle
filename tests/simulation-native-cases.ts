@@ -127,6 +127,41 @@ const scopedModels = (names: string[], steps: Array<Record<string, unknown>>) =>
 const provider = `{ baseUrl: "https://provider.test/v1", apiKey: "key", api: "openai-completions", models: [{ id: "own" }] }`;
 const providers = `ctx.modelRegistry.getAll().map(({ provider }) => provider).filter((name) => name.endsWith("-provider"))`;
 
+const noParameters = `parameters: { type: "object", properties: {} }`;
+const requestTools = ({ body }: { body: unknown }) => ((body as { tools?: Array<{ function: { name: string } }> }).tools ?? []).map((tool) => tool.function.name);
+const requestPrompt = ({ body }: { body: unknown }) => {
+    const { content } = (body as { messages: Array<{ content: string | Array<{ text: string }> }> }).messages[0] ?? { content: "" };
+    return typeof content === "string" ? content : content.map(({ text }) => text).join("");
+};
+const own = { toolArgs: ["--no-builtin-tools"] };
+
+const orchestrator = `export default (pi) => {
+    pi.registerTool({ name: "echo", label: "echo", description: "Echo text.", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+        execute: async (id, { text }) => ({ content: [{ type: "text", text: "echo: " + text }], details: {} }) });
+    pi.registerTool({ name: "helper", label: "helper", description: "Only reachable from other tools.", ${noParameters}, exposure: "codemode",
+        execute: async () => ({ content: [{ type: "text", text: "helped" }], details: {} }) });
+    pi.registerTool({ name: "run_tools", label: "run_tools", description: "Runs tools.", ${noParameters}, exposure: "model-only",
+        prepareLoadout: (loadout) => ({
+            descriptions: { run_tools: "Runs tools: " + loadout.callable.map((tool) => tool.name).join(", "), echo: "Echo text (also callable from run_tools)." },
+            hiddenDeclarations: ["echo"],
+        }),
+        execute: async (id, params, signal, onUpdate, ctx) => {
+            const outcomes = [await ctx.executeTool("helper", {}), await ctx.executeTool("echo", { text: "hi" }), await ctx.executeTool("run_tools", {})];
+            return { content: [{ type: "text", text: outcomes.map(({ result }) => result.content[0].text).join(" | ") }], details: {} };
+        } });
+};`;
+
+/** What the tools answered in a session. */
+type ToolMessage = { role: string; toolCallId: string; content: Array<{ text: string }>; nestedCalls?: { calls: Array<{ id: string; name: string; status: string }>; complete: boolean } };
+const answers = (entries: Entry[]) => entries.flatMap(({ message }) => (message?.role === "toolResult" ? [message as unknown as ToolMessage] : []));
+
+const switching = `
+    pi.registerTool({ name: "switch_tools", label: "Switch Tools", description: "Switch the active extension tool set", promptSnippet: "Switch to the next extension tool", ${noParameters},
+        execute: async () => { pi.setActiveTools(["after_switch"]); return { content: [{ type: "text", text: "switched" }], details: {} }; } });
+    pi.registerTool({ name: "after_switch", label: "After Switch", description: "Tool that should be available after switching", promptSnippet: "Run after the active tool set changes", ${noParameters},
+        execute: async () => ({ content: [{ type: "text", text: "after" }], details: {} }) });
+    pi.on("session_start", () => pi.setActiveTools(["switch_tools"]));`;
+
 export const native = {
     "caches extension modules for cached same-cwd loads but reruns factories": async () => {
         const rpc = await start(counting);
@@ -463,5 +498,179 @@ export const native = {
         });
         expect(files.text).toBe("");
         expect(parts.join("")).not.toContain("blocked");
+    },
+    "supports tools that call other tools under any name through the extension API": async () => {
+        const rpc = await start([orchestrator, `export default (pi) => pi.on("tool_call", (event) => { pi.appendEntry("note", event.toolName + ":" + (event.parentToolCallId ?? "top")); });`],
+            { ...own, replies: ["call:run_tools", "done"] });
+        expect((await rpc.send({ type: "get_tools" })).data?.active).toEqual(["echo", "run_tools"]);
+        await prompt(rpc, "go");
+        // echo stays active, but its declaration is left out of requests.
+        const [first] = rpc.requests;
+        expect(requestTools(first)).toEqual(["run_tools"]);
+        expect(JSON.stringify(first.body)).toContain("Runs tools: echo, helper");
+        const entries = await rpc.entries();
+        const declared = entries.flatMap(({ message }) => (message as { toolsAdded?: Array<{ name: string; description: string }> } | undefined)?.toolsAdded ?? []);
+        expect(declared.find(({ name }) => name === "echo")?.description).toBe("Echo text (also callable from run_tools).");
+        const [result] = answers(entries);
+        expect(result.content).toEqual([{ type: "text", text: "helped | echo: hi | Tool run_tools not found" }]);
+        const parent = result.toolCallId;
+        expect(notes(entries)).toEqual(["run_tools:top", `helper:${parent}`, `echo:${parent}`]);
+        expect(result.nestedCalls?.calls.map(({ id, name, status }) => [id, name, status])).toEqual([
+            [`${parent}/1`, "helper", "ok"], [`${parent}/2`, "echo", "ok"], [`${parent}/3`, "run_tools", "error"]]);
+    },
+    "answers the model's direct call of a tool it does not have with an active tool's directCallError": async () => {
+        const called = ["helper", "nope", "boom", "ghost", "guide"];
+        const rpc = await start([orchestrator, `export default (pi) => pi.registerTool({ name: "guide", label: "guide", description: "Says where tools are.", ${noParameters}, exposure: "model-only",
+            directCallError: (name, loadout) => {
+                if (name === "boom") throw new Error("guide failed");
+                if (name === "ghost") return "ghost is elsewhere";
+                return loadout.callable.some((tool) => tool.name === name) ? "Call " + name + " through run_tools" : undefined;
+            },
+            execute: async (id, params, signal, onUpdate, ctx) => ({ content: (await ctx.executeTool("ghost", {})).result.content, details: {} }) });`],
+        { ...own, replies: called.flatMap((name) => [`call:${name}`, "done"]) });
+        for (const _ of called) await prompt(rpc, "go");
+        expect(answers(await rpc.entries()).map(({ content }) => content[0]?.text)).toEqual([
+            "Call helper through run_tools", "Tool nope not found",
+            // A throw is reported, and the call gets the loop's text.
+            "Tool boom not found", "ghost is elsewhere",
+            // Calls tools make keep the loop's text: the hook answers only the model.
+            "Tool ghost not found"]);
+        expect(rpc.records.filter(({ type }) => type === "extension_error").map(({ event, error }) => `${event}: ${error}`)).toEqual(["direct_call_error: guide failed"]);
+    },
+    "registers codemode and tool_search inactive until they are named": async () => {
+        const plain = await start([], { toolArgs: [] });
+        const tools = (await plain.send({ type: "get_tools" })).data;
+        expect(tools?.all).toEqual(expect.arrayContaining(["codemode", "tool_search"]));
+        expect(tools?.active).toEqual(["read", "bash", "edit", "write"]);
+        const allowed = await start([], { toolArgs: ["--tools", "read,codemode"] });
+        expect((await allowed.send({ type: "get_tools" })).data?.active).toEqual(["read", "codemode"]);
+        const initial = await start([], { toolArgs: [], settings: { defaultTools: ["tool_search"] } });
+        expect((await initial.send({ type: "get_tools" })).data?.active).toEqual(["tool_search"]);
+    },
+    "applies pi.setActiveTools before the next provider request in the same run": async () => {
+        const rpc = await start(`export default (pi) => { ${switching} };`, { ...own, replies: ["call:switch_tools", "done"] });
+        expect((await rpc.send({ type: "get_tools" })).data?.active).toEqual(["switch_tools"]);
+        await prompt(rpc, "start");
+        expect((await rpc.send({ type: "get_tools" })).data?.active).toEqual(["after_switch"]);
+        expect(rpc.requests.map(requestTools)).toEqual([["switch_tools"], ["after_switch"]]);
+    },
+    "reports the refreshed system prompt during the run": async () => {
+        const rpc = await start(`export default (pi) => { ${switching}
+            pi.on("before_provider_request", (event, ctx) => { pi.appendEntry("note", ctx.getSystemPrompt()); }); };`, { ...own, replies: ["call:switch_tools", "done"] });
+        await prompt(rpc, "start");
+        const [first, second] = notes(await rpc.entries());
+        expect(rpc.requests).toHaveLength(2);
+        expect(first).toContain("- switch_tools: Switch to the next extension tool");
+        expect(second).toContain("- after_switch: Run after the active tool set changes");
+        expect(second).not.toContain("- switch_tools:");
+        // The wire keeps the prompt of the run's start and appends what changed.
+        expect(requestPrompt(rpc.requests[0])).toBe(first);
+        expect(JSON.stringify(rpc.requests[1].body)).toContain("- after_switch: Run after the active tool set changes");
+    },
+    "preserves before_agent_start system prompt overrides when tools change mid-run": async () => {
+        const rpc = await start(`export default (pi) => { pi.on("before_agent_start", async (event) => ({ systemPrompt: event.systemPrompt + "\\n\\nkeep this run override" })); ${switching} };`,
+            { ...own, replies: ["call:switch_tools", "done"] });
+        await prompt(rpc, "start");
+        expect(rpc.requests.map(requestTools)).toEqual([["switch_tools"], ["after_switch"]]);
+        for (const request of rpc.requests) expect(requestPrompt(request)).toContain("keep this run override");
+    },
+    "still reloads and replaces the runner when idle": async () => {
+        const rpc = await start(`import { appendFileSync } from "node:fs";
+        export default (pi) => {
+            pi.on("session_shutdown", () => appendFileSync("events", "shutdown "));
+            pi.on("session_start", ({ reason }) => appendFileSync("events", reason + " "));
+            pi.registerCommand("again", { handler: async (args, ctx) => {
+                await ctx.reload();
+                try { pi.getActiveTools(); } catch (error) { appendFileSync("events", /stale/.test(error.message) ? "stale" : error.message); }
+            } });
+        };`);
+        await rpc.send({ type: "prompt", message: "/again" });
+        await rpc.send({ type: "get_state" });
+        expect(await readFile(join(rpc.root, "events"), "utf8")).toBe("startup shutdown reload stale");
+    },
+    "ends the turn as aborted when auth setup sees an already-aborted signal": async () => {
+        const rpc = await start(blocking, { ...own, replies: ["call:block"] });
+        await rpc.send({ type: "prompt", message: "run the blocking tool" });
+        await rpc.waitFor(({ type }) => type === "tool_execution_update");
+        await rpc.send({ type: "abort" });
+        await rpc.waitFor(({ type }) => type === "agent_settled");
+        const last = (await rpc.entries()).filter(({ message }) => message?.role === "assistant").at(-1)?.message as { stopReason?: string } | undefined;
+        expect(last?.stopReason).toBe("aborted");
+        expect(rpc.requests).toHaveLength(1);
+    },
+    "allows extension commands to inspect live system prompt options": async () => {
+        const rpc = await start(`const seen = [];
+        export default (pi) => pi.registerCommand("inspect-options", { description: "Inspect system prompt options", handler: async (args, ctx) => {
+            const options = ctx.getSystemPromptOptions();
+            seen.push(options);
+            options.selectedTools?.push("mutated_tool");
+            pi.appendEntry("note", { same: seen[0] === options, cwd: options.cwd, tools: options.selectedTools });
+        } });`, { toolArgs: [] });
+        for (let call = 0; call < 2; call++) await rpc.send({ type: "prompt", message: "/inspect-options" });
+        const seen = notes(await rpc.entries()) as Array<{ same: boolean; cwd: string; tools: string[] }>;
+        expect(seen).toHaveLength(2);
+        expect(seen[1]?.same).toBe(true);
+        expect(seen[0]?.cwd).toBe(rpc.root);
+        expect(seen[0]?.tools).toContain("read");
+        expect(seen[1]?.tools.filter((name) => name === "mutated_tool")).toHaveLength(2);
+    },
+    "allows before_agent_start handlers to inject custom messages and modify the system prompt": async () => {
+        const rpc = await start(`export default (pi) => pi.on("before_agent_start", async (event) => ({
+            message: { customType: "before-start", content: "injected", display: true, details: { injected: true } },
+            systemPrompt: event.systemPrompt + "\\n\\nextra instructions",
+        }));`);
+        await prompt(rpc, "hello");
+        expect(requestPrompt(rpc.requests[0])).toContain("extra instructions");
+        const { messages } = rpc.requests[0].body as { messages: Array<{ role: string }> };
+        expect(messages.some((message) => message.role === "user" && JSON.stringify(message).includes('"injected"'))).toBe(true);
+        const shown = (await rpc.send({ type: "get_messages" })).data?.messages as Array<{ role: string; customType?: string }>;
+        expect(shown.some(({ role, customType }) => role === "custom" && customType === "before-start")).toBe(true);
+    },
+    "bindExtensions emits session_start and reload emits session_shutdown then session_start": async () => {
+        const rpc = await start(`import { appendFileSync } from "node:fs";
+        export default (pi) => {
+            pi.on("session_start", async ({ reason }) => appendFileSync("events", "start:" + reason + " "));
+            pi.on("session_shutdown", async ({ reason }) => appendFileSync("events", "shutdown:" + reason + " "));
+            pi.registerCommand("again", { handler: (args, ctx) => ctx.reload() });
+        };`);
+        await rpc.send({ type: "prompt", message: "/again" });
+        await rpc.send({ type: "get_state" });
+        expect(await readFile(join(rpc.root, "events"), "utf8")).toBe("start:startup shutdown:reload start:reload ");
+    },
+    "clears branch summary state when session_before_tree cancels navigation": async () => {
+        const rpc = await start(`export default (pi) => {
+            pi.on("session_before_tree", () => ({ cancel: true }));
+            pi.registerCommand("back", { handler: async (args, ctx) => {
+                const before = ctx.sessionManager.getLeafId();
+                const target = ctx.sessionManager.getEntries().find(({ message }) => message?.role === "user").id;
+                const result = await ctx.navigateTree(target, { summarize: false });
+                globalThis.seen = [result, ctx.sessionManager.getLeafId() === before, ctx.isIdle()];
+            } });
+            pi.registerCommand("seen", { handler: () => { pi.appendEntry("note", globalThis.seen); } });
+        };`);
+        await prompt(rpc, "first");
+        await prompt(rpc, "second");
+        await rpc.send({ type: "prompt", message: "/back" });
+        expect((await rpc.send({ type: "get_state" })).data).toMatchObject({ isCompacting: false });
+        await rpc.send({ type: "prompt", message: "/seen" });
+        expect(notes(await rpc.entries())).toEqual([[{ cancelled: true }, true, true]]);
+    },
+    "defers runs started by agent_settled handlers until every settled handler completes": async () => {
+        const rpc = await start(`import { appendFileSync } from "node:fs";
+        const note = (text) => appendFileSync("events", text + " ");
+        let triggered = false;
+        export default (pi) => {
+            pi.on("agent_start", () => note("start"));
+            pi.on("agent_settled", (event, ctx) => {
+                note("settled-first:" + ctx.isIdle());
+                if (triggered) return;
+                triggered = true;
+                pi.sendMessage({ customType: "settled-trigger", content: "start later", display: false }, { triggerTurn: true });
+            });
+            pi.on("agent_settled", (event, ctx) => note("settled-second:" + ctx.isIdle()));
+        };`, { replies: ["first", "second"] });
+        await rpc.send({ type: "prompt", message: "start" });
+        const round = "start settled-first:true settled-second:true ";
+        await vi.waitFor(async () => expect(await readFile(join(rpc.root, "events"), "utf8")).toBe(round + round), { timeout: 3000 });
     },
 };

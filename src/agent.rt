@@ -112,6 +112,15 @@ pub trait LiveTransport {
     /// Whether requests leave out the declaration of an active tool.
     fn leaves_out(&self, name: &str) -> bool;
     fn execute_nested_mcp(&mut self, name: &str, args: &Value) -> Option<Result<Value, String>>;
+    /// What an active tool says about a call of a tool that is not there.
+    fn missing_tool(&mut self, name: &str) -> Option<String>;
+    /// Whether scripts get the structured output of a tool.
+    fn resolves(&self, name: &str) -> bool;
+    /// Records a call that a tool makes, and how it ended.
+    fn nested_started(&mut self, caller: &str, id: &str, name: &str, args: &Value);
+    fn nested_ended(&mut self, id: &str, result: &Value, is_error: bool);
+    /// Removes the record of the calls that a call of the model made, and what they used.
+    fn nested_record(&mut self, id: &str) -> Option<(Value, Option<Value>)>;
     fn take_pending(&mut self) -> (VecDeque<Value>, VecDeque<Value>);
     fn restore_pending(&mut self, steer: VecDeque<Value>, follow_up: VecDeque<Value>);
     /// The definitions of the tools the model may call now.
@@ -1884,6 +1893,8 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
         sequential.iter().any(|tool| name == json::text(tool)) ||
             name.and_then(declared).and_then(|tool| json::get(tool, "executionMode")).and_then(json::text) == Some("sequential")
     });
+    // The tools of this turn, whatever the calls change.
+    let present: Option<Vec<Value>> = control.transport.as_ref().map(|transport| transport.declared_tools().iter().filter_map(|tool| json::get(tool, "name").cloned()).collect());
     let mut pending = VecDeque::new();
     for block in calls {
         let name = json::get(block, "name").and_then(json::text).ok_or("expected tool name")?;
@@ -1904,8 +1915,9 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
         let tool = declared(name);
         let builtin = if loadout.is_some() { matches!(tool.and_then(|tool| json::get(tool, "builtin")), Some(Value::Bool(true))) }
             else { native.iter().any(|tool| json::text(tool) == Some(name)) };
+        let missing = match &present { Some(present) => !names(present, Some(name)), None => loadout.is_some() && tool.is_none() };
         let mut blocked = None;
-        if !control.aborted && (builtin || tool.is_some() || loadout.is_none()) {
+        if !control.aborted && !missing {
             let checked = match value_field(block, "argumentsError") {
                 Some(problem) => Err(format!("Invalid arguments for tool \"{}\": {}", name, problem)),
                 None => control.tool_arguments(name, &args, builtin),
@@ -1915,7 +1927,7 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
                 Err(error) => blocked = Some(tool_error(error.as_str(), false)),
             }
         }
-        if blocked.is_none() && !control.aborted && (builtin || tool.is_some()) {
+        if blocked.is_none() && !control.aborted && !missing && (builtin || tool.is_some() || present.is_some()) {
             {
               for callback in control.tool_hooks("beforeTool") {
                 let event = object([("type", text("tool_call")), ("toolName", text(name)),
@@ -1936,14 +1948,14 @@ fn execute_tools(assistant: &Value, truncated: bool, serial: &mut u64, sequentia
               }
             }
         }
-        let missing = loadout.is_some() && tool.is_none();
         let blocked = if blocked.is_none() && !control.aborted && missing {
             let mcp_error = control.mcp_tools.as_ref().and_then(|tools| tools.direct_error(name));
             let callback = loadout.as_ref().and_then(|loadout| json::get(loadout, "missingTool")).cloned();
             let error = if let Some(callback @ Value::Number(_)) = callback {
                 control.extension_hook(callback, text(name))?
             } else { Value::Null };
-            let error = mcp_error.or_else(|| script_only_error(loadout.as_ref(), name)).or_else(|| json::text(&error).map(String::from)).unwrap_or_else(|| format!("Tool {} not found", name));
+            let error = mcp_error.or_else(|| script_only_error(loadout.as_ref(), name)).or_else(|| json::text(&error).map(String::from))
+                .or_else(|| control.missing_tool(name)).unwrap_or_else(|| format!("Tool {} not found", name));
             Some(tool_error(error.as_str(), false))
         } else { blocked };
         if sequential {
@@ -2002,7 +2014,7 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
         let namespaces = if let Some((_, namespaces)) = registry { namespaces }
             else if let Some(transport) = control.transport.as_ref() { transport.nested_mcp_namespaces() }
             else { control.mcp_tools.as_ref().map(|tools| tools.nested_namespaces()).unwrap_or_default() };
-        let mut nested = NestedCalls::default();
+        let mut nested = NestedCalls { parent: String::from(id), ..NestedCalls::default() };
         let cancelled = nested.cancelled.clone();
         let session_id = journal.as_ref().map(|journal| String::from(journal.id()));
         let ran = crate::codemode::run_tool(args, journal.as_deref_mut(), &catalog, &namespaces, id, &mut |name, nested_id, args| {
@@ -2104,6 +2116,11 @@ fn start_tool(block: &Value, name: &str, id: &str, args: &Value, callback: &Valu
 /// The calls a codemode script has in flight.
 #[derive(Default)]
 struct NestedCalls {
+    /// The call of the script itself.
+    parent: String,
+    /// What the last call that ended returned, whether that is an error, and how long it took. When the last tool began.
+    ended: Option<(Value, bool, Option<u64>)>,
+    began: Option<Instant>,
     started: Vec<Value>,
     tools: Vec<(String, Value)>,
     /// Calls of tools whose namespace is still connecting: call id, name, and arguments.
@@ -2204,6 +2221,28 @@ fn prepare_codemode_loadout(params: &mut Value) -> Vec<Value> {
 /// Runs a script's call of `name`, or starts it when the session answers later.
 fn call_nested_tool(name: &str, id: &str, args: &Value, native: &[Value], nested: &mut NestedCalls,
                     control: &mut Control<'_>) -> Result<Answer, String> {
+    let Some(transport) = control.transport.as_mut() else { return run_nested_tool(name, id, args, native, nested, control); };
+    let parent = text(&nested.parent);
+    transport.nested_started(&nested.parent, id, name, args);
+    control.emit(object([("type", text("tool_execution_start")), ("toolCallId", text(id)), ("toolName", text(name)), ("args", args.clone()),
+        ("parentToolCallId", parent.clone())]))?;
+    (nested.ended, nested.began) = (None, None);
+    let answer = run_nested_tool(name, id, args, native, nested, control);
+    let (result, is_error, took) = nested.ended.take().unwrap_or_else(|| {
+        let error = answer.as_ref().err().map_or("Tool failed", String::as_str);
+        (object([("content", Value::Array(vec![object([("type", text("text")), ("text", text(error))])])), ("details", object([]))]), true, nested.began.map(Ran::rounded))
+    });
+    if let Some(transport) = control.transport.as_mut() { transport.nested_ended(id, &result, is_error); }
+    let mut end = vec![(String::from("type"), text("tool_execution_end")), (String::from("toolCallId"), text(id)), (String::from("toolName"), text(name)),
+        (String::from("result"), result), (String::from("isError"), Value::Bool(is_error))];
+    end.extend(took.map(|took| (String::from("durationMs"), number(took))));
+    end.push((String::from("parentToolCallId"), parent));
+    control.emit(Value::Object(end))?;
+    answer
+}
+
+fn run_nested_tool(name: &str, id: &str, args: &Value, native: &[Value], nested: &mut NestedCalls,
+                   control: &mut Control<'_>) -> Result<Answer, String> {
     let registered = control.registry().and_then(|registry| registry.tool(name)).map(|tool|
         matches!(json::get(tool, "builtin"), Some(Value::Bool(true))));
     let builtin = registered.unwrap_or_else(|| native.iter().any(|item| json::text(item) == Some(name)));
@@ -2211,7 +2250,7 @@ fn call_nested_tool(name: &str, id: &str, args: &Value, native: &[Value], nested
     {
         for hook in control.tool_hooks("beforeTool") {
             let event = object([("type", text("tool_call")), ("toolName", text(name)),
-                ("toolCallId", text(id)), ("input", args.clone())]);
+                ("toolCallId", text(id)), ("parentToolCallId", text(&nested.parent)), ("input", args.clone())]);
             let reply = control.extension_hook(hook, event).map_err(String::from)?;
             if control.aborted { return Err(String::from("Operation aborted")); }
             if let Some(error) = value_field(&reply, "error") { return Err(String::from(error)); }
@@ -2222,9 +2261,10 @@ fn call_nested_tool(name: &str, id: &str, args: &Value, native: &[Value], nested
             if let Some(input) = json::get(&reply, "input") { args = input.clone(); }
         }
     }
+    nested.began = Some(Instant::now());
     if let Some(result) = control.mcp_tools.as_mut().and_then(|tools| tools.call_nested(name, &args))
         .or_else(|| control.transport.as_mut().and_then(|transport| transport.execute_nested_mcp(name, &args))) {
-        return result.map(Answer::Value);
+        return end_nested_tool(name, id, &args, result?, Some(true), nested, control).map(Answer::Value);
     }
     let fixture = registered == Some(false) || matches!(control.fixture_tools(), Some(Value::Array(tools))
         if tools.iter().any(|tool| value_field(tool, "name") == Some(name)));
@@ -2240,8 +2280,12 @@ fn call_nested_tool(name: &str, id: &str, args: &Value, native: &[Value], nested
         control.mcp_tools.as_mut().and_then(|tools| tools.call(name, &args))
             .or_else(|| control.transport.as_mut().and_then(|transport| transport.execute_tool(name, id, &args)))
     }.ok_or_else(|| format!("Tool {} not found", name))??;
-    let resolves = name == "bash" && builtin;
-    end_nested_tool(name, id, &args, result, resolves, &mut nested.usage, control).map(Answer::Value)
+    let resolves = match control.transport.as_ref() {
+        _ if builtin => (name == "bash").then_some(true),
+        Some(transport) => Some(transport.resolves(name)),
+        None => None,
+    };
+    end_nested_tool(name, id, &args, result, resolves, nested, control).map(Answer::Value)
 }
 
 /// Waits for one of the calls a script has in flight to end.
@@ -2283,26 +2327,32 @@ fn next_nested_call(nested: &mut NestedCalls, native: &[Value], control: &mut Co
         };
         let (_, call) = nested.tools.swap_remove(index);
         let result = result.and_then(|result| end_nested_tool(value_field(&call, "name").unwrap_or(""), id.as_str(),
-            json::get(&call, "arguments").unwrap_or(&Value::Null), result, false, &mut nested.usage, control));
+            json::get(&call, "arguments").unwrap_or(&Value::Null), result, None, nested, control));
         return Ok(Answer::Ended(id, result));
     }
 }
 
-/// Applies the result hooks to a script's nested tool result and returns the value the script sees. With `resolves`,
-/// a failed call's structured value reaches the script too.
-fn end_nested_tool(name: &str, id: &str, args: &Value, mut result: Value, resolves: bool, usage: &mut Option<Value>,
+/// Applies the result hooks to a script's nested tool result and returns the value the script sees: the structured one
+/// if the tool `resolves` to it, even of a failed call, or its text. If that is not known, successful calls resolve to
+/// the structured value that they have.
+fn end_nested_tool(name: &str, id: &str, args: &Value, mut result: Value, resolves: Option<bool>, nested: &mut NestedCalls,
                    control: &mut Control<'_>) -> Result<Value, String> {
     let mut is_error = matches!(json::get(&result, "isError"), Some(Value::Bool(true)));
-    apply_tool_result_hooks(name, id, args, &mut result, &mut is_error, control).map_err(String::from)?;
-    if let Some(next) = json::get(&result, "usage") {
-        *usage = Some(match usage.take() {
+    let took = nested.began.map(Ran::rounded);
+    apply_tool_result_hooks(name, id, Some(&nested.parent), args, &mut result, &mut is_error, control).map_err(String::from)?;
+    nested.ended = Some((result.clone(), is_error, took));
+    if let Some(next) = json::get(&result, "usage").filter(|_| control.transport.is_none()) {
+        nested.usage = Some(match nested.usage.take() {
             Some(previous) => combine_usage(previous, next),
             None => next.clone(),
         });
     }
     if control.aborted { return Err(String::from("Operation aborted")); }
-    if is_error && !(resolves && json::get(&result, "structuredContent").is_some()) { return Err(message_text(&result)); }
-    if let Some(value) = json::get(&result, "structuredContent") { return Ok(value.clone()); }
+    if let Some(value) = json::get(&result, "structuredContent").filter(|_| resolves.unwrap_or(!is_error)) { return Ok(value.clone()); }
+    if is_error {
+        let error = message_text(&result);
+        return Err(if error.is_empty() { format!("Tool \"{}\" failed", name) } else { error });
+    }
     Ok(Value::Text(message_text(&result)))
 }
 
@@ -2394,7 +2444,7 @@ fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Optio
             }
         }
         if ran.is_some() {
-            apply_tool_result_hooks(name, id, &args, &mut result, &mut is_error, control)?;
+            apply_tool_result_hooks(name, id, None, &args, &mut result, &mut is_error, control)?;
         }
         let terminate = matches!(json::get(&result, "terminate"), Some(Value::Bool(true)));
         let mut end = vec![(String::from("type"), text("tool_execution_end")), (String::from("toolCallId"), text(id)), (String::from("toolName"), text(name)),
@@ -2411,6 +2461,13 @@ fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Optio
         for key in ["details", "usage", "nestedCalls"] {
             if let Some(value) = json::get(&result, key) { fields.push((String::from(key), value.clone())); }
         }
+        if let Some((calls, usage)) = control.transport.as_mut().and_then(|transport| transport.nested_record(id)) {
+            json::set_entry(&mut fields, String::from("nestedCalls"), calls);
+            if let Some(used) = usage {
+                let own = fields.iter().find(|(key, _)| key == "usage").map(|(_, usage)| usage.clone());
+                json::set_entry(&mut fields, String::from("usage"), match own { Some(own) => combine_usage(own, &used), None => used });
+            }
+        }
         fields.extend(duration.map(|duration| (String::from("durationMs"), duration)));
         let mut message = Value::Object(fields);
         control.open_message(&message)?;
@@ -2418,13 +2475,14 @@ fn finish_tool(name: &str, id: &str, args: Value, callback: &Value, local: Optio
         Ok((message, terminate))
 }
 
-fn apply_tool_result_hooks(name: &str, id: &str, args: &Value, result: &mut Value, is_error: &mut bool,
+fn apply_tool_result_hooks(name: &str, id: &str, parent: Option<&str>, args: &Value, result: &mut Value, is_error: &mut bool,
     control: &mut Control<'_>) -> Result<(), &'static str> {
         if !control.aborted {
             {
               for hook in control.tool_hooks("afterTool") {
-                let event = object([("type", text("tool_result")), ("toolName", text(name)),
+                let mut event = object([("type", text("tool_result")), ("toolName", text(name)),
                     ("toolCallId", text(id)), ("input", args.clone()), ("isError", Value::Bool(*is_error)), ("result", result.clone())]);
+                if let (Value::Object(fields), Some(parent)) = (&mut event, parent) { fields.push((String::from("parentToolCallId"), text(parent))); }
                 if let Value::Object(changes) = control.extension_hook(hook, event)? {
                     if let Value::Object(fields) = result {
                         if changes.iter().any(|(key, _)| key == "content")
@@ -2877,6 +2935,10 @@ impl<'a> Control<'a> {
     let (result, aborted) = transport.run_bash(id, args, &mut self.steer, &mut self.follow_up);
     self.aborted |= aborted;
     Some(result)
+ }
+
+ fn missing_tool(&mut self, name: &str) -> Option<String> {
+    self.transport.as_mut().and_then(|transport| transport.missing_tool(name))
  }
 
  fn registry(&self) -> Option<Registry<'_>> { self.tool_loadout.as_ref().and_then(Registry::new) }

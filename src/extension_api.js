@@ -361,6 +361,14 @@ function createContext(extra) {
 }
 /** What a command asks for that the program does between its steps, such as opening another session. */
 const jobs = [];
+/** The options of the system prompt. They are the same object, with what handlers changed in it, until the program has others. */
+let knownOptions = {};
+function promptOptions() {
+    const options = host("systemPromptOptions");
+    const source = JSON.stringify(options);
+    if (knownOptions.source !== source) knownOptions = { source, options };
+    return knownOptions.options;
+}
 function startJob(run) {
     const job = { requests: [], ended: false, notify() {} };
     job.ask = (method, args) => new Promise((resolve, reject) => { job.requests.push({ method, args, resolve, reject }); job.notify(); });
@@ -387,7 +395,7 @@ const commandContext = (job) => createContext((context, method) => {
         }));
         return result;
     };
-    method("getSystemPromptOptions", () => host("systemPromptOptions"));
+    method("getSystemPromptOptions", promptOptions);
     method("waitForIdle", async () => { await job.ask("waitForIdle"); });
     method("newSession", (options) => replace("newSession")({ parentSession: options?.parentSession }, options));
     method("fork", (entryId, options) => replace("fork")({ entryId, position: options?.position ?? "before" }, options));
@@ -690,6 +698,72 @@ function resultText({ content }, expanded) {
     return new Text(rest ? `${text}${theme.fg("muted", `\n... (${rest} more lines,`)} ${RENDER_OPTIONS.keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}` : text, 0, 0);
 }
 
+// ---- Tools that reach other tools
+
+function loadoutOf({ declared, callable, registered }) {
+    const tools = new Map(registered.map((tool) => [tool.name, tool]));
+    const named = (names) => names.flatMap((name) => tools.get(name) ?? []);
+    return { declared: named(declared), callable: named(callable), registered, getExposure: (name) => tools.get(name)?.exposure ?? "direct",
+        getNamespace: (name) => tools.get(name)?.namespace, getPromptGuidelines: (name) => tools.get(name)?.promptGuidelines ?? [] };
+}
+const toolContext = (id, signal) => createContext((own) => Object.defineProperties(own, {
+    tools: { get: () => host("tools.callable") },
+    executeTool: { value: (name, args, options = {}) => executeNested(id, name, args, { ...options, signal: options.signal ?? signal }) },
+}));
+const failedCall = (message, more) => ({ result: { content: [{ type: "text", text: message }], details: {}, ...more }, isError: true });
+/** Runs the call of a tool that the call `caller` made, with the checks and handlers of the model's own calls. */
+async function executeNested(caller, name, args, { signal, onUpdate }) {
+    const toolCall = { type: "toolCall", id: host("nested.start", { caller, name, args: args ?? {} }), name, arguments: args ?? {} };
+    const tell = async (type, fields) => {
+        const event = { type, toolCallId: toolCall.id, toolName: name, ...fields, parentToolCallId: caller };
+        await emit(event);
+        host("nested.event", event);
+    };
+    await tell("tool_execution_start", { args: toolCall.arguments });
+    const outcome = await runNested(toolCall, caller, signal, async (partialResult) => {
+        onUpdate?.(partialResult);
+        await tell("tool_execution_update", { args: toolCall.arguments, partialResult });
+    });
+    host("nested.end", { id: toolCall.id, result: outcome.result, isError: outcome.isError });
+    await tell("tool_execution_end", outcome);
+    return { toolCall, ...outcome };
+}
+async function runNested({ id, name, arguments: args }, caller, signal, onUpdate) {
+    if (signal?.aborted) return failedCall("Operation aborted");
+    if (!host("tools.callable").some((tool) => tool.name === name)) return failedCall(`Tool ${name} not found`);
+    const { tool } = findTool(name) ?? {};
+    const about = { toolName: name, toolCallId: id, parentToolCallId: caller };
+    let input;
+    try {
+        input = host("tools.validate", { name, args: tool?.prepareArguments ? tool.prepareArguments(args) : args, own: Boolean(tool) });
+        const decided = await dispatchers.tool_call({ type: "tool_call", ...about, input });
+        if (signal?.aborted) return failedCall("Operation aborted");
+        if (decided.error !== undefined) return failedCall(decided.error);
+        if (decided.block) return failedCall(decided.reason || "Tool execution was blocked", decided.terminate === true ? { terminate: true } : {});
+        input = decided.input;
+    } catch (error) { return failedCall(messageOf(error)); }
+    const started = performance.now();
+    const updates = [];
+    let result;
+    let isError = false;
+    try {
+        result = tool ? await tool.execute(id, input, signal, (partial) => { updates.push(onUpdate(partial)); }, toolContext(id, signal)) : host("tools.execute", { name, args: input });
+        isError = result.isError === true;
+    } catch (error) { ({ result, isError } = failedCall(messageOf(error))); }
+    const durationMs = Math.round(performance.now() - started);
+    await Promise.all(updates);
+    try {
+        const { content, details, structuredContent, usage } = result;
+        const changed = await dispatchers.tool_result({ type: "tool_result", ...about, input, content, details, ...(structuredContent === undefined ? {} : { structuredContent }), isError, usage });
+        if (changed) {
+            result = { ...result, content: changed.content ?? content, details: changed.details ?? details, usage: changed.usage ?? usage };
+            if (changed.structuredContent === undefined) delete result.structuredContent; else result.structuredContent = changed.structuredContent;
+            isError = changed.isError ?? isError;
+        }
+    } catch (error) { ({ result, isError } = failedCall(messageOf(error))); }
+    return { result, isError, durationMs };
+}
+
 // ---- What the program calls
 
 const methods = {
@@ -704,18 +778,41 @@ const methods = {
         if (active) { const controller = new pi.AbortController(); run = { controller, signal: controller.signal }; } else run = undefined;
     },
     aborted() { run?.controller.abort(); },
-    tools: () => Object.fromEntries(extensions.toReversed().flatMap((extension) => [...extension.tools.values()].map((tool) => [tool.name, { ...tool, sourceInfo: undefined }]))),
+    tools: () => Object.fromEntries(extensions.toReversed().flatMap((extension) => [...extension.tools.values()].map((tool) => [tool.name, { ...tool, sourceInfo: undefined, adjusts: typeof tool.prepareLoadout === "function" || undefined, guides: typeof tool.directCallError === "function" || undefined }]))),
     prepare({ name, args }) { const { tool } = findTool(name) ?? {}; return tool?.prepareArguments ? { args: tool.prepareArguments(args) } : undefined; },
     async tool({ name, id, args }) {
         const { tool } = findTool(name) ?? {};
         if (!tool) return undefined;
         const signal = run?.signal;
-        const context = createContext((own) => Object.defineProperties(own, {
-            tools: { get: () => host("tools.callable") },
-            executeTool: { value: async (inner, input, options = {}) => { options.signal?.throwIfAborted(); return host("tools.execute", { caller: id, name: inner, args: input }); } },
-        }));
-        const result = await tool.execute(id, args, signal, (partial) => { host("tool.update", { id, name, args, partial }); }, context);
+        const result = await tool.execute(id, args, signal, (partial) => { host("tool.update", { id, name, args, partial }); }, toolContext(id, signal));
         return { result };
+    },
+    /** What the active tools change about how the model sees the tools. */
+    loadout(given) {
+        const loadout = loadoutOf(given);
+        const changes = { descriptions: {}, hidden: [] };
+        for (const name of given.declared) {
+            const { extension, tool } = findTool(name) ?? {};
+            if (!tool?.prepareLoadout) continue;
+            try {
+                const { descriptions, hiddenDeclarations } = tool.prepareLoadout(loadout) ?? {};
+                Object.assign(changes.descriptions, descriptions);
+                changes.hidden.push(...(hiddenDeclarations ?? []));
+            } catch (error) { report(extension.path, "prepare_loadout", error); }
+        }
+        return changes;
+    },
+    /** What an active tool says about the model's call of a tool that is not there. */
+    missing({ name, ...given }) {
+        for (const active of given.declared) {
+            const { extension, tool } = findTool(active) ?? {};
+            if (!tool?.directCallError) continue;
+            try {
+                const error = tool.directCallError(name, loadoutOf(given));
+                if (error !== undefined) return error;
+            } catch (error) { report(extension.path, "direct_call_error", error); }
+        }
+        return undefined;
     },
     /** Tools and flags that two extensions define. */
     conflicts() {

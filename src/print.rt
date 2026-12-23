@@ -643,7 +643,7 @@ pub struct PrintTransport<'b> {
     pub trusted: bool,
     pub params: Value,
     pub settings: Value,
-    tools: Vec<Value>,
+    pub tools: Vec<Value>,
     pub mcp_tools: crate::mcp::DirectTools,
     codemode_only: bool,
     /// The declared tools that requests leave out if the prompt told about them, which is what `listed` notes.
@@ -652,7 +652,7 @@ pub struct PrintTransport<'b> {
     pub extensions: Extensions,
     pub extended: Extended,
     extension_names: Vec<String>,
-    builtin_tools: Vec<Value>,
+    pub builtin_tools: Vec<Value>,
     pub all_tools: Vec<Value>,
     pub active_tools: Vec<Value>,
     pub json_output: bool,
@@ -924,12 +924,26 @@ impl LiveTransport for PrintTransport<'_> {
     fn resolve_pending_tool(&mut self, name: &str) -> Result<Option<String>, String> { self.mcp_tools.resolve_pending_tool(name) }
 
     fn leaves_out(&self, name: &str) -> bool {
-        self.hidden.iter().any(|key| key == name) && self.listed.as_ref().is_none_or(|listed| listed.iter().any(|key| key == name))
+        self.extended.hidden.iter().any(|key| key == name) || self.hidden.iter().any(|key| key == name) && self.listed.as_ref().is_none_or(|listed| listed.iter().any(|key| key == name))
     }
 
     fn execute_nested_mcp(&mut self, name: &str, args: &Value) -> Option<Result<Value, String>> {
         self.mcp_tools.call_nested(name, args)
     }
+
+    fn missing_tool(&mut self, name: &str) -> Option<String> { self.answer_missing(name) }
+
+    fn resolves(&self, name: &str) -> bool {
+        self.registry().iter().any(|tool| field(tool, "name") == Some(name) && matches!(json::get(tool, "outputSchema"), Some(Value::Object(_))))
+    }
+
+    fn nested_started(&mut self, caller: &str, id: &str, name: &str, args: &Value) { let _ = self.extended.nested.start(caller, Some(id), name, args); }
+
+    fn nested_ended(&mut self, id: &str, result: &Value, is_error: bool) {
+        self.extended.nested.end(id, is_error, &crate::extension_host::output_text(result), json::get(result, "usage"));
+    }
+
+    fn nested_record(&mut self, id: &str) -> Option<(Value, Option<Value>)> { self.extended.nested.take(id) }
 
     fn execute_tool(&mut self, name: &str, id: &str, args: &Value) -> Option<Result<Value, String>> {
         if self.extension_names.iter().any(|key| key.as_str() == name) {
@@ -946,6 +960,7 @@ impl LiveTransport for PrintTransport<'_> {
                     if let Some(chosen) = self.extended.chosen.as_mut() { chosen.push(String::from(name)); }
                     self.tools.push(tool_definition(name, tool.model_description(codemode).as_str(), tool.schema.clone(), None));
                 }
+                self.extended.tools_changed |= self.extended.adjusted;
             }
             return Some(result);
         }
@@ -1657,13 +1672,14 @@ impl PrintTransport<'_> {
         self.builtin_tools = builtin;
         self.tools = definitions;
         self.hidden = hidden;
+        self.adjust_loadout(&extensions);
         let options = self.prompt_options(&extensions, self.extended.sections.clone());
         self.set_prompt(options);
         Ok(())
     }
 
     /// The registered tools as scripts and the prompt's section about codemode know them.
-    fn registry(&self) -> Vec<Value> {
+    pub fn registry(&self) -> Vec<Value> {
         let own = |name: &str| self.extension_names.iter().any(|key| key == name);
         let mut tools: Vec<Value> = self.all_tools.iter().filter_map(json::text)
             .filter(|name| !own(name) && !matches!(*name, "codemode" | "tool_search"))
@@ -1727,7 +1743,8 @@ impl PrintTransport<'_> {
         let given = |flag: &str| -> Vec<String> {
             self.args.flags.iter().filter(|(name, _)| *name == flag).filter_map(|(_, value)| value.map(system_prompt::from_input)).collect()
         };
-        let mut rest = Vec::new();
+        let hidden: Vec<Value> = self.active_tools.iter().filter(|name| json::text(name).is_some_and(|name| self.leaves_out(name))).cloned().collect();
+        let mut rest = vec![(String::from("hiddenTools"), Value::Array(hidden))];
         let custom = given("--system-prompt").pop().or_else(|| system_prompt::file("SYSTEM.md", self.agent_dir, &cwd, self.trusted));
         if let Some(custom) = custom { rest.push((String::from("customPrompt"), Value::Text(custom))); }
         let mut added = given("--append-system-prompt");

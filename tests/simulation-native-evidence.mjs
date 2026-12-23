@@ -29,6 +29,17 @@ export const nativeCases = new Map([
         "does not activate restored tools that register after the next prompt starts", "declares tools tool_search loaded again after /reload"]],
     ["regressions/6949-unavailable-scoped-model.test.ts", ["shows and removes an enabled model without a catalog entry",
         "passes unmatched settings patterns to the selector with one combined resolution", "opens when only a session-scoped model is unavailable", "does not clear a partial scope when an enabled model is unavailable"]],
+    ["agent-session-tool-orchestration.test.ts", ["supports tools that call other tools under any name through the extension API",
+        "answers the model's direct call of a tool it does not have with an active tool's directCallError", "registers codemode and tool_search inactive until they are named"]],
+    ["agent-session-model-extension.test.ts", ["allows extension commands to inspect live system prompt options",
+        "allows before_agent_start handlers to inject custom messages and modify the system prompt",
+        "bindExtensions emits session_start and reload emits session_shutdown then session_start"]],
+    ["agent-session-boundaries.test.ts", ["defers runs started by agent_settled handlers until every settled handler completes"]],
+    ["regressions/3688-tree-cancel-compacting.test.ts", ["clears branch summary state when session_before_tree cancels navigation"]],
+    ["regressions/6162-extension-active-tools-next-turn.test.ts", ["applies pi.setActiveTools before the next provider request in the same run",
+        "reports the refreshed system prompt during the run", "preserves before_agent_start system prompt overrides when tools change mid-run"]],
+    ["regressions/8409-aborted-tool-auth-setup.test.ts", ["ends the turn as aborted when auth setup sees an already-aborted signal"]],
+    ["regressions/9221-reload-during-tool.test.ts", ["still reloads and replaces the runner when idle"]],
     ["regressions/9068-user-bash-fail-closed.test.ts", ["fails closed for %s when a handler returns an empty result"]],
     ["regressions/7829-invalid-settings-warning.test.ts", ["renders startup diagnostics inside the transcript"]],
     ["regressions/5943-session-start-notify.test.ts", ["renders loaded resources before restored messages without stale entries",
@@ -138,6 +149,7 @@ certify("9540-extension-loader-lazy.test.ts", "rpc.get_entries");
 certify("3592-no-builtin-tools-keeps-extension-tools.test.ts", "rpc.get_tools", [
     "keeps extension tools active when built-in defaults are disabled",
     "still disables all tools when noTools is all",
+    "propagates noTools through service-based session creation",
 ]);
 certify("2835-tools-allowlist-filters-extension-tools.test.ts", "rpc.get_tools");
 certify("8935-parallel-preflight-abort.test.ts", ["session.prompt", "session.abort"]);

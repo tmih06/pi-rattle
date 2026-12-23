@@ -7,12 +7,13 @@ use crate::extensions::{Extensions, Host};
 use crate::json::{self, Value};
 use crate::model_catalog::Catalog;
 use crate::print::{PrintTransport, render_interactive_message, rpc_response, write_json};
+use crate::nested_calls::NestedRecords;
 use crate::provider::{Listener, Request};
 use crate::reply::{Reply, Step};
 use crate::session_file::{self, Journal};
 use crate::terminal::{StatusKind, Terminal};
 use crate::wire::{count, entry, field, integer, is_true, list, object, text};
-use crate::{models, provider, storage, system_prompt, tools};
+use crate::{codemode_section, models, provider, storage, system_prompt, tools};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::string::String;
@@ -72,6 +73,11 @@ pub struct Extended {
     /// What `setStatus` shows in the footer.
     pub statuses: Vec<(String, String)>,
     pub scoped: Vec<Value>,
+    /// Tools whose declarations requests leave out because a tool of an extension wants that, and whether one can.
+    pub hidden: Vec<String>,
+    pub adjusted: bool,
+    /// The calls that running tools made.
+    pub nested: NestedRecords,
     /// How many calls into the extensions are under way.
     depth: usize,
 }
@@ -81,7 +87,7 @@ impl Extended {
         Ok(Self { view: Journal::in_memory("")?, added: Vec::new(), requests: Requests::default(), next_turn: Vec::new(), sent: VecDeque::new(),
             running: false, turn: 0, calls: Vec::new(), pending: Vec::new(), stopped: false, leaving: false, compactions: VecDeque::new(), events: VecDeque::new(), tools_changed: false,
             commands_changed: false, model_changed: false, level_changed: false, renamed: false, chosen: None, awaited: Vec::new(), restored: Vec::new(), usual: Vec::new(), discover: false, sections: Vec::new(), known: Vec::new(),
-            prompt: Value::Null, prompt_changed: false, statuses: Vec::new(), scoped: Vec::new(), depth: 0 })
+            prompt: Value::Null, prompt_changed: false, statuses: Vec::new(), scoped: Vec::new(), hidden: Vec::new(), adjusted: false, nested: NestedRecords::default(), depth: 0 })
     }
 
     /// Forgets what belonged to a session that was replaced.
@@ -250,6 +256,7 @@ impl<'b> PrintTransport<'b> {
                 self.set_running(true);
                 self.extended.turn = 0;
             }
+            "agent_end" => self.extended.nested.clear(),
             "agent_settled" => self.set_running(false),
             _ => (),
         }
@@ -386,6 +393,50 @@ impl<'b> PrintTransport<'b> {
         system_prompt::sections(&self.extended.prompt).map_err(|_| "Invalid system prompt section name")
     }
 
+    /// The tools as `prepareLoadout` and `directCallError` see them.
+    fn loadout(&self) -> Vec<(String, Value)> {
+        let mut registered: Vec<Value> = self.all_tools.iter().filter_map(json::text)
+            .filter(|name| matches!(*name, "codemode" | "tool_search") && self.builtin_tools.iter().any(|tool| json::text(tool) == Some(*name)))
+            .filter_map(|name| {
+                let mut tool = tools::declaration(name)?;
+                set(&mut tool, "name", text(name));
+                set(&mut tool, "exposure", text("model-only"));
+                Some(tool)
+            }).collect();
+        registered.extend(self.registry());
+        let callable = registered.iter().filter(|tool| codemode_section::callable(tool, &self.active_tools))
+            .filter_map(|tool| json::get(tool, "name").cloned()).collect();
+        vec![entry("declared", Value::Array(self.active_tools.clone())), entry("callable", Value::Array(callable)), entry("registered", Value::Array(registered))]
+    }
+
+    /// Lets the active tools of extensions change what the model sees of the tools.
+    pub fn adjust_loadout(&mut self, declared: &[(String, Value)]) {
+        self.extended.hidden.clear();
+        let active = |name: &str| self.active_tools.iter().any(|tool| json::text(tool) == Some(name));
+        self.extended.adjusted = declared.iter().any(|(name, tool)| is_true(json::get(tool, "adjusts")) && active(name));
+        if !self.extended.adjusted { return; }
+        let Ok(changes) = self.call("loadout", &Value::Object(self.loadout()), None, None) else { return; };
+        for tool in &mut self.tools {
+            let description = json::get(&changes, "descriptions").and_then(|changes| json::get(changes, field(tool, "name")?)).cloned();
+            if let Some(description) = description { set(tool, "description", description); }
+        }
+        self.extended.hidden = list(&changes, "hidden").iter().filter_map(json::text).map(String::from).collect();
+    }
+
+    /// What an active tool says about a call of a tool that is not there.
+    pub fn answer_missing(&mut self, name: &str) -> Option<String> {
+        let active = |name: &str| self.active_tools.iter().any(|tool| json::text(tool) == Some(name));
+        if active("codemode") && !active(name) && self.builtin_tools.iter().any(|tool| json::text(tool) == Some("codemode")) &&
+            self.registry().iter().any(|tool| field(tool, "name") == Some(name) && codemode_section::callable(tool, &self.active_tools)) {
+            return Some(format!("Tool {} is not available as a direct tool call: call it from a codemode script, as `await tools.{}(args)`",
+                name, crate::codemode::identifier(name)));
+        }
+        if !self.extensions.tools().iter().any(|(_, tool)| is_true(json::get(tool, "guides"))) { return None; }
+        let mut args = self.loadout();
+        args.push(entry("name", text(name)));
+        json::text(&self.call("missing", &Value::Object(args), None, None).ok()?).map(String::from)
+    }
+
     /// Notes that the prompt is made of other options now.
     pub fn set_prompt(&mut self, options: Value) {
         self.extended.prompt_changed = self.extended.running;
@@ -397,6 +448,11 @@ impl<'b> PrintTransport<'b> {
     fn plain_model(&self) -> Option<&Value> { json::get(&self.params, "plain") }
 
     fn level(&self) -> &str { field(&self.params, "thinkingLevel").unwrap_or("off") }
+}
+
+/// The text of a result.
+pub fn output_text(result: &Value) -> String {
+    list(result, "content").iter().filter(|block| field(block, "type") == Some("text")).filter_map(|block| field(block, "text")).collect::<Vec<_>>().join("\n")
 }
 
 /// For calls that ask for nothing.
@@ -835,10 +891,38 @@ impl Host for Reach<'_, '_> {
                 if self.transport.extended.tools_changed { self.transport.select_tools()?; }
                 Value::Array(self.transport.active_tools.clone())
             }
-            "tools.all" | "tools.callable" => {
+            "tools.all" => {
                 self.transport.refresh_mcp();
                 if self.transport.extended.tools_changed { self.transport.select_tools()?; }
                 self.all_tools()
+            }
+            "tools.callable" => {
+                self.transport.refresh_mcp();
+                if self.transport.extended.tools_changed { self.transport.select_tools()?; }
+                Value::Array(self.transport.registry().into_iter().filter(|tool| codemode_section::callable(tool, &self.transport.active_tools)).collect())
+            }
+            "tools.validate" => {
+                let name = field(args, "name").unwrap_or("");
+                let mut given = part("args");
+                let own = is_true(json::get(args, "own"));
+                if name == "edit" && !own { crate::edits::prepare(&mut given); }
+                let own = own.then(|| self.transport.extensions.tools().into_iter().find(|(key, _)| key == name)).flatten()
+                    .map(|(_, tool)| json::get(&tool, "parameters").cloned().unwrap_or(Value::Null));
+                let parameters = own.or_else(|| self.transport.mcp_tools.parameters(name)).or_else(|| tools::definition(name).map(|(_, parameters)| parameters));
+                match parameters {
+                    Some(parameters @ (Value::Object(_) | Value::Bool(_))) => crate::schema_coerce::tool_arguments(name, &parameters, &given)?,
+                    _ => given,
+                }
+            }
+            "nested.start" => Value::Text(self.transport.extended.nested.start(field(args, "caller").unwrap_or(""), None, field(args, "name").unwrap_or(""), &part("args"))),
+            "nested.end" => {
+                let result = part("result");
+                self.transport.extended.nested.end(field(args, "id").unwrap_or(""), is_true(json::get(args, "isError")), &output_text(&result), json::get(&result, "usage"));
+                Value::Null
+            }
+            "nested.event" => {
+                self.announce(args.clone())?;
+                Value::Null
             }
             "tools.setActive" => {
                 self.transport.choose_tools(list(args, "names").iter().filter_map(json::text).map(String::from).collect())?;
@@ -850,7 +934,7 @@ impl Host for Reach<'_, '_> {
                 let settings = self.transport.settings.clone();
                 let result = if name == "bash" {
                     Some(tools::bash(&given, tools::Shell { settings: Some(&settings), session: Vec::new(), on_update: None, should_cancel: Some(&mut || self.interrupted()) }))
-                } else { tools::run(name, &given).or_else(|| self.transport.mcp_tools.call(name, &given)) };
+                } else { tools::run(name, &given).or_else(|| self.transport.mcp_tools.call_nested(name, &given)) };
                 result.unwrap_or_else(|| Err(format!("Tool {} not found", name)))?
             }
             "tool.update" => {
