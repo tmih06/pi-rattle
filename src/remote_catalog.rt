@@ -1,0 +1,366 @@
+#![dialect(Rust)]
+
+//! Newer model lists than the built-in one, which pi.dev serves for each provider and models-store.json keeps.
+
+use crate::http;
+use crate::json::{self, Value};
+use crate::model_catalog::Catalog;
+use crate::models::field;
+use crate::storage;
+use std::env;
+use std::path::PathBuf;
+use std::string::{String, ToString};
+use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::vec::Vec;
+
+const STORE: &str = "models-store.json";
+const ATTEMPTS: u32 = 3;
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+const USER_MODELS_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a refresh can take before the lists stay as they are.
+const TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a list counts as new.
+const INTERVAL: u64 = 4 * 60 * 60 * 1000;
+
+/// What a refresh came to.
+pub struct Outcome {
+    pub timed_out: bool,
+    /// The providers whose list could not be loaded, and why.
+    pub errors: Vec<(String, String)>,
+}
+
+impl Outcome {
+    /// What to say about lists that stay as they are, ending in `rest`, such as "showing cached models".
+    pub fn problem(&self, rest: &str) -> Option<String> {
+        if self.timed_out { return Some(format!("Model refresh timed out; {}.", rest)); }
+        if self.errors.is_empty() { return None; }
+        Some(format!("Could not refresh {}; {}.", self.providers(), rest))
+    }
+
+    /// As `problem`, for the model selector, which counts the providers if there are several.
+    pub fn counted_problem(&self) -> Option<String> {
+        if self.timed_out || self.errors.len() < 2 { return self.problem("showing cached models"); }
+        Some(format!("Could not refresh {} model catalogs ({}); showing cached models.", self.errors.len(), self.providers()))
+    }
+
+    fn providers(&self) -> String {
+        self.errors.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// A refresh in the background. It stops when this is dropped.
+pub struct Refresh { worker: Option<JoinHandle<Outcome>>, state: Arc<AtomicU32> }
+
+/// States of a refresh. While it writes, the program must not end.
+const RUNNING: u32 = 0;
+const WRITING: u32 = 1;
+const STOPPED: u32 = 2;
+
+/// One provider's list and what it takes to load it.
+struct Task {
+    id: String,
+    stored: Option<Value>,
+    /// For OpenRouter, whose list depends on the key: the key, the API's address, and the built-in models.
+    personal: Option<(String, String, Vec<Value>)>,
+}
+
+/// What a request says about a list: what to keep for it, and what went wrong.
+type Loaded = (Option<Value>, Option<String>);
+
+impl Refresh {
+    /// Loads the lists of the providers that have a key, or only that of `only`. `force` also loads those that are new.
+    pub fn start(agent_dir: &PathBuf, catalog: &Catalog, only: Option<&str>, force: bool) -> Self {
+        let mut store = storage::read(&agent_dir.join(STORE), true).unwrap_or_default();
+        let mut tasks = Vec::new();
+        for id in catalog.builtin_providers() {
+            if id == "radius" || only.is_some_and(|only| only != id) || !catalog.has_key(id) { continue; }
+            let stored = store.iter().position(|(name, _)| name == id).map(|index| store.remove(index).1);
+            let personal = if id == "openrouter" {
+                let Ok(Some(auth)) = catalog.auth(id) else { continue; };
+                Some((auth.key, catalog.base_url(id).unwrap_or_else(|| String::from("https://openrouter.ai/api/v1")), Catalog::builtin_models(id)))
+            } else { None };
+            if personal.is_none() && !force && stored.as_ref().is_some_and(is_fresh) { continue; }
+            tasks.push(Task { id: String::from(id), stored, personal });
+        }
+        let state = Arc::new(AtomicU32::new(RUNNING));
+        let (agent, shared) = (agent_dir.clone(), state.clone());
+        let worker = (!tasks.is_empty()).then(|| thread::spawn(move || run(tasks, &agent, &shared)));
+        Self { worker, state }
+    }
+
+    /// A refresh with nothing to load, for programs that stay off the network.
+    pub fn none() -> Self { Self { worker: None, state: Arc::new(AtomicU32::new(RUNNING)) } }
+
+    /// What the refresh came to, once it ended.
+    pub fn poll(&mut self) -> Option<Outcome> {
+        if self.worker.as_ref().is_some_and(|worker| !worker.is_finished()) { return None; }
+        Some(self.wait())
+    }
+
+    pub fn wait(&mut self) -> Outcome {
+        self.worker.take().and_then(|worker| worker.join().ok()).unwrap_or(Outcome { timed_out: false, errors: Vec::new() })
+    }
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        if self.worker.is_none() { return; }
+        while let Err(WRITING) = self.state.compare_exchange(RUNNING, STOPPED, Ordering::SeqCst, Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn run(tasks: Vec<Task>, agent_dir: &PathBuf, state: &Arc<AtomicU32>) -> Outcome {
+    let deadline = Instant::now() + TIMEOUT;
+    let (send, receive) = mpsc::channel();
+    let mut left = tasks.len();
+    for task in tasks {
+        let (send, state) = (send.clone(), state.clone());
+        thread::spawn(move || {
+            let mut going = |until: Instant| state.load(Ordering::SeqCst) != STOPPED && Instant::now() < until.min(deadline);
+            let loaded = load(&task, &mut going);
+            let _ = send.send((task.id, loaded));
+        });
+    }
+    drop(send);
+    let mut outcome = Outcome { timed_out: false, errors: Vec::new() };
+    while left > 0 {
+        let Ok(first) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+            outcome.timed_out = true;
+            break;
+        };
+        let mut arrived = vec![first];
+        while let Ok(next) = receive.try_recv() { arrived.push(next); }
+        left -= arrived.len();
+        if Instant::now() >= deadline { outcome.timed_out = true; }
+        let mut kept = Vec::new();
+        for (id, (entry, error)) in arrived {
+            if let Some(error) = error { outcome.errors.push((id.clone(), error)); }
+            if let Some(entry) = entry { kept.push((id, entry)); }
+        }
+        if kept.is_empty() { continue; }
+        if state.compare_exchange(RUNNING, WRITING, Ordering::SeqCst, Ordering::SeqCst).is_err() { break; }
+        let written = storage::locked_with_attempts(agent_dir, STORE, true, 250, |path| {
+            let mut store = storage::read(path, true)?;
+            for (id, entry) in &kept { json::set_entry(&mut store, id.clone(), entry.clone()); }
+            storage::replace_private(path, &Value::Object(store))
+        });
+        state.store(RUNNING, Ordering::SeqCst);
+        if let Err(error) = written {
+            for (id, _) in kept { outcome.errors.push((id, String::from(error))); }
+        }
+    }
+    outcome
+}
+
+/// Adds the lists of models-store.json to the built-in models of a provider, by type and id.
+pub fn overlay(id: &str, store: &[(String, Value)], models: &mut Vec<Value>, media: &mut Vec<Value>) {
+    let Some((_, entry)) = store.iter().find(|(name, _)| name == id) else { return; };
+    let Some(Value::Array(list)) = json::get(entry, "models") else { return; };
+    let own = list.iter().filter(|model| field(model, "provider") == Some(id) && field(model, "id").is_some());
+    if id == "openrouter" {
+        let list = migrate_images(own.cloned().collect());
+        if list.is_empty() { return; }
+        (*models, *media) = list.into_iter().partition(is_chat);
+        return;
+    }
+    if !is_newer(entry) { return; }
+    for model in own {
+        let list = if is_chat(model) { &mut *models } else { &mut *media };
+        merge(list, model);
+    }
+}
+
+pub fn read_store(agent_dir: &PathBuf) -> Vec<(String, Value)> { storage::read(&agent_dir.join(STORE), true).unwrap_or_default() }
+
+fn merge(models: &mut Vec<Value>, model: &Value) {
+    let same = |known: &Value| field(known, "id") == field(model, "id") && kind(known) == kind(model);
+    match models.iter().position(same) {
+        Some(index) => models[index] = model.clone(),
+        None => models.push(model.clone()),
+    }
+}
+
+fn kind(model: &Value) -> &str { field(model, "type").unwrap_or("chat") }
+
+fn is_chat(model: &Value) -> bool { kind(model) == "chat" }
+
+fn count(value: &Value, key: &str) -> Option<u64> { crate::wire::count(json::get(value, key)) }
+
+fn is_newer(entry: &Value) -> bool { count(entry, "lastModified").is_some_and(|modified| modified > Catalog::generated_at()) }
+
+fn is_fresh(entry: &Value) -> bool {
+    // A list without a date is not used, so waiting would leave it out for hours.
+    count(entry, "lastModified").is_some() && count(entry, "checkedAt").is_some_and(|checked| now().saturating_sub(checked) < INTERVAL)
+}
+
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_millis() as u64) }
+
+fn number(value: u64) -> Value { Value::Number(value.to_string()) }
+
+/// Requests a list. A connection that fails, hangs, or gets a passing error is tried again.
+fn request(id: &str, validator: Option<&str>, going: &mut dyn FnMut(Instant) -> bool) -> Result<http::Response, String> {
+    let base = env::var("PI_RATTLE_CATALOG_URL").unwrap_or_else(|_| String::from("https://pi.dev"));
+    let url = format!("{}/api/models/providers/{}?types=chat%2Cimage%2Cclassifier", base, id);
+    let mut headers = format!("accept: application/json\nUser-Agent: {}\n", crate::provider::user_agent("pi-coding-agent"));
+    if let Some(validator) = validator { headers.push_str(&format!("if-none-match: {}\n", validator)); }
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let until = Instant::now() + ATTEMPT_TIMEOUT;
+        let response = http::get(&url, &headers, &mut || going(until));
+        if attempt < ATTEMPTS && going(Instant::now() + ATTEMPT_TIMEOUT)
+            && response.as_ref().map_or(true, |response| matches!(response.status, 408 | 425 | 429 | 500 | 502 | 503 | 504)) { continue; }
+        return response.map_err(|_| String::from("fetch failed"));
+    }
+}
+
+/// The models of a response, and when the list was last changed.
+fn read(id: &str, response: &http::Response) -> Result<(Vec<Value>, u64), String> {
+    let header = |name: &str| response.headers.iter().find(|(known, _)| known == name).map(|(_, value)| value.as_str());
+    let body = std::str::from_utf8(&response.body).ok().and_then(|body| json::parse(body).ok())
+        .ok_or_else(|| format!("Invalid model catalog for provider \"{}\"", id))?;
+    let models = match body {
+        Value::Array(models) => models,
+        Value::Object(fields) => match fields.iter().position(|(name, value)| name == "models" && matches!(value, Value::Array(_))) {
+            Some(index) => match fields.into_iter().nth(index) { Some((_, Value::Array(models))) => models, _ => Vec::new() },
+            None => fields.into_iter().map(|(_, value)| value).collect(),
+        },
+        _ => return Err(format!("Invalid model catalog for provider \"{}\"", id)),
+    };
+    let known = |model: &Value| match json::get(model, "type") {
+        None => true,
+        Some(kind) => matches!(json::text(kind), Some("chat" | "image" | "classifier")),
+    };
+    let models = models.into_iter().filter(|model| json::get(model, "id").is_some() && known(model)).map(|mut model| {
+        if let Value::Object(fields) = &mut model { json::set_entry(fields, String::from("provider"), Value::Text(String::from(id))); }
+        model
+    }).collect();
+    Ok((models, header("last-modified").and_then(parse_date).unwrap_or(0)))
+}
+
+fn load(task: &Task, going: &mut dyn FnMut(Instant) -> bool) -> Loaded {
+    if let Some((key, url, builtin)) = &task.personal {
+        return match personal(&task.id, key, url, builtin, going) {
+            Ok(models) => (Some(entry(vec![("models", Value::Array(models)), ("checkedAt", number(now()))])), None),
+            Err(error) => (None, Some(error)),
+        };
+    }
+    let stored = task.stored.as_ref();
+    let validator = stored.filter(|stored| matches!(json::get(stored, "models"), Some(Value::Array(models)) if !models.is_empty()))
+        .and_then(|stored| field(stored, "etag"));
+    let response = match request(&task.id, validator, going) { Ok(response) => response, Err(error) => return (None, Some(error)) };
+    let mut kept = match stored { Some(Value::Object(fields)) => fields.clone(), _ => vec![(String::from("models"), Value::Array(Vec::new()))] };
+    json::set_entry(&mut kept, String::from("checkedAt"), number(now()));
+    match response.status {
+        304 if stored.is_some() => (Some(Value::Object(kept)), None),
+        404 | 501 => {
+            json::set_entry(&mut kept, String::from("lastModified"), number(0));
+            kept.retain(|(name, _)| name != "etag");
+            (Some(Value::Object(kept)), None)
+        }
+        200..=299 => match read(&task.id, &response) {
+            Ok((models, modified)) => {
+                let mut fields = vec![("models", Value::Array(models)), ("lastModified", number(modified))];
+                if let Some((_, etag)) = response.headers.iter().find(|(name, _)| name == "etag") { fields.push(("etag", Value::Text(etag.clone()))); }
+                fields.push(("checkedAt", number(now())));
+                (Some(entry(fields)), None)
+            }
+            Err(error) => (None, Some(error)),
+        },
+        status => (Some(Value::Object(kept)), Some(format!("Model catalog request failed for {}: {}", task.id, status))),
+    }
+}
+
+fn entry(fields: Vec<(&str, Value)>) -> Value {
+    Value::Object(fields.into_iter().map(|(name, value)| (String::from(name), value)).collect())
+}
+
+/// OpenRouter's models that a key may use, with its limits and prices.
+fn personal(id: &str, key: &str, url: &str, builtin: &[Value], going: &mut dyn FnMut(Instant) -> bool) -> Result<Vec<Value>, String> {
+    let response = request(id, None, going)?;
+    let mut models = builtin.to_vec();
+    match response.status {
+        404 | 501 => (),
+        200..=299 => {
+            let (list, modified) = read(id, &response)?;
+            if modified > Catalog::generated_at() { for model in migrate_images(list) { merge(&mut models, &model); } }
+        }
+        status => return Err(format!("Model catalog request failed for {}: {}", id, status)),
+    }
+    if key.is_empty() { return Ok(models); }
+    let until = Instant::now() + USER_MODELS_TIMEOUT;
+    let headers = format!("accept: application/json\nauthorization: Bearer {}\n", key);
+    let response = http::get(&format!("{}/models/user", url.trim_end_matches('/')), &headers, &mut || going(until))
+        .map_err(|_| String::from("fetch failed"))?;
+    if matches!(response.status, 401 | 403 | 404) { return Ok(models); }
+    if !(200..300).contains(&response.status) { return Err(format!("OpenRouter model list request failed: {}", response.status)); }
+    let body = std::str::from_utf8(&response.body).ok().and_then(|body| json::parse(body).ok()).unwrap_or(Value::Null);
+    let Some(Value::Array(allowed)) = json::get(&body, "data") else { return Err(String::from("Invalid OpenRouter model list response")); };
+    models.retain_mut(|model| {
+        if !is_chat(model) { return true; }
+        let Some(entry) = allowed.iter().rev().find(|entry| field(entry, "id").is_some() && field(entry, "id") == field(model, "id")) else { return false; };
+        let limit = |value: Option<&Value>, key: &str| value.and_then(|value| count(value, key)).filter(|limit| *limit > 0);
+        let top = json::get(entry, "top_provider");
+        let window = limit(top, "context_length").or_else(|| limit(Some(entry), "context_length"));
+        let longest = limit(top, "max_completion_tokens");
+        let cost = json::get(entry, "pricing").filter(|pricing| matches!(pricing, Value::Object(_))).map(cost);
+        if let Value::Object(fields) = model {
+            for (name, value) in [("contextWindow", window.map(number)), ("maxTokens", longest.map(number)), ("cost", cost)] {
+                if let Some(value) = value { json::set_entry(fields, String::from(name), value); }
+            }
+        }
+        true
+    });
+    Ok(models)
+}
+
+/// OpenRouter's prices for one token as prices for a million.
+fn cost(pricing: &Value) -> Value {
+    let price = |source: &Value, name: &str, fallback: f64| field(source, name).and_then(|price| price.trim().parse::<f64>().ok())
+        .filter(|price| *price >= 0.0).map_or(fallback, |price| (price * 1e6 * 1e6).round() / 1e6);
+    let names = [("input", "prompt"), ("output", "completion"), ("cacheRead", "input_cache_read"), ("cacheWrite", "input_cache_write")];
+    let base = names.map(|(_, name)| price(pricing, name, 0.0));
+    let mut fields: Vec<(&str, Value)> = names.iter().zip(base).map(|((name, _), price)| (*name, Value::Number(price.to_string()))).collect();
+    let mut tiers = Vec::new();
+    if let Some(Value::Array(overrides)) = json::get(pricing, "overrides") {
+        for change in overrides {
+            let Some(above) = json::get(change, "min_prompt_tokens") else { continue; };
+            // Prices for some hours of the day have no place in a model's cost.
+            if ["utc_start", "utc_end", "utc_days"].iter().any(|name| json::get(change, name).is_some()) { continue; }
+            let mut tier = vec![("inputTokensAbove", above.clone())];
+            tier.extend(names.iter().zip(base).map(|((name, source), base)| (*name, Value::Number(price(change, source, base).to_string()))));
+            tiers.push(entry(tier));
+        }
+    }
+    if !tiers.is_empty() { fields.push(("tiers", Value::Array(tiers))); }
+    entry(fields)
+}
+
+/// Gives image models their API's new name in lists of Pi 1.7.0 and older, where "openrouter-images" was the chat API.
+fn migrate_images(mut models: Vec<Value>) -> Vec<Value> {
+    if models.iter().any(|model| field(model, "api") == Some("openrouter-chat-images")) { return models; }
+    for model in &mut models {
+        if field(model, "api") != Some("openrouter-images") { continue; }
+        if let Value::Object(fields) = model { json::set_entry(fields, String::from("api"), Value::Text(String::from("openrouter-chat-images"))); }
+    }
+    models
+}
+
+/// Milliseconds since 1970 of a date such as "Wed, 21 Oct 2015 07:28:00 GMT".
+fn parse_date(text: &str) -> Option<u64> {
+    let parts: Vec<&str> = text.split_once(',')?.1.split_whitespace().collect();
+    let [day, month, year, time, ..] = parts.as_slice() else { return None; };
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|name| name == month)? as u64 + 1;
+    let (day, year) = (day.parse::<u64>().ok()?, year.parse::<u64>().ok()?);
+    if year < 1970 { return None; }
+    let mut clock = time.split(':').map(|part| part.parse::<u64>().ok());
+    let (hours, minutes, seconds) = (clock.next()??, clock.next()??, clock.next()??);
+    let (shifted, month) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = shifted * 365 + shifted / 4 - shifted / 100 + shifted / 400 + (month * 153 + 2) / 5 + day - 1 - 719468;
+    Some((((days * 24 + hours) * 60 + minutes) * 60 + seconds) * 1000)
+}

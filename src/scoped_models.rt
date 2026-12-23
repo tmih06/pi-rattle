@@ -6,7 +6,7 @@ use crate::editor::Editor;
 use crate::fuzzy::FuzzyQuery;
 use crate::json::{self, Value};
 use crate::model_resolver;
-use crate::model_selector::distinct_model_name;
+use crate::model_selector::{distinct_model_name, Status};
 use crate::models::field;
 use crate::picker::{accent, input_row, muted, text};
 use crate::terminal::{Press, Terminal};
@@ -27,6 +27,23 @@ pub enum Change<'a> {
     Save(Option<&'a [String]>),
 }
 
+/// The selector between two lists of models: it closes to be opened again with a newer one.
+pub struct State {
+    pub enabled: Enabled,
+    /// Whether the user changed what is enabled.
+    pub changed: bool,
+    pub status: Status,
+    unsaved: bool,
+    query: String,
+    selected: Option<String>,
+}
+
+impl State {
+    pub fn new(enabled: Enabled) -> Self {
+        Self { enabled, changed: false, status: Status::Refreshing, unsaved: false, query: String::new(), selected: None }
+    }
+}
+
 struct Item { id: String, model: Option<usize>, enabled: bool }
 
 struct Selector<'a> {
@@ -37,6 +54,7 @@ struct Selector<'a> {
     selected: usize,
     query: Editor,
     unsaved: bool,
+    status: Status,
 }
 
 impl Selector<'_> {
@@ -179,7 +197,12 @@ impl Component for Selector<'_> {
         lines.push(String::new());
         self.list(columns, lines);
         lines.push(String::new());
-        Text::new("\x1b[32m  Model catalogs refreshed.\x1b[39m", 0, 0).render(columns, lines);
+        let status = match &self.status {
+            Status::Refreshing => muted(&format!("  {}", self.status.text())),
+            Status::Refreshed => format!("\x1b[32m  {}\x1b[39m", self.status.text()),
+            Status::Problem(problem) => format!("\x1b[33m  {}\x1b[39m", problem),
+        };
+        Text::new(&status, 0, 0).render(columns, lines);
         Text::new(&self.footer(), 0, 0).render(columns, lines);
         lines.push(border);
     }
@@ -208,19 +231,29 @@ pub fn scope(enabled: Option<&[String]>, models: &[&Value]) -> Vec<Value> {
 }
 
 /// Lets the user change the enabled models. `changed` hears of every change at once.
-pub fn select(terminal: &mut Terminal, models: &[&Value], enabled: Enabled,
-              changed: &mut dyn FnMut(&mut Terminal, Change<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
-    let mut selector = Selector { models, ids: models.iter().map(|model| model_resolver::reference(model)).collect(), enabled,
-        items: Vec::new(), selected: 0, query: Editor::new(), unsaved: false };
+/// Returns whether `refreshed` said that there are newer models, for which `state` keeps what the selector shows.
+pub fn select(terminal: &mut Terminal, models: &[&Value], state: &mut State, refreshed: &mut dyn FnMut() -> bool,
+              changed: &mut dyn FnMut(&mut Terminal, Change<'_>) -> Result<(), &'static str>) -> Result<bool, &'static str> {
+    let mut query = Editor::new();
+    query.set_value(&state.query);
+    let mut selector = Selector { models, ids: models.iter().map(|model| model_resolver::reference(model)).collect(), enabled: state.enabled.take(),
+        items: Vec::new(), selected: 0, query, unsaved: state.unsaved, status: state.status.clone() };
     selector.refresh();
+    if let Some(id) = state.selected.take() { selector.selected = selector.items.iter().position(|item| item.id == id).unwrap_or(0); }
     if selector.enabled.is_some() { changed(terminal, Change::Session(selector.enabled.as_deref()))?; }
     loop {
+        if refreshed() {
+            state.selected = selector.items.get(selector.selected).map(|item| item.id.clone());
+            (state.unsaved, state.query, state.enabled) = (selector.unsaved, text(&selector.query), selector.enabled.take());
+            return Ok(true);
+        }
         let last = selector.items.len().saturating_sub(1);
-        let press = terminal.press_any(&selector)?;
+        let press = terminal.press_soon(&selector)?;
         let edited = match press {
-            Press::Cancel | Press::Closed => return Ok(()),
+            Press::None => continue,
+            Press::Cancel | Press::Closed => return Ok(false),
             Press::Clear => {
-                if text(&selector.query).is_empty() { return Ok(()); }
+                if text(&selector.query).is_empty() { return Ok(false); }
                 selector.query = Editor::new();
                 selector.refresh();
                 false
@@ -251,7 +284,7 @@ pub fn select(terminal: &mut Terminal, models: &[&Value], enabled: Enabled,
             }
         };
         if edited {
-            selector.unsaved = true;
+            (selector.unsaved, state.changed) = (true, true);
             selector.refresh();
             changed(terminal, Change::Session(selector.enabled.as_deref()))?;
         }

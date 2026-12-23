@@ -55,14 +55,28 @@ pub struct ModelSelector {
     current: Option<Value>,
     default: Option<Value>,
     selected: usize,
-    status: String,
+    status: Status,
+}
+
+/// How the lists are doing that a selector shows.
+#[derive(Clone)]
+pub enum Status { Refreshing, Refreshed, Problem(String) }
+
+impl Status {
+    pub fn text(&self) -> &str {
+        match self {
+            Status::Refreshing => "Refreshing model catalogs…",
+            Status::Refreshed => "Model catalogs refreshed.",
+            Status::Problem(problem) => problem,
+        }
+    }
 }
 
 impl ModelSelector {
     pub fn open(registry: &mut Registry, current: Option<&Value>, default: Option<&Value>, scope: &[Value]) -> Self {
         let status = match registry.reload_models() {
-            Ok(()) => String::from("Model catalogs refreshed."),
-            Err(error) => format!("Could not refresh model catalogs: {}", error),
+            Ok(()) => Status::Refreshed,
+            Err(error) => Status::Problem(format!("Could not refresh model catalogs: {}", error)),
         };
         let Value::Array(mut models) = registry.list() else { unreachable!() };
         models.retain(|model| {
@@ -75,15 +89,24 @@ impl ModelSelector {
     }
 
     pub fn from_models(mut models: Vec<Value>, current: Option<&Value>, default: Option<&Value>, scoped: Vec<Value>,
-        status: String) -> Self {
-        models.sort_by(|a, b| same_model(b, current).cmp(&same_model(a, current))
-            .then_with(|| same_model(b, default).cmp(&same_model(a, default)))
-            .then_with(|| field(a, "provider").cmp(&field(b, "provider"))));
+        status: Status) -> Self {
+        sort(&mut models, current, default);
         let mut selector = Self { models, use_scope: !scoped.is_empty(), scoped,
             query: String::new(), filtered: Vec::new(), current: current.cloned(), default: default.cloned(),
             selected: 0, status };
         selector.reset_selection();
         selector
+    }
+
+    /// Shows the models as a refresh left them. The selected one stays selected.
+    pub fn update(&mut self, mut models: Vec<Value>, scoped: Vec<Value>, status: Status) {
+        let selected = self.selected().cloned();
+        sort(&mut models, self.current.as_ref(), self.default.as_ref());
+        (self.models, self.scoped, self.status) = (models, scoped, status);
+        self.reset_selection();
+        if selected.is_none() { return; }
+        let index = self.filtered.iter().position(|&index| same_model(&self.active()[index], selected.as_ref()));
+        if let Some(index) = index { self.selected = index; }
     }
 
     fn active(&self) -> &[Value] {
@@ -133,15 +156,18 @@ impl ModelSelector {
         if self.filtered.len() > 10 {
             push(&format!("\x1b[2m  ({}/{})\x1b[22m", self.selected + 1, self.filtered.len()));
         }
-        if let Some(model) = self.selected() {
+        if let Status::Problem(problem) = &self.status {
+            for line in problem.split('\n') { push(&format!("\x1b[31m{}\x1b[39m", line)); }
+        } else if let Some(model) = self.selected() {
             push("");
             push(&format!("\x1b[2m  Model Name: {}\x1b[22m", field(model, "name").unwrap_or("")));
         } else {
             push("\x1b[2m  No matching models\x1b[22m");
         }
-        if !self.status.is_empty() {
-            push("");
-            push(&format!("\x1b[32m  {}\x1b[39m", self.status));
+        match self.status {
+            Status::Refreshing => { push(""); push(&format!("\x1b[2m  {}\x1b[22m", self.status.text())); }
+            Status::Refreshed => { push(""); push(&format!("\x1b[32m  {}\x1b[39m", self.status.text())); }
+            Status::Problem(_) => (),
         }
     }
 
@@ -209,9 +235,15 @@ impl ModelSelector {
                 if same_model(model, self.default.as_ref()) { " · default" } else { "" });
             rows.push(Value::Text(line.chars().take(width).collect()));
         }
-        rows.push(Value::Text(self.status.chars().take(width).collect()));
+        rows.push(Value::Text(self.status.text().chars().take(width).collect()));
         Value::Array(rows)
     }
+}
+
+fn sort(models: &mut [Value], current: Option<&Value>, default: Option<&Value>) {
+    models.sort_by(|a, b| same_model(b, current).cmp(&same_model(a, current))
+        .then_with(|| same_model(b, default).cmp(&same_model(a, default)))
+        .then_with(|| field(a, "provider").cmp(&field(b, "provider"))));
 }
 
 pub fn distinct_model_name<'a>(id: &str, name: &'a str) -> Option<&'a str> {

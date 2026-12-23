@@ -3,6 +3,8 @@
 // place of the bodies of the cases with the same names.
 import { execFile } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createServer, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify, stripVTControlCharacters as stripAnsi } from "node:util";
@@ -54,7 +56,7 @@ const blocking = `export default (pi) => pi.registerTool({ name: "block", label:
 const run = promisify(execFile);
 
 /** The release in a terminal, which types what the steps say. */
-async function terminal(spec: { files?: Record<string, string>; args?: string[]; steps: Array<Record<string, unknown>> }) {
+async function terminal(spec: { files?: Record<string, string>; args?: string[]; env?: Record<string, string | null>; steps: Array<Record<string, unknown>> }) {
     const state = Reflect.get(globalThis, Symbol.for("pi-rattle.simulation.case"));
     const binary = process.env.PI_RATTLE_RELEASE;
     if (!state || !binary) throw new Error("Native interactive fixture unavailable");
@@ -63,6 +65,33 @@ async function terminal(spec: { files?: Record<string, string>; args?: string[];
     state.sessions.push({ operations: 1, replies: new Set(["interactive.run"]) });
     return JSON.parse(stdout) as { raw: string; parts: string[]; entries: Entry[]; files: Record<string, string>; root: string };
 }
+
+/** A server of model lists in place of pi.dev. `answer` hears of each request, by its number. */
+async function modelLists<T>(answer: (response: ServerResponse, count: number) => void, use: (env: Record<string, string | null>, seen: { requests: number; abortedAt: number }) => Promise<T>) {
+    const seen = { requests: 0, abortedAt: 0 };
+    const server = createServer((request, response) => {
+        seen.requests++;
+        response.on("close", () => { if (!response.writableFinished) seen.abortedAt = Date.now(); });
+        answer(response, seen.requests);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+        return await use({ PI_OFFLINE: null, OPENAI_API_KEY: "key", PI_RATTLE_CATALOG_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}` }, seen);
+    } finally {
+        server.closeAllConnections();
+        server.close();
+    }
+}
+
+const refreshedList = (response: ServerResponse) => {
+    response.writeHead(200, { "last-modified": "Fri, 01 Jan 2100 10:20:30 GMT" });
+    response.end(JSON.stringify([{ id: "refreshed", name: "Refreshed", api: "openai-completions", baseUrl: "http://127.0.0.1:9/v1", reasoning: false, input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100 }]));
+};
+/** Refuses the refresh of the start, after which the list is still to be loaded, and leaves later ones open. */
+const laterStalls = (response: ServerResponse, count: number) => {
+    if (count === 1) response.writeHead(400).end();
+};
 
 /** The text of a session file with one reply. */
 const savedSession = (content: unknown[]) => [
@@ -832,5 +861,40 @@ export const native = {
         await prompt(rpc, "start");
         expect((await rpc.send({ type: "get_tools" })).data?.active).toEqual([]);
         expect(requestTools(rpc.requests[0])).toEqual([]);
+    },
+    async "renders cached models immediately and updates after background refresh"() {
+        await modelLists((response) => { setTimeout(() => refreshedList(response), 2500); }, async (env) => {
+            const { parts } = await terminal({ env, steps: [{ wait: "demo" }, { send: "/scoped-models\r" }, { wait: "Refreshing model catalogs…" }, { idle: 0.3 },
+                { send: "refreshed" }, { wait: "Model catalogs refreshed." }, { wait: "Model Name: Refreshed" }, { idle: 0.3 }] });
+            expect(parts[1]).toContain("demo");
+            expect(parts[1]).toContain("Refreshing model catalogs…");
+            expect(parts[1]).not.toContain("refreshed");
+            expect(parts[2]).toContain("Model catalogs refreshed.");
+        });
+    },
+    async "cancels the background refresh when the selector closes"() {
+        await modelLists(laterStalls, async (env, seen) => {
+            await terminal({ env, steps: [{ wait: "demo" }, { idle: 1 }, { send: "/scoped-models\r" }, { wait: "Refreshing model catalogs…" }, { idle: 0.5 }, { send: "\u001b" }, { idle: 1.5 },
+                { send: "/session\r" }, { wait: "Session" }, { idle: 1 }] });
+            expect(seen.requests).toBe(2);
+            // Long before the program ended.
+            expect(Date.now() - seen.abortedAt).toBeGreaterThan(1000);
+        });
+    },
+    async "matches the availability snapshot without starting a catalog refresh"() {
+        await modelLists(laterStalls, async (env, seen) => {
+            const { parts } = await terminal({ env, steps: [{ wait: "demo" }, { idle: 1 }, { send: "/model fixture/other\r" }, { wait: "Model: other" }, { idle: 0.3 }] });
+            expect(seen.requests).toBe(1);
+            expect(parts[1]).not.toContain("Refreshing");
+        });
+    },
+    async "uses a caller-owned deadline only after a cache miss"() {
+        await modelLists(laterStalls, async (env, seen) => {
+            const { parts } = await terminal({ env, steps: [{ wait: "demo" }, { idle: 1 }, { send: "/model not-cached\r" }, { wait: "Refreshing model catalogs…" }, { idle: 7.5 },
+                { wait: "Could not refresh openai; searching cached models." }, { wait: "No matching models" }] });
+            // One at the start, three attempts of the command, and the first of the selector that opens without a match.
+            expect(seen.requests).toBe(5);
+            expect(parts[1]).toContain("Refreshing model catalogs…");
+        });
     },
 };

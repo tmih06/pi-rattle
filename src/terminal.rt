@@ -1700,13 +1700,15 @@ impl Terminal {
         self.settled = Settled::default();
     }
 
-    pub fn select_model(&mut self, selector: &mut ModelSelector, initial_query: &str)
+    /// Lets the user choose a model, and whether to save it as the default. `refresh` can change the models meanwhile.
+    pub fn select_model(&mut self, selector: &mut ModelSelector, initial_query: &str, refresh: &mut dyn FnMut(&mut ModelSelector))
         -> Result<Option<(Value, bool)>, &'static str> {
         let mut query = Editor::new();
         query.set_value(initial_query);
         loop {
             let rendered = String::from_utf8_lossy(&query.bytes);
             selector.set_query(rendered.as_ref());
+            refresh(selector);
             let input = Input { prompt: "> ", value: rendered.as_ref(),
                 cursor: String::from_utf8_lossy(&query.bytes[..query.cursor]).len(),
                 placeholder: "", placeholder_style: None };
@@ -2133,6 +2135,9 @@ impl Terminal {
         if self.live && self.drawn.elapsed().as_millis() >= REDRAW { self.poll_redraw()?; }
         Ok(())
     }
+
+    /// Shows the prompt while a command works that takes a moment.
+    pub fn show_empty_prompt(&mut self) -> Result<(), &'static str> { self.render_controls(Some(("", 0)), None) }
 
     pub fn poll_redraw(&mut self) -> Result<(), &'static str> {
         if self.stale { self.render(None)?; }
@@ -2794,65 +2799,70 @@ impl Terminal {
     /// Waits for a key as `press` does, but tells Ctrl+C from Escape.
     pub fn press_any(&mut self, selector: &dyn Component) -> Result<Press, &'static str> {
         loop {
-            self.render_controls(None, Some(selector))?;
-            if Self::signal() != 0 { return Ok(Press::Closed); }
-            let mut byte = 0;
-            match self.read_byte(&mut byte) {
-                0 if self.escape.as_slice() == b"\x1b" => {
-                    self.escape.clear();
-                    self.name_key(b"\x1b");
-                    return Ok(Press::Cancel);
-                }
-                0 => continue,
-                1 => (),
-                -2 => { self.lost = true; return Ok(Press::Closed); }
-                _ if Self::signal() != 0 => return Ok(Press::Closed),
-                _ => return Err("Could not read from terminal"),
-            }
-            if !self.escape.is_empty() || byte == 27 {
-                if !self.push_escape(byte) { continue; }
-                let input = self.escape.clone();
-                self.name_key(&input);
-                if self.escape.as_slice() == b"\x1b[Z" {
-                    self.escape.clear();
-                    return Ok(Press::BackTab);
-                }
-                if matches!(self.escape.as_slice(), b"\x1b[1;3A" | b"\x1b[1;3B") {
-                    let up = self.escape.ends_with(b"A");
-                    self.escape.clear();
-                    return Ok(Press::Move(up));
-                }
-                let control = std::str::from_utf8(&self.escape).ok().and_then(|text| text.strip_prefix("\x1b[")?.strip_suffix("u")?
-                    .split_once(";5")?.0.parse::<u8>().ok()).filter(|code| (97..=122).contains(code));
-                if let Some(code) = control {
-                    self.escape.clear();
-                    return Ok(match code { b'c' => Press::Clear, _ => Press::Control(code) });
-                }
-                match self.take_selector_sequence()? {
-                    Some(Sequence::Cancel) => return Ok(Press::Cancel),
-                    Some(Sequence::Clear) => return Ok(Press::Clear),
-                    Some(Sequence::Submit | Sequence::Text('\n')) => return Ok(Press::Submit),
-                    Some(Sequence::Tab) => return Ok(Press::Tab),
-                    Some(Sequence::Page(up, _)) => return Ok(Press::Page(up)),
-                    Some(Sequence::Edit(Key::Up)) => return Ok(Press::Up),
-                    Some(Sequence::Edit(Key::Down)) => return Ok(Press::Down),
-                    Some(Sequence::Edit(key)) => return Ok(Press::Edit(key)),
-                    Some(Sequence::Text(ch)) if !ch.is_control() => return Ok(Press::Text(ch)),
-                    _ if self.pressed.is_some() => return Ok(Press::Other),
-                    _ => continue,
-                }
-            }
-            self.name_key(&[byte]);
-            return Ok(match byte {
-                3 => Press::Clear,
-                9 => Press::Tab,
-                10 | 13 => Press::Submit,
-                8 | 127 => Press::Edit(Key::Backspace),
-                1..=26 => Press::Control(byte + 96),
-                32..=126 | 128..=255 => Press::Byte(byte),
-                _ => match control_key(byte) { Some(key) => Press::Edit(key), None => continue },
-            });
+            match self.press_soon(selector)? { Press::None => (), press => return Ok(press) }
         }
+    }
+
+    /// Waits for a key only shortly and gives `Press::None` if none came.
+    pub fn press_soon(&mut self, selector: &dyn Component) -> Result<Press, &'static str> {
+        self.render_controls(None, Some(selector))?;
+        if Self::signal() != 0 { return Ok(Press::Closed); }
+        let mut byte = 0;
+        match self.read_byte(&mut byte) {
+            0 if self.escape.as_slice() == b"\x1b" => {
+                self.escape.clear();
+                self.name_key(b"\x1b");
+                return Ok(Press::Cancel);
+            }
+            0 => return Ok(Press::None),
+            1 => (),
+            -2 => { self.lost = true; return Ok(Press::Closed); }
+            _ if Self::signal() != 0 => return Ok(Press::Closed),
+            _ => return Err("Could not read from terminal"),
+        }
+        if !self.escape.is_empty() || byte == 27 {
+            if !self.push_escape(byte) { return Ok(Press::None); }
+            let input = self.escape.clone();
+            self.name_key(&input);
+            if self.escape.as_slice() == b"\x1b[Z" {
+                self.escape.clear();
+                return Ok(Press::BackTab);
+            }
+            if matches!(self.escape.as_slice(), b"\x1b[1;3A" | b"\x1b[1;3B") {
+                let up = self.escape.ends_with(b"A");
+                self.escape.clear();
+                return Ok(Press::Move(up));
+            }
+            let control = std::str::from_utf8(&self.escape).ok().and_then(|text| text.strip_prefix("\x1b[")?.strip_suffix("u")?
+                .split_once(";5")?.0.parse::<u8>().ok()).filter(|code| (97..=122).contains(code));
+            if let Some(code) = control {
+                self.escape.clear();
+                return Ok(match code { b'c' => Press::Clear, _ => Press::Control(code) });
+            }
+            match self.take_selector_sequence()? {
+                Some(Sequence::Cancel) => return Ok(Press::Cancel),
+                Some(Sequence::Clear) => return Ok(Press::Clear),
+                Some(Sequence::Submit | Sequence::Text('\n')) => return Ok(Press::Submit),
+                Some(Sequence::Tab) => return Ok(Press::Tab),
+                Some(Sequence::Page(up, _)) => return Ok(Press::Page(up)),
+                Some(Sequence::Edit(Key::Up)) => return Ok(Press::Up),
+                Some(Sequence::Edit(Key::Down)) => return Ok(Press::Down),
+                Some(Sequence::Edit(key)) => return Ok(Press::Edit(key)),
+                Some(Sequence::Text(ch)) if !ch.is_control() => return Ok(Press::Text(ch)),
+                _ if self.pressed.is_some() => return Ok(Press::Other),
+                _ => return Ok(Press::None),
+            }
+        }
+        self.name_key(&[byte]);
+        return Ok(match byte {
+            3 => Press::Clear,
+            9 => Press::Tab,
+            10 | 13 => Press::Submit,
+            8 | 127 => Press::Edit(Key::Backspace),
+            1..=26 => Press::Control(byte + 96),
+            32..=126 | 128..=255 => Press::Byte(byte),
+            _ => match control_key(byte) { Some(key) => Press::Edit(key), None => return Ok(Press::None) },
+        });
     }
 
     fn take_selector_sequence(&mut self) -> Result<Option<Sequence>, &'static str> {
@@ -2924,6 +2934,7 @@ pub enum Press {
     Up, Down, Page(bool), Submit, Cancel, Clear, Tab, BackTab, Move(bool), Control(u8), Edit(Key), Text(char), Byte(u8), Closed,
     /// A key without a use of its own, for `Terminal::pressed`.
     Other,
+    None,
 }
 
 impl Press {

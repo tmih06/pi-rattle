@@ -4,8 +4,9 @@ use crate::agent::{LiveTransport, Session};
 use crate::cli::Args;
 use crate::autocomplete::Argument;
 use crate::model_catalog::{self, Catalog};
+use crate::remote_catalog::Refresh;
 use crate::model_resolver;
-use crate::model_selector::same_model;
+use crate::model_selector::{same_model, Status};
 use crate::codemode_section;
 use crate::scoped_models::Change;
 use crate::extension_host::{Extended, Sent};
@@ -378,6 +379,39 @@ pub fn current_catalog(args: &Args<'_>, agent_dir: &PathBuf, params: &Value) -> 
     Ok(catalog)
 }
 
+/// Starts to load newer model lists, for all providers with a key or for one of them, unless the program stays off the network.
+fn refresh_catalogs(args: &Args<'_>, agent_dir: &PathBuf, catalog: &Catalog, only: Option<&str>) -> Refresh {
+    if args.has("--offline") || env::var("PI_OFFLINE").is_ok() { return Refresh::none(); }
+    Refresh::start(agent_dir, catalog, only, false)
+}
+
+/// How a selector shows what a refresh came to.
+fn refresh_status(catalog: &Catalog, problem: Option<String>) -> Status {
+    match problem {
+        Some(problem) => Status::Problem(problem),
+        None if catalog.errors.is_empty() => Status::Refreshed,
+        None => Status::Problem(catalog.errors.join("\n\n")),
+    }
+}
+
+/// The model to start with after `done`, the first sign-in, and what to say once it is chosen. Without one, says why.
+fn first_model(terminal: &mut Terminal, catalog: &Catalog, provider: &str, done: &str, agent_dir: &PathBuf)
+    -> Result<Option<(Value, String)>, &'static str> {
+    let file = agent_dir.join("auth.json").to_string_lossy().into_owned();
+    let models: Vec<&Value> = catalog.available().into_iter().filter(|model| field(model, "provider") == Some(provider)).collect();
+    let problem = match catalog.default_id(provider) {
+        None => format!("no default model is configured for provider \"{}\"", provider),
+        Some(_) if models.is_empty() => String::from("no models are available for that provider"),
+        Some(id) => match models.iter().find(|model| field(model, "id") == Some(id)) {
+            None => format!("its default model \"{}\" is not available", id),
+            Some(model) => return Ok(Some(((*model).clone(), format!("{}. Selected {}. Credentials saved to {}", done, id, file)))),
+        },
+    };
+    terminal.status(format!("{}. Credentials saved to {}", done, file), StatusKind::Replace)?;
+    terminal.status(format!("{}, but {}. Use /model to select a model.", done, problem), StatusKind::Error)?;
+    Ok(None)
+}
+
 /// The next model to use and its thinking level if the scope names one. `scoped` limits the models if it is not empty.
 fn cycle_model(catalog: &Catalog, scoped: &[Value], current: &Value, forward: bool) -> Option<(Value, Option<String>)> {
     let available = catalog.available();
@@ -691,6 +725,19 @@ pub struct PrintTransport<'b> {
     status_error: Option<String>,
     status_running: bool,
     manual_compaction: bool,
+    /// The refresh of all model lists in the background, and that of a provider that was just signed in to.
+    catalogs: Option<Refresh>,
+    signing_in: Option<Completion>,
+}
+
+/// A sign-in whose provider's model list is still loading.
+struct Completion {
+    refresh: Refresh,
+    provider: String,
+    /// What was done, such as "Saved API key for OpenAI".
+    done: String,
+    /// Whether the first model is chosen once the list is there.
+    deferred: bool,
 }
 
 pub struct RpcInput {
@@ -1527,7 +1574,7 @@ fn open_agent<'b>(args: &'b Args<'b>, agent_dir: &'b PathBuf, params: Value, set
         extension_names: Vec::new(), all_tools: Vec::new(), active_tools: Vec::new(), json_output, rpc: None, interactive: false,
         screen: None, waiting: Default::default(), deferred: VecDeque::new(), resources: None, kept: Vec::new(), ledger: None,
         retrying: false, compacting: false, leaving: false, manual_compaction: false,
-        program_status: None, status_session_name: String::new(), status_error: None, status_running: false };
+        program_status: None, status_session_name: String::new(), status_error: None, status_running: false, catalogs: None, signing_in: None };
     Ok((session, model, transport))
 }
 
@@ -2067,6 +2114,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             transport.tell_session(Some(terminal), journal, "session_start", if opened.is_some() { "resume" } else { "startup" },
                 opened.as_ref().and_then(|switch| switch.previous.as_deref()))?;
             show_resources(terminal, &transport, &current_settings, &[])?;
+            transport.catalogs = Some(refresh_catalogs(args, agent_dir, &current_catalog(args, agent_dir, &transport.params)?, None));
         }
         let mut job = opened.and_then(|switch| switch.job);
         let mut outcome = job.is_some().then(|| cancelled(false));
@@ -2153,7 +2201,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 terminal.set_arguments("thinking", models::available_thinking_levels(Some(&model), None).into_iter()
                     .map(|level| argument(level, String::from(level), String::new())).collect());
                 let deferred = action.is_some();
-                terminal.view.due = transport.next_due();
+                let refreshing = (transport.catalogs.is_some() || transport.signing_in.is_some()).then(|| Instant::now() + Duration::from_millis(100));
+                terminal.view.due = transport.next_due().into_iter().chain(refreshing).min();
                 let action = if signed_in.is_some() { Some(Action::Command("/model")) } else {
                     match action { Some(action) => Some(action), None => terminal.input()? }
                 };
@@ -2165,6 +2214,24 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                             _ => {
                                 transport.refresh_mcp_on(Some(terminal));
                                 transport.wake_extensions(Some(terminal), None);
+                                if transport.catalogs.as_mut().and_then(Refresh::poll).is_some() {
+                                    transport.catalogs = None;
+                                    know_models(terminal, &current_catalog(args, agent_dir, &transport.params)?, &scoped);
+                                }
+                                if let Some(outcome) = transport.signing_in.as_mut().and_then(|completion| completion.refresh.poll()) {
+                                    let Some(Completion { provider, done, deferred, .. }) = transport.signing_in.take() else { continue; };
+                                    if outcome.timed_out {
+                                        terminal.status(format!("{}, but its model catalog refresh timed out; using cached models.", done), StatusKind::Warning)?;
+                                    } else if !outcome.errors.is_empty() {
+                                        terminal.status(format!("{}, but its model catalog could not be refreshed; using cached models.", done), StatusKind::Warning)?;
+                                    }
+                                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
+                                    know_models(terminal, &catalog, &scoped);
+                                    // A model that was chosen meanwhile stays.
+                                    if deferred && matches!(model, Value::Null) {
+                                        signed_in = first_model(terminal, &catalog, &provider, &done, agent_dir)?;
+                                    }
+                                }
                             }
                         }
                         transport.settle(journal)?;
@@ -2302,21 +2369,51 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 }
                 if command == "/model" || command.starts_with("/model ") {
                     let query = command.strip_prefix("/model ").unwrap_or("").trim();
-                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
-                    let available = catalog.available();
+                    let mut catalog = current_catalog(args, agent_dir, &transport.params)?;
                     let (by_cycling, level) = cycled.map_or((None, None), |(model, level)| (Some(model), level));
                     let cycled = by_cycling.is_some();
                     let (by_sign_in, notice) = signed_in.take().map_or((None, None), |(model, notice)| (Some(model), Some(notice)));
-                    let known = if scoped.is_empty() { available.clone() } else { scoped_models(&scoped) };
-                    let exact = by_cycling.or_else(|| model_resolver::exact(query, &known).cloned());
+                    let find = |catalog: &Catalog| {
+                        let known = if scoped.is_empty() { catalog.available() } else { scoped_models(&scoped) };
+                        model_resolver::exact(query, &known).cloned()
+                    };
+                    let mut exact = by_cycling.or_else(|| find(&catalog));
+                    if exact.is_none() && by_sign_in.is_none() && !query.is_empty() && scoped.is_empty() {
+                        terminal.status(String::from("Refreshing model catalogs…"), StatusKind::Replace)?;
+                        let mut refresh = transport.catalogs.take().unwrap_or_else(|| refresh_catalogs(args, agent_dir, &catalog, None));
+                        let outcome = loop {
+                            if let Some(outcome) = refresh.poll() { break outcome; }
+                            terminal.show_empty_prompt()?;
+                            std::thread::sleep(Duration::from_millis(50));
+                        };
+                        if let Some(problem) = outcome.problem("searching cached models") { terminal.status(problem, StatusKind::Warning)?; }
+                        catalog = current_catalog(args, agent_dir, &transport.params)?;
+                        know_models(terminal, &catalog, &scoped);
+                        exact = find(&catalog);
+                    }
                     let selection = if let Some(model) = by_sign_in { Some((model, true)) } else if let Some(model) = exact { Some((model, false)) } else {
-                        if !query.is_empty() && scoped.is_empty() {
-                            terminal.status(String::from("Refreshing model catalogs…"), StatusKind::Replace)?;
+                        let models = |catalog: &Catalog| catalog.available().into_iter().cloned().collect::<Vec<_>>();
+                        let mut selector = crate::model_selector::ModelSelector::from_models(models(&catalog), Some(&footer_model), Some(&default_model),
+                            scoped_models(&scoped).into_iter().cloned().collect(), Status::Refreshing);
+                        // The one from the start goes on when the selector closes first.
+                        let at_start = transport.catalogs.is_some();
+                        let mut refresh = Some(transport.catalogs.take().unwrap_or_else(|| refresh_catalogs(args, agent_dir, &catalog, None)));
+                        let mut newer = None;
+                        let selection = terminal.select_model(&mut selector, query, &mut |selector| {
+                            let Some(outcome) = refresh.as_mut().and_then(Refresh::poll) else { return; };
+                            refresh = None;
+                            let Ok(catalog) = current_catalog(args, agent_dir, &transport.params) else { return; };
+                            let scoped = scoped_models(&scoped).into_iter().map(|model|
+                                catalog.model(field(model, "provider").unwrap_or(""), field(model, "id").unwrap_or("")).unwrap_or(model).clone()).collect();
+                            selector.update(models(&catalog), scoped, refresh_status(&catalog, outcome.counted_problem()));
+                            newer = Some(catalog);
+                        })?;
+                        if at_start { transport.catalogs = refresh; }
+                        if let Some(newer) = newer {
+                            catalog = newer;
+                            know_models(terminal, &catalog, &scoped);
                         }
-                        let mut selector = crate::model_selector::ModelSelector::from_models(
-                            available.into_iter().cloned().collect(), Some(&footer_model), Some(&default_model),
-                            scoped_models(&scoped).into_iter().cloned().collect(), String::from("Model catalogs refreshed."));
-                        terminal.select_model(&mut selector, query)?
+                        selection
                     };
                     if let Some((selected, persist)) = selection {
                         let mut params = match model_params(&catalog, &selected, "", journal.id()) {
@@ -2407,23 +2504,36 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     continue;
                 }
                 if command == "/scoped-models" {
-                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
-                    let models = catalog.available();
-                    let patterns: Vec<&str> = match json::get(&current_settings, "enabledModels") {
-                        Some(Value::Array(names)) => names.iter().filter_map(json::text).collect(),
+                    let mut catalog = current_catalog(args, agent_dir, &transport.params)?;
+                    let patterns: Vec<String> = match json::get(&current_settings, "enabledModels") {
+                        Some(Value::Array(names)) => names.iter().filter_map(json::text).map(String::from).collect(),
                         _ => Vec::new(),
                     };
-                    let enabled = if !scoped.is_empty() { Some(scoped_models(&scoped).into_iter().map(model_resolver::reference).collect()) }
-                        else if patterns.is_empty() { None } else {
-                            let (found, warnings) = model_resolver::scope(&patterns, &models);
+                    let configured = |models: &[&Value]| {
+                        if patterns.is_empty() { None } else {
+                            let patterns: Vec<&str> = patterns.iter().map(String::as_str).collect();
+                            let (found, warnings) = model_resolver::scope(&patterns, models);
                             let mut ids: Vec<String> = found.iter().map(|found| model_resolver::reference(&found.model)).collect();
                             for pattern in warnings.into_iter().filter_map(|(_, pattern)| pattern) {
                                 if !ids.contains(&pattern) { ids.push(pattern); }
                             }
                             Some(ids)
-                        };
+                        }
+                    };
+                    let limited = !scoped.is_empty();
+                    let enabled = if limited { Some(scoped_models(&scoped).into_iter().map(model_resolver::reference).collect()) }
+                        else { configured(&catalog.available()) };
                     let mut saved = None;
-                    crate::scoped_models::select(terminal, &models, enabled, &mut |terminal, change| {
+                    let mut shown = crate::scoped_models::State::new(enabled);
+                    let at_start = transport.catalogs.is_some();
+                    let mut refresh = Some(transport.catalogs.take().unwrap_or_else(|| refresh_catalogs(args, agent_dir, &catalog, None)));
+                    loop {
+                    let models = catalog.available();
+                    let mut ended = None;
+                    let again = crate::scoped_models::select(terminal, &models, &mut shown, &mut || {
+                        ended = refresh.as_mut().and_then(Refresh::poll);
+                        ended.is_some()
+                    }, &mut |terminal, change| {
                         match change {
                             Change::Session(enabled) => {
                                 scoped = crate::scoped_models::scope(enabled, &models);
@@ -2444,6 +2554,14 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         }
                         Ok(())
                     })?;
+                    let Some(outcome) = ended.filter(|_| again) else { break; };
+                    refresh = None;
+                    catalog = current_catalog(args, agent_dir, &transport.params)?;
+                    if !shown.changed && !limited { shown.enabled = configured(&catalog.available()); }
+                    shown.status = outcome.problem("showing cached models").map_or(Status::Refreshed, Status::Problem);
+                    know_models(terminal, &catalog, &scoped);
+                    }
+                    if at_start { transport.catalogs = refresh; }
                     if let (Some(saved), Value::Object(fields)) = (saved, &mut current_settings) {
                         fields.retain(|(name, _)| name != "enabledModels");
                         if let Some(names) = saved { fields.push((String::from("enabledModels"), names)); }
@@ -2608,29 +2726,22 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     let catalog = current_catalog(args, agent_dir, &transport.params)?;
                     know_models(terminal, &catalog, &scoped);
                     let done = format!("Saved API key for {}", provider.name);
-                    let file = agent_dir.join("auth.json").to_string_lossy().into_owned();
-                    let mut problem = None;
-                    if matches!(model, Value::Null) {
-                        let models: Vec<&Value> = catalog.available().into_iter()
-                            .filter(|model| field(model, "provider") == Some(provider.id.as_str())).collect();
-                        match catalog.default_id(&provider.id) {
-                            None => problem = Some(format!("no default model is configured for provider \"{}\"", provider.id)),
-                            Some(_) if models.is_empty() => problem = Some(String::from("no models are available for that provider")),
-                            Some(id) => match models.iter().find(|model| field(model, "id") == Some(id)) {
-                                None => problem = Some(format!("its default model \"{}\" is not available", id)),
-                                Some(model) => {
-                                    signed_in = Some(((*model).clone(), format!("{}. Selected {}. Credentials saved to {}", done, id, file)));
-                                    continue;
-                                }
-                            },
+                    let refresh = refresh_catalogs(args, agent_dir, &catalog, Some(&provider.id));
+                    let first = matches!(model, Value::Null);
+                    let deferred = first && catalog.default_id(&provider.id).is_some_and(|id|
+                        !catalog.available().iter().any(|model| field(model, "provider") == Some(provider.id.as_str()) && field(model, "id") == Some(id)));
+                    if deferred {
+                        let file = agent_dir.join("auth.json");
+                        terminal.status(format!("{}. Credentials saved to {}. Refreshing model catalog…", done, file.to_string_lossy()), StatusKind::Replace)?;
+                    } else if first {
+                        signed_in = first_model(terminal, &catalog, &provider.id, &done, agent_dir)?;
+                    } else {
+                        if field(&model, "provider") == Some(provider.id.as_str()) {
+                            renew_key(args, agent_dir, &model, &thinking, journal, &mut transport.params)?;
                         }
-                    } else if field(&model, "provider") == Some(provider.id.as_str()) {
-                        renew_key(args, agent_dir, &model, &thinking, journal, &mut transport.params)?;
+                        terminal.status(format!("{}. Credentials saved to {}", done, agent_dir.join("auth.json").to_string_lossy()), StatusKind::Replace)?;
                     }
-                    terminal.status(format!("{}. Credentials saved to {}", done, file), StatusKind::Replace)?;
-                    if let Some(problem) = problem {
-                        terminal.status(format!("{}, but {}. Use /model to select a model.", done, problem), StatusKind::Error)?;
-                    }
+                    transport.signing_in = Some(Completion { refresh, provider: provider.id, done, deferred });
                     continue;
                 }
                 if command == "/trust" {
@@ -3384,6 +3495,7 @@ fn run_rpc<'b>(args: &'b Args<'b>, session: &mut Session, mut model: Value, tran
     if let Some(rpc) = transport.rpc.as_mut() { rpc.starting = true; }
     transport.tell_session(None, journal, "session_start", "startup", None)?;
     if let Some(rpc) = transport.rpc.as_mut() { rpc.starting = false; }
+    transport.catalogs = Some(refresh_catalogs(args, agent_dir, &current_catalog(args, agent_dir, &transport.params)?, None));
     let mut sections = refresh_tools(session, transport)?;
     let mut scoped = take_list(&mut transport.params, "scopedModels");
     take_list(&mut transport.params, "startupWarnings");

@@ -33,6 +33,9 @@ class Server(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Provider)
         self.requests = queue.Queue()
         self.chunks = queue.Queue()
+        # Model lists by provider, as status and models. A list waits for its turn until the scenario releases it.
+        self.catalogs = {}
+        self.released = threading.Semaphore(0)
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
 
@@ -40,6 +43,20 @@ class Provider(http.server.BaseHTTPRequestHandler):
     """Streams what the scenario puts in `chunks`, up to END. A number is the status of a refusal."""
 
     def do_GET(self):
+        if self.path.startswith("/api/models/providers/"):
+            status, models = self.server.catalogs.get(self.path.split("/")[-1].split("?")[0], (404, []))
+            if status == 200:
+                self.server.released.acquire(timeout=30)
+            body = json.dumps(models).encode()
+            self.send_response(status)
+            self.send_header("Last-Modified", "Fri, 01 Jan 2100 10:20:30 GMT")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:  # The program gave up waiting.
+                pass
+            return
         origin = f"http://127.0.0.1:{self.server.server_port}"
         known = self.path == "/.well-known/oauth-authorization-server"
         body = json.dumps({"issuer": origin, "authorization_endpoint": f"{origin}/authorize", "token_endpoint": f"{origin}/token",
@@ -155,6 +172,12 @@ class Screen:
         env.update(scenario.get("environment", {}))
         env.update(TERM="xterm-256color", NO_COLOR="1", PI_OFFLINE="1", PI_CODING_AGENT_DIR=str(agent), HOME=str(directory),
                    SHELL="/bin/bash", PI_PACKAGE_DIR=str(pi_root / "packages/coding-agent"))
+        if "catalogs" in scenario:
+            self.server.catalogs = scenario["catalogs"]
+            del env["PI_OFFLINE"]
+            env.update(PI_RATTLE_CATALOG_URL=f"http://127.0.0.1:{self.server.server_port}", PI_SKIP_VERSION_CHECK="1")
+            if self.name == "Pi":
+                command = [command[0], "--import", str(root / "tests/catalog-preload.mjs"), *command[1:]]
         extensions = []
         for index, extension in enumerate(scenario.get("extensions", [])):
             path = pi_root / "packages/coding-agent/examples/extensions" / extension
@@ -246,6 +269,9 @@ class Screen:
                 if values[0]:
                     frames.append(self.snapshot())
                 os.killpg(self.child.pid, signal.SIGCONT)
+            elif kind == "release":
+                for _ in range(values[0]):
+                    self.server.released.release()
             elif kind == "sleep":
                 self.pump(values[0])
             elif kind == "screen":
@@ -280,6 +306,12 @@ MODELS = [
 ]
 FILES = ["src/main.ts", "src/lib/main.test.ts", "src/app/[slug]/page.ts", "docs/read me.md", "docs/日本語.md", "README.md", "Makefile", "!date",
          ".hidden/main.txt", "node_modules/main/index.js", ".gitignore"]
+
+
+def listed(id, **changes):
+    """A model as pi.dev lists it."""
+    return {"id": id, "name": f"Name of {id}", "api": "openai-completions", "baseUrl": "http://127.0.0.1:9/v1", "reasoning": False, "input": ["text"],
+            "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0}, "contextWindow": 1000, "maxTokens": 100, **changes}
 
 
 def after_each(*keys):
@@ -446,6 +478,18 @@ SCENARIOS = {
           for step in (("type", key), ("sleep", 0.3), ("screen",))],
         ("type", "\x1b"), ("sleep", 0.3), ("screen",), ("type", "\x10"), ("sleep", 0.3), ("screen",),
     ]},
+    "newer model lists": {**BUILTIN, "catalogs": {"openai": (200, [listed("gpt-6.2-new"), listed("gpt-6.2-sol", name="Another name")]), "xai": (200, [listed("grok-new")])}, "steps": [
+        *after_each("/model\r"), ("release", 1), *after_each("\x1b[B", "\t"), ("release", 1), ("wait", "refreshed."), ("screen",), *after_each("new", "\x1b")]},
+    "newer models to cycle through": {**BUILTIN, "arguments": ["--model", "demo"], "ready": "demo", "catalogs": {"openai": (200, [listed("aaa-new")])}, "steps": [
+        *after_each("/scoped-models\r", "\x1b[B\x1b[B\r"), ("release", 1), ("wait", "refreshed."), ("screen",), *after_each("aaa", "\x1b")]},
+    "a model that only a newer list has": {**BUILTIN, "arguments": ["--model", "demo"], "ready": "demo", "catalogs": {"openai": (200, [listed("aaa-new")])}, "steps": [
+        ("type", "/model aaa-new\r"), ("wait", "Refreshing"), ("screen",), ("release", 1), ("wait", "Model: aaa-new"), ("screen",), *after_each("/model aaa\r", "\x1b")]},
+    "model lists that fail": {**BUILTIN, "arguments": ["--model", "demo"], "ready": "demo", "catalogs": {"openai": (503, [])}, "steps": [
+        ("sleep", 1), ("type", "/model\r"), ("wait", "Could not"), ("screen",), *after_each("\x1b"), ("type", "/scoped-models\r"), ("wait", "Could not"), ("screen",),
+        *after_each("\x1b"), ("type", "/model nothing-like-it\r"), ("wait", "searching"), ("sleep", 0.5), ("screen",)]},
+    "signing in while the lists are down": {"catalogs": {"openai": (500, []), "groq": (404, [])}, "steps": [
+        ("type", "/login openai\r"), ("sleep", 0.3), ("type", "\x1b[B\r"), ("sleep", 0.3), ("type", "secret\r"), ("wait", "using cached"), ("screen",),
+        ("type", "/login groq\r"), ("sleep", 0.3), ("type", "\r"), ("sleep", 0.3), *after_each("secret\r")]},
     "saved models that are gone": {"settings": {"enabledModels": ["fixture/demo", "fixture/gone:high", "fixture/oth*"]}, "steps": [
         ("screen",), ("type", "/scoped-models\r"), ("wait", "catalogs refreshed"), ("screen",), ("type", "\x1b[A"), ("sleep", 0.3), ("screen",),
         ("type", "\r"), ("sleep", 0.3), ("screen",), ("type", "\x1b"), ("sleep", 0.3), ("type", "\x10"), ("sleep", 0.3), ("screen",),

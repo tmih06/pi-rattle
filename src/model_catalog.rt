@@ -15,7 +15,7 @@ use std::vec::Vec;
 
 type Fields = Vec<(String, Value)>;
 
-/// Three lines for each built-in provider: what it is, its chat models, and its image and decision models.
+/// When the list was made, then three lines for each built-in provider: what it is, its chat models, and its image and decision models.
 const BUILTIN: &str = include_str!("model_catalog.jsonl");
 
 pub struct Catalog {
@@ -84,11 +84,12 @@ impl Catalog {
     /// The built-in models with the user's changes to them and those of extensions, `added` by their provider's name.
     pub fn load(agent_dir: &PathBuf, added: Option<&Value>) -> Result<Self, &'static str> {
         let credentials = Value::Object(storage::read(&agent_dir.join("auth.json"), true)?);
+        let store = crate::remote_catalog::read_store(agent_dir);
         let file = agent_dir.join("models.json");
         let mut catalog = match storage::read(&file, true) {
-            Ok(config) => Self::new(&Value::Object(config), credentials),
+            Ok(config) => Self::with_store(&Value::Object(config), credentials, &store),
             Err(error) => {
-                let mut catalog = Self::new(&Value::Null, credentials);
+                let mut catalog = Self::with_store(&Value::Null, credentials, &store);
                 catalog.errors.push(format!("Failed to parse models.json: {}\n\nFile: {}", error, file.as_path().to_str().unwrap_or("")));
                 catalog
             }
@@ -122,14 +123,41 @@ impl Catalog {
         self.add(Provider { id: String::from(id), builtin, config: config.clone() }, models, media);
     }
 
-    pub fn new(config: &Value, credentials: Value) -> Self {
+    /// When the built-in list was made, in milliseconds since 1970.
+    pub fn generated_at() -> u64 { BUILTIN.lines().next().and_then(|line| line.parse().ok()).unwrap_or(0) }
+
+    /// All built-in models of a provider.
+    pub fn builtin_models(provider: &str) -> Vec<Value> {
+        let mut lines = BUILTIN.lines().skip(1);
+        while let (Some(builtin), Some(models), Some(media)) = (lines.next(), lines.next(), lines.next()) {
+            if json::parse(builtin).ok().as_ref().and_then(|builtin| field(builtin, "id")) != Some(provider) { continue; }
+            return [models, media].into_iter().filter_map(|models| match json::parse(models) { Ok(Value::Array(models)) => Some(models), _ => None })
+                .flatten().collect();
+        }
+        Vec::new()
+    }
+
+    pub fn builtin_providers(&self) -> Vec<&str> {
+        self.providers.iter().filter(|provider| !matches!(provider.builtin, Value::Null)).map(|provider| provider.id.as_str()).collect()
+    }
+
+    /// The address that models.json gives a provider.
+    pub fn base_url(&self, provider: &str) -> Option<String> {
+        self.provider(provider).and_then(|provider| field(&provider.config, "baseUrl")).map(String::from)
+    }
+
+    pub fn new(config: &Value, credentials: Value) -> Self { Self::with_store(config, credentials, &[]) }
+
+    /// `store` has the newer lists of providers, by id.
+    fn with_store(config: &Value, credentials: Value, store: &[(String, Value)]) -> Self {
         let configured = json::get(config, "providers");
         let mut catalog = Self { providers: Vec::new(), models: Vec::new(), media: Vec::new(), credentials, inline: None, errors: Vec::new(), added: None };
-        let mut lines = BUILTIN.lines();
+        let mut lines = BUILTIN.lines().skip(1);
         while let (Some(provider), Some(models), Some(media)) = (lines.next(), lines.next(), lines.next()) {
             let builtin = json::parse(provider).unwrap_or(Value::Null);
-            let [models, media] = [models, media].map(|models| match json::parse(models) { Ok(Value::Array(models)) => models, _ => Vec::new() });
+            let [mut models, mut media] = [models, media].map(|models| match json::parse(models) { Ok(Value::Array(models)) => models, _ => Vec::new() });
             let id = String::from(field(&builtin, "id").unwrap_or(""));
+            crate::remote_catalog::overlay(&id, store, &mut models, &mut media);
             let config = configured.and_then(|providers| json::get(providers, &id)).cloned().unwrap_or(Value::Null);
             catalog.add(Provider { id, builtin, config }, models, media);
         }

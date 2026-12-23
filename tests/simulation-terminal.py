@@ -56,6 +56,8 @@ def run(binary, spec):
         master, slave = pty.openpty()
         termios.tcsetwinsize(slave, (40, 120))
         env = {**os.environ, "TERM": "xterm-256color", "PI_OFFLINE": "1", "HOME": directory, "PI_CODING_AGENT_DIR": str(agent)}
+        # Null takes a variable away.
+        env = {name: value for name, value in {**env, **spec.get("env", {})}.items() if value is not None}
         args = [arg.replace("$ROOT", directory) for arg in spec.get("args", [])]
         child = subprocess.Popen([binary, "--model", "fixture/demo", "--tui-mode", "regular", *args],
                                  cwd=directory, env=env, stdin=slave, stdout=slave, stderr=slave)
