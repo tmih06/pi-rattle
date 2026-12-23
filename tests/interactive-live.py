@@ -109,7 +109,7 @@ class Screen:
         self.master, slave = pty.openpty()
         termios.tcsetwinsize(slave, (ROWS, 100))
         self.child = subprocess.Popen([*command, *scenario.get("arguments", ["--model", "fixture/demo"]), "--no-extensions", "--no-mcp",
-                                       "--no-session", "--tui-mode", scenario.get("mode", "regular")], stdin=slave, stdout=slave, stderr=slave, cwd=project, env=env)
+                                       "--no-session", "--tui-mode", scenario.get("mode", "regular")], stdin=slave, stdout=slave, stderr=slave, cwd=project, env=env, process_group=0)
         os.close(slave)
         self.output = bytearray()
         self.wait(scenario.get("ready", "demo"))
@@ -150,6 +150,13 @@ class Screen:
             rows.append(re.sub(r"(/pi-live-[^/]*/)[01]/", r"\1N/", row))
         return rows
 
+    def request(self):
+        try:
+            return self.server.requests.get(timeout=10)
+        except queue.Empty:
+            self.pump(0.1)
+            raise AssertionError(f"{self.name} made no request:\n" + "".join(self.rows())) from None
+
     def run(self, steps):
         frames = []
         for step in steps:
@@ -161,9 +168,21 @@ class Screen:
                     self.server.chunks.put(chunk)
             elif kind == "request":
                 # The prompts that the next request carries.
-                assert self.server.requests.get(timeout=10) == values[0], (self.name, values)
+                assert self.request() == values[0], (self.name, values)
+            elif kind == "prompts":
+                # The same, to compare instead of to expect.
+                frames.append([line + "\n" for prompt in self.request() for line in prompt.split("\n")])
             elif kind == "wait":
                 self.wait(values[0])
+            elif kind == "stopped":
+                # The shell gets the terminal back, and continues the program later. From the full screen, Pi leaves the prompt behind.
+                deadline = time.monotonic() + 8
+                while pathlib.Path(f"/proc/{self.child.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "T":
+                    assert time.monotonic() < deadline, f"{self.name} did not stop"
+                    self.pump(0.05)
+                if values[0]:
+                    frames.append(self.snapshot())
+                os.killpg(self.child.pid, signal.SIGCONT)
             elif kind == "sleep":
                 self.pump(values[0])
             elif kind == "screen":
@@ -204,6 +223,17 @@ def after_each(*keys):
     """Types one key after the other and looks at the screen after each."""
     return [step for key in keys for step in (("type", key), ("sleep", 0.35), ("screen",))]
 
+
+def exchange(*prompts):
+    """Sends the last prompt after the earlier ones and answers it."""
+    return [("type", prompts[-1] + "\r"), ("request", list(prompts)), ANSWER, ("sleep", 0.6)]
+
+
+# A conversation with a tool call in its second turn.
+TALK = [*exchange("first prompt"), ("type", "run it\r"), ("request", ["first prompt", "run it"]),
+        ("feed", bash_call("echo output"), delta("tool_calls"), END), ("request", ["first prompt", "run it"]), ANSWER, ("sleep", 0.6)]
+
+EDITING = [*exchange("hello"), *after_each("some text", "\x07", "more", "\x07", "\x03")]
 
 SCENARIOS = {
     "reply as it arrives": {"steps": [
@@ -301,6 +331,29 @@ SCENARIOS = {
     "settings with menus of their own": {**BUILTIN, "steps": after_each(
         "/settings\r", "warn", "\r", "\r", "\x1b", "\x15notic", "\r", "\x1b[B", " ", "\x03", "\x15link", "\r", "\x15level", "\r", "\r", "\x1b[B", "\x1b", "\x1b[B", "\x1b[6~", "gpt", "\x1b[D", "\r", "\r", "\x1b",
         "\x15theme", "\r", "\x1b[B", "\r", "\r", "\x1b", "\x1b[B\x1b[B", "\r", "\r", "\x1b[A", "\r", "\r", "\x1b", "\x1b")},
+    "session tree": {"steps": [
+        *after_each("/tree\r", "\x1b"), *TALK, *after_each(
+            "/tree\r", "\x1b[A", "\x1b[A", "\x1b[A", "\x1b[A", "\x1b[A", "\x1b[B", "\x1b[D", "\x1b[C", "\x15", "\x15", "\x14", "\x0c", "\x01", "\x0f", "\x1b[111;6u", "\x04",
+            "ru", "n", "zz", "\x7f\x7f", "\x1b", "\x18", "\x1b", "/tree\r", "\r", "/tree\r", "\x1b[A\x1b[A", "\r", "\x1b", "\r", "\r", "\x03"),
+        *exchange("first prompt", "another way"), *exchange("first prompt", "another way", "and on"),
+        *after_each("/tree\r", "\x1b[1;5D", "\x1b[1;5D", "\x1b[1;5D", "\x1b[1;5D", "\x1b[1;5C", "\x1b[1;5C", "\x1b[1;5C", "\x1b[1;5C", "\x1b[1;5C", "L", "mark\x1b[D", "\r", "T", "\x0c", "\x04",
+                    "L", "\x1b", "L", "\x15", "\r", "\x01", "\x18", "\x1b[6~", "\x18", "\x1b[5~", "\r"),
+    ]},
+    "summarizing a branch": {"settings": {"treeFilterMode": "no-tools"}, "steps": [
+        *TALK, *after_each("/tree\r", "\x1b[A", "\r", "\x1b[B", "\r"), ("wait", "Summarizing"), ("screen",), ("prompts",),
+        ("type", "\x1b"), ("wait", "summarization cancelled"), ("feed", END), ("screen",),
+        *after_each("\r", "\x1b[B\x1b[B\r", "some", "\x1b", "\x1b[B\x1b[B\r", "Keep it\x1b\r short", "\r"), ("prompts",), ("feed", 400), ("sleep", 0.6), ("screen",),
+        ("type", "\x1b"), ("sleep", 0.6), ("type", "\x1b\x1b"), ("sleep", 0.6), ("screen",),
+        *after_each("\x1b[A", "\r", "\x1b[B\r"), ("prompts",), ("feed", delta(content="What **happened**.")), ("feed", delta("stop"), END),
+        ("wait", "Navigated"), ("screen",), *after_each("\x0f", "\x03", "/tree\r"),
+    ]},
+    "editing elsewhere": {"environment": {"VISUAL": "sed -i -e s/some/other/ -e $aend"}, "steps": EDITING},
+    "editing elsewhere from the full screen": {"mode": "fullscreen", "environment": {"VISUAL": "sed -i -e s/some/other/ -e $aend"}, "steps": EDITING},
+    "an editor that fails": {"settings": {"externalEditor": "false --wait"}, "steps": after_each("some", "\x07", " text")},
+    "an editor that is missing": {"environment": {"EDITOR": "no-such-editor"}, "steps": after_each("some", "\x07", "/quit")},
+    "suspended": {"steps": [*exchange("hello"), ("type", "text"), ("sleep", 0.3), ("type", "\x1a"), ("stopped", True), ("sleep", 0.6), ("screen",), *after_each("more", "\x03")]},
+    "suspended from the full screen": {"mode": "fullscreen", "steps": [
+        *exchange("hello"), ("type", "text"), ("sleep", 0.3), ("type", "\x1a"), ("stopped", False), ("sleep", 0.6), ("screen",), *after_each("more", "\x03")]},
     "leaving": {"steps": [
         ("type", "some text"), ("sleep", 0.2), ("type", "\x03"), ("sleep", 0.6), ("screen",),
         ("type", "\x03"), ("sleep", 0.1), ("type", "\x03"), ("exit",),

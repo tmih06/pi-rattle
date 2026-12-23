@@ -16,6 +16,7 @@ use crate::tui::{editor_border, Box, Component, Container, EditorViewport, Input
 use crate::{width, wrap};
 use core::cell::RefCell;
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::string::String;
@@ -24,6 +25,9 @@ use std::vec::Vec;
 
 unsafe extern "C" {
     fn pi_terminal_start(alternate: i32) -> i32;
+    fn pi_terminal_private_directory(name: *mut u8) -> i32;
+    fn pi_terminal_run(packed: *const u8, length: usize) -> i32;
+    fn pi_terminal_suspend();
     fn pi_terminal_alternate(alternate: i32) -> i32;
     fn pi_terminal_stop(connected: i32, inline_finish: *const u8, inline_len: usize);
     fn pi_terminal_signal() -> i32;
@@ -52,6 +56,12 @@ pub struct Terminal {
     history_keys: [Vec<String>; 2],
     editor_viewport: EditorViewport,
     escape: Vec<u8>,
+    /// The name of the last key that a selector got.
+    pressed: Option<String>,
+    /// What the prompt asks for instead of a message, with the hint below it.
+    question: Option<Question>,
+    /// The command that edits the prompt elsewhere.
+    external_editor: String,
     escape_timeout: i32,
     keyboard_protocol: crate::terminal_input::KeyboardProtocol,
     paste: Option<crate::terminal_input::BracketedPaste>,
@@ -93,6 +103,11 @@ pub enum Action {
     FollowUp(String),
     Interrupt,
     Dequeue,
+    /// Hands the terminal back to the shell.
+    Suspend,
+    ExternalEditor,
+    /// The shell continued the program.
+    Resumed,
     Exit,
     CycleThinking,
     ToggleThinking,
@@ -105,8 +120,9 @@ const APP_KEYS: &[(&str, fn() -> Action)] = &[
     ("app.interrupt", || Action::Interrupt), ("app.message.dequeue", || Action::Dequeue),
     ("app.thinking.cycle", || Action::CycleThinking), ("app.thinking.toggle", || Action::ToggleThinking),
     ("app.model.cycleForward", || Action::CycleModel(true)), ("app.model.cycleBackward", || Action::CycleModel(false)),
+    ("app.suspend", || Action::Suspend), ("app.editor.external", || Action::ExternalEditor),
     ("app.model.select", || Action::Command("/model")), ("app.message.copy", || Action::Command("/copy")),
-    ("app.session.new", || Action::Command("/new")), ("app.session.fork", || Action::Command("/fork")),
+    ("app.session.new", || Action::Command("/new")), ("app.session.tree", || Action::Command("/tree")), ("app.session.fork", || Action::Command("/fork")),
     ("app.session.resume", || Action::Command("/resume")),
 ];
 
@@ -118,7 +134,7 @@ const REDRAW: u128 = 33;
 const SHOWN_OUTPUT: usize = 50 * 1024;
 
 /// What the agent is doing, for the prompt's upper border.
-enum ActivityKind { Working, Compacting(String), Retrying { attempt: u64, most: u64, until: Instant } }
+enum ActivityKind { Working, Compacting(String), Summarizing(String), Retrying { attempt: u64, most: u64, until: Instant } }
 
 struct Activity { kind: ActivityKind, started: Instant, frame: usize }
 
@@ -836,6 +852,35 @@ impl Transcript<'_> {
     }
 }
 
+/// A prompt that asks for something else than a message.
+struct Question { title: String, hint: String, problem: String }
+
+impl Question {
+    /// What comes after the prompt.
+    fn below(&self, columns: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.problem.is_empty() {
+            Text::new(&format!("\x1b[33m{}\x1b[39m", safe_text(&self.problem)), 1, 0).render(columns, &mut lines);
+        }
+        lines.push(String::new());
+        Text::new(&self.hint, 1, 0).render(columns, &mut lines);
+        lines.extend([String::new(), format!("\x1b[34m{}\x1b[39m", "─".repeat(columns))]);
+        lines
+    }
+}
+
+struct QuestionRows<'a> { title: &'a str, prompt: &'a EditorRows, below: &'a [String] }
+
+impl Component for QuestionRows<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        lines.extend([format!("\x1b[34m{}\x1b[39m", "─".repeat(columns)), String::new()]);
+        Text::new(&format!("\x1b[35m{}\x1b[39m", self.title), 1, 0).render(columns, lines);
+        lines.push(String::new());
+        self.prompt.render(columns, lines);
+        lines.extend_from_slice(self.below);
+    }
+}
+
 /// The transcript with what waits below it.
 struct Document<'a> { settled: &'a [String], transcript: Transcript<'a>, queued: &'a [String] }
 
@@ -862,7 +907,7 @@ impl Activity {
     fn message(&self, interrupt: &str) -> String {
         match &self.kind {
             ActivityKind::Working => String::from("Working"),
-            ActivityKind::Compacting(label) => format!("{} ({} to cancel)", label, interrupt),
+            ActivityKind::Compacting(label) | ActivityKind::Summarizing(label) => format!("{} ({} to cancel)", label, interrupt),
             ActivityKind::Retrying { attempt, most, until } => {
                 let left = until.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000);
                 format!("Retrying ({}/{}) in {}s... ({} to cancel)", attempt, most, left, interrupt)
@@ -873,7 +918,11 @@ impl Activity {
     /// The prompt's upper border with the spinner and the message in it.
     fn border(&self, width: usize, hidden: usize, interrupt: &str, accent: &str) -> String {
         let spinner = SPINNER[self.frame];
-        let (spinner_style, message_style) = if matches!(self.kind, ActivityKind::Retrying { .. }) { ("33", "2") } else { (accent, accent) };
+        let (spinner_style, message_style) = match self.kind {
+            ActivityKind::Retrying { .. } => ("33", "2"),
+            ActivityKind::Summarizing(_) => ("35", "2"),
+            _ => (accent, accent),
+        };
         let mut message = width::truncate(&self.message(interrupt), width.saturating_sub(7).max(1), "", false);
         let mut size = width::visible(&message) + 2;
         let overflow = if hidden > 0 { format!(" ↑ {} more ", hidden) } else { String::new() };
@@ -1142,7 +1191,8 @@ fn render_shell_tool(args: &Value, result: Option<&Value>, expanded: bool, colum
     Box::new(children, pad, 1, None).render(columns, lines);
 }
 
-fn read_range(args: &Value) -> String {
+/// The lines that a call of the read tool asks for, as in `:3-7`.
+pub fn read_range(args: &Value) -> String {
     let offset = json::get(args, "offset").filter(|value| !matches!(value, Value::Null));
     let limit = json::get(args, "limit").filter(|value| !matches!(value, Value::Null));
     if offset.is_none() && limit.is_none() { return String::new(); }
@@ -1249,6 +1299,7 @@ impl Terminal {
         let mut markdown = Self::markdown_options(settings, false);
         let hide_thinking = Self::hide_thinking(settings);
         let editor_padding = Self::editor_padding(settings);
+        let external_editor = Self::external_editor(settings);
         let settings = json::get(settings, "terminal").unwrap_or(&Value::Null);
         let hyperlinks = json::get(settings, "hyperlinks");
         let mut capabilities = terminal_image::detect_capabilities(|name| env::var(name).ok(), || {
@@ -1276,7 +1327,7 @@ impl Terminal {
         let tui = Tui::new(fullscreen).preserve_inline_height(env::var("TERMUX_VERSION").is_ok_and(|value| !value.is_empty()));
         markdown.hyperlinks = capabilities.hyperlinks;
         let mut terminal = Self { fullscreen, print_transcript_on_exit: false, tui, transcript: Vec::new(), output_pad, footer: Footer::default(), size: 0,
-            editor: Editor::new(), editor_viewport: EditorViewport::default(),
+            editor: Editor::new(), editor_viewport: EditorViewport::default(), pressed: None, question: None, external_editor,
             history_keys: Self::history_bindings(keybindings),
             escape: Vec::new(), escape_timeout: crate::terminal_input::escape_timeout(
                 env::var("PI_TUI_ESC_TIMEOUT").ok().as_deref(),
@@ -1319,7 +1370,8 @@ impl Terminal {
             && json::get(settings, "fullscreenExitOutput").and_then(json::text) != Some("resume-hint");
     }
 
-    pub fn copy_reply(&mut self, text: &str) -> Result<(), &'static str> {
+    /// Copies `text` and says so with `done`.
+    pub fn copy(&mut self, text: &str, done: &str) -> Result<(), &'static str> {
         let has = |key| env::var(key).is_ok_and(|value| !value.is_empty());
         let termux = has("TERMUX_VERSION");
         let wayland = has("WAYLAND_DISPLAY");
@@ -1336,7 +1388,7 @@ impl Terminal {
             self.write(&format!("\x1b]52;c;{}\x07", crate::base64::encode(text.as_bytes())))?;
         }
         if copied || (osc && !oversized) {
-            return self.status(String::from("Copied last agent message to clipboard"), StatusKind::Replace);
+            return self.status(String::from(done), StatusKind::Replace);
         }
         let error = if oversized { "Clipboard unavailable: text exceeds the OSC 52 size limit" }
             else if termux { "Clipboard unavailable: install the Termux:API app and `termux-api` package" }
@@ -1402,10 +1454,11 @@ impl Terminal {
         let interrupt = self.bindings.display("app.interrupt");
         let activity = self.activity.as_ref();
         // Green for a command.
-        let accent = if editor.is_some_and(|(text, _)| text.trim_start().starts_with('!')) { "32" } else { self.accent };
+        let accent = if self.question.is_some() { "2" }
+            else if editor.is_some_and(|(text, _)| text.trim_start().starts_with('!')) { "32" } else { self.accent };
         let border = |hidden: usize| activity.map_or_else(|| paint(accent, &editor_border(columns, '↑', hidden)),
             |activity| activity.border(columns, hidden, &interrupt, accent));
-        let padding = self.editor_padding.min(columns.saturating_sub(1) / 2);
+        let padding = if self.question.is_some() { 0 } else { self.editor_padding }.min(columns.saturating_sub(1) / 2);
         let editor = editor.map(|(text, offset)| {
             let (mut editor, (mut from_end, column)) = EditorRows::layout(text, offset, columns, padding, rows, &mut self.editor_viewport, accent, &border);
             if let Some(menu) = self.autocomplete.list() {
@@ -1420,15 +1473,19 @@ impl Terminal {
             }
             (editor, (from_end, column))
         });
+        let below = self.question.as_ref().map(|question| question.below(columns)).unwrap_or_default();
+        let question = self.question.as_ref().zip(editor.as_ref())
+            .map(|(question, (prompt, _))| QuestionRows { title: &question.title, prompt, below: &below });
         let mut controls = Container::new(Vec::new());
         let widget_spacer = Spacer::new(1);
-        if let Some(input) = selector.or_else(|| editor.as_ref().map(|(input, _)| input as &dyn Component)) {
+        if let Some(input) = selector.or_else(|| question.as_ref().map(|question| question as &dyn Component))
+            .or_else(|| editor.as_ref().map(|(input, _)| input as &dyn Component)) {
             if rows >= 5 { controls.add_child(&widget_spacer); }
             controls.add_child(input);
         }
         let show_footer = (editor.is_some() || selector.is_some()) && rows >= 5 && !self.footer.cwd.is_empty();
         let cursor = editor.as_ref().map(|(_, (from_end, column))| {
-            (*from_end + if show_footer { 2 } else { 0 }, *column)
+            (*from_end + below.len() + if show_footer { 2 } else { 0 }, *column)
         });
         if show_footer { controls.add_child(&self.footer); }
         let drawn = self.tui.render(columns, rows, &document, &controls, cursor, write);
@@ -1498,6 +1555,7 @@ impl Terminal {
     }
 
     fn toggle_expansion(&mut self) {
+        if self.question.is_some() { return; }
         self.expanded = !self.expanded;
         self.settled = Settled::default();
         self.push_status(format!("Tool output: {}", if self.expanded { "expanded" } else { "collapsed" }), StatusKind::Replace);
@@ -1821,6 +1879,10 @@ impl Terminal {
         }))));
     }
 
+    pub fn summarizing_branch(&mut self) {
+        self.set_activity(Some(ActivityKind::Summarizing(String::from("Summarizing branch..."))));
+    }
+
     pub fn retrying(&mut self, attempt: u64, most: u64, delay: u64) {
         self.retries = attempt;
         self.set_activity(Some(ActivityKind::Retrying { attempt, most, until: Instant::now() + Duration::from_millis(delay) }));
@@ -1988,6 +2050,8 @@ impl Terminal {
         }
     }
 
+    pub fn has_draft(&self) -> bool { !self.editor.bytes.trim_ascii().is_empty() }
+
     pub fn set_draft(&mut self, text: String) {
         self.autocomplete.forget();
         self.editor.bytes = text.into_bytes();
@@ -2023,6 +2087,7 @@ impl Terminal {
         self.markdown = Self::markdown_options(settings, self.capabilities.hyperlinks);
         self.output_pad = usize::from(!matches!(json::get(settings, "outputPad"), Some(Value::Number(value)) if value == "0"));
         self.editor_padding = Self::editor_padding(settings);
+        self.external_editor = Self::external_editor(settings);
         let terminal = json::get(settings, "terminal").unwrap_or(&Value::Null);
         self.show_images = !matches!(json::get(terminal, "showImages"), Some(Value::Bool(false)));
         self.image_width = Self::image_width(terminal);
@@ -2038,6 +2103,7 @@ impl Terminal {
 
     /// Finds what the prompt should suggest, unless the next key is already there.
     fn suggest(&mut self) {
+        if self.question.is_some() { return self.autocomplete.forget(); }
         self.autocomplete.settle(&mut self.editor, &mut || unsafe { pi_terminal_input_pending() } != 0);
     }
 
@@ -2057,6 +2123,7 @@ impl Terminal {
             let mut byte = 0;
             let count = self.read_byte(&mut byte);
             match self.receive(count, byte)? {
+                Some(Action::Exit) if self.question.is_some() => (),
                 Some(Action::Exit) => { self.render(None)?; return Ok(None); }
                 Some(action) => return Ok(Some(action)),
                 None if self.lost => break,
@@ -2117,7 +2184,7 @@ impl Terminal {
                         let input = sequence.to_vec();
                         if let Some(action) = self.app_action(&input) {
                             self.escape.clear();
-                            return Ok(Some(action));
+                            return self.act(action);
                         }
                         let sequence = input.as_slice();
                         let key = history_key(&self.history_keys, sequence).map(Sequence::Edit)
@@ -2143,6 +2210,7 @@ impl Terminal {
                             Some(Sequence::Eof) if self.editor.bytes.is_empty() => return Ok(Some(Action::Exit)),
                             Some(Sequence::Eof) => self.edit_input(Key::Delete),
                             Some(Sequence::Expand) => self.toggle_expansion(),
+                            None if self.question.is_some() && sequence == b"\x1b\r" => self.editor.insert(b'\n', false),
                             _ => (),
                         }
                     }
@@ -2153,7 +2221,7 @@ impl Terminal {
             return Ok(None);
         }
         if byte < 32 && !matches!(byte, 9 | 10 | 13) {
-            if let Some(action) = self.app_action(&[byte]) { return Ok(Some(action)); }
+            if let Some(action) = self.app_action(&[byte]) { return self.act(action); }
         }
         if let Some(key) = history_key(&self.history_keys, &[byte]) {
             self.edit_input(key);
@@ -2195,6 +2263,9 @@ impl Terminal {
         if input.starts_with(b"\x1b[") && input[..input.len() - 1].ends_with(b":3") { return None; }
         let key = crate::keys::parse(input, self.keyboard_protocol.kitty())?;
         if key == "escape" || history_key(&self.history_keys, input).is_some() { return None; }
+        if self.question.is_some() {
+            return self.bindings.triggers("app.editor.external", &key).then_some(Action::ExternalEditor);
+        }
         if self.bindings.triggers("app.message.followUp", &key) {
             if self.editor.bytes.trim_ascii().is_empty() { return None; }
             return Some(Action::FollowUp(self.take_line()));
@@ -2204,6 +2275,7 @@ impl Terminal {
 
     /// Clears the prompt, or leaves when asked twice.
     fn clear(&mut self) -> Option<Action> {
+        if self.question.is_some() { return Some(Action::Interrupt); }
         if self.cleared.replace(Instant::now()).is_some_and(|time| time.elapsed().as_millis() < 500) { return Some(Action::Exit); }
         self.editor.clear();
         self.autocomplete.forget();
@@ -2254,6 +2326,149 @@ impl Terminal {
         Ok(())
     }
 
+    fn external_editor(settings: &Value) -> String {
+        json::get(settings, "externalEditor").and_then(json::text).filter(|command| !command.trim().is_empty()).map(String::from)
+            .or_else(|| ["VISUAL", "EDITOR"].iter().find_map(|name| env::var(name).ok().filter(|command| !command.is_empty())))
+            .unwrap_or_else(|| String::from("nano"))
+    }
+
+    /// Gives the terminal back as it was before the start.
+    fn leave(&mut self, transcript: bool) {
+        let _ = self.program_status.borrow_mut().set_progress(false);
+        let finish = if self.fullscreen { String::new() } else { self.tui.finish_inline() };
+        unsafe { pi_terminal_stop(1, finish.as_bytes().as_ptr(), finish.len()); }
+        if transcript && self.fullscreen {
+            // What was said stays readable above whatever comes next.
+            self.tui = Tui::new(false);
+            let live = std::mem::replace(&mut self.live, false);
+            if self.render_controls(None, None).is_ok() { let _ = self.write(&self.tui.finish_inline()); }
+            self.live = live;
+            self.tui = Tui::new(true);
+        }
+    }
+
+    /// Takes the terminal again after `leave`.
+    fn return_to(&mut self) -> Result<(), &'static str> {
+        if unsafe { pi_terminal_start(self.fullscreen as i32) } != 0 { return Err("Could not initialize terminal"); }
+        self.keyboard_protocol = crate::terminal_input::KeyboardProtocol::start();
+        self.write("\x1b[?u\x1b[c")?;
+        self.tui.redraw();
+        self.draw_editor()
+    }
+
+    fn suspend(&mut self) -> Result<(), &'static str> {
+        self.leave(false);
+        unsafe { pi_terminal_suspend(); }
+        self.return_to()
+    }
+
+    /// Edits the prompt in the user's own editor.
+    fn edit_outside(&mut self) -> Result<(), &'static str> {
+        let command = self.external_editor.clone();
+        self.leave(true);
+        self.write(&format!("Launching external editor: {}\nPi will resume when the editor exits.\n", command))?;
+        let edited = Self::run_editor(&command, &self.editor.bytes);
+        let problem = match edited {
+            Ok(text) => {
+                self.set_draft(text);
+                None
+            }
+            Err(problem) => Some(problem),
+        };
+        match (self.question.as_mut(), problem) {
+            (Some(question), problem) => question.problem = problem.unwrap_or_default(),
+            (None, Some(problem)) => self.push_status(problem, StatusKind::Replace),
+            (None, None) => (),
+        }
+        self.return_to()
+    }
+
+    fn run_editor(command: &str, text: &[u8]) -> Result<String, String> {
+        let failed = |error: &str| format!("External editor failed: {}; prompt unchanged", error);
+        let mut directory = format!("{}\0", env::temp_dir().join("pi-editor-XXXXXX").to_str().unwrap_or("")).into_bytes();
+        if unsafe { pi_terminal_private_directory(directory.as_mut_ptr()) } != 0 {
+            return Err(failed("could not create a temporary directory"));
+        }
+        directory.pop();
+        let directory = PathBuf::from(String::from_utf8_lossy(&directory).as_ref());
+        let file = directory.join("prompt.md");
+        let edited = if fs::write(&file, text).is_err() { Err(failed("could not write the prompt")) } else {
+            let mut packed = String::new();
+            for part in command.split(' ').chain(file.to_str()) {
+                packed.push_str(part);
+                packed.push('\0');
+            }
+            match unsafe { pi_terminal_run(packed.as_ptr(), packed.len()) } {
+                0 => match fs::read(&file) {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                        Ok(String::from(text.strip_suffix('\n').unwrap_or(text)))
+                    }
+                    Err(_) => Err(failed("could not read the edited prompt")),
+                },
+                -1 => Err(format!("Failed to launch external editor: {}", command)),
+                code if code < 256 => Err(format!("External editor exited with code {}; prompt unchanged", code)),
+                signal => Err(format!("External editor exited with {}; prompt unchanged", match signal - 256 {
+                    1 => String::from("SIGHUP"), 2 => String::from("SIGINT"), 3 => String::from("SIGQUIT"), 6 => String::from("SIGABRT"),
+                    9 => String::from("SIGKILL"), 11 => String::from("SIGSEGV"), 13 => String::from("SIGPIPE"), 15 => String::from("SIGTERM"),
+                    signal => format!("signal {}", signal),
+                })),
+            }
+        };
+        let _ = fs::remove_dir_all(&directory);
+        edited
+    }
+
+    /// Does what only concerns the terminal itself, and passes other actions on.
+    fn act(&mut self, action: Action) -> Result<Option<Action>, &'static str> {
+        match action {
+            Action::Suspend => self.suspend().map(|()| Some(Action::Resumed)),
+            Action::ExternalEditor => self.edit_outside().map(|()| None),
+            action => Ok(Some(action)),
+        }
+    }
+
+    pub fn bindings(&self) -> &Keybindings { &self.bindings }
+
+    pub fn rows(&self) -> usize { terminal_dimensions(unsafe { pi_terminal_size() }).1 }
+
+    /// Whether the key that a selector got last is one for `action`.
+    pub fn pressed(&self, action: &str) -> bool {
+        self.pressed.as_deref().is_some_and(|key| self.bindings.triggers(action, key))
+    }
+
+    fn name_key(&mut self, input: &[u8]) {
+        self.pressed = crate::keys::parse(input, self.keyboard_protocol.kitty()).map(|key| match key.as_bytes() {
+            [letter @ b'A'..=b'Z'] => format!("shift+{}", char::from(letter.to_ascii_lowercase())),
+            _ => key,
+        });
+    }
+
+    /// Asks for a text of several lines in a prompt of its own.
+    pub fn ask(&mut self, title: &str) -> Result<Option<String>, &'static str> {
+        let hint = |action: &str, text: &str| format!("\x1b[2m{} {}\x1b[22m", self.bindings.display(action), text);
+        let hint = [hint("tui.input.submit", "submit"), hint("tui.input.newLine", "newline"), hint("tui.select.cancel", "cancel"),
+            hint("app.editor.external", "external editor")].join("  ");
+        let mut editor = std::mem::replace(&mut self.editor, Editor::new());
+        let mut autocomplete = std::mem::take(&mut self.autocomplete);
+        let mut viewport = std::mem::take(&mut self.editor_viewport);
+        self.question = Some(Question { title: String::from(title), hint, problem: String::new() });
+        let answer = loop {
+            match self.input() {
+                Ok(Some(Action::Line(line))) => break Ok(Some(line)),
+                Ok(Some(Action::Interrupt) | None) => break Ok(None),
+                Ok(Some(_)) => (),
+                Err(error) => break Err(error),
+            }
+        };
+        self.question = None;
+        std::mem::swap(&mut self.editor, &mut editor);
+        std::mem::swap(&mut self.autocomplete, &mut autocomplete);
+        std::mem::swap(&mut self.editor_viewport, &mut viewport);
+        answer
+    }
+
     /// Draws a selector in place of the prompt and waits for its next key.
     pub fn press(&mut self, selector: &dyn Component) -> Result<Press, &'static str> {
         self.press_any(selector).map(|press| if matches!(press, Press::Clear) { Press::Cancel } else { press })
@@ -2266,7 +2481,11 @@ impl Terminal {
             if Self::signal() != 0 { return Ok(Press::Closed); }
             let mut byte = 0;
             match self.read_byte(&mut byte) {
-                0 if self.escape.as_slice() == b"\x1b" => { self.escape.clear(); return Ok(Press::Cancel); }
+                0 if self.escape.as_slice() == b"\x1b" => {
+                    self.escape.clear();
+                    self.name_key(b"\x1b");
+                    return Ok(Press::Cancel);
+                }
                 0 => continue,
                 1 => (),
                 -2 => { self.lost = true; return Ok(Press::Closed); }
@@ -2275,6 +2494,8 @@ impl Terminal {
             }
             if !self.escape.is_empty() || byte == 27 {
                 if !self.push_escape(byte) { continue; }
+                let input = self.escape.clone();
+                self.name_key(&input);
                 if self.escape.as_slice() == b"\x1b[Z" {
                     self.escape.clear();
                     return Ok(Press::BackTab);
@@ -2300,9 +2521,11 @@ impl Terminal {
                     Some(Sequence::Edit(Key::Down)) => return Ok(Press::Down),
                     Some(Sequence::Edit(key)) => return Ok(Press::Edit(key)),
                     Some(Sequence::Text(ch)) if !ch.is_control() => return Ok(Press::Text(ch)),
+                    _ if self.pressed.is_some() => return Ok(Press::Other),
                     _ => continue,
                 }
             }
+            self.name_key(&[byte]);
             return Ok(match byte {
                 3 => Press::Clear,
                 9 => Press::Tab,
@@ -2382,6 +2605,8 @@ impl Drop for Terminal {
 /// A key for a selector. `Closed` means that the terminal went away or a signal arrived.
 pub enum Press {
     Up, Down, Page(bool), Submit, Cancel, Clear, Tab, BackTab, Move(bool), Control(u8), Edit(Key), Text(char), Byte(u8), Closed,
+    /// A key without a use of its own, for `Terminal::pressed`.
+    Other,
 }
 
 impl Press {

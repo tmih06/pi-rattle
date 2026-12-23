@@ -13,3 +13,15 @@ size_t pi_session_timestamp(uint64_t millis, char *buffer, size_t capacity) {
     if (snprintf(buffer + 19, capacity - 19, ".%03uZ", (unsigned)(millis % 1000)) != 5) return 0;
     return 24;
 }
+
+int32_t pi_session_local_time(uint64_t millis, int32_t *fields) {
+    time_t seconds = (time_t)(millis / 1000);
+    struct tm local;
+    if (!localtime_r(&seconds, &local)) return -1;
+    fields[0] = local.tm_year + 1900;
+    fields[1] = local.tm_mon + 1;
+    fields[2] = local.tm_mday;
+    fields[3] = local.tm_hour;
+    fields[4] = local.tm_min;
+    return 0;
+}

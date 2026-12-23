@@ -3,10 +3,12 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -105,6 +107,60 @@ int32_t pi_terminal_alternate(int32_t alternate) {
     fullscreen = alternate != 0;
     // Each screen has keyboard modes of its own.
     return terminal_write(fullscreen ? "\x1b[<u\x1b[?1049h\x1b[>7u" : "\x1b[<u\x1b[?1049l\x1b[>7u");
+}
+
+/* Creates a directory of the user's own from a name that ends in XXXXXX. */
+int32_t pi_terminal_private_directory(char *name) { return mkdtemp(name) ? 0 : -1; }
+
+/* Runs a program that has the terminal to itself. Returns its exit code, 256 plus the signal that ended it, or -1 if it
+   can't be started. */
+int32_t pi_terminal_run(const char *packed, size_t length) {
+    char *argv[65] = {0};
+    size_t count = 0;
+    for (size_t offset = 0; offset < length; offset += strlen(packed + offset) + 1) {
+        if (count == 64) return -1;
+        argv[count++] = (char *)packed + offset;
+    }
+    if (count == 0) return -1;
+    struct sigaction ignore, before[2];
+    memset(&ignore, 0, sizeof(ignore));
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    sigaction(SIGINT, &ignore, &before[0]);
+    sigaction(SIGQUIT, &ignore, &before[1]);
+    posix_spawnattr_t attributes;
+    sigset_t defaults;
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGINT);
+    sigaddset(&defaults, SIGQUIT);
+    sigaddset(&defaults, SIGPIPE);
+    pid_t child;
+    int status = 0;
+    int32_t result = -1;
+    if (posix_spawnattr_init(&attributes) == 0) {
+        posix_spawnattr_setsigdefault(&attributes, &defaults);
+        posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF);
+        if (posix_spawnp(&child, argv[0], NULL, &attributes, argv, environ) == 0) {
+            pid_t waited;
+            while ((waited = waitpid(child, &status, 0)) < 0 && errno == EINTR) {}
+            if (waited == child) result = WIFSIGNALED(status) ? 256 + WTERMSIG(status) : WEXITSTATUS(status);
+        }
+        posix_spawnattr_destroy(&attributes);
+    }
+    sigaction(SIGINT, &before[0], NULL);
+    sigaction(SIGQUIT, &before[1], NULL);
+    return result;
+}
+
+/* Stops the whole job until the shell continues it. */
+void pi_terminal_suspend(void) {
+    struct sigaction ignore, before;
+    memset(&ignore, 0, sizeof(ignore));
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    sigaction(SIGINT, &ignore, &before);
+    kill(0, SIGTSTP);
+    sigaction(SIGINT, &before, NULL);
 }
 
 int32_t pi_terminal_signal(void) { return interrupted; }

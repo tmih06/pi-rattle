@@ -145,8 +145,7 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
     let json_output = args.value("--mode") == Some("json");
     if let Some((_, journal)) = saved.as_mut() {
         if journal.is_pending() {
-            if let (Some(provider), Some(model)) = (field(&params, "provider"), field(&params, "model")) { journal.append_model(provider, model)?; }
-            journal.append_thinking_level(thinking)?;
+            record_start(journal, &params)?;
         }
     }
     if rpc {
@@ -286,6 +285,12 @@ fn choose_model(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal:
 }
 
 /// Says which models can be cycled through, if the start shows details.
+/// Notes the model and the thinking level that a new session starts with.
+fn record_start(journal: &mut Journal, params: &Value) -> Result<(), &'static str> {
+    if let (Some(provider), Some(model)) = (field(params, "provider"), field(params, "model")) { journal.append_model(provider, model)?; }
+    journal.append_thinking_level(field(params, "thinkingLevel").unwrap_or("off"))
+}
+
 fn scope_notice(args: &Args<'_>, settings: &Value, scoped: Option<&Value>, bindings: &crate::keybindings::Keybindings) -> Option<String> {
     let Some(Value::Array(scoped)) = scoped else { return None; };
     let quiet = !matches!(json::get(settings, "quietStartup"), None | Some(Value::Bool(false)));
@@ -1078,6 +1083,7 @@ impl PrintTransport {
                 screen.status(String::from(field(event, "errorMessage").unwrap_or("Unknown error")), StatusKind::Error)?;
                 screen.retrying(count("attempt"), count("maxAttempts"), count("delayMs"));
             }
+            Some("summarization_retry_attempt_start") if field(event, "source") == Some("branchSummary") => screen.summarizing_branch(),
             Some("summarization_retry_attempt_start") => screen.compacting(field(event, "reason")),
             Some("compaction_end") => {
                 self.compacting = false;
@@ -1388,6 +1394,102 @@ fn with_screen<T>(terminal: &mut Option<Terminal>, transport: &mut PrintTranspor
     Ok(result)
 }
 
+/// Where the user wants to continue in the session's tree.
+struct Target {
+    id: String,
+    preparation: Value,
+    summarize: bool,
+    instructions: Option<String>,
+}
+
+enum Navigation {
+    /// With the text of the prompt that was chosen.
+    Done(Option<String>),
+    Stopped,
+    Cancelled,
+    Failed(String),
+}
+
+/// Asks for a place in the session's tree and whether to summarize the branch that is left.
+fn choose_entry(terminal: &mut Terminal, journal: &mut Journal, settings: &Value, mut chosen: Option<String>) -> Result<Option<Target>, &'static str> {
+    let filter = field(settings, "treeFilterMode").unwrap_or("default");
+    let skips = matches!(json::get(settings, "branchSummary").and_then(|summary| json::get(summary, "skipPrompt")), Some(Value::Bool(true)));
+    let options = ["No summary", "Summarize", "Summarize with custom prompt"].map(String::from);
+    'tree: while let Some(id) = crate::tree_selector::select(terminal, journal, filter, chosen.as_deref())? {
+        let preparation = journal.prepare_tree_navigation(&id).ok_or("session entry not found")?;
+        if matches!(json::get(&preparation, "noOp"), Some(Value::Bool(true))) {
+            terminal.status(String::from("Already at this point"), StatusKind::Replace)?;
+            return Ok(None);
+        }
+        if skips { return Ok(Some(Target { id, preparation, summarize: false, instructions: None })); }
+        loop {
+            let Some(choice) = crate::picker::choose(terminal, "Summarize branch?", &options)? else {
+                if terminal.lost() || Terminal::signal() != 0 { return Ok(None); }
+                chosen = Some(id);
+                continue 'tree;
+            };
+            let instructions = if choice == 2 {
+                match terminal.ask("Custom summarization instructions")? {
+                    None if terminal.lost() || Terminal::signal() != 0 => return Ok(None),
+                    None => continue,
+                    instructions => instructions,
+                }
+            } else { None };
+            return Ok(Some(Target { id, preparation, summarize: choice != 0, instructions }));
+        }
+    }
+    Ok(None)
+}
+
+/// Moves the session to another place in its tree.
+fn navigate(terminal: &mut Option<Terminal>, transport: &mut PrintTransport, session: &mut Session, journal: &mut Journal, model: &Value,
+            target: &Target) -> Result<Navigation, &'static str> {
+    let part = |key: &str| json::get(&target.preparation, key).cloned().unwrap_or(Value::Null);
+    if target.summarize && matches!(model, Value::Null) {
+        return Ok(Navigation::Failed(String::from("No model available for summarization")));
+    }
+    let mut preparation = object([("targetId", text(&target.id)), ("oldLeafId", part("oldLeafId")), ("commonAncestorId", part("commonAncestorId")),
+        ("entriesToSummarize", part("entriesToSummarize")), ("userWantsSummary", Value::Bool(target.summarize))]);
+    if let Some(instructions) = &target.instructions { set_param(&mut preparation, "customInstructions", text(instructions)); }
+    if extension_event(&transport.extensions, journal, object([("type", text("session_before_tree")), ("preparation", preparation)]), true, false)? {
+        return Ok(Navigation::Cancelled);
+    }
+    let old_leaf = part("oldLeafId");
+    let new_leaf = part("newLeafId");
+    let abandoned = part("entriesToSummarize");
+    let summary = match &abandoned {
+        Value::Array(entries) if target.summarize && !entries.is_empty() => {
+            let entries: Vec<&Value> = entries.iter().collect();
+            let summary = with_screen(terminal, transport, |transport| {
+                transport.compacting = true;
+                if let Some(screen) = transport.screen.as_mut() {
+                    screen.line("")?;
+                    screen.summarizing_branch();
+                }
+                session.live_branch_summary(&entries, model, target.instructions.as_deref(), transport)
+            })?;
+            match summary {
+                Ok(Some(summary)) => Some(summary),
+                Ok(None) => return Ok(Navigation::Stopped),
+                Err(error) => return Ok(Navigation::Failed(error)),
+            }
+        }
+        _ => None,
+    };
+    let from = journal.leaf_id();
+    journal.branch(json::text(&new_leaf))?;
+    let mut event = object([("type", text("session_tree")), ("oldLeafId", old_leaf)]);
+    if let Some(summary) = &summary {
+        journal.append_branch_summary(if matches!(from, Value::Null) { text("root") } else { from }, summary)?;
+        set_param(&mut event, "summaryEntry", journal.leaf_entry().cloned().unwrap_or(Value::Null));
+        set_param(&mut event, "fromExtension", Value::Bool(false));
+    }
+    set_param(&mut event, "newLeafId", journal.leaf_id());
+    session.restore(journal.messages());
+    extension_event(&transport.extensions, journal, event, false, false)?;
+    Ok(Navigation::Done(json::text(&part("editorText")).map(String::from)))
+}
+
 /// Runs a command that the user typed, showing its output as it comes.
 fn run_user_bash(terminal: &mut Terminal, extensions: &Extensions, deferred: &mut VecDeque<Action>, leaving: &mut bool, command: &str,
                  excluded: bool, settings: &Value, cwd: &PathBuf, source: crate::extensions::UserBash) -> Result<Result<Value, String>, &'static str> {
@@ -1449,6 +1551,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
         None => {
             let uuid = session_id(args)?;
             memory = Journal::in_memory(uuid.trim())?;
+            record_start(&mut memory, &transport.params)?;
             &mut memory
         }
     };
@@ -1573,6 +1676,12 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         }
                         String::from("/model")
                     }
+                    Some(Action::Resumed) => {
+                        if let Some((resume, _)) = resume.as_mut() { resume.repeat(); }
+                        continue;
+                    }
+                    // The terminal does these itself.
+                    Some(Action::Suspend | Action::ExternalEditor) => continue,
                     Some(Action::Exit) | None => break,
                 };
                 owned = command;
@@ -1882,7 +1991,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 }
                 if command == "/copy" {
                     if let Some(reply) = last_assistant_reply(session.messages()) {
-                        terminal.copy_reply(reply.as_str())?;
+                        terminal.copy(reply.as_str(), "Copied last agent message to clipboard")?;
                     } else {
                         terminal.status(String::from("No agent messages to copy yet."), StatusKind::Error)?;
                     }
@@ -2066,6 +2175,34 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 }
             }
             let command = prompt.trim();
+            if terminal.is_some() && command == "/tree" {
+                if journal.entries().is_empty() {
+                    terminal.as_mut().unwrap().status(String::from("No entries in session"), StatusKind::Replace)?;
+                    continue;
+                }
+                let mut chosen = None;
+                while let Some(target) = choose_entry(terminal.as_mut().unwrap(), journal, settings, chosen.take())? {
+                    match navigate(&mut terminal, &mut transport, &mut session, journal, &model, &target)? {
+                        Navigation::Done(draft) => {
+                            sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
+                            let terminal = terminal.as_mut().unwrap();
+                            terminal.clear_conversation();
+                            for message in journal.messages() { render_interactive_message(terminal, message, true)?; }
+                            if let Some(draft) = draft.filter(|draft| !draft.is_empty() && !terminal.has_draft()) { terminal.set_draft(draft); }
+                            terminal.status(String::from("Navigated to selected point"), StatusKind::Replace)?;
+                        }
+                        Navigation::Stopped => {
+                            terminal.as_mut().unwrap().status(String::from("Branch summarization cancelled"), StatusKind::Replace)?;
+                            chosen = Some(target.id);
+                            continue;
+                        }
+                        Navigation::Cancelled => terminal.as_mut().unwrap().status(String::from("Navigation cancelled"), StatusKind::Replace)?,
+                        Navigation::Failed(error) => terminal.as_mut().unwrap().status(error, StatusKind::Error)?,
+                    }
+                    break;
+                }
+                continue;
+            }
             if terminal.is_some() && (command == "/compact" || command.starts_with("/compact ")) {
                 transport.status_session_name = String::from(journal.name().unwrap_or(""));
                 transport.manual_compaction = true;

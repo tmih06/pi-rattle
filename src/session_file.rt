@@ -157,6 +157,24 @@ fn session_info(path: &PathBuf, spelling: &str) -> Option<Value> {
 
 unsafe extern "C" {
     fn pi_session_timestamp(millis: u64, buffer: *mut u8, capacity: usize) -> usize;
+    fn pi_session_local_time(millis: u64, fields: *mut i32) -> i32;
+}
+
+/// Year, month, day, hour and minute where the user is.
+pub fn local_time(millis: u64) -> [i32; 5] {
+    let mut fields = [0; 5];
+    unsafe { pi_session_local_time(millis, fields.as_mut_ptr()); }
+    fields
+}
+
+/// An entry in the session's tree, whose relatives are given by their index.
+pub struct TreeEntry<'a> {
+    pub entry: &'a Value,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub label: Option<&'a str>,
+    /// When the label was set.
+    pub labeled: Option<&'a str>,
 }
 
 pub struct Journal {
@@ -751,47 +769,45 @@ impl Journal {
         object([("messages", Value::Array(messages))])
     }
 
-    pub fn tree(&self) -> Value {
-        let mut labels = HashMap::new();
-        let mut parents = Vec::new();
-        let mut children = Vec::new();
-        for entry in &self.entries {
+    /// Every entry with its place in the tree, children by the time they were made.
+    pub fn tree_entries(&self) -> Vec<TreeEntry<'_>> {
+        let mut nodes: Vec<TreeEntry<'_>> = self.entries.iter().map(|entry| {
             let parent = field(entry, "parentId").and_then(|id| self.by_id.get(id)).copied();
-            parents.push(parent);
-            children.push(Vec::new());
-            if field(entry, "type") == Some("label") {
-                if let Some(target) = field(entry, "targetId") {
-                    labels.insert(target, entry);
-                }
+            TreeEntry { entry, parent, children: Vec::new(), label: None, labeled: None }
+        }).collect();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if let Some(parent) = nodes[index].parent { nodes[parent].children.push(index); }
+            if field(entry, "type") != Some("label") { continue; }
+            if let Some(&target) = field(entry, "targetId").and_then(|id| self.by_id.get(id)) {
+                nodes[target].label = field(entry, "label").filter(|label| !label.is_empty());
+                nodes[target].labeled = field(entry, "timestamp");
             }
         }
-        let mut nodes = Vec::new();
-        for (index, entry) in self.entries.iter().enumerate().rev() {
-            let siblings: &mut Vec<(usize, Value)> = &mut children[index];
-            siblings.sort_by(|(left, _), (right, _)| {
-                field(&self.entries[*left], "timestamp").cmp(&field(&self.entries[*right], "timestamp"))
-                    .then(left.cmp(right))
-            });
-            let descendants = std::mem::take(siblings).into_iter().map(|(_, node)| node).collect();
-            let mut fields = vec![(String::from("entry"), entry.clone()),
-                (String::from("children"), Value::Array(descendants))];
-            if let Some(label) = field(entry, "id").and_then(|id| labels.get(id)).copied() {
-                if let Some(value) = field(label, "label").filter(|value| !value.is_empty()) {
-                    fields.push((String::from("label"), text(value)));
-                    if let Some(stamp) = json::get(label, "timestamp") {
-                        fields.push((String::from("labelTimestamp"), stamp.clone()));
-                    }
-                }
-            }
-            let node = Value::Object(fields);
-            match parents[index] {
-                Some(parent) => children[parent].push((index, node)),
-                None => nodes.push(node),
-            }
+        for node in &mut nodes {
+            node.children.sort_by(|&left, &right| field(&self.entries[left], "timestamp").cmp(&field(&self.entries[right], "timestamp")));
         }
-        nodes.reverse();
-        object([("tree", Value::Array(nodes)), ("leafId", self.leaf_id())])
+        nodes
     }
+
+    pub fn tree(&self) -> Value {
+        let mut roots = Vec::new();
+        let mut nodes: Vec<Value> = vec![Value::Null; self.entries.len()];
+        for (index, node) in self.tree_entries().into_iter().enumerate().rev() {
+            // Entries come after their parents, so what is below this one is done.
+            let children = node.children.iter().map(|&child| std::mem::replace(&mut nodes[child], Value::Null)).collect();
+            let mut fields = vec![(String::from("entry"), node.entry.clone()), (String::from("children"), Value::Array(children))];
+            if let Some(label) = node.label {
+                fields.push((String::from("label"), text(label)));
+                if let Some(stamp) = node.labeled { fields.push((String::from("labelTimestamp"), text(stamp))); }
+            }
+            nodes[index] = Value::Object(fields);
+            if node.parent.is_none() { roots.push(std::mem::replace(&mut nodes[index], Value::Null)); }
+        }
+        roots.reverse();
+        object([("tree", Value::Array(roots)), ("leafId", self.leaf_id())])
+    }
+
+    pub fn entry(&self, id: &str) -> Option<&Value> { self.by_id.get(id).map(|&index| &self.entries[index]) }
 
     pub fn compaction_count(&self) -> usize {
         self.entries.iter().filter(|entry| field(entry, "type") == Some("compaction")).count()
