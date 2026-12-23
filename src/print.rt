@@ -131,7 +131,7 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
     } else if rpc { Some(session_id(args)?) } else { None };
     let mut warnings = Vec::new();
     let choice = choose_model(args, agent_dir, &settings, saved.as_ref().map(|(_, journal)| journal),
-        prompt, rpc_id.as_deref().map(str::trim), &mut warnings);
+        prompt, rpc_id.as_deref().map(str::trim), interactive, &mut warnings);
     if !interactive || choice.is_err() {
         for warning in warnings.drain(..) { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
     }
@@ -145,8 +145,7 @@ fn run_session(args: &Args<'_>, agent_dir: &PathBuf, mut settings: Value, mut tr
     let json_output = args.value("--mode") == Some("json");
     if let Some((_, journal)) = saved.as_mut() {
         if journal.is_pending() {
-            journal.append_model(field(&params, "provider").ok_or("No provider selected")?,
-                field(&params, "model").ok_or("No model selected")?)?;
+            if let (Some(provider), Some(model)) = (field(&params, "provider"), field(&params, "model")) { journal.append_model(provider, model)?; }
             journal.append_thinking_level(thinking)?;
         }
     }
@@ -222,7 +221,7 @@ fn model_patterns<'a>(args: &Args<'a>, settings: &'a Value) -> Vec<&'a str> {
 /// Chooses the model as Pi does: `--model`, the models to cycle through, the session's model, the saved default, then
 /// the first provider that has a key. Returns what its requests need and the model.
 fn choose_model(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal: Option<&Journal>, prompt: &str,
-                session_id: Option<&str>, warnings: &mut Vec<String>) -> Result<(Value, Value), String> {
+                session_id: Option<&str>, interactive: bool, warnings: &mut Vec<String>) -> Result<(Value, Value), String> {
     let mut catalog = Catalog::load(agent_dir)?;
     if !catalog.errors.is_empty() { warnings.push(format!("models.json error: {}", catalog.errors.join("\n\n"))); }
     let patterns = model_patterns(args, settings);
@@ -263,16 +262,23 @@ fn choose_model(args: &Args<'_>, agent_dir: &PathBuf, settings: &Value, journal:
         chosen = catalog.model(provider, id).filter(|_| catalog.has_key(provider)).cloned();
         if chosen.is_none() { lost = Some(format!("Could not restore model {}/{}", provider, id)); }
     }
-    let model = match chosen {
-        Some(model) => model,
+    let model = chosen.or_else(|| default.filter(|model| field(model, "provider").is_some_and(|provider| catalog.has_key(provider))))
+        .or_else(|| catalog.first_choice(&catalog.available()).cloned());
+    let session_id = session_id.or_else(|| args.value("--session-id")).unwrap_or("");
+    let (model, mut params) = match model {
+        Some(model) => {
+            if let Some(lost) = lost { warnings.push(format!("{}. Using {}", lost, model_resolver::reference(&model))); }
+            let params = model_params(&catalog, &model, prompt, session_id)?;
+            (model, params)
+        }
         None => {
-            let default = default.filter(|model| field(model, "provider").is_some_and(|provider| catalog.has_key(provider)));
-            default.or_else(|| catalog.first_choice(&catalog.available()).cloned())
-                .ok_or("No models available. Set an API key, such as OPENAI_API_KEY, or add a provider to models.json.")?
+            let problem = format!("No models available. {}", login_help());
+            // Someone at the prompt can still sign in.
+            if !interactive { return Err(problem); }
+            warnings.push(problem);
+            (Value::Null, object([("prompt", text(prompt)), ("sessionId", text(session_id))]))
         }
     };
-    if let Some(lost) = lost { warnings.push(format!("{}. Using {}", lost, model_resolver::reference(&model))); }
-    let mut params = model_params(&catalog, &model, prompt, session_id.or_else(|| args.value("--session-id")).unwrap_or(""))?;
     if let Some(thinking) = thinking { set_param(&mut params, "chosenThinking", text(thinking)); }
     let scoped = scoped.into_iter().map(|scoped| scope_entry(scoped.model, scoped.thinking)).collect();
     set_param(&mut params, "scopedModels", Value::Array(scoped));
@@ -308,13 +314,32 @@ fn take_list(params: &mut Value, name: &str) -> Vec<Value> {
     match fields.remove(index).1 { Value::Array(list) => list, _ => Vec::new() }
 }
 
+/// Reads the key of the current model again after its provider's changed.
+fn renew_key(args: &Args<'_>, agent_dir: &PathBuf, model: &Value, thinking: &str, journal: &Journal, params: &mut Value) -> Result<(), &'static str> {
+    if args.value("--api-key").is_some() { return Ok(()); }
+    let catalog = current_catalog(args, agent_dir, params)?;
+    if let Ok(mut renewed) = model_params(&catalog, model, "", journal.id()) {
+        set_param(&mut renewed, "thinkingLevel", text(thinking));
+        *params = renewed;
+    } else if let Value::Object(fields) = params {
+        fields.retain(|(key, _)| key != "apiKey" && key != "headers");
+    }
+    Ok(())
+}
+
+/// Where to read about providers and how to sign in.
+fn login_help() -> String {
+    format!("Use /login to log into a provider via OAuth or API key. See:\n  {}\n  {}",
+        crate::codemode::docs_path("providers.md"), crate::codemode::docs_path("models.md"))
+}
+
 /// What requests to `model` need besides the messages.
 fn model_params(catalog: &Catalog, model: &Value, prompt: &str, session_id: &str) -> Result<Value, String> {
     let (provider, id) = (field(model, "provider").unwrap_or(""), field(model, "id").unwrap_or(""));
     if !model_catalog::supported(model) {
         return Err(format!("The {} API of {}/{} is not supported", field(model, "api").unwrap_or("model"), provider, id));
     }
-    let auth = catalog.auth(provider)?.ok_or_else(|| format!("No API key found for {}", provider))?;
+    let auth = catalog.auth(provider)?.ok_or_else(|| format!("No API key found for {}.\n\n{}", provider, login_help()))?;
     let mut params = object([
         ("api", text(field(model, "api").unwrap_or(""))), ("model", text(id)), ("prompt", text(prompt)), ("apiKey", text(&auth.key)),
         ("provider", text(provider)), ("sessionId", text(session_id)), ("modelName", text(field(model, "name").unwrap_or(id))),
@@ -349,7 +374,7 @@ fn cycle_model(catalog: &Catalog, scoped: &[Value], current: &Value, forward: bo
 }
 
 fn argument(value: &str, search: String, description: String) -> Argument {
-    Argument { search, penalty: 0, value: String::from(value), label: String::from(value), description }
+    Argument { search, penalty: 0.0, value: String::from(value), label: String::from(value), description }
 }
 
 /// Tells the terminal about the models and providers that can be chosen now.
@@ -363,12 +388,12 @@ fn know_models(terminal: &mut Terminal, catalog: &Catalog, scoped: &[Value]) {
         for key in ["name", "label"] {
             if let Some(name) = field(model, key).filter(|name| !name.is_empty()) { search.push_str(&format!(" {}", name)); }
         }
-        let rank = match json::get(model, "rank") { Some(Value::Number(rank)) => rank.parse::<i64>().unwrap_or(0), _ => 0 };
+        let rank = match json::get(model, "rank") { Some(Value::Number(rank)) => rank.parse::<f64>().unwrap_or(0.0), _ => 0.0 };
         let description = match field(model, "label").filter(|label| !label.is_empty()) {
             Some(label) => format!("{} · {}", provider, label),
             None => String::from(provider),
         };
-        Argument { search, penalty: rank * 50, value: format!("{}/{}", provider, id), label: String::from(id), description }
+        Argument { search, penalty: rank * 5.0, value: format!("{}/{}", provider, id), label: String::from(id), description }
     }).collect());
     terminal.set_arguments("login", catalog.sign_ins().into_iter().map(|provider| {
         let ways: Vec<&str> = provider.account().into_iter().chain(provider.key.map(|_| "API key")).collect();
@@ -1205,7 +1230,7 @@ fn open_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Va
     if let Some(warning) = mcp_tools.schema_warning() {
         crate::write(2, format!("Warning: {}\n", warning).as_str());
     }
-    let model = json::get(&params, "requested").cloned().ok_or("No model configured")?;
+    let model = json::get(&params, "requested").cloned().unwrap_or(Value::Null);
     let mut session = Session::new();
     session.configure(&object([("settings", settings.clone())]));
     let codemode_only = json::get(settings, "codemode").and_then(|codemode| field(codemode, "mode")) == Some("only");
@@ -1408,7 +1433,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
     let mut sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
     session.restore(journal.messages());
     let mut thinking = String::from(field(&transport.params, "thinkingLevel").unwrap_or("off"));
-    let mut default_thinking = String::from(field(settings, "defaultThinkingLevel").unwrap_or("medium"));
+    let mut default_thinking = field(settings, "defaultThinkingLevel").map(String::from);
     let mut default_model = object([("provider", text(field(settings, "defaultProvider").unwrap_or(""))),
         ("id", text(field(settings, "defaultModel").unwrap_or("")))]);
     let footer_cwd = if terminal.is_some() { interactive_footer_cwd(&cwd, journal) } else { String::new() };
@@ -1447,6 +1472,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
             if let Some(switch) = &opened { terminal.status(switch.notice.clone(), StatusKind::Replace)?; }
             for warning in warnings.iter().filter_map(json::text) { terminal.status(String::from(warning), StatusKind::Warning)?; }
         }
+        // The model to use after signing in to the first provider, and what to say then.
+        let mut signed_in: Option<(Value, String)> = None;
         loop {
             let settings = &current_settings;
             if let (Some(terminal), Some((resume, launch_cwd))) = (terminal.as_ref(), resume.as_mut()) {
@@ -1475,7 +1502,9 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 terminal.set_arguments("thinking", models::available_thinking_levels(Some(&model), None).into_iter()
                     .map(|level| argument(level, String::from(level), String::new())).collect());
                 let deferred = action.is_some();
-                let action = match action { Some(action) => Some(action), None => terminal.input()? };
+                let action = if signed_in.is_some() { Some(Action::Command("/model")) } else {
+                    match action { Some(action) => Some(action), None => terminal.input()? }
+                };
                 let command = match action {
                     Some(Action::Line(line) | Action::FollowUp(line)) => line,
                     Some(Action::Command(command)) => String::from(command),
@@ -1546,7 +1575,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         terminal.set_commands(discovered.interactive_commands(), &cwd.to_string_lossy());
                         transport.resources = Some(discovered);
                         terminal.reload_settings(&current_settings, &read_keybindings(agent_dir));
-                        default_thinking = String::from(field(&current_settings, "defaultThinkingLevel").unwrap_or("medium"));
+                        default_thinking = field(&current_settings, "defaultThinkingLevel").map(String::from);
                         default_model = object([("provider", text(field(&current_settings, "defaultProvider").unwrap_or(""))),
                             ("id", text(field(&current_settings, "defaultModel").unwrap_or("")))]);
                         session.configure(&object([("settings", current_settings.clone())]));
@@ -1602,9 +1631,10 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     let available = catalog.available();
                     let (by_cycling, level) = cycled.map_or((None, None), |(model, level)| (Some(model), level));
                     let cycled = by_cycling.is_some();
+                    let (by_sign_in, notice) = signed_in.take().map_or((None, None), |(model, notice)| (Some(model), Some(notice)));
                     let known = if scoped.is_empty() { available.clone() } else { scoped_models(&scoped) };
                     let exact = by_cycling.or_else(|| model_resolver::exact(query, &known).cloned());
-                    let selection = if let Some(model) = exact { Some((model, false)) } else {
+                    let selection = if let Some(model) = by_sign_in { Some((model, true)) } else if let Some(model) = exact { Some((model, false)) } else {
                         if !query.is_empty() && scoped.is_empty() {
                             terminal.status(String::from("Refreshing model catalogs…"), StatusKind::Replace)?;
                         }
@@ -1621,7 +1651,8 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         let provider = field(&selected, "provider").unwrap_or("");
                         let id = field(&selected, "id").unwrap_or("");
                         let next_thinking = models::thinking_level(Some(&selected), None,
-                            level.as_deref().or_else(|| model_thinking(settings, &selected)).unwrap_or(default_thinking.as_str()));
+                            level.as_deref().or_else(|| model_thinking(settings, &selected))
+                                .or(default_thinking.as_deref()).unwrap_or(thinking.as_str()));
                         journal.append_model(provider, id)?;
                         if persist {
                             config::update(agent_dir, &cwd, config::Scope::Global, vec![
@@ -1639,7 +1670,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                         set_param(&mut params, "thinkingLevel", text(next_thinking));
                         transport.params = params;
                         sections = refresh_tools(args, agent_dir, &mut session, &mut transport)?;
-                        terminal.status(if cycled {
+                        terminal.status(if let Some(notice) = notice { notice } else if cycled {
                                 let suffix = if thinking == "off" { String::new() } else { format!(" (thinking: {})", thinking) };
                                 format!("Switched to {}{}", field(&selected, "name").unwrap_or(id), suffix)
                             } else if persist { format!("Default model: {}/{}", provider, id) }
@@ -1798,59 +1829,65 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                     continue;
                 }
                 if command == "/logout" {
-                    let path = agent_dir.join("auth.json");
-                    let stored = match storage::read(&path, true) {
-                        Ok(stored) => stored,
+                    let catalog = match current_catalog(args, agent_dir, &transport.params) {
+                        Ok(catalog) => catalog,
                         Err(error) => {
                             terminal.status(format!("Could not read stored credentials: {}", error), StatusKind::Error)?;
                             continue;
                         }
                     };
-                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
-                    let mut options: Vec<_> = stored.iter().filter_map(|(id, value)| {
-                        let oauth = match field(value, "type") {
-                            Some("oauth") => true,
-                            Some("api_key") => false,
-                            _ => return None,
-                        };
-                        let name = match id.as_str() {
-                            "openai" => "OpenAI", "anthropic" => "Anthropic", "google" => "Google",
-                            "openai-codex" => "OpenAI Codex", "opencode-go" => "OpenCode Go",
-                            "radius" => "Radius", "openrouter" => "OpenRouter",
-                            id => catalog.provider_name(id),
-                        };
-                        let subscription = matches!(id.as_str(), "openai" | "openai-codex" | "anthropic" | "google-ai-ultra");
-                        Some((id.as_str(), name, oauth, subscription))
-                    }).collect();
-                    let rank = |id: &str| match id { "radius" => 0, "openrouter" => 1, _ => 2 };
-                    options.sort_by(|a, b| rank(a.0).cmp(&rank(b.0)).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+                    let options = crate::login::stored(&catalog);
                     if options.is_empty() {
                         terminal.status(String::from("No stored credentials to remove. /logout only removes credentials saved by /login; environment variables and models.json config are unchanged."), StatusKind::Replace)?;
-                    } else if let Some(index) = terminal.select_logout(&options)? {
-                        let (id, name, oauth, _) = options[index];
+                    } else if let Some(index) = crate::login::select_logout(terminal, &options)? {
+                        let crate::login::Choice { id, name, oauth, .. } = &options[index];
                         let removed = storage::locked(agent_dir, "auth.json", true, |path| {
                             let mut stored = storage::read(path, true)?;
-                            stored.retain(|(key, _)| key.as_str() != id);
+                            stored.retain(|(key, _)| key != id);
                             storage::replace_private(path, &Value::Object(stored))
                         });
                         match removed {
                             Ok(()) => {
-                                if field(&model, "provider") == Some(id) && args.value("--api-key").is_none() {
-                                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
-                                    if let Ok(mut params) = model_params(&catalog, &model, "", journal.id()) {
-                                        set_param(&mut params, "thinkingLevel", text(&thinking));
-                                        transport.params = params;
-                                    } else if let Value::Object(fields) = &mut transport.params {
-                                        fields.retain(|(key, _)| key != "apiKey" && key != "headers");
-                                    }
-                                }
+                                if field(&model, "provider") == Some(id.as_str()) { renew_key(args, agent_dir, &model, &thinking, journal, &mut transport.params)?; }
                                 know_models(terminal, &current_catalog(args, agent_dir, &transport.params)?, &scoped);
-                                terminal.status(if oauth { format!("Logged out of {}", name) } else {
+                                terminal.status(if *oauth { format!("Logged out of {}", name) } else {
                                     format!("Removed stored API key for {}. Environment variables and models.json config are unchanged.", name)
                                 }, StatusKind::Replace)?;
                             }
                             Err(error) => terminal.status(format!("Logout failed: {}", error), StatusKind::Error)?,
                         }
+                    }
+                    continue;
+                }
+                if command == "/login" || command.starts_with("/login ") {
+                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
+                    let reference = command.strip_prefix("/login").unwrap_or("").trim();
+                    let Some(provider) = crate::login::login(terminal, agent_dir, &catalog, reference)? else { continue; };
+                    let catalog = current_catalog(args, agent_dir, &transport.params)?;
+                    know_models(terminal, &catalog, &scoped);
+                    let done = format!("Saved API key for {}", provider.name);
+                    let file = agent_dir.join("auth.json").to_string_lossy().into_owned();
+                    let mut problem = None;
+                    if matches!(model, Value::Null) {
+                        let models: Vec<&Value> = catalog.available().into_iter()
+                            .filter(|model| field(model, "provider") == Some(provider.id.as_str())).collect();
+                        match catalog.default_id(&provider.id) {
+                            None => problem = Some(format!("no default model is configured for provider \"{}\"", provider.id)),
+                            Some(_) if models.is_empty() => problem = Some(String::from("no models are available for that provider")),
+                            Some(id) => match models.iter().find(|model| field(model, "id") == Some(id)) {
+                                None => problem = Some(format!("its default model \"{}\" is not available", id)),
+                                Some(model) => {
+                                    signed_in = Some(((*model).clone(), format!("{}. Selected {}. Credentials saved to {}", done, id, file)));
+                                    continue;
+                                }
+                            },
+                        }
+                    } else if field(&model, "provider") == Some(provider.id.as_str()) {
+                        renew_key(args, agent_dir, &model, &thinking, journal, &mut transport.params)?;
+                    }
+                    terminal.status(format!("{}. Credentials saved to {}", done, file), StatusKind::Replace)?;
+                    if let Some(problem) = problem {
+                        terminal.status(format!("{}, but {}. Use /model to select a model.", done, problem), StatusKind::Error)?;
                     }
                     continue;
                 }
@@ -1897,7 +1934,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                             ("entryId", text(&target)), ("position", text(if at { "at" } else { "before" }))]), true, false)? {
                             return Ok(None);
                         }
-                        let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
+                        let id = crate::session_file::new_id()?;
                         let previous = journal.path().as_path().to_str().filter(|path| !path.is_empty()).map(String::from);
                         let directory = if previous.is_some() {
                             Some(session_directories(args, agent_dir, settings, &cwd)?.0)
@@ -1934,12 +1971,12 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                                 requested, levels.join(", ")), StatusKind::Error)?;
                         }
                         level.map(|level| (level, false))
-                    } else { terminal.select_thinking(&levels, thinking.as_str(), default_thinking.as_str())? };
+                    } else { terminal.select_thinking(&levels, thinking.as_str(), default_thinking.as_deref().unwrap_or("medium"))? };
                     if let Some((level, persist)) = selection {
                         if persist {
                             config::update(agent_dir, &cwd, config::Scope::Global,
                                 vec![config::Update::Field(String::from("defaultThinkingLevel"), text(level))])?;
-                            default_thinking = String::from(level);
+                            default_thinking = Some(String::from(level));
                         }
                         if level != thinking {
                             journal.append_thinking_level(level)?;
@@ -1981,7 +2018,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 if extension_before_switch(&transport.extensions, journal, "new", None, json_output)? {
                     return Ok(true);
                 }
-                let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
+                let id = crate::session_file::new_id()?;
                 let previous = journal.path().as_path().to_str().filter(|path| !path.is_empty()).map(String::from);
                 let mut next = if previous.is_some() {
                     let (directory, _, _) = session_directories(args, agent_dir, settings, &cwd)?;
@@ -1990,8 +2027,7 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 if let Some(parent) = field(options, "parentSession").filter(|parent| !parent.is_empty()) {
                     next.set_parent_session(parent);
                 }
-                next.append_model(field(&model, "provider").ok_or("No provider selected")?,
-                    field(&model, "id").ok_or("No model selected")?)?;
+                if let (Some(provider), Some(id)) = (field(&model, "provider"), field(&model, "id")) { next.append_model(provider, id)?; }
                 next.append_thinking_level(thinking.as_str())?;
                 let target = next.path().as_path().to_str().filter(|path| !path.is_empty());
                 extension_session_event(&transport.extensions, journal, "session_shutdown", "new", target, json_output)?;
@@ -2023,7 +2059,11 @@ fn run_agent(args: &Args<'_>, agent_dir: &PathBuf, params: Value, settings: &Val
                 if transport.resources.is_none() { transport.resources = Some(PromptResources::discover(args, agent_dir, &cwd, trusted)?); }
                 transport.resources.as_ref().unwrap().expand(prompt)?
             } else { String::from(prompt) };
-            if terminal.is_some() {
+            if let Some(terminal) = terminal.as_mut() {
+                if matches!(model, Value::Null) {
+                    terminal.status(format!("No API key found for the selected model.\n\n{}", login_help()), StatusKind::Error)?;
+                    continue;
+                }
                 transport.status_session_name = String::from(journal.name().unwrap_or(""));
                 transport.ledger = Some((journal.copy(), footer_cwd.clone(), footer_model.clone()));
             }
@@ -2131,7 +2171,7 @@ fn open_from_session(terminal: &mut Terminal, extensions: &Extensions, journal: 
     };
     let mut fork = None;
     let opened = if choice == Some(1) {
-        let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
+        let id = crate::session_file::new_id()?;
         let copy = Journal::clone_from(&source, directory, id.trim())?;
         notice = format!("Forked into new session {} in {}", copy.id(), here);
         fork = Some(copy.path().clone());
@@ -2231,8 +2271,8 @@ fn interactive_session_info(journal: &Journal, model: &Value, settings: &Value) 
     info.push_str(&format!("\x1b[2mOutput:\x1b[22m {}\n\x1b[2mTotal:\x1b[22m {}\n\n",
         group_tokens(token("output")), group_tokens(token("total"))));
     let mode = field(settings, "cacheWarming").filter(|mode| matches!(*mode, "off" | "streaming" | "idle")).unwrap_or("idle");
-    let reason = if count("assistantMessages") == 0 { "cache warming unavailable" }
-        else if mode == "off" { "cache warming disabled" } else { "cache lifetime unavailable" };
+    let reason = if mode == "off" { "cache warming disabled" }
+        else if count("assistantMessages") == 0 { "waiting for first request" } else { "cache lifetime unavailable" };
     info.push_str(&format!("\x1b[1mCache Warming\x1b[22m\n\x1b[2mMode:\x1b[22m {}\n\x1b[2mStatus:\x1b[22m Inactive ({})\n", mode, reason));
     if let Some(cost) = footer_number::<f64>(&stats, "cost").filter(|cost| *cost > 0.0) {
         info.push_str(&format!("\n\x1b[1mCost\x1b[22m\n\x1b[2mTotal:\x1b[22m ${:.3}", cost));
@@ -2260,7 +2300,7 @@ fn interactive_footer(terminal: &mut Terminal, cwd: &str, journal: &Journal, mod
     } else if window > 0 { String::from("?") } else { String::from("0.0%") };
     let auto = !matches!(json::get(settings, "compaction").and_then(|config| json::get(config, "enabled")), Some(Value::Bool(false)));
     parts.push(format!("{}/{}{}", percent, footer_tokens(window), if auto { " (auto)" } else { "" }));
-    let mut name = String::from(field(model, "id").unwrap_or("no-model"));
+    let mut name = String::from(field(model, "id").unwrap_or("unknown"));
     if matches!(json::get(model, "reasoning"), Some(Value::Bool(true))) {
         name.push_str(if thinking == "off" { " • thinking off" } else { " • " });
         if thinking != "off" { name.push_str(thinking); }
@@ -2321,7 +2361,7 @@ fn interactive_hotkeys(bindings: &crate::keybindings::Keybindings) -> String {
 fn session_id(args: &Args<'_>) -> Result<String, &'static str> {
     match args.value("--session-id") {
         Some(id) => Ok(String::from(id)),
-        None => fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID"),
+        None => crate::session_file::new_id(),
     }
 }
 
@@ -2629,7 +2669,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                     } else { None };
                     let next_settings = Value::Object(loaded.values);
                     let mut warnings = Vec::new();
-                    let (mut params, next_model) = choose_model(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()), &mut warnings)?;
+                    let (mut params, next_model) = choose_model(args, agent_dir, &next_settings, Some(&next), "", Some(next_id.as_str()), false, &mut warnings)?;
                     for warning in warnings { crate::write(2, format!("Warning: {}\n", warning).as_str()); }
                     let next_scope = take_list(&mut params, "scopedModels");
                     let thinking = initial_thinking(args, &next_settings, &next_model, Some(&next), &params);
@@ -2703,7 +2743,7 @@ fn run_rpc(args: &Args<'_>, session: &mut Session, mut model: Value, transport: 
                             ("entryId", text(entry)), ("position", text(if at { "at" } else { "before" }))]), true, true)?
                     };
                     if cancelled { return Ok(Some(object([("cancelled", Value::Bool(true))]))); }
-                    let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| "Could not create session ID")?;
+                    let uuid = crate::session_file::new_id()?;
                     let new_id = uuid.trim();
                     let directory = if path.is_some() {
                         let (directory, _, _) = session_directories(args, agent_dir, &settings, &cwd)?;
@@ -2974,8 +3014,8 @@ fn rpc_state(session: &Session, model: &Value, session_id: &str, path: Option<&s
 fn system_sections(args: &Args<'_>, agent_dir: &PathBuf, params: &Value, active: &[Value], extensions: &[(String, Value)]) -> Result<Value, &'static str> {
     let project = env::current_dir().map_err(|_| "Could not read working directory")?;
     let cwd = project.as_path().to_str().ok_or("Invalid working directory")?;
-    let provider = field(params, "provider").ok_or("No provider configured")?;
-    let id = field(params, "model").ok_or("No model configured")?;
+    let provider = field(params, "provider").unwrap_or("");
+    let id = field(params, "model").unwrap_or("");
     let name = field(params, "modelName").unwrap_or(id);
     let context = if args.has("--no-context-files") { None } else { context_files::section(agent_dir, &project) };
     Ok(crate::system_prompt::build(cwd, provider, id, name, active, extensions, args.value("--system-prompt"),

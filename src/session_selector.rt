@@ -3,7 +3,7 @@
 // Pi's `/resume` and `--resume` picker: sessions as a tree of forks, with search, renaming and deletion.
 
 use crate::editor::Editor;
-use crate::fuzzy::fuzzy_match;
+use crate::fuzzy::{compare, fuzzy_match};
 use crate::json::{self, Value};
 use crate::pattern::Pattern;
 use crate::session_file::{self, Journal};
@@ -20,7 +20,7 @@ use std::vec::Vec;
 
 const VISIBLE: usize = 10;
 /// A match in a better field beats any fuzzy score in a worse one.
-const TIER: i64 = 1_000_000;
+const TIER: f64 = 1_000_000.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sort { Threaded, Recent, Relevance }
@@ -105,35 +105,35 @@ fn parse_query(query: &str) -> Query {
 }
 
 impl Session {
-    fn literal(&self, token: &str) -> Option<i64> {
+    fn literal(&self, token: &str) -> Option<f64> {
         let name = self.name.as_deref().unwrap_or("").to_lowercase();
-        if name.contains(token) { return Some(fuzzy_match(token, &name).unwrap_or(0)); }
+        if name.contains(token) { return Some(fuzzy_match(token, &name).unwrap_or(0.0)); }
         (self.id.to_lowercase().contains(token) || self.lower.contains(token) || self.cwd.to_lowercase().contains(token))
             .then_some(TIER)
     }
 
-    fn phrase(&self, phrase: &str) -> Option<i64> {
+    fn phrase(&self, phrase: &str) -> Option<f64> {
         let name = squeeze(self.name.as_deref().unwrap_or(""));
-        if name.contains(phrase) { return Some(fuzzy_match(phrase, &name).unwrap_or(0)); }
+        if name.contains(phrase) { return Some(fuzzy_match(phrase, &name).unwrap_or(0.0)); }
         (self.id.to_lowercase().contains(phrase) || squeeze(&self.lower).contains(phrase) || squeeze(&self.cwd).contains(phrase))
             .then_some(TIER)
     }
 
     /// How well this session matches, lower being better.
-    fn score(&self, query: &Query) -> Option<i64> {
+    fn score(&self, query: &Query) -> Option<f64> {
         match query {
             Query::Invalid => None,
             Query::Regex(pattern) => {
-                if self.name.as_deref().is_some_and(|name| pattern.matches(name)) { return Some(0); }
+                if self.name.as_deref().is_some_and(|name| pattern.matches(name)) { return Some(0.0); }
                 (pattern.matches(&self.id) || pattern.matches(&self.messages) || pattern.matches(&self.cwd)).then_some(TIER)
             }
             Query::Tokens(tokens) => {
-                let mut total = 0i64;
+                let mut total = 0.0;
                 for (phrase, token) in tokens {
                     let score = if *phrase { self.phrase(token) } else {
                         self.literal(&token.to_lowercase()).or_else(|| {
                             [self.name.as_deref().unwrap_or(""), &self.cwd].into_iter()
-                                .filter_map(|text| fuzzy_match(token, text)).min().map(|score| 2 * TIER + score)
+                                .filter_map(|text| fuzzy_match(token, text)).reduce(f64::min).map(|score| 2.0 * TIER + score)
                         })
                     };
                     total += score?;
@@ -219,10 +219,10 @@ impl Selector {
         let rows = if self.sort == Sort::Threaded && query.is_empty() { thread(sessions, &shown) } else {
             if !query.is_empty() {
                 let query = parse_query(query);
-                let mut scored: Vec<(i64, usize)> = shown.into_iter()
+                let mut scored: Vec<(f64, usize)> = shown.into_iter()
                     .filter_map(|index| sessions[index].score(&query).map(|score| (score, index))).collect();
                 if self.sort != Sort::Recent {
-                    scored.sort_by(|left, right| left.0.cmp(&right.0)
+                    scored.sort_by(|left, right| compare(left.0, right.0)
                         .then_with(|| sessions[right.1].modified.cmp(&sessions[left.1].modified)));
                 }
                 shown = scored.into_iter().map(|(_, index)| index).collect();

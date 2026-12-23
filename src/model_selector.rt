@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use crate::json::{self, Value};
-use crate::fuzzy::FuzzyQuery;
+use crate::fuzzy::{compare, FuzzyQuery};
 use crate::models::{Registry, field};
 use std::string::String;
 use std::vec::Vec;
@@ -154,9 +154,9 @@ impl ModelSelector {
         let query = FuzzyQuery::new(&self.query);
         let default_search = !self.query.trim().is_empty() && "default".starts_with(self.query.trim().to_lowercase().as_str());
         let mut matches: Vec<_> = self.active().iter().enumerate().filter_map(|(i, model)| {
-            if query.is_empty() { return Some((i, false, 0)); }
+            if query.is_empty() { return Some((i, false, 0.0)); }
             let is_default = same_model(model, self.default.as_ref());
-            if is_default && default_search { return Some((i, true, 0)); }
+            if is_default && default_search { return Some((i, true, 0.0)); }
             let provider = field(model, "provider").unwrap_or("");
             let id = field(model, "id").unwrap_or("");
             let name = field(model, "name").unwrap_or("");
@@ -164,13 +164,13 @@ impl ModelSelector {
             let text = format!("{} {}/{} {} {} {} {}{}", provider, provider, id, provider, id, name, label,
                 if is_default { " default" } else { "" });
             let penalty = match json::get(model, "rank") {
-                Some(Value::Number(rank)) => rank.as_str().parse::<i64>().unwrap_or(0).saturating_mul(50),
-                _ => 0,
+                Some(Value::Number(rank)) => rank.as_str().parse::<f64>().unwrap_or(0.0) * 5.0,
+                _ => 0.0,
             };
-            let score = query.score(&text)?.saturating_add(penalty);
+            let score = query.score(&text)? + penalty;
             Some((i, false, score))
         }).collect();
-        matches.sort_by_key(|item| (!item.1, item.2));
+        matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| compare(a.2, b.2)));
         self.filtered = matches.into_iter().map(|item| item.0).collect();
         self.selected = if self.query.is_empty() { self.selected.min(self.filtered.len().saturating_sub(1)) } else { 0 };
     }

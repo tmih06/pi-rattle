@@ -2,11 +2,12 @@
 
 //! The models that can be chosen: Pi's built-in list, changed and extended by models.json, and the keys they need.
 
-use crate::credentials::{resolve_key, resolve_key_with_env, resolve_stored_key};
+use crate::credentials::{resolve_key, resolve_key_with_env, resolve_stored_key, variable_names};
 use crate::json::{self, Value};
 use crate::models::field;
 use crate::storage;
 use crate::unicode::compare;
+use std::cmp::Ordering;
 use std::env;
 use std::path::PathBuf;
 use std::string::String;
@@ -50,6 +51,14 @@ pub struct SignIn<'a> {
     pub oauth: &'a Value,
     /// What its key is called, if it takes one.
     pub key: Option<&'a str>,
+}
+
+/// Whether a provider can be used.
+pub enum Status {
+    Unset,
+    /// A stored key that gives nothing, such as a command that fails.
+    Unresolved,
+    Set { oauth: bool, source: String },
 }
 
 impl SignIn<'_> {
@@ -135,9 +144,40 @@ impl Catalog {
             oauth: json::get(&provider.builtin, "oauth").unwrap_or(&Value::Null),
             key: if matches!(provider.builtin, Value::Null) { Some("API key") } else { field(&provider.builtin, "keyName") },
         }).collect();
-        let rank = |id: &str| ["radius", "openrouter"].iter().position(|partner| *partner == id).unwrap_or(2);
-        providers.sort_by(|a, b| rank(a.id).cmp(&rank(b.id)).then_with(|| compare(a.name, b.name)));
+        providers.sort_by(|a, b| compare_providers((a.id, a.name), (b.id, b.name)));
         providers
+    }
+
+    /// The providers in auth.json, and whether an account was stored for each instead of a key.
+    pub fn stored(&self) -> Vec<(&str, bool)> {
+        let Value::Object(stored) = &self.credentials else { return Vec::new(); };
+        stored.iter().filter_map(|(id, credential)| match field(credential, "type") {
+            Some("oauth") => Some((id.as_str(), true)),
+            Some("api_key") => Some((id.as_str(), false)),
+            _ => None,
+        }).collect()
+    }
+
+    /// Whether a provider can be used, and where its key comes from.
+    pub fn status(&self, id: &str) -> Status {
+        let set = |source: &str| Status::Set { oauth: false, source: String::from(source) };
+        if self.inline.as_ref().is_some_and(|(provider, _)| provider == id) { return set("runtime"); }
+        if let Some((_, oauth)) = self.stored().into_iter().find(|(provider, _)| *provider == id) {
+            if oauth { return Status::Set { oauth, source: String::from("stored") }; }
+            return if self.has_key(id) { set("stored") } else { Status::Unresolved };
+        }
+        let Some(provider) = self.provider(id) else { return Status::Unset; };
+        if let Some(value) = field(&provider.config, "apiKey") {
+            if value.starts_with('!') { return set("models_json_command"); }
+            let names = variable_names(value);
+            if names.is_empty() { return set("models_json_key"); }
+            return if names.iter().all(|name| variable(name).is_some()) { set(&names.join(", ")) } else { Status::Unset };
+        }
+        if self.ambient(provider).is_none() { return Status::Unset; }
+        if id == "anthropic" && variable("ANTHROPIC_AUTH_TOKEN").is_some() { return set("ANTHROPIC_AUTH_TOKEN"); }
+        if id.starts_with("cloudflare-") { return set("CLOUDFLARE_API_KEY"); }
+        let Some(Value::Array(names)) = json::get(&provider.builtin, "env") else { return Status::Unset; };
+        names.iter().filter_map(json::text).find(|name| variable(name).is_some()).map_or(Status::Unset, set)
     }
 
     /// The models that can be used now: their provider has a key and this program speaks their API.
@@ -261,6 +301,12 @@ impl Catalog {
     pub fn default_id(&self, provider: &str) -> Option<&str> {
         self.provider(provider).and_then(|provider| field(&provider.builtin, "default"))
     }
+}
+
+/// Pi's partners first and then by name, for providers as id and name.
+pub fn compare_providers(a: (&str, &str), b: (&str, &str)) -> Ordering {
+    let rank = |id: &str| ["radius", "openrouter"].iter().position(|partner| *partner == id).unwrap_or(2);
+    rank(a.0).cmp(&rank(b.0)).then_with(|| compare(a.1, b.1))
 }
 
 /// Whether requests to `model` can be made. GitHub Copilot needs headers of its own that are not built yet.

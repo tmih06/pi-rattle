@@ -1,0 +1,283 @@
+#![dialect(Rust)]
+
+//! Signing in to providers: the selectors of `/login` and `/logout`, and the prompts for a key.
+
+use crate::editor::Editor;
+use crate::fuzzy::FuzzyQuery;
+use crate::json::{self, Value};
+use crate::model_catalog::{Catalog, SignIn, Status};
+use crate::picker::{accent, choose, choose_styled, hint, input_row, muted, text};
+use crate::storage;
+use crate::terminal::{safe_text, Press, StatusKind, Terminal};
+use crate::tui::{Component, Text, TruncatedText};
+use std::path::PathBuf;
+use std::string::String;
+use std::vec::Vec;
+
+const VISIBLE: usize = 8;
+/// What Pi says when Escape ends the dialog.
+const CANCELLED: &str = "This operation was aborted";
+
+/// One way to sign in to a provider, or one stored credential.
+pub struct Choice {
+    pub id: String,
+    pub name: String,
+    /// Whether it is an account instead of a key.
+    pub oauth: bool,
+    /// What the account is: a subscription or just an account.
+    kind: &'static str,
+    /// What the key or account is called.
+    method: String,
+    label: Option<String>,
+    status: String,
+}
+
+fn status(status: &Status, oauth: bool, kind: &str) -> String {
+    match status {
+        Status::Unset => muted(" • not configured"),
+        Status::Unresolved => format!("{}\x1b[31mstored key did not resolve\x1b[39m", muted(" • ")),
+        Status::Set { oauth: other, .. } if *other != oauth =>
+            format!("{}\x1b[33m{} configured\x1b[39m", muted(" • "), if *other { kind } else { "API key" }),
+        Status::Set { source, .. } if source.is_empty() || source == "stored credential" => String::from("\x1b[32m ✓ configured\x1b[39m"),
+        Status::Set { source, .. } => {
+            let variables = source.split(", ").all(|name| name.starts_with(|ch: char| ch.is_ascii_uppercase())
+                && name.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_'));
+            format!("\x1b[32m ✓ {}{}\x1b[39m", if variables { "env: " } else { "" }, safe_text(source))
+        }
+    }
+}
+
+impl Choice {
+    fn new(provider: &SignIn<'_>, oauth: bool, state: &Status) -> Self {
+        let kind = provider.account().unwrap_or("account");
+        let text = |name: &str| json::get(provider.oauth, name).and_then(json::text).map(String::from);
+        Self { id: String::from(provider.id), name: String::from(provider.name), oauth, kind, status: status(state, oauth, kind),
+            method: if oauth { text("name").unwrap_or_default() } else { String::from(provider.key.unwrap_or("")) },
+            label: if oauth { text("loginLabel") } else { None } }
+    }
+
+    fn kind(&self) -> &str { if self.oauth { self.kind } else { "API key" } }
+}
+
+/// The ways to sign in, limited to accounts or keys by `oauth`.
+fn choices(catalog: &Catalog, oauth: Option<bool>) -> Vec<Choice> {
+    let mut choices = Vec::new();
+    for provider in catalog.sign_ins() {
+        let state = catalog.status(provider.id);
+        if oauth != Some(false) && provider.account().is_some() { choices.push(Choice::new(&provider, true, &state)); }
+        if oauth != Some(true) && provider.key.is_some() { choices.push(Choice::new(&provider, false, &state)); }
+    }
+    choices
+}
+
+/// The credentials in auth.json.
+pub fn stored(catalog: &Catalog) -> Vec<Choice> {
+    let sign_ins = catalog.sign_ins();
+    let mut choices: Vec<Choice> = catalog.stored().into_iter().map(|(id, oauth)| {
+        let state = Status::Set { oauth, source: String::new() };
+        match sign_ins.iter().find(|provider| provider.id == id) {
+            Some(provider) => Choice { method: String::new(), ..Choice::new(provider, oauth, &state) },
+            None => Choice::new(&SignIn { id, name: id, oauth: &Value::Null, key: None }, oauth, &state),
+        }
+    }).collect();
+    choices.sort_by(|a, b| crate::model_catalog::compare_providers((&a.id, &a.name), (&b.id, &b.name)));
+    choices
+}
+
+struct Selector<'a> {
+    title: &'a str,
+    choices: &'a [Choice],
+    /// Whether the rows must tell accounts from keys.
+    mixed: bool,
+    found: Vec<usize>,
+    selected: usize,
+    query: Editor,
+}
+
+impl Selector<'_> {
+    fn search(&mut self) {
+        let texts: Vec<String> = self.choices.iter().map(|choice| {
+            format!("{} {} {} {}", choice.name, choice.id, if choice.oauth { "oauth" } else { "api_key" }, choice.method)
+        }).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        self.found = FuzzyQuery::new(&text(&self.query)).filter(&texts, None);
+        self.selected = 0;
+    }
+}
+
+impl Component for Selector<'_> {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        let row = |text: &str, lines: &mut Vec<String>| TruncatedText { text, padding_x: 1, padding_y: 0 }.render(columns, lines);
+        lines.extend([border.clone(), String::new()]);
+        row(&format!("\x1b[35m\x1b[1m{}\x1b[22m\x1b[39m", self.title), lines);
+        lines.push(String::new());
+        input_row(&self.query, columns, lines);
+        lines.push(String::new());
+        let start = self.selected.saturating_sub(VISIBLE / 2).min(self.found.len().saturating_sub(VISIBLE));
+        let end = (start + VISIBLE).min(self.found.len());
+        for index in start..end {
+            let choice = &self.choices[self.found[index]];
+            let name = safe_text(&choice.name);
+            row(&format!("{}{}{}{}", if index == self.selected { accent(&format!("→ {}", name)) } else { format!("  {}", name) },
+                if matches!(choice.id.as_str(), "radius" | "openrouter") { muted(" ✦") } else { String::new() },
+                if self.mixed { muted(&format!(" [{}]", choice.kind())) } else { String::new() }, choice.status), lines);
+        }
+        if start > 0 || end < self.found.len() { row(&muted(&format!("  ({}/{})", self.selected + 1, self.found.len())), lines); }
+        if self.found.is_empty() { row(&muted("  No matching providers"), lines); }
+        lines.extend([String::new(), border]);
+    }
+}
+
+fn select(terminal: &mut Terminal, title: &str, choices: &[Choice], query: &str) -> Result<Option<usize>, &'static str> {
+    let mixed = choices.iter().any(|choice| choice.oauth) && choices.iter().any(|choice| !choice.oauth);
+    let mut selector = Selector { title, choices, mixed, found: Vec::new(), selected: 0, query: Editor::new() };
+    selector.query.set_value(query);
+    selector.search();
+    loop {
+        let last = selector.found.len().saturating_sub(1);
+        match terminal.press(&selector)? {
+            Press::Cancel | Press::Closed => return Ok(None),
+            Press::Up => selector.selected = selector.selected.saturating_sub(1),
+            Press::Down => selector.selected = (selector.selected + 1).min(last),
+            Press::Page(true) => selector.selected = selector.selected.saturating_sub(VISIBLE),
+            Press::Page(false) => selector.selected = (selector.selected + VISIBLE).min(last),
+            Press::Submit => if let Some(found) = selector.found.get(selector.selected) { return Ok(Some(*found)); },
+            press => {
+                let before = text(&selector.query);
+                press.edit(&mut selector.query);
+                if text(&selector.query) != before { selector.search(); }
+            }
+        }
+    }
+}
+
+/// Asks which stored credential to remove.
+pub fn select_logout(terminal: &mut Terminal, choices: &[Choice]) -> Result<Option<usize>, &'static str> {
+    select(terminal, "Select provider to logout:", choices, "")
+}
+
+/// The dialog that asks for a key and what else a provider needs.
+struct Dialog { title: String, rows: Vec<String>, answer: Editor }
+
+impl Component for Dialog {
+    fn render(&self, columns: usize, lines: &mut Vec<String>) {
+        let border = format!("\x1b[34m{}\x1b[39m", "─".repeat(columns));
+        lines.push(border.clone());
+        Text::new(&format!("\x1b[35m\x1b[1m{}\x1b[22m\x1b[39m", safe_text(&self.title)), 1, 0).render(columns, lines);
+        for row in &self.rows {
+            if row.is_empty() { lines.push(String::new()); }
+            // An answer has no margin.
+            else { Text::new(row, usize::from(!row.starts_with("> ")), 0).render(columns, lines); }
+        }
+        input_row(&self.answer, columns, lines);
+        Text::new(&format!("({} {})", hint("escape/ctrl+c", "to cancel,"), hint("enter", "to submit")), 1, 0).render(columns, lines);
+        lines.push(border);
+    }
+}
+
+impl Dialog {
+    fn ask(&mut self, terminal: &mut Terminal, question: &str) -> Result<Option<String>, &'static str> {
+        self.rows.extend([String::new(), String::from(question)]);
+        self.answer = Editor::new();
+        loop {
+            match terminal.press(self)? {
+                Press::Cancel | Press::Closed => return Ok(None),
+                Press::Submit => break,
+                press => press.edit(&mut self.answer),
+            }
+        }
+        let answer = text(&self.answer);
+        self.rows.push(format!("> {}", safe_text(&answer)));
+        self.rows.push(format!("({} {})", hint("escape/ctrl+c", "to cancel,"), hint("enter", "to submit")));
+        Ok(Some(answer))
+    }
+}
+
+/// Asks for the key of `choice` and stores it, or says why not.
+fn enter_key(terminal: &mut Terminal, agent_dir: &PathBuf, choice: &Choice) -> Result<bool, &'static str> {
+    let failed = |terminal: &mut Terminal, error: &str| {
+        terminal.status(format!("Failed to save API key for {}: {}", choice.name, error), StatusKind::Error).map(|()| false)
+    };
+    let mut dialog = Dialog { title: format!("Login to {}", choice.name), rows: Vec::new(), answer: Editor::new() };
+    let Some(key) = dialog.ask(terminal, &format!("Enter {}", choice.method))? else { return failed(terminal, CANCELLED); };
+    let mut credential = vec![(String::from("type"), Value::Text(String::from("api_key"))), (String::from("key"), Value::Text(key))];
+    let more: &[(&str, &str)] = match choice.id.as_str() {
+        "cloudflare-workers-ai" => &[("CLOUDFLARE_ACCOUNT_ID", "Enter Cloudflare account ID")],
+        "cloudflare-ai-gateway" => &[("CLOUDFLARE_ACCOUNT_ID", "Enter Cloudflare account ID"),
+            ("CLOUDFLARE_GATEWAY_ID", "Enter Cloudflare AI Gateway ID")],
+        _ => &[],
+    };
+    let mut values = Vec::new();
+    for (name, question) in more {
+        let Some(value) = dialog.ask(terminal, question)? else { return failed(terminal, CANCELLED); };
+        values.push((String::from(*name), Value::Text(value)));
+    }
+    if !values.is_empty() { credential.push((String::from("env"), Value::Object(values))); }
+    let saved = storage::locked(agent_dir, "auth.json", true, |path| {
+        let mut stored = storage::read(path, true)?;
+        json::set_entry(&mut stored, choice.id.clone(), Value::Object(credential));
+        storage::replace_private(path, &Value::Object(stored))
+    });
+    match saved { Ok(()) => Ok(true), Err(error) => failed(terminal, error) }
+}
+
+/// Where the user is on the way to a key. Escape goes back one step, but ends the login once a key is asked for.
+enum Step { Method(Option<String>), Provider(Option<bool>, String) }
+
+/// Runs `/login`. Returns the provider whose key was stored.
+pub fn login(terminal: &mut Terminal, agent_dir: &PathBuf, catalog: &Catalog, reference: &str) -> Result<Option<Choice>, &'static str> {
+    let all = choices(catalog, None);
+    let wanted = reference.trim().to_lowercase();
+    let mut steps = Vec::new();
+    let mut chosen = None;
+    if wanted.is_empty() { steps.push(Step::Method(None)); } else {
+        let found: Vec<&Choice> = all.iter().filter(|choice| choice.id.to_lowercase() == wanted || choice.name.to_lowercase() == wanted).collect();
+        match found.as_slice() {
+            [one] => chosen = Some((one.id.clone(), one.oauth)),
+            [first, rest @ ..] if rest.iter().all(|choice| choice.id == first.id) => steps.push(Step::Method(Some(first.id.clone()))),
+            _ => steps.push(Step::Provider(None, String::from(reference))),
+        }
+    }
+    loop {
+        if let Some((id, oauth)) = chosen.take() {
+            let Some(choice) = choices(catalog, Some(oauth)).into_iter().find(|choice| choice.id == id) else { return Ok(None); };
+            if oauth || matches!(choice.id.as_str(), "amazon-bedrock" | "google-vertex") {
+                let what = if oauth { "Signing in with an account" } else { "This provider" };
+                terminal.status(format!("{}: {} is not supported by this port of Pi yet.", choice.name, what), StatusKind::Error)?;
+                return Ok(None);
+            }
+            return enter_key(terminal, agent_dir, &choice).map(|saved| saved.then_some(choice));
+        }
+        match steps.last() {
+            None => return Ok(None),
+            Some(Step::Method(None)) => {
+                let radius = all.iter().find(|choice| choice.id == "radius" && choice.oauth);
+                let mut options = vec![String::from("Sign in with an account"), String::from("Sign in with an API key")];
+                options.extend(radius.map(|radius| format!("Sign in with {}{}", safe_text(&radius.name), radius.status)));
+                match choose_styled(terminal, "Select authentication method:", &options)? {
+                    None => { steps.pop(); }
+                    Some(2) => chosen = Some((String::from("radius"), true)),
+                    Some(index) => steps.push(Step::Provider(Some(index == 0), String::new())),
+                }
+            }
+            Some(Step::Method(Some(id))) => {
+                let ways: Vec<&Choice> = all.iter().filter(|choice| choice.id == *id).collect();
+                let options: Vec<String> = ways.iter().map(|way| if way.oauth {
+                    way.label.clone().unwrap_or_else(|| String::from("Sign in with an account"))
+                } else { String::from("Sign in with an API key") }).collect();
+                match choose(terminal, &format!("Select authentication method for {}:", ways[0].name), &options)? {
+                    None => { steps.pop(); }
+                    Some(index) => chosen = Some((id.clone(), ways[index].oauth)),
+                }
+            }
+            Some(Step::Provider(oauth, query)) => {
+                let options = choices(catalog, *oauth);
+                match select(terminal, "Select provider to configure:", &options, query)? {
+                    None => { steps.pop(); }
+                    Some(index) => chosen = Some((options[index].id.clone(), options[index].oauth)),
+                }
+            }
+        }
+    }
+}

@@ -96,8 +96,8 @@ class Screen:
         for name in scenario.get("files", []):
             (project / name).parent.mkdir(parents=True, exist_ok=True)
             (project / name).write_text("text\n")
-        models = [{"id": "demo", "reasoning": True}, {"id": "other", "name": "Other model"}]
-        (agent / "models.json").write_text(json.dumps({"providers": {"fixture": {
+        models = scenario.get("models", [{"id": "demo", "reasoning": True}, {"id": "other", "name": "Other model"}])
+        (agent / "models.json").write_text(json.dumps({"providers": {} if models is None else {"fixture": {
             "baseUrl": f"http://127.0.0.1:{self.server.server_port}/v1", "api": "openai-completions", "apiKey": "key",
             "models": models}}}))
         (agent / "settings.json").write_text(json.dumps({"quietStartup": True, **scenario.get("settings", {})}))
@@ -145,8 +145,9 @@ class Screen:
         for row in self.rows():
             row = re.sub("[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]", "*", row)
             row = re.sub(r"\b\d+(\.\d+)?s\b", "Ns", row)
+            row = re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-(7)[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}\b", r"ID \1", row)
             row = re.sub(r'^("?)~/project', r"\1PROJECT", row)
-            rows.append(row)
+            rows.append(re.sub(r"(/pi-live-[^/]*/)[01]/", r"\1N/", row))
         return rows
 
     def run(self, steps):
@@ -287,6 +288,13 @@ SCENARIOS = {
         "\t", "\x1b[B\x1b[B", "\t", "\x03", "cat s", "\t", "\t", "\x1b", "ma", "\t", "\x03", "ls ./sr", "\t", "\x03", "ls ../project/M", "\t", "\x03",
         "ls ~/pro", "\t", "\x03", "ls ~", "\t", "\x1b", "\x03", "ls \"docs/", "\t", "r", "\t", "\x03", "look at /et", "\t", "\x03", "ls src/lib/../", "\x03",
         "first\x1b[13;2u/m", "\t", "\x03", "!cat READ", "\t", "\x03", "/etc", "\t", "\x03", "/export d", "\t", "\r", "\x03")},
+    "signing in": {"environment": {"XAI_API_KEY": "key"}, "steps": after_each(
+        "/login\r", "\x1b[B", "\r\x1b[6~", "\x1b[B", "\x15ope\x1b[B", "\x1b", "\x1b", "/login openai\r", "\x1b[B", "\r", "\x1b", "/login openai\r", "\x1b[B", "\r",
+        "sec", "ret\r", "/login anthr\r", "\x7f\x7f\x7f\x7f\x7fcloudfl", "\r", "one\r", "two\r", "three\r", "/login zzz\r", "\x1b", "/login fixture\r", "new\r",
+        "/login grok\r", "\x1b", "/logout\r", "op", "\r", "/login groq\r", "\r", "/logout\r", "\x1b")},
+    "starting without a model": {"arguments": [], "models": None, "ready": "No models", "steps": [
+        ("screen",), *after_each("hello\r", "/model\r", "\x1b", "\x1b[Z", "\x10", "/thinking\r", "\x1b", "/session\r", "/compact\r", "/new\r", "/login cerebras\r", "key\r",
+                                 "/login deepseek\r", "key\r", "\x10")]},
     "leaving": {"steps": [
         ("type", "some text"), ("sleep", 0.2), ("type", "\x03"), ("sleep", 0.6), ("screen",),
         ("type", "\x03"), ("sleep", 0.1), ("type", "\x03"), ("exit",),
